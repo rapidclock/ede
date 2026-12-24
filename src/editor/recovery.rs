@@ -429,7 +429,6 @@ impl Coordinator {
         state.left = entry.view.left;
         state.preferred = entry.view.preferred;
         state.undo_views.clear();
-        state.redo_views.clear();
         let revision = state.info.as_ref().ok_or(Error::Busy)?.revision;
         let scratch = state.scratch.as_mut().ok_or(Error::Closed)?;
         scratch.retained = Some((revision, entry.view));
@@ -629,7 +628,7 @@ impl Coordinator {
                             current.retry = None;
                             current.warning = None;
                             state.attention = false;
-                            state.screen.message = "Scratch checkpoint retained".into();
+                            state.screen.report_routine("Scratch checkpoint retained");
                         }
                     }
                     (
@@ -1198,6 +1197,8 @@ pub(super) mod tests {
         poll_until(&mut worker, |worker| {
             worker.tab.scratch.as_ref().unwrap().retained.is_some()
         });
+        assert_eq!(worker.tab.screen.message, "Scratch checkpoint retained");
+        assert_eq!(worker.tab.screen.routine, worker.tab.screen.message);
         assert_eq!(
             worker.tab.scratch.as_ref().unwrap().retained.unwrap().0,
             first
@@ -1901,7 +1902,7 @@ pub(super) mod tests {
             ),
             expected
         );
-        assert!(restored.undo_views.is_empty());
+        assert_eq!(restored.undo_views.undoable(), 0);
         second.begin_retained_quit(4);
         poll_until(&mut second, |worker| {
             worker.retention.as_ref().unwrap().quitting.is_none()

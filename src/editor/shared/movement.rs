@@ -2,18 +2,19 @@
 
 use super::*;
 use crate::recovery::{
-    catalog::registry::{MoveBatch, MoveItem},
+    catalog::registry::{MoveBatch, MoveItem, MovedGroup, PlacementError},
     profile::transact_request,
 };
 
-/// Cancellation and the worker's final admission compete for one decision.
+/// Decides between a dialog's Cancel and the worker's final admission of the
+/// request the dialog sent.
 #[derive(Debug, Default)]
-pub(crate) struct MoveGate {
+pub(crate) struct RequestGate {
     decided: AtomicBool,
     cancel: Cancellation,
 }
 
-impl MoveGate {
+impl RequestGate {
     /// Once publication starts the user must wait for the receipt.
     pub(crate) fn dismiss(&self) -> bool {
         if self.decided.swap(true, Ordering::AcqRel) {
@@ -21,6 +22,11 @@ impl MoveGate {
         }
         self.cancel.cancel();
         true
+    }
+
+    /// Whether the worker may go on. Afterwards the user can only wait.
+    pub(crate) fn admit(&self) -> bool {
+        !self.decided.swap(true, Ordering::AcqRel)
     }
 }
 
@@ -30,7 +36,9 @@ pub(crate) struct MoveRequest {
     pub(crate) source: (Id, u64),
     pub(crate) destination: (Id, u64),
     pub(crate) tabs: Vec<TabId>,
-    pub(crate) gate: Arc<MoveGate>,
+    /// The group that moves as a whole, with `tabs` as the user saw them in it.
+    pub(crate) group: Option<Id>,
+    pub(crate) gate: Arc<RequestGate>,
 }
 
 impl Coordinator {
@@ -46,7 +54,7 @@ impl Coordinator {
                 .tabs
                 .iter()
                 .find(|t| t.id == id && t.scope == Some(request.source.0))
-                .ok_or(Error::StaleRevision)?;
+                .ok_or_else(|| self.tab_left(request))?;
             let attached = entry
                 .shared
                 .as_ref()
@@ -100,6 +108,7 @@ impl Coordinator {
             source: request.source,
             destination: request.destination,
             items: Vec::with_capacity(captures.len()),
+            group: request.group,
         };
         let stop = self.stop.clone();
         let events = self.events.clone();
@@ -112,7 +121,7 @@ impl Coordinator {
                 batch.items.push(item);
             }
             let request = Id::fresh()?;
-            if gate.decided.swap(true, Ordering::AcqRel) || stop.load(Ordering::Acquire) {
+            if !gate.admit() || stop.load(Ordering::Acquire) {
                 return Err(io::Error::other("Move canceled"));
             }
             // Never replay a possibly published batch. Keep the old claims until the
@@ -132,7 +141,7 @@ impl Coordinator {
                     registry.finish_move(request)
                 };
                 if result.is_ok() || stop.load(Ordering::Acquire) {
-                    return result;
+                    return result.map(|rows| (rows, registry.moved_group(request).cloned()));
                 }
                 if !notified && let Err(error) = &result {
                     notified = events
@@ -146,7 +155,7 @@ impl Coordinator {
             }
         });
         shared.refresh_after_publication();
-        let rows = result?;
+        let (rows, moved_group) = result?;
         shared.sessions_page = None;
         let dest = request.destination.0;
         let local: Vec<_> = self
@@ -176,12 +185,41 @@ impl Coordinator {
         }
         self.tabs.sort_by_key(|t| request.tabs.contains(&t.id));
         self.search.invalidate_documents();
-        self.park_departing(&local, &request.tabs);
+        let visible = self.tabs.iter().filter(|tab| self.visible(tab));
+        let visible: Vec<_> = visible.map(|tab| tab.id).collect();
+        self.park_departing(&local, &request.tabs, &visible);
+        if let Some(group) = moved_group {
+            self.event(Event::Notice(report(&group)));
+        }
         Ok(())
     }
 
-    /// Prefer the next tab on a tie, counting only rows of this session.
-    pub(super) fn park_departing(&mut self, local: &[TabId], departing: &[TabId]) {
+    /// Why nothing moves when a tab to move is not in the session any more.
+    fn tab_left(&self, request: &MoveRequest) -> Error {
+        let Some(group) = request.group else {
+            return Error::StaleRevision;
+        };
+        let groups = self.shared.as_ref().map(|shared| &shared.groups);
+        let known = groups
+            .and_then(|groups| groups.get(&request.source.0))
+            .is_some_and(|groups| groups.collapsed(group).is_some());
+        let refusal = if known {
+            PlacementError::GroupChanged
+        } else {
+            PlacementError::GroupGone
+        };
+        io::Error::from(refusal).into()
+    }
+
+    /// Show the nearest `visible` tab when the active one is `departing`, and
+    /// none without one. Prefer the next tab on a tie, counting only rows of
+    /// this session.
+    pub(super) fn park_departing(
+        &mut self,
+        local: &[TabId],
+        departing: &[TabId],
+        visible: &[TabId],
+    ) {
         let active = self
             .tab
             .screen
@@ -191,19 +229,30 @@ impl Coordinator {
             let fallback = local
                 .iter()
                 .enumerate()
-                .filter(|(_, id)| !departing.contains(id))
+                .filter(|(_, id)| !departing.contains(id) && visible.contains(id))
                 .min_by_key(|(i, _)| (i.abs_diff(index), *i < index));
             if let Some((_, &next)) = fallback {
                 if let Err(error) = self.switch_tab(next) {
                     self.tab.screen.message = error.to_string();
                 }
             } else {
-                let mut empty = TabState::default();
-                empty.screen.loading = false;
-                empty.screen.message = "No open tabs".into();
-                self.set_active(empty);
+                self.show_nothing();
             }
         }
+    }
+}
+
+/// What the status row says when a group has moved.
+fn report(group: &MovedGroup) -> String {
+    let MovedGroup {
+        name,
+        arrived,
+        session,
+    } = group;
+    if name == arrived {
+        format!("Moved group {name} to {session}")
+    } else {
+        format!("Moved group {name} to {session} as {arrived}")
     }
 }
 
@@ -211,8 +260,25 @@ impl Coordinator {
 mod tests {
     use super::*;
     use crate::{
-        editor::tests::{contents, coordinator},
-        recovery::catalog::registry::Registry,
+        app::{
+            Modal,
+            tabs::{
+                Button,
+                tests::{current, row},
+            },
+        },
+        editor::{
+            shared::{
+                placement::tests::{
+                    FailSync, Window, collapse, collapsed, group, loaded, new_group, open, options,
+                    place, quit, shown, tab,
+                },
+                tests::{settle, window},
+            },
+            tests::{contents, coordinator, stream},
+        },
+        recovery::catalog::registry::{PlaceTo, Registry, Section},
+        ui::Control,
     };
 
     /// A queued old-source action cannot follow the tab into a new session.
@@ -235,6 +301,7 @@ mod tests {
             source: (sessions[1].id, sessions[1].membership),
             destination: (sessions[0].id, sessions[0].membership),
             tabs: vec![id],
+            group: None,
             gate: Arc::default(),
         };
         local.move_tabs(&request).unwrap();
@@ -282,6 +349,7 @@ mod tests {
             source: (source, membership(source)),
             destination: (folder, membership(folder)),
             tabs: vec![id],
+            group: None,
             gate: Arc::default(),
         };
         let error = local.move_tabs(&request).unwrap_err().to_string();
@@ -294,7 +362,7 @@ mod tests {
         local.move_tabs(&request).unwrap();
     }
 
-    /// A peer replaces one of 63 cached tabs before our move. Only live slots count.
+    /// A peer replaces one of 149 cached tabs before our move. Only live slots count.
     #[test]
     fn move_tabs_rechecks_capacity_and_reconciles_parked_destination() {
         use crate::recovery::{
@@ -323,11 +391,11 @@ mod tests {
             .unwrap()
         };
         let first = add(&mut peer, 0);
-        for i in 1..63 {
+        for i in 1..crate::TAB_LIMIT - 1 {
             add(&mut peer, i);
         }
         local
-            .reconcile_shared(peer.snapshot(None, None).unwrap().unwrap())
+            .reconcile_shared(peer.snapshot(None, None).unwrap().unwrap(), &[])
             .unwrap();
         local.create_session("Source".into()).unwrap();
         local.action(Action::New).unwrap();
@@ -339,11 +407,12 @@ mod tests {
                 source: (sessions[1].id, sessions[1].membership),
                 destination: (dest, sessions[0].membership),
                 tabs: vec![tab],
+                group: None,
                 gate: Arc::default(),
             }
         };
         let old = plan(&peer);
-        let last = add(&mut peer, 63);
+        let last = add(&mut peer, crate::TAB_LIMIT - 1);
         assert!(
             local
                 .move_tabs(&old)
@@ -356,7 +425,7 @@ mod tests {
                 .move_tabs(&plan(&peer))
                 .unwrap_err()
                 .to_string()
-                .contains("64 open tabs")
+                .contains("Destination exceeds 150 open tabs")
         );
         assert_eq!(contents(&mut local), "mine");
         transact(
@@ -379,8 +448,8 @@ mod tests {
             .filter(|t| t.scope == Some(dest))
             .map(|t| t.shared.as_ref().unwrap().row.id)
             .collect();
-        assert_eq!(ids.len(), 64);
-        assert_eq!(ids[62], last.id);
+        assert_eq!(ids.len(), crate::TAB_LIMIT);
+        assert_eq!(ids[crate::TAB_LIMIT - 2], last.id);
         local.switch_tab(tab).unwrap();
         assert_eq!(contents(&mut local), "mine");
     }
@@ -406,6 +475,7 @@ mod tests {
                 .move_tabs(&MoveRequest {
                     source: (sessions[source].id, sessions[source].membership),
                     destination: (sessions[dest].id, sessions[dest].membership),
+                    group: None,
                     gate: Arc::default(),
                     tabs: vec![id],
                 })
@@ -476,7 +546,7 @@ mod tests {
         let dest = sessions[0].id;
         peer_move_scratch(&mut peer, &sessions[1], &sessions[0]);
         local
-            .reconcile_shared(peer.snapshot(Some(src), None).unwrap().unwrap())
+            .reconcile_shared(peer.snapshot(Some(src), None).unwrap().unwrap(), &[])
             .unwrap();
         assert!(
             local
@@ -502,10 +572,10 @@ mod tests {
         let sessions = peer.page(None).unwrap();
         peer_move_scratch(&mut peer, &sessions[0], &sessions[1]);
         local
-            .reconcile_shared(peer.snapshot(Some(src), None).unwrap().unwrap())
+            .reconcile_shared(peer.snapshot(Some(src), None).unwrap().unwrap(), &[])
             .unwrap();
         local.action(Action::SaveGuard(after, Some(path))).unwrap();
-        assert!(matches!(events.try_recv(), Ok(Event::RemoveSkipped(tab)) if tab == id));
+        assert!(matches!(events.try_recv(), Ok(Event::RemoveSkipped(tab, _)) if tab == id));
         assert!(matches!(events.try_recv(), Ok(Event::CloseSkipped(_, target)) if target == id));
         assert!(local.saving.is_none());
     }
@@ -549,7 +619,10 @@ mod tests {
         let sessions = peer.page(None).unwrap();
         peer_move_scratch(&mut peer, &sessions[1], &sessions[0]);
         local
-            .reconcile_shared(peer.snapshot(Some(sessions[1].id), None).unwrap().unwrap())
+            .reconcile_shared(
+                peer.snapshot(Some(sessions[1].id), None).unwrap().unwrap(),
+                &[],
+            )
             .unwrap();
         gate.release();
         saved(&mut local);
@@ -594,6 +667,7 @@ mod tests {
                     base: Some(content),
                     checkpoint: None,
                 }],
+                group: None,
             }),
         )
         .unwrap();
@@ -639,12 +713,18 @@ mod tests {
         let sessions = peer.page(None).unwrap();
         peer_move_scratch(&mut peer, &sessions[1], &sessions[0]);
         local
-            .reconcile_shared(peer.snapshot(Some(sessions[1].id), None).unwrap().unwrap())
+            .reconcile_shared(
+                peer.snapshot(Some(sessions[1].id), None).unwrap().unwrap(),
+                &[],
+            )
             .unwrap();
         let sessions = peer.page(None).unwrap();
         peer_move_scratch(&mut peer, &sessions[0], &sessions[1]);
         local
-            .reconcile_shared(peer.snapshot(Some(sessions[1].id), None).unwrap().unwrap())
+            .reconcile_shared(
+                peer.snapshot(Some(sessions[1].id), None).unwrap().unwrap(),
+                &[],
+            )
             .unwrap();
         let (sender, events) = std::sync::mpsc::sync_channel(16);
         local.events = sender;
@@ -711,7 +791,10 @@ mod tests {
         }
         peer_move_scratch(&mut peer, &sessions[1], &sessions[0]);
         local
-            .reconcile_shared(peer.snapshot(Some(sessions[1].id), None).unwrap().unwrap())
+            .reconcile_shared(
+                peer.snapshot(Some(sessions[1].id), None).unwrap().unwrap(),
+                &[],
+            )
             .unwrap();
         if move_before_guard {
             local.action(Action::Guard(After::QuitTab(id))).unwrap();
@@ -725,5 +808,407 @@ mod tests {
                 .any(|event| matches!(event, Event::Guard(11,After::QuitTab(t),false) if t==id)),
             "quit must receive a reply"
         );
+    }
+
+    /// The viewed session after a new session Other, whose files `names` form
+    /// the group `group`, was made in the window `local`.
+    fn other_session(
+        local: &mut Coordinator,
+        root: &tempfile::TempDir,
+        names: &str,
+        group: &str,
+    ) -> Id {
+        let home = local.session_scope().unwrap();
+        local.action(Action::NewSession("Other".into())).unwrap();
+        let other = local.session_scope().unwrap();
+        open(local, root, names);
+        if !group.is_empty() {
+            new_group(local, names, group);
+        }
+        local.action(Action::SelectSession(home)).unwrap();
+        settle(local, loaded);
+        other
+    }
+
+    fn select(local: &mut Coordinator, session: Id) {
+        local.action(Action::SelectSession(session)).unwrap();
+        settle(local, loaded);
+    }
+
+    /// Poll until the viewed session has the tabs `expected`.
+    fn follow(local: &mut Coordinator, expected: &str) {
+        let deadline = crate::test_support::deadline();
+        while shown(local) != expected {
+            assert!(Instant::now() < deadline, "{}", shown(local));
+            local.poll_background();
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn active(local: &Coordinator) -> &str {
+        let tab = local.tab.screen.tab;
+        let mut tabs = local.tabs.iter();
+        tab.map_or("-", |id| &tabs.find(|tab| tab.id == id).unwrap().label)
+    }
+
+    /// Press the group's **Move to Session** and then **Move Here** on the
+    /// first session listed. `before` runs just ahead of the move.
+    fn move_from_pane(window: &mut Window, name: &str, before: impl FnMut(&mut Coordinator)) {
+        window.press(name, Button::Move, |_, _| {});
+        assert!(matches!(window.app.modal, Some(Modal::Sessions(_))));
+        move_here(window, before);
+    }
+
+    fn move_here(window: &mut Window, mut before: impl FnMut(&mut Coordinator)) {
+        window.app.focus = Some(Control::MoveHere);
+        window.command(Command::Activate, |local, action| {
+            assert!(matches!(action, Action::MoveTabs(_)));
+            before(local);
+        });
+    }
+
+    /// Why the last move was refused. The list of sessions is still open.
+    fn refusal(window: &Window) -> &str {
+        match &window.app.modal {
+            Some(Modal::Sessions(dialog)) => dialog.error.as_deref().unwrap(),
+            modal => panic!("the session list closed: {modal:?}"),
+        }
+    }
+
+    /// C2, C3, C7: a group moves with its tabs, their order and their unsaved
+    /// text. It gets another name where its own is taken, and the window goes
+    /// on with the next tab. The same is there after a restart.
+    #[test]
+    fn a_group_moves_with_its_unsaved_tabs() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(&root);
+        let mut local = window(&options);
+        open(&mut local, &root, "abcde");
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("scratch".into())).unwrap();
+        let scratch = active(&local).to_owned();
+        local.switch_tab(tab(&local, "b")).unwrap();
+        local.action(Action::Insert("kept ".into())).unwrap();
+        local.action(Action::Insert("text ".into())).unwrap();
+        let other = other_session(&mut local, &root, "fg", "docs");
+        new_group(&mut local, "abc", "Docs");
+        let docs = group(&mut local, "Docs");
+        let request = PlacementRequest::Place {
+            session: local.session_scope().unwrap(),
+            tabs: vec![(tab(&local, &scratch), Placement::Ungrouped)],
+            to: PlaceTo::Group(docs.id),
+            gate: None,
+        };
+        local.action(Action::Placement(request)).unwrap();
+        let before = format!("Docs:a Docs:b Docs:c Docs:{scratch} d e");
+        assert_eq!(shown(&mut local), before);
+
+        let mut window = Window::new(local, "b");
+        move_from_pane(&mut window, "Docs", |_| {});
+        assert!(window.app.modal.is_none());
+        assert_eq!(window.app.focus, Some(Control::Content));
+        let report = "Moved group Docs to Other as Docs (2)";
+        assert_eq!(window.app.status.text(), report);
+        for _ in 0..20 {
+            window.local.poll_background();
+        }
+        window.show();
+        assert_eq!(window.app.status.text(), report, "it is not replaced");
+        let mut local = window.local;
+        assert_eq!(shown(&mut local), "d e");
+        assert_eq!(active(&local), "d");
+        assert!(local.tab.screen.groups.is_empty());
+
+        select(&mut local, other);
+        let moved = "docs:f docs:g Docs (2):a Docs (2):b Docs (2):c";
+        let moved = format!("{moved} Docs (2):{scratch}");
+        assert_eq!(shown(&mut local), moved);
+        assert_ne!(
+            group(&mut local, "Docs (2)").color,
+            docs.color,
+            "docs has it"
+        );
+        local.switch_tab(tab(&local, "b")).unwrap();
+        assert_eq!(contents(&mut local), "kept text b\n");
+        for expected in ["kept b\n", "b\n"] {
+            local.action(Action::Command(Command::Undo)).unwrap();
+            assert_eq!(contents(&mut local), expected);
+        }
+        local.action(Action::Command(Command::Redo)).unwrap();
+        local.switch_tab(tab(&local, &scratch)).unwrap();
+        assert_eq!(contents(&mut local), "scratch");
+        local.action(Action::Insert("ed".into())).unwrap();
+        quit(local);
+
+        let mut local = self::window(&options);
+        settle(&mut local, loaded);
+        assert_eq!(shown(&mut local), "d e");
+        select(&mut local, other);
+        assert_eq!(shown(&mut local), moved);
+        local.switch_tab(tab(&local, &scratch)).unwrap();
+        assert_eq!(contents(&mut local), "scratched");
+    }
+
+    /// C7: the window shows the nearest tab that is visible when the active tab
+    /// leaves with its group, or none. Another active tab stays.
+    #[test]
+    fn a_visible_tab_is_shown_after_a_group_move() {
+        for (names, collapse_text, on, next, rest) in [
+            ("abcde", true, "b", "d", "Text:c d e"),
+            ("abcde", false, "b", "c", "Text:c d e"),
+            ("abcde", true, "e", "e", "Text:c d e"),
+            ("abc", true, "a", "-", "Text:c"),
+            ("ab", false, "a", "-", ""),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut local = window(&options(&root));
+            open(&mut local, &root, names);
+            new_group(&mut local, "ab", "Docs");
+            if names.contains('c') {
+                let text = new_group(&mut local, "c", "Text");
+                local.switch_tab(tab(&local, on)).unwrap();
+                collapse(&mut local, text, collapse_text);
+            }
+            let other = other_session(&mut local, &root, "", "");
+            let mut window = Window::new(local, on);
+            move_from_pane(&mut window, "Docs", |_| {});
+            assert_eq!(window.app.status.text(), "Moved group Docs to Other");
+            assert_eq!(active(&window.local), next, "{names} {on}");
+            assert_eq!(shown(&mut window.local), rest);
+            if names.contains('c') {
+                let text = group(&mut window.local, "Text");
+                assert_eq!(text.collapsed, collapse_text);
+            }
+            select(&mut window.local, other);
+            assert_eq!(shown(&mut window.local), "Docs:a Docs:b");
+        }
+    }
+
+    /// The tab that is shown next may still be loading. The message that ends
+    /// its load does not replace the report.
+    #[test]
+    fn the_report_outlasts_a_load() {
+        let root = tempfile::tempdir().unwrap();
+        let mut local = window(&options(&root));
+        open(&mut local, &root, "a");
+        new_group(&mut local, "a", "Docs");
+        other_session(&mut local, &root, "", "");
+        let path = root.path().join("b");
+        std::fs::write(&path, "b\n").unwrap();
+        local.action(Action::Open(path)).unwrap();
+        let mut window = Window::new(local, "a");
+        let b = tab(&window.local, "b");
+        assert!(window.local.state(b).unwrap().screen.loading);
+        move_from_pane(&mut window, "Docs", |_| {});
+        assert_eq!(active(&window.local), "b");
+        assert!(window.local.tab.screen.loading);
+        settle(&mut window.local, loaded);
+        window.show();
+        assert_eq!(window.app.status.text(), "Moved group Docs to Other");
+    }
+
+    /// C6: a group that another window changed since the list opened is not
+    /// moved, whether this window has seen the change yet or not. The next
+    /// attempt moves the group as it is by then.
+    #[test]
+    fn a_group_changed_meanwhile_is_not_moved() {
+        type Change = fn(&mut Coordinator);
+        let add: Change = |peer| {
+            let docs = group(peer, "Docs").id;
+            place(peer, "d", PlaceTo::Group(docs));
+        };
+        let remove: Change = |peer| place(peer, "b", PlaceTo::Ungrouped);
+        let close: Change = |peer| {
+            let tab = tab(peer, "b");
+            peer.action(Action::RemoveTab(tab)).unwrap();
+        };
+        let dissolve: Change = |peer| {
+            let request = PlacementRequest::Dissolve {
+                session: peer.session_scope().unwrap(),
+                section: Section::Group(group(peer, "Docs").id),
+                gate: None,
+            };
+            peer.action(Action::Placement(request)).unwrap();
+        };
+        let close_all: Change = |peer| {
+            for label in ["a", "b", "c"] {
+                let tab = tab(peer, label);
+                peer.action(Action::RemoveTab(tab)).unwrap();
+            }
+        };
+        const CHANGED: &str = "Group changed in another window. Try again.";
+        const GONE: &str = "That group no longer exists.";
+        for (change, refused, now) in [
+            (add, CHANGED, "Docs:a Docs:b Docs:c Docs:d e"),
+            (remove, CHANGED, "Docs:a Docs:c b d e"),
+            (close, CHANGED, "Docs:a Docs:c d e"),
+            (dissolve, GONE, "a b c d e"),
+            (close_all, GONE, "d e"),
+        ] {
+            for seen in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let options = options(&root);
+                let mut local = window(&options);
+                open(&mut local, &root, "abcde");
+                new_group(&mut local, "abc", "Docs");
+                let other = other_session(&mut local, &root, "f", "Text");
+                let mut peer = window(&options);
+                settle(&mut peer, loaded);
+                let mut window = Window::new(local, "e");
+                move_from_pane(&mut window, "Docs", |local| {
+                    change(&mut peer);
+                    if seen {
+                        follow(local, now);
+                    }
+                });
+                assert_eq!(refusal(&window), refused, "{now} {seen}");
+                follow(&mut window.local, now);
+                window.show();
+                move_here(&mut window, |_| {});
+                if refused == GONE {
+                    assert_eq!(refusal(&window), GONE);
+                    assert_eq!(shown(&mut window.local), now);
+                    window.command(Command::Cancel, |_, _| {});
+                    let first = now.split(' ').next().unwrap();
+                    assert_eq!(current(&window.app), Some(row(&window.app, first)));
+                    select(&mut window.local, other);
+                    assert_eq!(shown(&mut window.local), "Text:f");
+                    continue;
+                }
+                let report = "Moved group Docs to Other";
+                assert_eq!(window.app.status.text(), report);
+                let (moved, stay): (Vec<_>, Vec<_>) =
+                    now.split(' ').partition(|tab| tab.starts_with("Docs:"));
+                assert_eq!(shown(&mut window.local), stay.join(" "));
+                select(&mut window.local, other);
+                let expected = format!("Text:f {}", moved.join(" "));
+                assert_eq!(shown(&mut window.local), expected);
+            }
+        }
+    }
+
+    /// C2: when it is not certain that the move was written, the window waits
+    /// for the receipt, however often that fails, and then reports the name
+    /// that the group got.
+    #[test]
+    fn an_uncertain_group_move_is_reported() {
+        for more in [0, 3] {
+            let root = tempfile::tempdir().unwrap();
+            let fail = Arc::new(FailSync::default());
+            let options = Options {
+                faults: Some(fail.clone()),
+                ..options(&root)
+            };
+            let mut local = window(&options);
+            open(&mut local, &root, "ab");
+            let other = other_session(&mut local, &root, "f", "Docs");
+            new_group(&mut local, "a", "Docs");
+            let mut window = Window::new(local, "a");
+            fail.more.store(more, Ordering::Release);
+            move_from_pane(&mut window, "Docs", |_| {
+                fail.armed.store(true, Ordering::Release);
+            });
+            assert!(!fail.armed.load(Ordering::Acquire), "it was uncertain");
+            assert_eq!(fail.left.load(Ordering::Acquire), 0);
+            let report = "Moved group Docs to Other as Docs (2)";
+            assert_eq!(window.app.status.text(), report);
+            assert_eq!(shown(&mut window.local), "b");
+            select(&mut window.local, other);
+            assert_eq!(shown(&mut window.local), "Docs:f Docs (2):a");
+        }
+    }
+
+    /// C5: a tab that cannot move keeps its whole group where it is, until it
+    /// has left the group.
+    #[test]
+    fn a_live_stream_keeps_its_group() {
+        let root = tempfile::tempdir().unwrap();
+        let mut local = window(&options(&root));
+        open(&mut local, &root, "ab");
+        let (live, writer) = stream(&mut local);
+        let session = local.session_scope().unwrap();
+        let docs = new_group(&mut local, "ab", "Docs");
+        let place_stream = |local: &mut Coordinator, from, to| {
+            let request = PlacementRequest::Place {
+                session,
+                tabs: vec![(live, from)],
+                to,
+                gate: None,
+            };
+            local.action(Action::Placement(request)).unwrap();
+        };
+        place_stream(&mut local, Placement::Ungrouped, PlaceTo::Group(docs));
+        let other = other_session(&mut local, &root, "", "");
+        let before = shown(&mut local);
+        assert_eq!(before.matches("Docs:").count(), 3, "{before}");
+        let mut window = Window::new(local, "a");
+        move_from_pane(&mut window, "Docs", |_| {});
+        assert_eq!(refusal(&window), "Cannot move a live stream");
+        assert_eq!(shown(&mut window.local), before);
+        place_stream(
+            &mut window.local,
+            Placement::Group(docs),
+            PlaceTo::Ungrouped,
+        );
+        window.show();
+        move_here(&mut window, |_| {});
+        assert_eq!(window.app.status.text(), "Moved group Docs to Other");
+        assert_eq!(window.local.tab.screen.tab, Some(live));
+        select(&mut window.local, other);
+        assert_eq!(shown(&mut window.local), "Docs:a Docs:b");
+        drop(writer);
+    }
+
+    /// C8: a window that shows the destination sees the group come in last and
+    /// expanded, and its own groups stay as they are. That also goes for a
+    /// group that it had collapsed before the group left and came back.
+    #[test]
+    fn a_group_arrives_expanded_in_another_window() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(&root);
+        let mut local = window(&options);
+        open(&mut local, &root, "abcd");
+        let docs = new_group(&mut local, "ab", "Docs");
+        new_group(&mut local, "c", "Text");
+        let home = local.session_scope().unwrap();
+        let other = other_session(&mut local, &root, "fgh", "One");
+        select(&mut local, other);
+        new_group(&mut local, "g", "Two");
+        assert_eq!(shown(&mut local), "One:f One:h Two:g");
+        select(&mut local, home);
+
+        // One window at the destination and one at the source.
+        let mut there = window(&options);
+        select(&mut there, other);
+        there.switch_tab(tab(&there, "g")).unwrap();
+        let one = group(&mut there, "One").id;
+        collapse(&mut there, one, true);
+        let mut here = window(&options);
+        settle(&mut here, loaded);
+        here.switch_tab(tab(&here, "d")).unwrap();
+        for local in [&mut here, &mut local] {
+            local.switch_tab(tab(local, "d")).unwrap();
+            collapse(local, docs, true);
+            assert_eq!(collapsed(local), [true, false]);
+        }
+
+        let mut window = Window::new(local, "d");
+        move_from_pane(&mut window, "Docs", |_| {});
+        settle(&mut there, |there| collapsed(there).len() == 3);
+        assert_eq!(shown(&mut there), "One:f One:h Two:g Docs:a Docs:b");
+        assert_eq!(collapsed(&there), [true, false, false]);
+        assert_eq!(active(&there), "g");
+
+        // `here` sees only the outcome of both moves.
+        select(&mut window.local, other);
+        window.show();
+        settle(&mut window.local, loaded);
+        move_from_pane(&mut window, "Docs", |_| {});
+        assert_eq!(window.app.status.text(), "Moved group Docs to default");
+        settle(&mut there, |there| collapsed(there).len() == 2);
+        assert_eq!(collapsed(&there), [true, false]);
+        assert_eq!(collapsed(&here), [true, false], "nothing seen yet");
+        follow(&mut here, "Text:c Docs:a Docs:b d");
+        assert_eq!(collapsed(&here), [false, false]);
     }
 }

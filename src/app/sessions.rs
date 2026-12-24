@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::{
-    editor::shared::{MoveGate, MoveRequest, SessionRow},
+    editor::shared::{MoveRequest, RequestGate, SessionRow},
     recovery::{Id, catalog::registry::Cursor},
 };
 
@@ -18,7 +18,7 @@ pub(crate) struct Dialog {
     pub(super) current: Option<Cursor>,
     pub(super) click: Option<(Id, u16, Instant)>,
     pub(crate) moving: Option<Selection>,
-    pub(crate) pending: Option<Arc<MoveGate>>,
+    pub(crate) pending: Option<Arc<RequestGate>>,
     pub(crate) error: Option<String>,
     /// The close dialog this chooser returns to when choosing a Move All destination.
     pub(crate) closing: Option<Box<super::closing::Dialog>>,
@@ -44,28 +44,63 @@ impl Dialog {
 /// Keep the original selection until success, even if a peer removes a row.
 #[derive(Clone, Debug)]
 pub(crate) struct Selection {
-    highlight: TabId,
-    tabs: Vec<TabId>,
+    pub(super) tabs: Vec<TabId>,
+    /// The ID and name of the group that moves as a whole, with `tabs` as all
+    /// of its tabs.
+    group: Option<(Id, Arc<str>)>,
+    /// A move was refused. From then on the group is taken as it is now, so
+    /// that trying again moves what the heading says.
+    refused: bool,
+    /// The Tabs pane to return to when the move is cancelled.
+    pane: tabs::Pane,
+}
+
+impl Selection {
+    fn new(pane: tabs::Pane, tabs: Vec<TabId>) -> Self {
+        Self {
+            tabs,
+            group: None,
+            refused: false,
+            pane,
+        }
+    }
+
+    /// The name of the group that moves, and how many tabs it has.
+    pub(crate) fn group(&self) -> Option<(&str, usize)> {
+        let (_, name) = self.group.as_ref()?;
+        Some((name, self.tabs.len()))
+    }
+
+    /// Take the group's name and tabs from the screen while it has the group.
+    fn follow(&mut self, screen: &Screen) {
+        if let Some((id, name)) = &mut self.group
+            && let Some(group) = screen.groups.iter().find(|group| group.id == *id)
+        {
+            name.clone_from(&group.name);
+            let tabs = tabs::Row::Group(*id).tabs(screen);
+            self.tabs = tabs.map(|tab| tab.id).collect();
+        }
+    }
 }
 
 impl AppState {
-    pub(super) fn open_move(&mut self, highlight: TabId) -> Option<Intent> {
+    /// Choose the session to move `tabs` to, over the Tabs pane.
+    pub(super) fn open_move(&mut self, pane: tabs::Pane, tabs: Vec<TabId>) -> Option<Intent> {
+        self.choose_destination(Selection::new(pane, tabs))
+    }
+
+    /// Choose the session to move a whole group to, over the Tabs pane.
+    pub(super) fn open_group_move(&mut self, pane: tabs::Pane, group: Id) -> Option<Intent> {
+        let mut selection = Selection::new(pane, Vec::new());
+        selection.group = Some((group, Arc::default()));
+        selection.follow(&self.screen);
+        self.choose_destination(selection)
+    }
+
+    fn choose_destination(&mut self, selection: Selection) -> Option<Intent> {
         self.screen.session.as_ref()?;
-        let tabs = self
-            .screen
-            .tabs
-            .iter()
-            .map(|t| t.id)
-            .filter(|id| {
-                if self.marked_tabs.is_empty() {
-                    *id == highlight
-                } else {
-                    self.marked_tabs.contains(id)
-                }
-            })
-            .collect();
         self.modal = Some(Modal::Sessions(Box::new(Dialog {
-            moving: Some(Selection { highlight, tabs }),
+            moving: Some(selection),
             loading: true,
             ..Default::default()
         })));
@@ -82,22 +117,22 @@ impl AppState {
         if d.pending.as_ref().is_some_and(|gate| !gate.dismiss()) {
             return None;
         }
-        let id = d.moving.as_ref()?.highlight;
-        let highlight = self
-            .screen
-            .tabs
-            .iter()
-            .find(|t| t.id == id)
-            .or_else(|| self.screen.tabs.first())
-            .map(|t| t.id);
-        self.modal = Some(Modal::Tabs(highlight));
-        self.focus = Some(Control::TabList);
-        self.capture = None;
-        self.dirty = true;
+        let pane = d.moving.as_ref()?.pane.clone();
+        self.show_tabs(pane, Control::TabList);
         Some(Intent::Editor(Action::DismissSessions))
     }
 
-    pub(super) fn move_reply(&mut self, gate: &Arc<MoveGate>, result: Result<(), String>) {
+    /// Bring a group that is to be moved up to date once a move was refused.
+    pub(super) fn follow_move(&mut self) {
+        if let Some(Modal::Sessions(dialog)) = &mut self.modal
+            && let Some(selection) = &mut dialog.moving
+            && selection.refused
+        {
+            selection.follow(&self.screen);
+        }
+    }
+
+    pub(super) fn move_reply(&mut self, gate: &Arc<RequestGate>, result: Result<(), String>) {
         let Some(Modal::Sessions(d)) = &mut self.modal else {
             return;
         };
@@ -110,11 +145,14 @@ impl AppState {
             d.pending = None;
             d.error = Some(error);
             d.click = None;
+            if let Some(selection) = &mut d.moving {
+                selection.refused = true;
+            }
             self.focus = Some(Control::SessionList);
+            self.follow_move();
         } else {
             self.modal = None;
             self.opener = None;
-            self.marked_tabs.clear();
             self.focus = Some(Control::Content);
         }
     }
@@ -248,11 +286,12 @@ impl AppState {
         {
             let row = d.rows.iter().find(|r| r.id == id)?;
             let source = self.screen.session.as_ref()?;
-            let gate = Arc::new(MoveGate::default());
+            let gate = Arc::new(RequestGate::default());
             let request = MoveRequest {
                 source: (source.id, source.membership),
                 destination: (row.id, row.membership),
                 tabs: selection.tabs.clone(),
+                group: selection.group.as_ref().map(|(id, _)| *id),
                 gate: gate.clone(),
             };
             d.pending = Some(gate);
@@ -396,6 +435,14 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::{
+        clicks::tests::{age_last_click, spared_buttons},
+        groups::tests::{
+            AREA, click, click_in, click_on, dialog_rows, follow, group, key, layout,
+            missed_click_in, session, update,
+        },
+        tabs::tests::{current, open_at, press, row},
+    };
     use ratatui::layout::Rect;
 
     fn session_row(name: &str, default: bool) -> SessionRow {
@@ -484,7 +531,8 @@ mod tests {
             );
             let row = layout.target_area(Control::SessionRow(rows[1].id)).unwrap();
             let cell = &buffer[(row.right() - 1, row.y)];
-            assert_eq!((cell.bg, cell.fg), (Color::Cyan, Color::Black), "row bar");
+            let bar = (Color::Cyan, Color::Indexed(16));
+            assert_eq!((cell.bg, cell.fg), bar, "row bar");
             for pair in [
                 Control::SessionList,
                 Control::SessionBack,
@@ -645,10 +693,7 @@ mod tests {
         let mut app = AppState::new();
         app.screen.session = Some(source.clone());
         app.modal = Some(Modal::Sessions(Box::new(Dialog {
-            moving: Some(Selection {
-                highlight: tab,
-                tabs: vec![tab],
-            }),
+            moving: Some(Selection::new(tabs::Pane::new(&app.screen), vec![tab])),
             loading: true,
             ..Default::default()
         })));
@@ -685,10 +730,7 @@ mod tests {
         let mut app = AppState::new();
         app.screen.session = Some(source.clone());
         app.modal = Some(Modal::Sessions(Box::new(Dialog {
-            moving: Some(Selection {
-                highlight: tab,
-                tabs: vec![tab],
-            }),
+            moving: Some(Selection::new(tabs::Pane::new(&app.screen), vec![tab])),
             rows: vec![target].into(),
             ..Default::default()
         })));
@@ -713,7 +755,7 @@ mod tests {
             let cell = &buffer[(row.right() - 1, row.y)];
             assert_eq!(
                 (cell.bg, cell.fg),
-                (Color::Cyan, Color::Black),
+                (Color::Cyan, Color::Indexed(16)),
                 "chooser row bar"
             );
             assert_eq!(
@@ -759,10 +801,7 @@ mod tests {
         let replacement = row("Target");
         let tab = TabId(7);
         app.modal = Some(Modal::Sessions(Box::new(Dialog {
-            moving: Some(Selection {
-                highlight: tab,
-                tabs: vec![tab],
-            }),
+            moving: Some(Selection::new(tabs::Pane::new(&app.screen), vec![tab])),
             rows: vec![old.clone()].into(),
             ..Default::default()
         })));
@@ -783,19 +822,442 @@ mod tests {
         assert_eq!(request.destination.0, replacement.id);
         assert_eq!(request.tabs, [tab]);
     }
+
+    const DOCS: &str = "*p Docs:a Docs:b Docs:c Text:d x";
+
+    /// Press **Move to Session** on the row of the group Docs, and list the
+    /// window's own session and the session Target, whose row this returns.
+    fn choosing(app: &mut AppState) -> SessionRow {
+        open_at(app, "Docs");
+        assert!(matches!(
+            press(app, tabs::Button::Move),
+            Some(Intent::Editor(Action::ListSessions(None)))
+        ));
+        let target = session_row("Target", false);
+        let own = app.screen.session.clone().unwrap();
+        assert!(
+            app.sessions_reply(vec![own, target.clone()].into(), None)
+                .is_none()
+        );
+        target
+    }
+
+    fn move_request(intent: Option<Intent>) -> MoveRequest {
+        match intent {
+            Some(Intent::Editor(Action::MoveTabs(request))) => request,
+            intent => panic!("expected a move: {intent:?}"),
+        }
+    }
+
+    fn labels(app: &AppState, tabs: &[TabId]) -> String {
+        let label = |id: &TabId| {
+            let mut tabs = app.screen.tabs.iter();
+            tabs.find(|tab| tab.id == *id).unwrap().label.to_string()
+        };
+        tabs.iter().map(label).collect::<Vec<_>>().join(" ")
+    }
+
+    fn heading(app: &mut AppState, area: Rect) -> String {
+        let row = dialog_rows(app, area).swap_remove(0);
+        let text = row.trim_matches(|ch| "╭╮┌┐─".contains(ch));
+        text.trim().to_owned()
+    }
+
+    fn move_error(app: &AppState) -> Option<&str> {
+        match &app.modal {
+            Some(Modal::Sessions(dialog)) => dialog.error.as_deref(),
+            modal => panic!("no session is being chosen: {modal:?}"),
+        }
+    }
+
+    /// C1, C10: Enter, a double-click and **Move Here** ask for the whole group
+    /// to move, and the finished move returns to the editor.
+    #[test]
+    fn a_group_moves_from_its_row() {
+        type Choose = fn(&mut AppState, &SessionRow) -> Option<Intent>;
+        let enter: Choose = |app, _| key(app, KeyCode::Enter);
+        let twice: Choose = |app, target| {
+            let row = Control::SessionRow(target.id);
+            assert!(click_on(app, row).is_none());
+            click_on(app, row)
+        };
+        let here: Choose = |app, _| click_on(app, Control::MoveHere);
+        for choose in [enter, twice, here] {
+            let mut app = session(DOCS, "x");
+            let source = app.screen.session.clone().unwrap();
+            let target = choosing(&mut app);
+            let expected = "Move group Docs · 3 tabs to session";
+            assert_eq!(heading(&mut app, AREA), expected);
+            let request = move_request(choose(&mut app, &target));
+            assert_eq!(request.group, Some(group(&app, "Docs")));
+            assert_eq!(labels(&app, &request.tabs), "a b c");
+            assert_eq!(request.source, (source.id, source.membership));
+            assert_eq!(request.destination, (target.id, target.membership));
+            // Until the answer nothing can be chosen again.
+            assert!(choose_again(&mut app, &target).is_none());
+            app.event(Event::Moved(request.gate, Ok(())));
+            assert!(app.modal.is_none());
+            assert_eq!(app.focus, Some(Control::Content));
+        }
+        // Tabs that move keep the heading they had.
+        let mut app = session(DOCS, "x");
+        open_at(&mut app, "x");
+        assert!(press(&mut app, tabs::Button::Move).is_some());
+        let target = session_row("Target", false);
+        app.sessions_reply(vec![target].into(), None);
+        assert_eq!(heading(&mut app, AREA), "Move to session");
+        let request = move_request(key(&mut app, KeyCode::Enter));
+        assert_eq!(request.group, None);
+        assert_eq!(labels(&app, &request.tabs), "x");
+    }
+
+    fn choose_again(app: &mut AppState, target: &SessionRow) -> Option<Intent> {
+        app.focus = Some(Control::SessionList);
+        key(app, KeyCode::Enter).or_else(|| app.session_click(target.id, 2))
+    }
+
+    /// C10: Escape, **Back** and a click outside return to the pane with the
+    /// group's row highlighted. Nothing was asked for.
+    #[test]
+    fn a_cancelled_group_move_returns_to_its_row() {
+        type Cancel = fn(&mut AppState) -> Option<Intent>;
+        let escape: Cancel = |app| key(app, KeyCode::Esc);
+        let back: Cancel = |app| click_on(app, Control::TabListBack);
+        let outside: Cancel = |app| click(app, 0, AREA.height - 2);
+        for cancel in [escape, back, outside] {
+            let mut app = session(DOCS, "x");
+            choosing(&mut app);
+            let intent = cancel(&mut app);
+            assert!(
+                matches!(intent, Some(Intent::Editor(Action::DismissSessions))),
+                "{intent:?}"
+            );
+            assert_eq!(current(&app), Some(row(&app, "Docs")));
+            assert_eq!(app.focus, Some(Control::TabList));
+        }
+    }
+
+    /// C6: what moves is the group that the user saw when the list opened.
+    /// Once that was refused, the heading and the next attempt have the group
+    /// as it is by then.
+    #[test]
+    fn a_refused_group_move_takes_up_the_changed_group() {
+        let refuse = |app: &mut AppState, request: MoveRequest, reason: &str| {
+            app.event(Event::Moved(request.gate, Err(reason.into())));
+            assert_eq!(move_error(app), Some(reason));
+            assert_eq!(app.focus, Some(Control::SessionList));
+        };
+        const CHANGED: &str = "Group changed in another window. Try again.";
+        let mut app = session(DOCS, "x");
+        let target = choosing(&mut app);
+        let docs = group(&app, "Docs");
+        let added = "*p Docs:a Docs:b Docs:c Docs:x Text:d";
+        // The change arrives before the attempt ...
+        assert!(click_on(&mut app, Control::SessionRow(target.id)).is_none());
+        update(&mut app, added);
+        assert!(
+            click_on(&mut app, Control::SessionRow(target.id)).is_none(),
+            "a double-click does not span the change"
+        );
+        let seen = "Move group Docs · 3 tabs to session";
+        assert_eq!(heading(&mut app, AREA), seen);
+        let request = move_request(key(&mut app, KeyCode::Enter));
+        assert_eq!(labels(&app, &request.tabs), "a b c");
+        refuse(&mut app, request, CHANGED);
+        let now = "Move group Docs · 4 tabs to session";
+        assert_eq!(heading(&mut app, AREA), now);
+        let request = move_request(key(&mut app, KeyCode::Enter));
+        assert_eq!(request.group, Some(docs));
+        assert_eq!(labels(&app, &request.tabs), "a b c x");
+        // ... or after its refusal, and the group can have another name.
+        refuse(&mut app, request, CHANGED);
+        let mut screen = follow(&app, "*p Docs:b Docs:a Text:d x c");
+        let mut groups = screen.groups.to_vec();
+        groups[0].name = "Papers".into();
+        screen.groups = groups.into();
+        app.update(screen, false);
+        let now = "Move group Papers · 2 tabs to session";
+        assert_eq!(heading(&mut app, AREA), now);
+        assert_eq!(move_error(&app), Some(CHANGED), "it stays until a key");
+        let request = move_request(key(&mut app, KeyCode::Enter));
+        assert_eq!(request.group, Some(docs));
+        assert_eq!(labels(&app, &request.tabs), "b a");
+        // A group that is gone cannot be moved. Its first tab has its place.
+        update(&mut app, "*p Text:d x c b a");
+        refuse(&mut app, request, "That group no longer exists.");
+        assert_eq!(heading(&mut app, AREA), now);
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(current(&app), Some(row(&app, "a")));
+    }
+
+    /// C6: the second click of a double-click on **Move Here** does not move
+    /// what the group has become when the first one is refused. A later click
+    /// does.
+    #[test]
+    fn a_double_click_moves_only_the_group_it_was_on() {
+        let mut app = session(DOCS, "x");
+        choosing(&mut app);
+        let request = move_request(click_on(&mut app, Control::MoveHere));
+        assert_eq!(labels(&app, &request.tabs), "a b c");
+        update(&mut app, "*p Docs:a Docs:b Docs:c Docs:x Text:d");
+        let changed = "Group changed in another window. Try again.";
+        app.event(Event::Moved(request.gate, Err(changed.into())));
+        for _ in 0..2 {
+            assert!(click_on(&mut app, Control::MoveHere).is_none());
+            assert_eq!(move_error(&app), Some(changed));
+        }
+        age_last_click(&mut app, CLICK_INTERVAL * 2);
+        let request = move_request(click_on(&mut app, Control::MoveHere));
+        assert_eq!(labels(&app, &request.tabs), "a b c x");
+    }
+
+    /// C10: **Back** leads to the pane, which can have its own **Back** in the
+    /// same place. A double-click closes the list alone.
+    #[test]
+    fn a_double_click_on_back_returns_to_the_pane() {
+        let back = Control::TabListBack;
+        let mut same = 0;
+        for (width, height) in (40..=100).flat_map(|width| [(width, 8), (width, 14), (width, 26)]) {
+            let area = Rect::new(0, 0, width, height);
+            let mut app = session(DOCS, "x");
+            choosing(&mut app);
+            let place = layout(&mut app, area).target_area(back).unwrap();
+            let x = place.right() - 1;
+            assert!(click_in(&mut app, area, x, place.y).is_some());
+            let there = layout(&mut app, area).hit(x, place.y);
+            for _ in 0..2 {
+                assert!(click_in(&mut app, area, x, place.y).is_none());
+                assert_eq!(current(&app), Some(row(&app, "Docs")), "{area}");
+            }
+            if there == Some(back) {
+                same += 1;
+                age_last_click(&mut app, CLICK_INTERVAL * 2);
+                assert!(click_in(&mut app, area, x, place.y).is_none());
+                assert!(app.modal.is_none(), "{area}");
+            }
+        }
+        assert!(same > 0);
+    }
+
+    /// The second click of a double-click starts over when the group changed
+    /// between the two, also when no tab came, went or changed its place.
+    #[test]
+    fn a_double_click_does_not_span_a_change_of_the_group() {
+        let mut app = session("Docs:a Docs:b Text:c x", "x");
+        let target = Control::SessionRow(choosing(&mut app).id);
+        assert!(click_on(&mut app, target).is_none());
+        update(&mut app, "Docs:a Text:b Text:c x");
+        assert!(click_on(&mut app, target).is_none());
+        assert!(click_on(&mut app, target).is_some());
+    }
+
+    /// A click on a session, or on the arrow to the next page, chooses what the
+    /// buttons below are for. The second click of a double-click presses none of
+    /// them, also when it is a cell off.
+    #[test]
+    fn a_double_click_on_a_session_presses_no_button() {
+        let page = |first: usize| -> Arc<[SessionRow]> {
+            let rows = first..first + 9;
+            rows.map(|n| session_row(&n.to_string(), false)).collect()
+        };
+        let mut spared = Vec::new();
+        for (moving, more) in [(false, false), (true, false), (false, true)] {
+            let start = || {
+                let mut app = session(DOCS, "x");
+                let tabs = || Selection::new(tabs::Pane::new(&app.screen), vec![TabId(1)]);
+                let moving = moving.then(tabs);
+                app.modal = Some(Modal::Sessions(Box::new(Dialog {
+                    moving,
+                    ..Default::default()
+                })));
+                app.sessions_reply(page(1), more.then(Cursor::sample));
+                app
+            };
+            for (width, height) in [(40, 8), (45, 9), (80, 8)] {
+                let area = Rect::new(0, 0, width, height);
+                spared.extend(spared_buttons(area, start, |app, intent| {
+                    if let Some(Intent::Editor(Action::ListSessions(Some(_)))) = intent {
+                        app.sessions_reply(page(10), None);
+                    }
+                }));
+            }
+        }
+        for button in [
+            Control::SessionSwitch,
+            Control::SessionRename,
+            Control::SessionClose,
+            Control::MoveHere,
+        ] {
+            let beside = |pair: &_| matches!(pair, (Control::SessionRow(_), is) if *is == button);
+            assert!(spared.iter().any(beside), "{button:?}");
+        }
+        assert!(spared.contains(&(Control::SessionNext, Control::SessionRename)));
+    }
+
+    /// The first click on **Move to Session** opens the list, and the second
+    /// one of a double-click is then over something else. That can be **Move
+    /// Here**, also when it is a cell beside the first. It chooses nothing, and
+    /// neither does a later click below the last session.
+    #[test]
+    fn only_a_choice_moves_the_group() {
+        let asked = |app: &AppState| match &app.modal {
+            Some(Modal::Sessions(dialog)) => dialog.pending.is_some(),
+            modal => panic!("the list closed: {modal:?}"),
+        };
+        let (mut buttons, mut beside, mut blanks) = (0, 0, 0);
+        for (width, height) in (40..=100).flat_map(|width| [(width, 8), (width, 14), (width, 26)]) {
+            let area = Rect::new(0, 0, width, height);
+            for (name, end) in [("Docs", false), ("Docs", true), ("x", false), ("x", true)] {
+                let mut app = session(DOCS, "x");
+                open_at(&mut app, name);
+                let button = Control::TabsButton(tabs::Button::Move);
+                let place = layout(&mut app, area).target_area(button).unwrap();
+                let at = (if end { place.right() - 1 } else { place.x }, place.y);
+                assert!(click_in(&mut app, area, at.0, at.1).is_some());
+                let target = session_row("Target", false);
+                app.sessions_reply(vec![target.clone()].into(), None);
+                let below = layout(&mut app, area).hit(at.0, at.1);
+                buttons += usize::from(below == Some(Control::MoveHere));
+                for (dx, dy) in [(0, 0), (-1, -1), (1, -1), (-1, 1), (1, 1), (0, 0)] {
+                    let at = (at.0.strict_add_signed(dx), at.1.strict_add_signed(dy));
+                    let there = layout(&mut app, area).hit(at.0, at.1);
+                    beside += usize::from(dy != 0 && there == Some(Control::MoveHere));
+                    assert!(click_in(&mut app, area, at.0, at.1).is_none());
+                    assert!(!asked(&app), "{width}x{height} {name}");
+                }
+                // One whose press the terminal left out is as quick, although
+                // it is known only from its release.
+                age_last_click(&mut app, CLICK_INTERVAL * 2);
+                assert!(missed_click_in(&mut app, area, at.0, at.1).is_none());
+                assert!(!asked(&app), "{width}x{height} {name}");
+                // Too late for a double-click.
+                age_last_click(&mut app, CLICK_INTERVAL * 2);
+                let layout = layout(&mut app, area);
+                let row = layout.target_area(Control::SessionRow(target.id)).unwrap();
+                if layout.hit(row.x, row.y + 1) == Some(Control::SessionList) {
+                    blanks += 1;
+                    app.focus = Some(Control::TabListBack);
+                    for _ in 0..2 {
+                        assert!(click_in(&mut app, area, row.x, row.y + 1).is_none());
+                        assert!(!asked(&app));
+                        assert_eq!(app.focus, Some(Control::SessionList));
+                    }
+                }
+                let here = layout.target_area(Control::MoveHere).unwrap();
+                let request = move_request(click_in(&mut app, area, here.x, here.y));
+                assert_eq!(request.group.is_some(), name == "Docs");
+            }
+        }
+        let seen = [buttons, beside, blanks];
+        assert!(seen.iter().all(|count| *count > 0), "{seen:?}");
+    }
+
+    /// The reason for a refusal has as many rows as it needs, and the sessions
+    /// come after it. Where the window has no room, it is cut.
+    #[test]
+    fn a_long_refusal_leaves_the_sessions_readable() {
+        const CHANGED: &str = "Group changed in another window. Try again.";
+        const MISSING: &str =
+            "work: Folder not found. Restore the folder or choose another session.";
+        const WRAPPED: &[&str] = &["Group changed in another window.", "Try again.", "  Target"];
+        for (width, height, paged, reason, expected) in [
+            (100, 26, false, CHANGED, &[CHANGED, "  Target"] as &[&str]),
+            (40, 14, true, CHANGED, WRAPPED),
+            (40, 8, false, CHANGED, WRAPPED),
+            (
+                40,
+                8,
+                true,
+                CHANGED,
+                &["Group changed in another window. …", "  Target"],
+            ),
+            (
+                40,
+                14,
+                false,
+                MISSING,
+                &[
+                    "work: Folder not found. Restore",
+                    "the folder or choose another",
+                    "session.",
+                    "  Target",
+                ],
+            ),
+            (
+                40,
+                8,
+                false,
+                MISSING,
+                &[
+                    "work: Folder not found. Restore",
+                    "the folder or choose another sess…",
+                    "  Target",
+                ],
+            ),
+        ] {
+            let area = Rect::new(0, 0, width, height);
+            let mut app = session(DOCS, "x");
+            let target = choosing(&mut app);
+            let request = move_request(key(&mut app, KeyCode::Enter));
+            app.event(Event::Moved(request.gate, Err(reason.into())));
+            if let Some(Modal::Sessions(dialog)) = &mut app.modal {
+                dialog.next = paged.then(Cursor::sample);
+            }
+            let rows = dialog_rows(&mut app, area);
+            let shown = rows[1..=expected.len()].iter();
+            let shown = shown.map(|row| row.trim_matches('│').trim_end());
+            assert_eq!(shown.collect::<Vec<_>>(), expected, "{width}x{height}");
+            // The row is where it is drawn.
+            let before = LayoutSnapshot::signature(&app);
+            let layout = layout(&mut app, area);
+            let overlay = layout.overlay.unwrap();
+            let line = overlay.y + expected.len() as u16;
+            let hit = layout.hit(overlay.x + 3, line);
+            assert_eq!(hit, Some(Control::SessionRow(target.id)));
+            let list = layout.target_area(Control::SessionList).unwrap();
+            assert_eq!(list.y, line, "the list starts below the notice");
+            assert!(layout.contains(Control::TabListBack));
+            // Another notice moves the rows, which drops a press on them.
+            if let Some(Modal::Sessions(dialog)) = &mut app.modal {
+                dialog.error = Some("Busy".into());
+            }
+            assert!(LayoutSnapshot::signature(&app) != before);
+        }
+    }
+
+    /// The heading gives up its last words first and then the end of a long
+    /// name, but never the number of tabs.
+    #[test]
+    fn a_narrow_heading_keeps_the_tab_count() {
+        let long = "A-group-name-of-24-cells";
+        for (name, width, expected) in [
+            ("Docs", 42, "Move group Docs · 1 tab to session"),
+            ("Docs", 41, "Move group Docs · 1 tab"),
+            (
+                long,
+                80,
+                "Move group A-group-name-of-24-cells · 1 tab to session",
+            ),
+            (long, 40, "Move group A-group-name… · 1 tab"),
+        ] {
+            let mut app = session(&format!("{name}:a x"), "x");
+            open_at(&mut app, name);
+            press(&mut app, tabs::Button::Move);
+            let area = Rect::new(0, 0, width, 8);
+            assert_eq!(heading(&mut app, area), expected, "{width}");
+        }
+    }
+
     /// While a move waits, only its own gate's note is shown; a failure
     /// during a move or a Move All close stays in the chooser with the
     /// reason instead of replacing it.
     #[test]
     fn move_waiting_and_failure_stay_in_the_chooser() {
         let tab = TabId(7);
-        let gate = Arc::new(MoveGate::default());
+        let gate = Arc::new(RequestGate::default());
         let mut app = AppState::new();
         app.modal = Some(Modal::Sessions(Box::new(Dialog {
-            moving: Some(Selection {
-                highlight: tab,
-                tabs: vec![tab],
-            }),
+            moving: Some(Selection::new(tabs::Pane::new(&app.screen), vec![tab])),
             pending: Some(gate.clone()),
             rows: vec![session_row("Target", false)].into(),
             loading: true,
@@ -806,7 +1268,7 @@ mod tests {
             other => panic!("the chooser closed: {other:?}"),
         };
         app.event(Event::MoveWaiting(
-            Arc::new(MoveGate::default()),
+            Arc::new(RequestGate::default()),
             "other".into(),
         ));
         assert_eq!(error(&app), (None, true), "another move's note is ignored");
@@ -842,5 +1304,67 @@ mod tests {
             matches!(&app.modal, Some(Modal::Details(message, None)) if message == "plain"),
             "outside a move a failure is shown on its own"
         );
+    }
+
+    /// The answer to the last close comes while the user chooses where to move
+    /// tabs. The chooser says why it failed, and the status row that another
+    /// window keeps the tab. Nothing is said again when the tab goes.
+    #[test]
+    fn a_close_that_fails_during_a_move_is_told_once() {
+        use crate::editor::After;
+        let tab = TabId(2);
+        let failed = Event::RemoveFailed(tab, "why".into());
+        let kept = Event::RemoveKept {
+            tab,
+            name: "b".into(),
+            reason: "why".into(),
+        };
+        let named = "Another window keeps b open. Save or close it in that window.";
+        for (answer, told, row) in [(failed, Some("why"), None), (kept, None, Some(named))] {
+            let mut app = session("a b", "a");
+            open_at(&mut app, "b");
+            press(&mut app, tabs::Button::Close);
+            app.expect_guard_for(2, After::Close(tab));
+            app.event(Event::Guard(2, After::Close(tab), false));
+            app.modal = Some(Modal::Sessions(Box::new(Dialog {
+                moving: Some(Selection::new(tabs::Pane::new(&app.screen), vec![TabId(1)])),
+                ..Default::default()
+            })));
+            let before = app.status.text().to_owned();
+            let row = row.unwrap_or(&before);
+            app.event(answer);
+            assert!(app.tab_close.is_none() && app.guard_return.is_none());
+            assert_eq!(app.status.text(), row);
+            app.update(follow(&app, "a"), false);
+            assert_eq!(app.status.text(), row);
+            let Some(Modal::Sessions(dialog)) = &app.modal else {
+                panic!("the chooser closed: {:?}", app.modal);
+            };
+            assert_eq!(dialog.error.as_deref(), told);
+        }
+    }
+
+    /// A close that began in the Tabs pane is over when the user closes Help
+    /// before its answer. A later Cancel goes back to the text, not to the pane.
+    #[test]
+    fn a_close_that_is_over_has_no_way_back_to_the_pane() {
+        use crate::app::groups::tests::key;
+        use crossterm::event::KeyCode;
+        let mut app = session("a b", "a");
+        open_at(&mut app, "b");
+        press(&mut app, tabs::Button::Close);
+        let tab = TabId(2);
+        app.expect_guard_for(2, After::Close(tab));
+        app.event(Event::Guard(2, After::Close(tab), false));
+        key(&mut app, KeyCode::F(1));
+        assert!(app.help);
+        key(&mut app, KeyCode::Esc);
+        app.update(follow(&app, "a"), false);
+        app.expect_guard_for(3, After::Quit);
+        app.event(Event::Guard(3, After::Quit, true));
+        assert!(matches!(app.modal, Some(Modal::Confirm(..))));
+        key(&mut app, KeyCode::Esc);
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+        assert_eq!(app.focus, Some(Control::Content));
     }
 }

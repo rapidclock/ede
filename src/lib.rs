@@ -44,13 +44,25 @@ use std::{
     io::IsTerminal,
     os::fd::AsFd,
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 
 use status::StatusInbox;
 use terminal::{Signals, TerminalDriver, TerminalSession, UnixTerminal};
 
 /// Maximum number of tabs and startup file arguments per session.
-pub const TAB_LIMIT: usize = 64;
+pub const TAB_LIMIT: usize = 150;
+
+/// How a refusal names a session that has no room for another tab.
+pub(crate) static OPEN_TAB_LIMIT: LazyLock<String> =
+    LazyLock::new(|| format!("{TAB_LIMIT} open tabs"));
+
+/// The soft descriptor limit asked for at startup, when the hard limit allows.
+///
+/// Every open tab holds four files, and a window keeps the tabs of each
+/// session it has visited. Three full sessions take 1,800, which leaves over
+/// 2,000 for snapshots, I/O, workers and further sessions.
+const DESCRIPTOR_TARGET: nix::libc::rlim_t = 4096;
 
 /// Outcome of an interactive session, including externally requested termination.
 pub struct Exit {
@@ -267,15 +279,16 @@ fn split_startup(arguments: Vec<PathBuf>, source: Option<stream::Source>) -> str
     }
 }
 
-/// Raise the process's soft limit, when permitted, before opening document stores.
-/// A full session needs four files per tab plus descriptors for snapshots, I/O and workers.
+/// Raise the process's soft limit toward [`DESCRIPTOR_TARGET`], when permitted,
+/// before opening document stores. Under a lower hard limit, a tab that gets
+/// no descriptors reports the failure and the others keep working.
 fn provide_descriptor_headroom() {
     use nix::sys::resource::{Resource::RLIMIT_NOFILE, getrlimit, setrlimit};
 
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
         if let Ok((soft, hard)) = getrlimit(RLIMIT_NOFILE) {
-            let target = hard.min(1024);
+            let target = hard.min(DESCRIPTOR_TARGET);
             if soft < target {
                 let _ = setrlimit(RLIMIT_NOFILE, target, hard);
             }

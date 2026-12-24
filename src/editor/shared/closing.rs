@@ -420,28 +420,25 @@ impl Coordinator {
         self.commit_close(plan)
     }
 
-    /// The first scratch in session order, restoring a retained one when needed.
+    /// The first scratch the session shows, or else a retained one, which is
+    /// restored as its last tab.
     fn next_close_scratch(&mut self, target: Id) -> Result<Option<TabId>, Error> {
         let open = self
             .tabs
             .iter()
             .filter(|tab| tab.scope == Some(target))
-            .filter_map(|tab| {
-                let shared = tab.shared.as_ref().filter(|shared| shared.is_scratch())?;
-                Some((shared.row.order, tab.id))
-            })
-            .min_by_key(|(order, _)| *order);
+            .find(|tab| tab.shared.as_ref().is_some_and(AttachedTab::is_scratch));
+        if let Some(tab) = open {
+            return Ok(Some(tab.id));
+        }
         let shared = self.shared.as_ref().ok_or(Error::Closed)?;
         let retained = shared
             .profile
             .call(move |registry| registry.recovery_page(target, None, false))?
             .into_iter()
             .min_by_key(|row| row.order);
-        let row = match (open, retained) {
-            (Some((order, tab)), Some(row)) if order < row.order => return Ok(Some(tab)),
-            (Some((_, tab)), None) => return Ok(Some(tab)),
-            (_, Some(row)) => row,
-            (None, None) => return Ok(None),
+        let Some(row) = retained else {
+            return Ok(None);
         };
         let at = TabAuthority::from(&row);
         let label = format!("Scratch {}", row.order.saturating_add(1));
@@ -450,10 +447,11 @@ impl Coordinator {
         let restored = shared.profile.call(move |registry| {
             let content = content_of(&row).ok_or_else(|| io::Error::other("Expected scratch"))?;
             let _pinned = registry.pin_scratch(at, content)?;
-            transact_tab(registry, TabChange::RestoreRetained(at))
+            transact_tab_made(registry, TabChange::RestoreRetained(at))
         });
         match restored {
-            Ok(row) => {
+            // The close that follows confirms it, or says what is wrong.
+            Ok((row, _)) => {
                 shared.refresh_after_publication();
                 self.configure_shared_row(local, row, true)?;
                 Ok(Some(local))
@@ -596,7 +594,9 @@ impl Coordinator {
             )
             .into());
         }
-        let scratches = |rows: &[CatalogTab]| -> Vec<(Id, Option<u64>)> {
+        // Pinning or grouping a tab reorders the rows, which changes nothing
+        // the user approved.
+        let scratches = |rows: &[CatalogTab]| -> HashMap<Id, Option<u64>> {
             rows.iter()
                 .filter(|row| matches!(row.kind, TabKind::Scratch { .. }))
                 .map(|row| (row.id, content_of(row)))
@@ -784,6 +784,7 @@ impl Coordinator {
         shared.closing = None;
         shared.sessions_page = None;
         shared.focus.remove(&target);
+        shared.groups.remove(&target);
         let mut viewing = self.session_scope() == Some(target);
         if viewing {
             self.shared.as_mut().ok_or(Error::Closed)?.selected = None;
@@ -807,7 +808,9 @@ impl Coordinator {
             self.tab.screen.message = notice;
         }
         self.search.invalidate_documents();
-        self.event(Event::Closed(plan, Ok(label)));
+        // Say the same as the row does: the outcome, or that `default` is late.
+        let outcome = self.tab.screen.message.clone();
+        self.event(Event::Closed(plan, Ok(outcome)));
         Ok(())
     }
 
@@ -817,12 +820,16 @@ impl Coordinator {
     /// close, so its buffer is current. Any other moved row reloads when its
     /// content differs from the loaded buffer, because it holds a peer's newer
     /// checkpoint, or when its load had not finished.
+    ///
+    /// The moved tabs take the place in their new session that their rows have.
     fn release_closed_tabs(
         &mut self,
         target: Id,
         moved: &[CatalogTab],
         captured: &[Id],
     ) -> Result<(), Error> {
+        let destination = moved.first().map(|row| row.session);
+        let standing = destination.map(|session| self.standing(session, &[]));
         let local: Vec<_> = self
             .tabs
             .iter()
@@ -858,6 +865,9 @@ impl Coordinator {
             }
             self.remove_tab(id)?;
         }
+        if let Some((session, standing)) = destination.zip(standing) {
+            self.arrange(session, &standing);
+        }
         Ok(())
     }
 
@@ -880,6 +890,7 @@ impl Coordinator {
         };
         shared.closing = None;
         shared.focus.remove(&closed.id);
+        shared.groups.remove(&closed.id);
         shared.sessions_page = None;
         let label = closed.label();
         // A claim blocks every close under the registry lock, so a claimed view
@@ -892,10 +903,7 @@ impl Coordinator {
             })
             .map(|tab| tab.id)
             .collect();
-        let mut empty = TabState::default();
-        empty.screen.loading = false;
-        empty.screen.message = "No open tabs".into();
-        self.set_active(empty);
+        self.show_nothing();
         for tab in local {
             self.remove_tab(tab)?;
         }
@@ -909,11 +917,19 @@ impl Coordinator {
     /// window without a session and retries with the refresh backoff, so a
     /// transient error never leaves it stranded.
     pub(super) fn fall_back_to_default(&mut self) -> Result<(), Error> {
-        let notice = self.shared.as_mut().ok_or(Error::Closed)?.fallback.take();
-        match self.attach_session(None) {
+        let shared = self.shared.as_mut().ok_or(Error::Closed)?;
+        let notice = shared.fallback.take();
+        #[cfg(test)]
+        let fault = shared
+            .switch_fault
+            .take()
+            .map(|kind| Error::Io(kind.into()));
+        #[cfg(not(test))]
+        let fault = None;
+        match fault.map_or_else(|| self.attach_session(None), Err) {
             Ok(()) => {
                 if let Some(notice) = notice {
-                    self.tab.screen.message = notice;
+                    self.tell(notice);
                 }
             }
             Err(error) => {
@@ -921,18 +937,29 @@ impl Coordinator {
                 shared.fallback = notice;
                 shared.failures = shared.failures.saturating_add(1);
                 shared.due = Instant::now() + Duration::from_millis(250 << shared.failures.min(6));
-                self.tab.screen.message =
-                    format!("Switching to default failed: {error}. Retrying.");
+                let message = format!("Switching to default failed: {error}. Retrying.");
+                // A retry that fails like the one before says nothing new.
+                if self.tab.screen.message != message {
+                    self.tell(message);
+                }
             }
         }
         Ok(())
+    }
+
+    /// Say `message` in the row, and to the window as a notice: it is about the
+    /// window, not about the tab that shows now, which may still say the same
+    /// from the time before.
+    fn tell(&mut self, message: String) {
+        self.tab.screen.message.clone_from(&message);
+        self.event(Event::Notice(message));
     }
 }
 
 #[cfg(test)]
 pub(in crate::editor) mod tests {
     use super::*;
-    use crate::editor::tests::{contents, coordinator};
+    use crate::editor::tests::{contents, coordinator, stream};
     use std::{
         fs,
         sync::mpsc::{Receiver, sync_channel},
@@ -997,9 +1024,85 @@ pub(in crate::editor) mod tests {
         })
     }
 
+    /// What the editor gave the window as notices so far.
+    fn notices(inbox: &Receiver<Event>) -> Vec<String> {
+        let events = inbox.try_iter();
+        let notices = events.filter_map(|event| match event {
+            Event::Notice(message) => Some(message),
+            _ => None,
+        });
+        notices.collect()
+    }
+
     fn sessions(local: &Coordinator) -> Vec<Session> {
         let profile = &local.shared.as_ref().unwrap().profile;
         profile.call(|registry| registry.page(None)).unwrap()
+    }
+
+    /// The disk refuses twice in a row to confirm what becomes of a session. It is
+    /// made all the same, and once: the window goes on with it, and the user hears
+    /// what is open, except when it is only where the caret was.
+    #[test]
+    fn a_session_change_that_stays_uncertain_is_made() {
+        use crate::editor::shared::tests::FailSync;
+        let root = tempfile::tempdir().unwrap();
+        let fail = Arc::new(FailSync::default());
+        let options = Options {
+            faults: Some(fail.clone()),
+            ..profile(&root)
+        };
+        // `ede FILE` starts in a session of its own. Attaching to a new session
+        // reads the catalog, which confirms it.
+        let mut local = coordinator(OpenOptions::default());
+        let (events, inbox) = sync_channel(256);
+        local.events = events;
+        local.shared = Some(Shared::new(options).unwrap());
+        fail.arm();
+        local.attach_startup(true, None).unwrap();
+        assert!(fail.is_over());
+        assert_eq!(notices(&inbox), [""; 0]);
+        let labels = |local: &Coordinator| {
+            let labels: Vec<_> = sessions(local).iter().map(Session::label).collect();
+            labels
+        };
+        let shown = |local: &Coordinator| local.session_row().unwrap().label.clone();
+        let first = local.session_scope().unwrap();
+        assert_eq!(labels(&local), ["default", &shown(&local)]);
+
+        fail.arm();
+        local.action(Action::NewSession("Work".into())).unwrap();
+        assert!(fail.is_over());
+        assert_eq!(notices(&inbox), [""; 0]);
+        assert_eq!(shown(&local), "Work");
+        let folder = root.path().join("project");
+        fs::create_dir(&folder).unwrap();
+        fail.arm();
+        local.action(Action::OpenFolder(folder)).unwrap();
+        assert!(fail.is_over());
+        assert_eq!(notices(&inbox), [""; 0]);
+        assert_eq!(shown(&local), "project");
+        assert_eq!(sessions(&local).len(), 4);
+
+        fail.arm();
+        let id = local.session_scope().unwrap();
+        let name = Some("project".into());
+        local
+            .action(Action::RenameSession(id, name, "Docs".into()))
+            .unwrap();
+        assert!(fail.is_over());
+        let renamed = format!("Renamed the session. {}", FailSync::OPEN);
+        assert_eq!(notices(&inbox), [&*renamed]);
+        assert_eq!(labels(&local)[3], "Docs");
+
+        // Leaving a session stores where its tabs were.
+        let path = root.path().join("a");
+        fs::write(&path, "a\n").unwrap();
+        local.action(Action::Open(path)).unwrap();
+        fail.arm();
+        local.action(Action::SelectSession(first)).unwrap();
+        assert!(fail.is_over());
+        assert_eq!(local.session_scope(), Some(first));
+        assert_eq!(notices(&inbox), [""; 0]);
     }
 
     /// F12. A catalog view whose reconcile meets a busy profile worker
@@ -1053,7 +1156,7 @@ pub(in crate::editor) mod tests {
         peer.shared.as_mut().unwrap().leave_fault = Some(io::ErrorKind::PermissionDenied);
         let summary = survey(&mut local, &inbox, target);
         local.close_command(CloseCommand::Choose(summary.plan, CloseChoice::DiscardAll));
-        assert_eq!(closed(&mut local, &inbox), Ok("Session 1".into()));
+        assert_eq!(closed(&mut local, &inbox), Ok("Closed Session 1".into()));
         let deadline = crate::test_support::deadline();
         while peer.shared.as_ref().unwrap().leave_fault.is_some() {
             assert!(Instant::now() < deadline, "the peer never tried to leave");
@@ -1104,7 +1207,7 @@ pub(in crate::editor) mod tests {
         assert_eq!(peer.session_scope(), Some(target), "survey changes nothing");
 
         local.close_command(CloseCommand::Choose(summary.plan, CloseChoice::DiscardAll));
-        assert_eq!(closed(&mut local, &inbox), Ok("Session 1".into()));
+        assert_eq!(closed(&mut local, &inbox), Ok("Closed Session 1".into()));
         assert_eq!(local.session_scope(), Some(default));
         assert_eq!(sessions(&local).len(), 1);
         let deadline = crate::test_support::deadline();
@@ -1116,10 +1219,9 @@ pub(in crate::editor) mod tests {
             peer.poll_background();
             thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(
-            peer.tab.screen.message,
-            "Session 1 was closed. Switched to default."
-        );
+        let left = "Session 1 was closed. Switched to default.";
+        assert_eq!(peer.tab.screen.message, left);
+        assert_eq!(notices(&peer_inbox), [left]);
         assert!(peer.tabs.iter().all(|tab| tab.scope != Some(target)));
         drop(peer_inbox);
         // A stale step from the finished plan cannot act again.
@@ -1311,6 +1413,10 @@ pub(in crate::editor) mod tests {
         local.action(Action::Insert("second".into())).unwrap();
         let default = sessions(&local)[0].clone();
         let summary = survey(&mut local, &inbox, target);
+        // A pin made since the survey reorders the rows. That is no reason to
+        // review Close again.
+        let pin = PlacementRequest::TogglePin(first);
+        local.action(Action::Placement(pin)).unwrap();
         local.close_command(CloseCommand::Choose(
             summary.plan,
             CloseChoice::MoveAll(default.id, default.membership),
@@ -1341,6 +1447,33 @@ pub(in crate::editor) mod tests {
             .unwrap();
         assert_eq!(view.tabs.len(), 2);
         relaunched.poll_background();
+    }
+
+    /// Tabs that Move All brings into the session on the screen are at once where
+    /// every other window sees them: behind its pins, its groups and its tabs.
+    #[test]
+    fn move_all_into_the_shown_session_keeps_its_order() {
+        use crate::editor::shared::placement::tests::{new_group, open, pin, shown};
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        // This tab comes before all the others in the window's own list.
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("moved".into())).unwrap();
+        local.attach_session(None).unwrap();
+        open(&mut local, &root, "abc");
+        pin(&mut local, "b");
+        new_group(&mut local, "c", "Docs");
+        assert_eq!(shown(&mut local), "*b Docs:c a");
+        let default = sessions(&local)[0].clone();
+        let summary = survey(&mut local, &inbox, target);
+        local.close_command(CloseCommand::Choose(
+            summary.plan,
+            CloseChoice::MoveAll(default.id, default.membership),
+        ));
+        closed(&mut local, &inbox).unwrap();
+        assert_eq!(shown(&mut local), "*b Docs:c a Untitled 2");
     }
 
     /// F13: Move All refuses a folder session whose folder is missing, which
@@ -1469,7 +1602,7 @@ pub(in crate::editor) mod tests {
             matches!(event, Event::Proceed(_, After::CloseSession(_))).then_some(())
         });
         local.close_command(CloseCommand::Step(summary.plan));
-        assert_eq!(closed(&mut local, &inbox), Ok("Session 1".into()));
+        assert_eq!(closed(&mut local, &inbox), Ok("Closed Session 1".into()));
         assert_eq!(fs::read(&path).unwrap(), b"disk");
         assert!(local.tabs.iter().all(|entry| entry.id != tab));
     }
@@ -1542,7 +1675,7 @@ pub(in crate::editor) mod tests {
         local.attach_session(Some(origin)).unwrap();
         let plan = discard_guarded(&mut local, &inbox, target, file);
         local.close_command(CloseCommand::Step(plan));
-        assert_eq!(closed(&mut local, &inbox), Ok("Session 1".into()));
+        assert_eq!(closed(&mut local, &inbox), Ok("Closed Session 1".into()));
         assert_eq!(
             local.session_scope(),
             Some(origin),
@@ -1601,7 +1734,7 @@ pub(in crate::editor) mod tests {
             summary.plan,
             CloseChoice::MoveAll(default.id, default.membership),
         ));
-        assert_eq!(closed(&mut local, &inbox), Ok("Session 1".into()));
+        assert_eq!(closed(&mut local, &inbox), Ok("Closed Session 1".into()));
         assert_eq!(local.session_scope(), Some(default.id));
     }
 
@@ -1622,7 +1755,7 @@ pub(in crate::editor) mod tests {
         ));
         assert!(closed(&mut local, &inbox).is_err());
         local.close_command(CloseCommand::Choose(summary.plan, CloseChoice::DiscardAll));
-        assert_eq!(closed(&mut local, &inbox), Ok("Session 1".into()));
+        assert_eq!(closed(&mut local, &inbox), Ok("Closed Session 1".into()));
     }
 
     /// Q2. Canceling before publication drops the plan; a stale step cannot resume it.
@@ -1640,29 +1773,6 @@ pub(in crate::editor) mod tests {
         let error = closed(&mut local, &inbox).unwrap_err();
         assert!(error.contains("canceled"), "{error}");
         assert_eq!(sessions(&local).len(), 2);
-    }
-
-    /// Start a standard-input stream in the active session and wait for its first bytes.
-    fn stream(local: &mut Coordinator) -> (TabId, std::fs::File) {
-        use std::io::Write;
-        let (read, write) = nix::unistd::pipe().unwrap();
-        let mut writer = std::fs::File::from(write);
-        local
-            .add_stream(crate::stream::Source::Stdin(read.into()), true)
-            .unwrap();
-        let tab = local.tab.screen.tab.unwrap();
-        writer.write_all(b"live").unwrap();
-        let deadline = crate::test_support::deadline();
-        while local
-            .state(tab)
-            .and_then(|state| state.info.as_ref())
-            .is_none_or(|info| info.len != 4)
-        {
-            assert!(Instant::now() < deadline, "stream bytes did not arrive");
-            local.poll_background();
-            thread::sleep(Duration::from_millis(5));
-        }
-        (tab, writer)
     }
 
     /// Open a file with unsaved edits in the active session.
@@ -1782,12 +1892,15 @@ pub(in crate::editor) mod tests {
             faults: Some(fault.clone()),
             ..profile(&root)
         };
-        let (mut local, _inbox) = window(&options, true);
+        let (mut local, inbox) = window(&options, true);
         let default = sessions(&local)[0].id;
         let shared = local.shared.as_mut().unwrap();
         shared.selected = None;
         shared.fallback = Some("Work was closed. Switched to default.".into());
         fault.0.store(true, Ordering::Release);
+        // A second failure of the same kind is not told again.
+        local.fall_back_to_default().unwrap();
+        local.shared.as_mut().unwrap().due = Instant::now();
         local.fall_back_to_default().unwrap();
         assert_eq!(local.session_scope(), None);
         assert!(
@@ -1795,6 +1908,7 @@ pub(in crate::editor) mod tests {
             "{}",
             local.tab.screen.message
         );
+        assert_eq!(notices(&inbox), [local.tab.screen.message.as_str()]);
         // Without a session nothing would protect new text: refuse it.
         let tabs = local.tabs.len();
         assert!(matches!(local.action(Action::New), Err(Error::Busy)));
@@ -1807,10 +1921,53 @@ pub(in crate::editor) mod tests {
             local.poll_background();
             thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(
-            local.tab.screen.message,
-            "Work was closed. Switched to default."
-        );
+        let closed = "Work was closed. Switched to default.";
+        assert_eq!(local.tab.screen.message, closed);
+        assert_eq!(notices(&inbox), [closed]);
+        // A second session of that name: the tab that comes to the front still
+        // says it from the first time, and the window is told again.
+        local.action(Action::New).unwrap();
+        local.tab.screen.message = closed.into();
+        let shared = local.shared.as_mut().unwrap();
+        shared.selected = None;
+        shared.fallback = Some(closed.into());
+        local.fall_back_to_default().unwrap();
+        assert!(local.tab.screen.tab.is_some());
+        assert_eq!(notices(&inbox), [closed]);
+    }
+
+    /// A close tells the window what the row says, so that the order in which it
+    /// reads the two does not matter: that all is done, or that the switch to
+    /// `default` is late, and then its end.
+    #[test]
+    fn a_close_reports_what_the_row_says() {
+        for late in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let options = profile(&root);
+            let (mut local, inbox) = window(&options, true);
+            let target = local.session_scope().unwrap();
+            let summary = survey(&mut local, &inbox, target);
+            let fault = late.then_some(io::ErrorKind::PermissionDenied);
+            local.shared.as_mut().unwrap().switch_fault = fault;
+            local.close_command(CloseCommand::Choose(summary.plan, CloseChoice::Close));
+            let mut told = Vec::new();
+            let outcome = wait(&mut local, &inbox, |event| match event {
+                Event::Notice(message) => {
+                    told.push(message);
+                    None
+                }
+                Event::Closed(_, result) => Some(result.unwrap()),
+                _ => None,
+            });
+            let done = "Closed Session 1";
+            let retrying = "Switching to default failed: permission denied. Retrying.";
+            assert_eq!(outcome, if late { retrying } else { done });
+            assert_eq!(told[0], outcome);
+            settle(&mut local, |local| local.session_scope().is_some());
+            told.extend(notices(&inbox));
+            assert_eq!(told.last().unwrap(), done);
+            assert_eq!(local.tab.screen.message, done);
+        }
     }
 
     /// Q3. A peer polling between catalog rename and a failing sync keeps its view,
@@ -1927,7 +2084,7 @@ pub(in crate::editor) mod tests {
             Event::Closed(_, result) => Some(result.map_err(|error| error.message)),
             _ => None,
         });
-        assert_eq!(result, Ok("Session 1".into()));
+        assert_eq!(result, Ok("Closed Session 1".into()));
         assert!(committing && waiting, "the user saw the retry");
         assert_eq!(sessions(&local).len(), 1, "published exactly once");
         let (early, switches, message) = peer.join().unwrap();
@@ -2033,7 +2190,7 @@ pub(in crate::editor) mod tests {
                 CloseChoice::MoveAll(default.id, default.membership)
             };
             local.close_command(CloseCommand::Choose(summary.plan, choice));
-            assert_eq!(closed(&mut local, &inbox), Ok("Session 1".into()));
+            assert_eq!(closed(&mut local, &inbox), Ok("Closed Session 1".into()));
             assert_eq!(sessions(&local).len(), 1);
             let view = local
                 .shared
@@ -2050,15 +2207,28 @@ pub(in crate::editor) mod tests {
         }
     }
 
-    /// Q2. A retained scratch is restored for Save As; one that cannot load is reported.
+    /// Q2. A retained scratch is restored for Save As, also when the disk does
+    /// not confirm that. One that cannot load is reported.
     #[test]
     fn save_individually_restores_retained_and_reports_unloadable() {
-        use crate::recovery::catalog::registry::Registry;
+        for uncertain in [false, true] {
+            restore_retained_for_save_as(uncertain);
+        }
+    }
+
+    fn restore_retained_for_save_as(uncertain: bool) {
+        use crate::{editor::shared::tests::FailSync, recovery::catalog::registry::Registry};
         let root = tempfile::tempdir().unwrap();
-        let options = profile(&root);
+        let fail = Arc::new(FailSync::default());
+        let options = Options {
+            faults: Some(fail.clone()),
+            ..profile(&root)
+        };
         let (mut local, inbox) = window(&options, true);
         let target = local.session_scope().unwrap();
-        local.attach_session(None).unwrap();
+        if !uncertain {
+            local.attach_session(None).unwrap();
+        }
         let mut registry = Registry::open(options.clone()).unwrap();
         let object = registry
             .writer()
@@ -2077,6 +2247,9 @@ pub(in crate::editor) mod tests {
         crate::recovery::catalog::retain_for_test(&options, row.id, "");
         let summary = survey(&mut local, &inbox, target);
         assert_eq!((summary.scratches, summary.retained), (1, 1));
+        if uncertain {
+            fail.arm();
+        }
         local.close_command(CloseCommand::Choose(
             summary.plan,
             CloseChoice::SaveIndividually,
@@ -2089,6 +2262,7 @@ pub(in crate::editor) mod tests {
             Event::Closed(_, result) => panic!("{result:?}"),
             _ => None,
         });
+        assert!(fail.is_over());
         let path = root.path().join("retained.txt");
         local
             .action(Action::SaveGuard(
@@ -2562,6 +2736,7 @@ pub(in crate::editor) mod tests {
             source: (source.id, source.membership),
             destination: (default.id, default.membership),
             tabs: vec![moving],
+            group: None,
             gate: Arc::default(),
         })
         .unwrap();
@@ -2749,6 +2924,7 @@ pub(in crate::editor) mod tests {
             source: (source.id, source.membership),
             destination: (default.id, default.membership),
             tabs: vec![moving],
+            group: None,
             gate: Arc::default(),
         })
         .unwrap();

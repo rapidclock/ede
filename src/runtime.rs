@@ -343,7 +343,7 @@ fn event_loop_impl(
             let Some(message) = inbox.pop() else {
                 break;
             };
-            app.notify(message);
+            app.show_notice(message);
         }
         if let Some(bridge) = editor.as_deref()
             && let Some(transfer) = bridge.take_clipboard(app.screen.acknowledged)
@@ -434,7 +434,7 @@ fn event_loop_impl(
             continue;
         }
         // Coalesced resize/overlay changes must reach the screen before pointer hit-testing.
-        if matches!(input, Input::Pointer(_))
+        if matches!(input, Input::Pointer(_) | Input::MissedPress(..))
             && (app.dirty || rendered_generation != Some(layout.generation))
         {
             draw(host, app, &layout, &mut rendered_generation, &mut last_draw)?;
@@ -512,15 +512,10 @@ fn deliver_clipboard(
 fn reconcile_layout(area: Rect, app: &mut AppState, layout: &mut LayoutSnapshot) {
     if layout.area != area || layout.signature != LayoutSnapshot::signature(app) {
         let mut next = LayoutSnapshot::for_app(area, app, layout.generation.wrapping_add(1));
-        if layout.area == area
-            && layout.content() == next.content()
-            && layout.overlay.is_some() == next.overlay.is_some()
-        {
-            next.document_generation = layout.document_generation;
-        }
-        app.preserve_search_press(layout, &next);
+        next.keep_document(layout);
         app.preserve_save_press(layout, &next);
         app.preserve_unchanged_press(layout, &next);
+        app.follow_target(layout, &next);
         *layout = next;
     }
     app.sync_layout(layout);
@@ -596,7 +591,7 @@ fn effect(
             }) {
                 app.close_search();
             } else {
-                app.notify(StatusMessage::new(
+                app.show_notice(StatusMessage::new(
                     Severity::Warning,
                     "Busy: retry closing Find/Replace",
                 ));
@@ -641,6 +636,7 @@ fn effect(
                     Action::Guard(after)
                     | Action::Discard(after, _)
                     | Action::SaveGuard(after, _) => Some(after),
+                    Action::GuardInSection(tab, ..) => Some(After::Close(tab)),
                     _ => None,
                 };
                 let switching = matches!(
@@ -656,7 +652,13 @@ fn effect(
                         | Action::CycleTab(_)
                         | Action::CancelOpen(_)
                         | Action::CancelActiveOpen(_)
-                ) || matches!(action, Action::RemoveTab(tab) if Some(tab) == app.screen.tab);
+                ) || match action {
+                    Action::RemoveTab(tab) => Some(tab) == app.screen.tab,
+                    Action::CollapseGroup { id, collapsed, .. } => {
+                        app.toggle_switches(id, collapsed)
+                    }
+                    _ => false,
+                };
                 let search_page = match &action {
                     Action::SearchPage(request) => Some(*request),
                     _ => None,
@@ -676,13 +678,20 @@ fn effect(
                     Action::MoveTabs(request) => Some(request.gate.clone()),
                     _ => None,
                 };
+                let place_gate = match &action {
+                    Action::Placement(request) => request.gate().cloned(),
+                    _ => None,
+                };
                 let folder_entry = match &action {
                     Action::FolderEntry(request) => Some(request.id),
                     _ => None,
                 };
                 let tab_switch = matches!(
                     action,
-                    Action::Switch(_) | Action::CycleTab(_) | Action::FocusConflictTab(_)
+                    Action::Switch(_)
+                        | Action::CycleTab(_)
+                        | Action::CollapseGroup { .. }
+                        | Action::FocusConflictTab(_)
                 );
                 if editor.submit(action) {
                     if tab_switch {
@@ -715,6 +724,9 @@ fn effect(
                     // replaces the status row with its next ordinary completion.
                     if let Some(gate) = move_gate {
                         app.event(crate::editor::Event::Moved(gate, Err(message.into())));
+                    } else if let Some(gate) = place_gate {
+                        let failed = crate::editor::shared::NotPlaced::Failed(message.into());
+                        app.event(crate::editor::Event::Placed(gate, Err(failed)));
                     } else if let Some(id) = folder_entry {
                         // The side panel waits for the answer to its create
                         // or rename: without one it would refuse every
@@ -723,7 +735,10 @@ fn effect(
                     } else {
                         app.event(crate::editor::Event::Failure(message.into()));
                     }
-                    app.notify(StatusMessage::new(Severity::Warning, message));
+                    // A batch that stops here can have more to say than its alert.
+                    if !app.names_kept() {
+                        app.show_notice(StatusMessage::new(Severity::Warning, message));
+                    }
                 }
             } else if matches!(action, Action::Guard(After::Quit)) {
                 return Ok(true);
@@ -776,11 +791,15 @@ fn draw(
     rendered: &mut Option<u64>,
     last_draw: &mut Option<Duration>,
 ) -> io::Result<()> {
-    if layout.area.width >= 40 && layout.area.height >= 8 {
+    let supported = layout.area.width >= 40 && layout.area.height >= 8;
+    if supported {
         app.present_export_feedback();
     }
     host.draw(app, layout)?;
     app.dirty = false;
+    if supported {
+        app.status_drawn();
+    }
     *rendered = Some(layout.generation);
     *last_draw = Some(host.now());
     Ok(())
@@ -810,7 +829,7 @@ fn suspend(host: &mut impl Host, app: &mut AppState, editor: Option<&Editor>) ->
         );
         app.dirty = true;
     } else {
-        app.notify(StatusMessage::new(
+        app.show_notice(StatusMessage::new(
             Severity::Warning,
             "Suspension unavailable in this session",
         ));
@@ -905,9 +924,15 @@ mod tests {
     }
 
     /// A busy editor that refuses a batch's removal never receives the next
-    /// tab's guard, so no guard is expected and the batch is dropped.
+    /// tab's guard, so no guard is expected and the batch is dropped. The status
+    /// row names the tab that another window keeps, and the alert the refusal.
     #[test]
     fn refused_batch_removal_does_not_guard_the_next_tab() {
+        use crate::app::{
+            Modal,
+            groups::tests::{from_menu, session},
+        };
+        use crate::editor::{Event, TabId};
         crate::provide_descriptor_headroom();
         let root = tempfile::tempdir().unwrap();
         let store = crate::recovery::Store::open(crate::recovery::Options {
@@ -930,17 +955,54 @@ mod tests {
         )
         .unwrap();
         let mut host = Fake::new(Vec::new());
-        let mut app = AppState::new();
+        let mut app = session("a b c d", "a");
+        from_menu(&mut app, Command::CloseTabsToRight);
+        let answer = |app: &mut AppState, tab| {
+            app.expect_guard_for(tab, After::Close(TabId(tab)));
+            app.event(Event::Guard(tab, After::Close(TabId(tab)), false))
+        };
+        answer(&mut app, 2);
+        app.event(Event::RemoveKept {
+            tab: TabId(2),
+            name: "b".into(),
+            reason: "why".into(),
+        });
+        let batch = answer(&mut app, 3).unwrap();
+        assert!(matches!(&batch, Intent::Sequence(steps) if steps.len() == 2));
         editor.set_queue_full(true);
-        let batch = Intent::Sequence(vec![
-            Intent::Editor(Action::RemoveTab(crate::editor::TabId(1))),
-            Intent::Editor(Action::Guard(After::Close(crate::editor::TabId(2)))),
-        ]);
         assert!(!effect(batch, &mut host, &mut app, Some(&mut editor), None).unwrap());
         assert_eq!(app.editor_rejections, 1, "the guard step was not attempted");
         assert!(app.tab_close.is_none());
+        assert!(matches!(&app.modal, Some(Modal::Details(text, None)) if text.starts_with("Busy")));
+        assert_eq!(
+            app.status.text(),
+            "Another window keeps b open. Save or close it in that window."
+        );
         editor.set_queue_full(false);
         editor.shutdown().unwrap().join().unwrap();
+    }
+
+    /// An editor without files, whose recovery state is under `root`.
+    fn empty_editor(root: &std::path::Path) -> Editor {
+        let store = crate::recovery::Store::open(crate::recovery::Options {
+            root: root.join("state"),
+            reserve_bytes: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        Editor::new(
+            root.to_owned(),
+            crate::stream::Startup {
+                folder: None,
+                urls: Vec::new(),
+                paths: Vec::new(),
+                source: None,
+            },
+            store,
+            None,
+            None,
+        )
+        .unwrap()
     }
 
     /// A create or rename the busy editor refuses is answered to the panel
@@ -952,25 +1014,7 @@ mod tests {
         use crossterm::event::{KeyCode, KeyEvent};
         crate::provide_descriptor_headroom();
         let root = tempfile::tempdir().unwrap();
-        let store = crate::recovery::Store::open(crate::recovery::Options {
-            root: root.path().join("state"),
-            reserve_bytes: 0,
-            ..Default::default()
-        })
-        .unwrap();
-        let mut editor = Editor::new(
-            root.path().to_owned(),
-            crate::stream::Startup {
-                folder: None,
-                urls: Vec::new(),
-                paths: Vec::new(),
-                source: None,
-            },
-            store,
-            None,
-            None,
-        )
-        .unwrap();
+        let mut editor = empty_editor(root.path());
         let mut host = Fake::new(Vec::new());
         let folder = root.path().join("project");
         std::fs::create_dir(&folder).unwrap();
@@ -1018,6 +1062,241 @@ mod tests {
         editor.shutdown().unwrap().join().unwrap();
     }
 
+    /// An app that shows a session with one tab.
+    fn app_with_a_tab() -> AppState {
+        use crate::editor::{TabId, TabSummary};
+        let mut app = AppState::new();
+        app.screen.session = Some(crate::editor::shared::SessionRow {
+            id: crate::recovery::Id::fresh().unwrap(),
+            membership: 1,
+            label: "project".into(),
+            name: Some("project".into()),
+            default: false,
+            folder: None,
+            folder_error: None,
+            panel: None,
+        });
+        app.screen.tab = Some(TabId(1));
+        app.screen.tabs = [TabSummary {
+            shared: true,
+            ..TabSummary::sample(TabId(1), "t.txt")
+        }]
+        .into();
+        app
+    }
+
+    /// Lay the window out and give it one input.
+    fn input(app: &mut AppState, input: Input) -> Option<Intent> {
+        let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 80, 24), app, 1);
+        app.sync_layout(&layout);
+        app.input(input, &layout)
+    }
+
+    /// A pin the busy editor refuses is reported in the status row. The Tabs
+    /// pane stays open with its checks, and the button works again.
+    #[test]
+    fn a_refused_pin_keeps_the_tabs_pane() {
+        use crate::app::{Modal, tabs::Button};
+        use crate::ui::Control;
+        crate::provide_descriptor_headroom();
+        let root = tempfile::tempdir().unwrap();
+        let mut editor = empty_editor(root.path());
+        let mut host = Fake::new(Vec::new());
+        let mut app = app_with_a_tab();
+        app.open_tabs();
+        input(&mut app, Input::Text(" ".into()));
+        for busy in [true, false] {
+            app.focus = Some(Control::TabsButton(Button::Pin));
+            let request = input(&mut app, Input::Command(Command::Activate));
+            let request = request.expect("a placement request");
+            editor.set_queue_full(busy);
+            assert!(!effect(request, &mut host, &mut app, Some(&mut editor), None).unwrap());
+            assert_eq!(app.pending, !busy);
+            let Some(Modal::Tabs(pane)) = &app.modal else {
+                panic!("{:?}", app.modal);
+            };
+            assert_eq!(pane.checked_count(), 1);
+            if busy {
+                let screen = app.screen.clone();
+                app.update(screen, false);
+                let message = "Busy: input rejected; retry when ready";
+                assert_eq!(app.status, StatusMessage::new(Severity::Warning, message));
+            }
+        }
+        editor.shutdown().unwrap().join().unwrap();
+    }
+
+    /// A context menu over the editor leaves the document as it is, so its view
+    /// stays valid and keeps its colors. What covers the document, or gives it
+    /// another size, does not.
+    #[test]
+    fn a_context_menu_does_not_lay_the_document_out_again() {
+        let area = Rect::new(0, 0, 80, 24);
+        let mut app = crate::app::groups::tests::session("x y z", "z");
+        let mut layout = LayoutSnapshot::for_app(area, &app, 1);
+        app.sync_layout(&layout);
+        let mut run = |app: &mut AppState, command, area| {
+            let before = (layout.generation, layout.document_generation);
+            app.input(Input::Command(command), &layout);
+            reconcile_layout(area, app, &mut layout);
+            assert_ne!(layout.generation, before.0, "{command:?}");
+            layout.document_generation == before.1
+        };
+        assert!(run(&mut app, Command::TabContextMenu, area));
+        assert!(run(&mut app, Command::Cancel, area));
+        assert!(!run(&mut app, Command::Tabs, area));
+        app.focus = Some(crate::ui::Control::TabList);
+        assert!(run(&mut app, Command::TabContextMenu, area));
+        assert!(run(&mut app, Command::Cancel, area));
+        assert!(!run(&mut app, Command::Cancel, area));
+        let narrow = Rect::new(0, 0, 60, 24);
+        assert!(!run(&mut app, Command::TabContextMenu, narrow));
+    }
+
+    /// A context menu's action that the busy editor refuses is reported, and
+    /// the menu's opener is there again with the menu's row highlighted.
+    #[test]
+    fn a_refused_menu_action_returns_to_the_opener() {
+        use crate::app::{
+            Modal,
+            tab_menu::{Item, tests::open_for},
+            tabs::{
+                Button, Row,
+                tests::{current, row},
+            },
+        };
+        use crate::ui::Control;
+        crate::provide_descriptor_headroom();
+        let root = tempfile::tempdir().unwrap();
+        let mut editor = empty_editor(root.path());
+        editor.set_queue_full(true);
+        let mut host = Fake::new(Vec::new());
+        for in_pane in [false, true] {
+            for item in [
+                Item::Button(Button::Pin),
+                Item::Button(Button::Close),
+                Item::CloseToRight,
+            ] {
+                let mut app = crate::app::groups::tests::session("x y z", "z");
+                open_for(&mut app, "x", in_pane);
+                let from: Row = row(&app, "x");
+                app.focus = Some(Control::TabMenuItem(item));
+                let request = input(&mut app, Input::Command(Command::Activate));
+                let request = request.expect("a request to the editor");
+                assert!(!effect(request, &mut host, &mut app, Some(&mut editor), None).unwrap());
+                let message = "Busy: input rejected; retry when ready";
+                assert!(app.tab_close.is_none());
+                // The pane says so in the status row for a change it made.
+                if in_pane && item == Item::Button(Button::Pin) {
+                    assert_eq!(app.status.text(), message);
+                } else {
+                    let Some(Modal::Details(text, _)) = &app.modal else {
+                        panic!("{item:?}: {:?}", app.modal);
+                    };
+                    assert!(text.contains(message), "{text}");
+                    assert!(input(&mut app, Input::Command(Command::Cancel)).is_none());
+                }
+                if in_pane {
+                    assert_eq!(current(&app), Some(from), "{item:?}");
+                    assert_eq!(app.focus, Some(Control::TabList), "{item:?}");
+                } else {
+                    assert!(app.modal.is_none(), "{:?}", app.modal);
+                }
+            }
+        }
+        editor.set_queue_full(false);
+        editor.shutdown().unwrap().join().unwrap();
+    }
+
+    /// A group move the busy editor refuses is answered to the list of
+    /// sessions, which stays open with its choice.
+    #[test]
+    fn a_refused_group_move_keeps_the_session_list() {
+        use crate::app::{Modal, tabs::Button};
+        use crate::recovery::catalog::groups::Placement;
+        use crate::ui::Control;
+        crate::provide_descriptor_headroom();
+        let root = tempfile::tempdir().unwrap();
+        let mut editor = empty_editor(root.path());
+        let mut host = Fake::new(Vec::new());
+        let mut app = app_with_a_tab();
+        let group = crate::editor::GroupSummary {
+            id: crate::recovery::Id::fresh().unwrap(),
+            name: "Docs".into(),
+            color: 0,
+            tabs: 1,
+            collapsed: false,
+        };
+        let mut tab = app.screen.tabs[0].clone();
+        tab.placement = Placement::Group(group.id);
+        app.screen.tabs = [tab].into();
+        app.screen.groups = [group].into();
+        app.open_tabs();
+        let up = Command::Move(crate::command::Movement::Up, false);
+        input(&mut app, Input::Command(up));
+        app.focus = Some(Control::TabsButton(Button::Move));
+        input(&mut app, Input::Command(Command::Activate)).expect("a list of sessions");
+        let mut target = app.screen.session.clone().unwrap();
+        target.id = crate::recovery::Id::fresh().unwrap();
+        app.event(crate::editor::Event::Sessions([target].into(), None));
+
+        for busy in [true, false] {
+            app.focus = Some(Control::MoveHere);
+            let request = input(&mut app, Input::Command(Command::Activate));
+            let request = request.expect("a move");
+            assert!(matches!(
+                &request,
+                Intent::Editor(Action::MoveTabs(request)) if request.group.is_some()
+            ));
+            editor.set_queue_full(busy);
+            assert!(!effect(request, &mut host, &mut app, Some(&mut editor), None).unwrap());
+            let Some(Modal::Sessions(dialog)) = &app.modal else {
+                panic!("{:?}", app.modal);
+            };
+            let message = "Busy: input rejected; retry when ready";
+            assert_eq!(dialog.error.as_deref(), busy.then_some(message));
+            assert_eq!(dialog.pending.is_some(), !busy);
+        }
+        editor.shutdown().unwrap().join().unwrap();
+    }
+
+    /// An Add the busy editor refuses is answered to the group chooser, which
+    /// stays open with its choice instead of waiting forever.
+    #[test]
+    fn a_refused_group_change_is_answered_to_the_chooser() {
+        use crate::app::Modal;
+        use crate::editor::shared::PlacementRequest;
+        use crossterm::event::{KeyCode, KeyEvent};
+        crate::provide_descriptor_headroom();
+        let root = tempfile::tempdir().unwrap();
+        let mut editor = empty_editor(root.path());
+        let mut host = Fake::new(Vec::new());
+        let mut app = app_with_a_tab();
+        let enter = || Input::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        input(&mut app, Input::Command(Command::AddTabToGroup));
+        input(&mut app, Input::Text("Docs".into()));
+        let request = input(&mut app, enter()).expect("a placement request");
+
+        editor.set_queue_full(true);
+        assert!(!effect(request, &mut host, &mut app, Some(&mut editor), None).unwrap());
+        assert_eq!(app.editor_rejections, 1);
+        assert!(matches!(app.modal, Some(Modal::GroupChooser(_))));
+        assert_eq!(
+            app.field_error.as_deref(),
+            Some("Busy: input rejected; retry when ready")
+        );
+        // The choice is still there: Enter asks once more.
+        editor.set_queue_full(false);
+        assert!(matches!(
+            input(&mut app, enter()),
+            Some(Intent::Editor(Action::Placement(PlacementRequest::Place {
+                gate: Some(_),
+                ..
+            })))
+        ));
+        editor.shutdown().unwrap().join().unwrap();
+    }
+
     /// The strip's heading switch is tied to the sequence the editor
     /// accepted, so its position survives screens sent before the editor
     /// handles it; any other switch forgets the position.
@@ -1026,25 +1305,7 @@ mod tests {
         use crate::editor::TabId;
         crate::provide_descriptor_headroom();
         let root = tempfile::tempdir().unwrap();
-        let store = crate::recovery::Store::open(crate::recovery::Options {
-            root: root.path().join("state"),
-            reserve_bytes: 0,
-            ..Default::default()
-        })
-        .unwrap();
-        let mut editor = Editor::new(
-            root.path().to_owned(),
-            crate::stream::Startup {
-                folder: None,
-                urls: Vec::new(),
-                paths: Vec::new(),
-                source: None,
-            },
-            store,
-            None,
-            None,
-        )
-        .unwrap();
+        let mut editor = empty_editor(root.path());
         let mut host = Fake::new(Vec::new());
         let mut app = AppState::new();
         app.screen.tabs = [1, 2]
@@ -1057,11 +1318,67 @@ mod tests {
         let mut screen = app.screen.clone();
         screen.acknowledged = editor.sequence() - 1;
         app.update(screen, true);
-        assert_eq!(app.strip_first(), Some(TabId(2)));
+        let first = app.strip_first().map(|start| start.first);
+        assert_eq!(first, Some(crate::ui::StripAnchor::Tab(TabId(2))));
         // Any other switch request forgets it.
         let cycle = Intent::Editor(Action::CycleTab(true));
         assert!(!effect(cycle, &mut host, &mut app, Some(&mut editor), None).unwrap());
         assert_eq!(app.strip_first(), None);
+        editor.shutdown().unwrap().join().unwrap();
+    }
+
+    /// After a group is toggled the user can type on, unless that shows
+    /// another tab, for which typing has to wait.
+    #[test]
+    fn typing_is_ignored_only_during_a_toggle_that_switches() {
+        use crate::{
+            editor::{GroupSummary, TabId, TabSummary},
+            recovery::{Id, catalog::Placement},
+        };
+        crate::provide_descriptor_headroom();
+        let root = tempfile::tempdir().unwrap();
+        let mut editor = empty_editor(root.path());
+        let mut host = Fake::new(Vec::new());
+        let mut app = AppState::new();
+        let [session, id] = [(); 2].map(|()| Id::fresh().unwrap());
+        app.screen.groups = [GroupSummary {
+            id,
+            name: "Docs".into(),
+            color: 0,
+            tabs: 1,
+            collapsed: false,
+        }]
+        .into();
+        app.screen.tabs = [(1, Placement::Group(id)), (2, Placement::Ungrouped)]
+            .map(|(tab, placement)| TabSummary {
+                placement,
+                ..TabSummary::sample(TabId(tab), "t.txt")
+            })
+            .into();
+        for (shown, collapsed, switches) in [
+            (Some(1), true, true),
+            (Some(2), true, false),
+            (Some(2), false, false),
+            (None, true, false),
+            (None, false, true),
+        ] {
+            app.screen.tab = shown.map(TabId);
+            app.switching = None;
+            let toggle = Action::CollapseGroup {
+                session,
+                id,
+                collapsed,
+            };
+            // The shown tab may change, so a paste on its way is dropped.
+            assert!(toggle.invalidates_clipboard_target());
+            let toggle = Intent::Editor(toggle);
+            assert!(!effect(toggle, &mut host, &mut app, Some(&mut editor), None).unwrap());
+            assert_eq!(app.switching.is_some(), switches, "{shown:?} {collapsed}");
+        }
+        // While another tab is on its way, the window cannot tell.
+        app.screen.tab = Some(TabId(2));
+        app.switching = Some(1);
+        assert!(app.toggle_switches(id, true));
         editor.shutdown().unwrap().join().unwrap();
     }
 
@@ -1186,6 +1503,12 @@ mod tests {
             let mut host = Fake::new(Vec::new());
             if suspending {
                 suspend(&mut host, &mut app, Some(&editor)).unwrap();
+                app.update(app.screen.clone(), false);
+                let unavailable = "Suspension unavailable in this session";
+                assert_eq!(
+                    app.status,
+                    StatusMessage::new(Severity::Warning, unavailable)
+                );
             } else {
                 if enabled {
                     apply(&mut app, &mut editor, false);
@@ -1450,7 +1773,7 @@ mod tests {
         assert!(!app.reports_clipboard());
 
         app.update(copied, false);
-        app.notify(StatusMessage::new(
+        app.show_notice(StatusMessage::new(
             Severity::Info,
             "Saved before clipboard delivery",
         ));
@@ -1542,25 +1865,8 @@ mod tests {
             let mut app = AppState::new();
             app.screen.tab = Some(TabId(1));
             app.screen.tabs = Arc::from([TabSummary {
-                id: TabId(1),
-                label: Arc::from("Untitled 1"),
-                path_hint: None,
-                path: None,
-                modified: false,
-                waiting: false,
-                loading: false,
-                saving: false,
-                queued_save: false,
-                attention: false,
                 scratch: true,
-                retention: "",
-                warning: None,
-                language: None,
-                language_auto: true,
-                line_ending: crate::editor::LineEndingStatus::Hidden,
-                counts: None,
-                stream: None,
-                parked_cursor: None,
+                ..TabSummary::sample(TabId(1), "Untitled 1")
             }]);
             app.search.open = true;
             app.search.replace = true;
@@ -1676,6 +1982,175 @@ mod tests {
         }
     }
 
+    /// While other tabs load, their labels change what the strip shows. That
+    /// ends no selection in the text, no double-click there, and no click
+    /// outside Find or a menu, also when the menu moves with its tab. Another
+    /// active tab or size of the window ends them.
+    #[test]
+    fn a_press_outlives_the_loading_of_other_tabs() {
+        use crate::{
+            app::{Modal, tests::window_over},
+            editor::{PointerGesture, TabId, TabSummary},
+        };
+        use crossterm::event::MouseButton::Left;
+        use std::sync::Arc;
+        for (change, survives) in [("loaded", true), ("tab", false), ("resize", false)] {
+            for press in ["select", "leave the text", "double-click", "Find", "menu"] {
+                let (mut app, mut layout) = window_over("aa bb\ncc");
+                app.screen.tabs = Arc::from([
+                    TabSummary {
+                        loading: true,
+                        ..TabSummary::sample(TabId(2), "b.txt")
+                    },
+                    TabSummary::sample(TabId(1), "a.txt"),
+                ]);
+                app.search.open = press == "Find";
+                let area = layout.area;
+                reconcile_layout(area, &mut app, &mut layout);
+                if press == "menu" {
+                    app.input(Input::Command(Command::TabContextMenu), &layout);
+                    reconcile_layout(area, &mut app, &mut layout);
+                }
+                let send = |app: &mut AppState, layout: &_, kind, (column, row)| {
+                    app.input(
+                        Input::Pointer(MouseEvent {
+                            kind,
+                            column,
+                            row,
+                            modifiers: KeyModifiers::NONE,
+                        }),
+                        layout,
+                    )
+                };
+                let (down, drag) = (MouseEventKind::Down(Left), MouseEventKind::Drag(Left));
+                let up = MouseEventKind::Up(Left);
+                let outside = matches!(press, "Find" | "menu");
+                let at = (5, if outside { 20 } else { 2 });
+                if press == "double-click" {
+                    send(&mut app, &layout, down, at);
+                    send(&mut app, &layout, up, at);
+                }
+                send(&mut app, &layout, down, at);
+                if press == "leave the text" {
+                    assert!(send(&mut app, &layout, drag, (5, 0)).is_some());
+                }
+                let before = layout.overlay;
+                match change {
+                    "loaded" => Arc::make_mut(&mut app.screen.tabs)[0].loading = false,
+                    "tab" => app.screen.tab = Some(TabId(2)),
+                    _ => {}
+                }
+                let size = if change == "resize" {
+                    Rect::new(0, 0, 80, 25)
+                } else {
+                    area
+                };
+                reconcile_layout(size, &mut app, &mut layout);
+                // Another label changes, which brings nothing back.
+                Arc::make_mut(&mut app.screen.tabs)[0].label = "longer.txt".into();
+                reconcile_layout(size, &mut app, &mut layout);
+                let went_on = match press {
+                    "Find" => {
+                        matches!(send(&mut app, &layout, up, at), Some(Intent::DismissSearch))
+                    }
+                    "menu" => {
+                        assert!(change != "loaded" || layout.overlay != before);
+                        send(&mut app, &layout, up, at);
+                        !matches!(app.modal, Some(Modal::TabMenu(_)))
+                    }
+                    "double-click" => matches!(
+                        send(&mut app, &layout, up, at),
+                        Some(Intent::Editor(Action::Hit {
+                            gesture: PointerGesture::Select(..),
+                            ..
+                        }))
+                    ),
+                    _ => matches!(
+                        send(&mut app, &layout, drag, (6, 2)),
+                        Some(Intent::Editor(Action::Hit {
+                            gesture: PointerGesture::Drag(_),
+                            ..
+                        }))
+                    ),
+                };
+                assert_eq!(went_on, survives, "{press}, {change}");
+            }
+        }
+    }
+
+    /// A press that the terminal left out becomes known with its release. What
+    /// came up under the pointer after the button went down is left alone, but
+    /// not what was there before. The arrow at the end of the strip is the same
+    /// one after each step.
+    #[test]
+    fn a_missed_press_spares_what_came_up_just_before() {
+        use crate::{
+            app::{Modal, tests::target_changed},
+            editor::{TabId, TabSummary},
+            ui::Control,
+        };
+        use crossterm::event::MouseButton::Left;
+        use std::time::Instant;
+        let area = Rect::new(0, 0, 80, 24);
+        let tab = |n| TabSummary::sample(TabId(n), &format!("{n:02}.txt"));
+        for change in ["none", "closed", "menu", "scrolled"] {
+            for recent in [true, false] {
+                let mut app = AppState::new();
+                app.screen.loading = false;
+                app.screen.document = Some(crate::document::DocumentId(1));
+                app.screen.tab = Some(TabId(1));
+                app.screen.tabs = (1..=12).map(tab).collect();
+                let mut layout = LayoutSnapshot::for_app(area, &app, 1);
+                let target = match change {
+                    "none" | "closed" => Control::TabClose(TabId(3)),
+                    "scrolled" => Control::TabStripNext,
+                    _ => Control::Content,
+                };
+                let place = layout.target_area(target).unwrap();
+                let at = (place.x, place.bottom() - 1);
+                let mouse = |kind| MouseEvent {
+                    kind,
+                    column: at.0,
+                    row: at.1,
+                    modifiers: KeyModifiers::NONE,
+                };
+                // The click before it is all that tells where the pointer is.
+                for kind in [MouseEventKind::Down(Left), MouseEventKind::Up(Left)] {
+                    app.input(Input::Pointer(mouse(kind)), &layout);
+                }
+                match change {
+                    "closed" => {
+                        let tabs = app.screen.tabs.iter();
+                        let others = tabs.filter(|tab| tab.id != TabId(3));
+                        app.screen.tabs = others.cloned().collect();
+                    }
+                    "menu" => _ = app.input(Input::Command(Command::TabContextMenu), &layout),
+                    _ => {}
+                }
+                reconcile_layout(area, &mut app, &mut layout);
+                let changed = target_changed(&mut app);
+                let other = !matches!(change, "none" | "scrolled");
+                assert_eq!(changed.is_some(), other, "{change}");
+                let changed = changed.unwrap_or_else(Instant::now);
+                let pressed = match recent {
+                    true => changed - Duration::from_millis(1),
+                    false => changed,
+                };
+                let first = app.strip_first();
+                let press = Input::MissedPress(mouse(MouseEventKind::Down(Left)), pressed);
+                assert!(app.input(press, &layout).is_none());
+                let release = Input::Pointer(mouse(MouseEventKind::Up(Left)));
+                let intent = app.input(release, &layout);
+                let acted = match change {
+                    "menu" => !matches!(app.modal, Some(Modal::TabMenu(_))),
+                    "scrolled" => app.strip_first() != first,
+                    _ => intent.is_some(),
+                };
+                assert_eq!(acted, !(other && recent), "{change} {recent} {intent:?}");
+            }
+        }
+    }
+
     /// A listing refresh during a Save click keeps the press; input or a moved target does not.
     #[test]
     fn save_click_survives_only_a_listing_refresh() {
@@ -1754,6 +2229,8 @@ mod tests {
         now: Cell<Duration>,
         events: VecDeque<Input>,
         frames: Vec<(Duration, u64, Rect)>,
+        /// The focus in the last frame.
+        focus: Option<crate::ui::Control>,
         fail_draw: bool,
         keyboards: usize,
         clipboard_frames: Vec<Vec<u8>>,
@@ -1769,6 +2246,7 @@ mod tests {
                 now: Cell::new(Duration::ZERO),
                 events: events.into(),
                 frames: Vec::new(),
+                focus: None,
                 fail_draw: false,
                 keyboards: 0,
                 clipboard_frames: Vec::new(),
@@ -1818,10 +2296,11 @@ mod tests {
             Ok(event)
         }
         /// Save frame metadata or inject a backend write failure.
-        fn draw(&mut self, _app: &AppState, layout: &LayoutSnapshot) -> io::Result<()> {
+        fn draw(&mut self, app: &AppState, layout: &LayoutSnapshot) -> io::Result<()> {
             if self.fail_draw {
                 return Err(io::Error::other("draw failed"));
             }
+            self.focus = app.focus;
             self.frames
                 .push((self.now(), layout.generation, layout.area));
             Ok(())
@@ -1857,7 +2336,43 @@ mod tests {
         }
     }
 
-    /// Export feedback waits for a usable footer and survives intervening worker screens.
+    /// News that a frame has shown in the status row does not come back after a
+    /// notice. News in a window too small for the row does, and news that came
+    /// while a wait for a save had the row.
+    #[test]
+    fn only_a_visible_status_row_shows_news() {
+        for (width, waiting, seen) in [(80, false, true), (39, false, false), (80, true, false)] {
+            const NEWS: &str = "Scratch persistence failed: No space left";
+            let mut host = Fake::new(vec![]);
+            let mut app = AppState::new();
+            let mut screen = app.screen.clone();
+            screen.loading = false;
+            screen.message = "Ready".into();
+            app.update(screen.clone(), false);
+            screen.message = NEWS.into();
+            app.update(screen.clone(), false);
+            if waiting {
+                app.expect_guard_for(1, After::Quit);
+            }
+            let layout = LayoutSnapshot::new(Rect::new(0, 0, width, 24), false, 1);
+            draw(&mut host, &mut app, &layout, &mut None, &mut None).unwrap();
+            app.event(crate::editor::Event::Notice("Work was closed.".into()));
+            screen.report_routine("Scratch checkpoint retained");
+            app.update(screen, false);
+            app.event(crate::editor::Event::GuardSaveStopped(1));
+            assert_eq!(app.status.text(), "Work was closed.");
+            app.input(Input::Text("x".into()), &layout);
+            let next = if seen {
+                "Scratch checkpoint retained"
+            } else {
+                NEWS
+            };
+            assert_eq!(app.status.text(), next, "{width} {waiting}");
+        }
+    }
+
+    /// Export feedback waits for a usable footer, survives the worker's screens
+    /// and stays until the next key.
     #[test]
     fn export_feedback_reaches_the_first_supported_frame() {
         for subsequent_status in ["Following | Incomplete capture", "Reloaded from disk"] {
@@ -1869,6 +2384,7 @@ mod tests {
             let small = LayoutSnapshot::new(Rect::new(0, 0, 39, 7), false, 1);
             let ready = LayoutSnapshot::new(Rect::new(0, 0, 40, 8), false, 2);
             let mut screen = app.screen.clone();
+            screen.loading = false;
             screen.message = subsequent_status.into();
 
             app.event(crate::editor::Event::Exported(outcome.into()));
@@ -1880,6 +2396,8 @@ mod tests {
 
             app.update(screen, false);
             draw(&mut host, &mut app, &ready, &mut rendered, &mut last_draw).unwrap();
+            assert_eq!(app.status.text(), outcome);
+            app.input(Input::Text("x".into()), &ready);
             assert_eq!(app.status.text(), subsequent_status);
         }
     }
@@ -2185,8 +2703,42 @@ mod tests {
             effect(intent, &mut host, &mut app, Some(&mut editor), None).unwrap();
             assert_eq!(app.search.open, !admitted);
             if !admitted {
+                // The next screen leaves the reason in the row.
+                app.update(app.screen.clone(), false);
+                let busy = "Busy: retry closing Find/Replace";
+                assert_eq!(app.status, StatusMessage::new(Severity::Warning, busy));
                 release_entry();
             }
+        }
+    }
+
+    /// The mouse acts on what the window shows. A new layout is drawn before it
+    /// does, without waiting for the next frame, also for a press that the
+    /// terminal left out.
+    #[test]
+    fn a_new_layout_is_drawn_before_the_mouse_acts() {
+        let menu = crate::ui::Control::Menu;
+        let small = Rect::new(0, 0, 40, 8);
+        let place = LayoutSnapshot::new(small, false, 1).target_area(menu);
+        let press = MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: place.unwrap().x,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        for press in [
+            Input::Pointer(press),
+            Input::MissedPress(press, std::time::Instant::now()),
+        ] {
+            let mut host = Fake::new(vec![Input::Resize(40, 8), press]);
+            // Before the next frame is due.
+            host.terminate_at = Duration::from_millis(1);
+            let (_, inbox) = status::mailbox();
+            let mut app = AppState::new();
+            event_loop_impl(&mut host, inbox, None, None, &mut app).unwrap();
+            assert_eq!(app.focus, Some(menu));
+            assert_eq!(host.frames.last().unwrap().2, small);
+            assert_ne!(host.focus, Some(menu));
         }
     }
 
@@ -2286,8 +2838,10 @@ mod tests {
             stop.store(true, Ordering::Release);
             producer.join().unwrap();
             assert_eq!(exit.code, if quit { 0 } else { 143 });
+            // The key that quits also ends the notice.
+            let shown = if quit { &app.screen.message } else { "flood " };
             assert!(
-                app.status.text().starts_with("flood "),
+                app.status.text().starts_with(shown),
                 "{}",
                 app.status.text()
             );

@@ -19,6 +19,7 @@ use crate::{
         AppState,
         folder::{
             Geometry, Menu, Panel, geometry,
+            name::NameField,
             tree::{Kind, Mark, RowKind},
         },
     },
@@ -235,11 +236,13 @@ pub(crate) fn menu_rect(area: Rect, menu: &Menu) -> Rect {
     let height = MENU_HEIGHT.min(area.height);
     let (x, y) = menu.anchor;
     let x = x.clamp(area.x, area.right() - width);
+    // The window can have become shorter since the menu opened.
+    let y = y.clamp(area.y, area.bottom() - 1);
     let y = if y + height > area.bottom() {
         // Open upward from the anchor when there is no room below.
         y.saturating_sub(height).max(area.y)
     } else {
-        y.max(area.y)
+        y
     };
     Rect::new(x, y, width, height)
 }
@@ -541,12 +544,35 @@ fn render_name_field(
     let (Some(edit), Some(rect)) = (&panel.edit, layout.target_area(Control::FolderName)) else {
         return;
     };
-    let field = &edit.field;
+    let active = app.folder_naming();
+    let mut base = Style::default();
+    if !active {
+        base = base.add_modifier(Modifier::DIM);
+    }
+    frame.render_widget(ratatui::widgets::Clear, rect);
+    let shown = render_field(frame, &edit.field, active, rect);
+    if shown < rect.width {
+        frame.buffer_mut().set_style(
+            Rect::new(rect.x + shown, rect.y, rect.width - shown, 1),
+            base.add_modifier(Modifier::UNDERLINED),
+        );
+    }
+}
+
+/// Draw a field's text over `rect`: dim, or with its selection in reverse
+/// video and the caret while it is `active`. Returns the cells it takes; the
+/// rest keep what they had.
+pub(super) fn render_field(
+    frame: &mut Frame<'_>,
+    field: &NameField,
+    active: bool,
+    rect: Rect,
+) -> u16 {
     let width = usize::from(rect.width);
     let start = field.scroll(width);
     let selection = field.selection();
     let mut base = Style::default();
-    if !app.folder_naming() {
+    if !active {
         base = base.add_modifier(Modifier::DIM);
     }
     let part = |range: std::ops::Range<usize>| safe(&field.text[range]);
@@ -558,21 +584,21 @@ fn render_name_field(
         ),
         Span::styled(part(selection.end.max(start)..field.text.len()), base),
     ];
-    frame.render_widget(ratatui::widgets::Clear, rect);
     let shown = part(start..field.text.len()).width().min(width) as u16;
-    if shown < rect.width {
-        frame.buffer_mut().set_style(
-            Rect::new(rect.x + shown, rect.y, rect.width - shown, 1),
-            base.add_modifier(Modifier::UNDERLINED),
-        );
-    }
-    frame.render_widget(Paragraph::new(Line::from(spans)), rect);
-    if app.folder_naming() {
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)),
+        Rect {
+            width: shown,
+            ..rect
+        },
+    );
+    if active {
         let column = part(start..field.caret.max(start)).width() as u16;
         if column < rect.width {
             frame.set_cursor_position((rect.x + column, rect.y));
         }
     }
+    shown
 }
 
 /// Folder Options: two checkboxes and Close, inside `overlay`.

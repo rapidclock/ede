@@ -2,9 +2,22 @@
 
 use super::shared::{PendingSave, SaveReservation, SaveSettlement};
 use super::*;
-use crate::recovery::catalog::registry::TabAuthority;
+use crate::recovery::catalog::{Placement, registry::TabAuthority};
 mod conflicts;
+mod undo_views;
 use conflicts::Reopen;
+use undo_views::UndoViews;
+
+/// What one open tab reserves from [`document::StorageLimits::tab_bytes`],
+/// whether it is active or parked.
+///
+/// It bounds what the editor keeps for the tab itself: the queue of undo
+/// views at its largest (1,024 steps of 80 bytes), and 16 KiB for the tab's
+/// state, its strings and their allocation overhead. The test
+/// `tab_charge_covers_a_full_undo_history` checks the sum. Not included are
+/// the path copies ([`Coordinator::reserve_path`]), the document's own
+/// buffers, and the extra selections of multi-caret edits.
+pub(super) const TAB_CHARGE: usize = 96 << 10;
 
 /// Stable session identity, allocated before a document has finished loading.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -61,6 +74,24 @@ pub(crate) struct TabSummary {
     pub stream: Option<super::StreamStatus>,
     /// Zero-based logical line and display column for an inactive tab.
     pub parked_cursor: Option<(u64, u64)>,
+    /// Pinned, in one of the screen's groups, or neither.
+    pub placement: Placement,
+    /// Other windows of the session show the tab too, so it can be pinned and
+    /// grouped. A saved-version comparison stays in this window.
+    pub shared: bool,
+}
+
+/// A group of the session as the terminal shows it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct GroupSummary {
+    pub id: crate::recovery::Id,
+    pub name: Arc<str>,
+    /// An index into the group colors.
+    pub color: u8,
+    /// How many of the screen's tabs are in it; at least one.
+    pub tabs: usize,
+    /// This window shows only the group's chip, not its tabs.
+    pub collapsed: bool,
 }
 
 #[cfg(test)]
@@ -87,6 +118,8 @@ impl TabSummary {
             counts: None,
             stream: None,
             parked_cursor: None,
+            placement: Placement::Ungrouped,
+            shared: true,
         }
     }
 }
@@ -106,9 +139,8 @@ pub(super) struct TabState {
     pub info: Option<DocumentInfo>,
     line_ending: Option<(DocumentId, document::Revision, LineEndingStatus)>,
     pub uncertain: Option<JobId>,
-    /// The selection sets before and after each undoable edit, oldest first.
-    pub undo_views: VecDeque<(Selections, Selections)>,
-    pub redo_views: Vec<(Selections, Selections)>,
+    /// The selection sets before and after each retained edit.
+    pub(super) undo_views: UndoViews,
     pub pending_edit: Option<CommittedEdit>,
     pub top: u64,
     pub left: u64,
@@ -144,6 +176,9 @@ pub(super) struct TabState {
     /// "Ready": the report of what replaced the tab, such as a remote
     /// tab's saved local copy, which can arrive before its load ends.
     pub(super) loaded_message: Option<String>,
+    /// While no tab is shown, the status text that says so. Any other message
+    /// reports something else and stays.
+    pub(super) idle: String,
 }
 
 impl TabState {
@@ -176,7 +211,8 @@ impl TabState {
     }
 }
 
-/// Creation order stays stable; the active entry's state lives in the coordinator.
+/// One open tab. A session's tabs are kept in display order: pinned tabs,
+/// groups, then the rest. The active entry's state lives in the coordinator.
 pub(super) struct Tab {
     pub(super) id: TabId,
     pub(super) label: Arc<str>,
@@ -326,16 +362,15 @@ impl Coordinator {
             tab.startup = true;
         }
         if self.tab.screen.tab.is_none()
-            && let Some(first) = self.tabs.first()
+            && let Some(first) = self.first_visible()
         {
-            self.activate(first.id);
+            self.activate(first);
         }
         if let Err(error) = self.restore_startup() {
             self.event(Event::OpenFailed(format!("Scratch recovery: {error}")));
         }
         if self.tab.screen.tab.is_none() {
-            self.tab.screen.loading = false;
-            self.tab.screen.message = "No open tabs".into();
+            self.tab = self.nothing_shown();
         }
     }
 
@@ -513,12 +548,18 @@ impl Coordinator {
                     }),
                     stream: state.screen.stream.clone(),
                     parked_cursor: tab.state.as_ref().and_then(|state| state.parked_cursor),
+                    placement: self.shown_placement(tab),
+                    shared: tab.shared.is_some(),
                 }
             });
         if !summaries.clone().eq(self.summaries.iter().cloned()) {
             self.summaries = summaries.collect();
         }
         self.tab.screen.tabs = self.summaries.clone();
+        let groups = self.summarize_groups();
+        if *groups != *self.tab.screen.groups {
+            self.tab.screen.groups = groups.into();
+        }
         let reserved = self
             .saves
             .iter()
@@ -569,12 +610,7 @@ impl Coordinator {
         if scope.is_none() && self.stranded() {
             return Err(Error::Busy);
         }
-        if self.tab_slots_in_scope(scope) >= crate::TAB_LIMIT {
-            return Err(Error::ResourceLimit("64 open tabs"));
-        }
-        // Charge both 1,000-entry history stacks, Vec growth, and tab metadata.
-        let metadata = self.service.reserve_interaction(128 << 10)?;
-        let path_charge = path.as_ref().map(|p| self.reserve_path(p)).transpose()?;
+        let (metadata, path_charge) = self.reserve_room(path.as_deref(), scope)?;
         self.next_tab += 1;
         let id = TabId(self.next_tab);
         let label = path.as_ref().map_or_else(
@@ -661,6 +697,21 @@ impl Coordinator {
         Ok(())
     }
 
+    /// Memory for one more tab in `scope` and for its path, or why there is no
+    /// room for it.
+    pub(super) fn reserve_room(
+        &self,
+        path: Option<&Path>,
+        scope: Option<crate::recovery::Id>,
+    ) -> Result<(document::Permit, Option<document::Permit>), Error> {
+        if self.tab_slots_in_scope(scope) >= crate::TAB_LIMIT {
+            return Err(Error::ResourceLimit(crate::OPEN_TAB_LIMIT.as_str()));
+        }
+        let tab = self.service.reserve_tab(TAB_CHARGE)?;
+        let path = path.map(|path| self.reserve_path(path)).transpose()?;
+        Ok((tab, path))
+    }
+
     pub(super) fn reserve_path(&self, path: &Path) -> Result<document::Permit, Error> {
         self.service
             .reserve_interaction(4096 + path.as_os_str().len().saturating_mul(8))
@@ -706,7 +757,7 @@ impl Coordinator {
                 self.activate(id);
                 self.tab.screen.document = Some(document);
                 self.tab.screen.loading = false;
-                self.tab.screen.message = "Ready".into();
+                self.tab.screen.message = READY.into();
                 self.tab.scratch = self.fresh_scratch()?;
                 self.refresh()?;
                 self.acknowledge_shared_open(id);
@@ -810,6 +861,7 @@ impl Coordinator {
         old.screen.syntax_config = Arc::default();
         old.screen.syntax_notice = None;
         old.screen.tabs = Arc::default();
+        old.screen.groups = Arc::default();
         old.screen.reserved_paths = Arc::default();
         old.screen.pointer_press = None;
         let cache = std::mem::take(&mut self.cache);
@@ -839,12 +891,12 @@ impl Coordinator {
         Ok(())
     }
 
+    /// Previous or Next tab: walk the visible tabs in display order and wrap.
     pub(super) fn cycle_tab(&mut self, backwards: bool) -> Result<(), Error> {
-        let scope = self.session_scope();
         let tabs: Vec<_> = self
             .tabs
             .iter()
-            .filter(|tab| tab.scope == scope)
+            .filter(|tab| self.visible(tab))
             .map(|tab| tab.id)
             .collect();
         if let Some(index) = tabs.iter().position(|id| Some(*id) == self.tab.screen.tab) {
@@ -861,8 +913,20 @@ impl Coordinator {
         Ok(())
     }
 
+    /// Remove a tab that the user agreed to close. When it is the active one,
+    /// a batch that closes the tabs beside another tab shows that tab next.
+    pub(super) fn remove_guarded_tab(&mut self, id: TabId) -> Result<(), Error> {
+        self.remove_tab_for(id, self.close_beside)
+    }
+
     /// Remove only the indicated entry. A running open remains charged until it settles.
     pub(super) fn remove_tab(&mut self, id: TabId) -> Result<(), Error> {
+        self.remove_tab_for(id, None)
+    }
+
+    /// Remove a tab. When it is the active one, show `next` if that is visible,
+    /// and otherwise a visible neighbor.
+    fn remove_tab_for(&mut self, id: TabId, next: Option<TabId>) -> Result<(), Error> {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return Ok(());
         };
@@ -887,17 +951,14 @@ impl Coordinator {
                 .current
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner()) = None;
-            self.tab = TabState::default();
-            self.tab.screen.loading = false;
-            self.tab.screen.message = "No open tabs".into();
+            self.tab = self.nothing_shown();
             self.cache = Checkpoints::default();
-            let scope = self.session_scope();
-            if let Some(next) = self.tabs[index..]
-                .iter()
-                .find(|tab| tab.scope == scope)
-                .or_else(|| self.tabs[..index].iter().rfind(|tab| tab.scope == scope))
-            {
-                self.switch_tab(next.id)?;
+            let next = next.filter(|next| {
+                let mut tabs = self.tabs.iter();
+                tabs.any(|tab| tab.id == *next && self.visible(tab))
+            });
+            if let Some(next) = next.or_else(|| self.visible_beside(index)) {
+                self.switch_tab(next)?;
             }
         }
         Ok(())
@@ -946,7 +1007,7 @@ impl Coordinator {
                 .and_then(|open| open.job.take_progress())
             {
                 if let Some(state) = self.state_mut(tab) {
-                    state.screen.message = match progress {
+                    let message = match progress {
                         OpenProgress::Preview { text, raw_bytes } => {
                             state.screen.preview = Some(text);
                             format!("Loading {raw_bytes} bytes (read-only preview)")
@@ -955,6 +1016,7 @@ impl Coordinator {
                             format!("Preparing {completed}/{total} bytes")
                         }
                     };
+                    state.screen.report_routine(message);
                     changed = true;
                 }
             }
@@ -967,14 +1029,8 @@ impl Coordinator {
                     .clone()
                     .map(|path| (t.id, path, None, Some(reopen), None));
             }
-            if let Some(shared) = self.pending_shared_load(t.id) {
-                return Some((
-                    t.id,
-                    state.screen.path.clone().unwrap_or_default(),
-                    None,
-                    None,
-                    Some(shared),
-                ));
+            if let Some(shared) = self.pending_shared_load(t) {
+                return Some((t.id, PathBuf::new(), None, None, Some(shared)));
             }
             if state.screen.loading && state.live.is_none() {
                 if let Some(scratch) = &state.scratch
@@ -1000,8 +1056,8 @@ impl Coordinator {
             }
             self.counter += 1;
             let request = if shared.is_some() {
-                match self.shared_restore(tab) {
-                    Ok(request) => request.unwrap_or_else(|| Request::Open(path.clone())),
+                match self.shared_load(tab) {
+                    Ok(request) => request,
                     Err(error) => {
                         self.shared_open_failed(tab, &error);
                         return Ok(true);
@@ -1028,7 +1084,7 @@ impl Coordinator {
                         shared,
                     });
                     if let Some(state) = self.state_mut(tab) {
-                        state.screen.message = "Preparing document".into();
+                        state.screen.report_routine("Preparing document");
                     }
                 }
                 Err(error) => {
@@ -1101,10 +1157,7 @@ impl Coordinator {
                 state.screen.document = Some(document);
                 state.screen.loading = false;
                 state.screen.preview = None;
-                state.screen.message = state
-                    .loaded_message
-                    .take()
-                    .unwrap_or_else(|| "Ready".into());
+                state.screen.message = state.loaded_message.take().unwrap_or_else(|| READY.into());
                 state.info = Some(info);
                 state.open_failed = false;
                 state.parked_cursor = Some((0, 0));
@@ -1491,7 +1544,7 @@ impl Coordinator {
             match result {
                 Ok(job) => {
                     if let Some(state) = self.state_mut(intent.tab) {
-                        state.screen.message = "Saving".into();
+                        state.screen.report_routine("Saving");
                     }
                     self.saving = Some(RunningSave {
                         job,
@@ -1576,6 +1629,7 @@ impl Coordinator {
                 SaveResult::Failed | SaveResult::Conflict(_) | SaveResult::Uncertain
             ) || state.uncertain.is_some();
             state.screen.message.clone_from(&message);
+            state.watch.uncertain = (result == SaveResult::Uncertain).then(|| message.clone());
         }
         self.event(Event::Saved(id, result, message));
     }
@@ -1593,9 +1647,10 @@ impl Coordinator {
             return Ok(());
         };
         let result = match &pending.settlement {
-            SaveSettlement::ConfirmedCopy(path) => {
-                self.confirm_shared_save_as(id, pending.reservation, path)
-            }
+            // What the caller does next reads the catalog, which confirms it.
+            SaveSettlement::ConfirmedCopy(path) => self
+                .confirm_shared_save_as(id, pending.reservation, path)
+                .map(drop),
             SaveSettlement::UncertainFile if !acknowledge_uncertain => Err(Error::SaveAsRequired(
                 "an earlier Save As needs acknowledgement",
             )),
@@ -1705,30 +1760,48 @@ impl Coordinator {
         }
         if let Some(state) = self.state_mut(id) {
             match result {
-                SaveResult::Saved => state.uncertain = None,
+                SaveResult::Saved => {
+                    state.uncertain = None;
+                    // The tab has the file it just wrote. What was seen of the
+                    // file before, or of another path, is over.
+                    if saving.intent.copy.is_none() {
+                        state.watch = Watch::default();
+                    }
+                }
                 SaveResult::Uncertain => state.uncertain = Some(completion.job),
                 _ => {}
             }
         }
+        if result == SaveResult::Saved && saving.intent.copy.is_none() {
+            self.yield_refresh_for_edit(id)?;
+        }
         self.refresh_tab(id, completion.document)?;
+        let mut unconfirmed = None;
         if let Some(reservation) = saving.reservation {
             if result == SaveResult::Saved {
                 let path = self
                     .state(id)
                     .and_then(|state| state.screen.path.clone())
                     .ok_or(Error::StaleRevision)?;
-                if let Err(error) = self.confirm_shared_save_as(id, reservation, &path) {
-                    result = SaveResult::Uncertain;
-                    message = format!(
-                        "Saved {}. Session membership could not be confirmed: {error}",
-                        crate::text::safe(&path.to_string_lossy())
-                    );
-                    if let Some(state) = self.state_mut(id) {
-                        state.uncertain = Some(completion.job);
-                        state.pending_shared_save = Some(PendingSave {
-                            reservation,
-                            settlement: SaveSettlement::ConfirmedCopy(path),
-                        });
+                match self.confirm_shared_save_as(id, reservation, &path) {
+                    Ok(None) => {}
+                    Ok(error) => {
+                        message = format!("Saved {}", crate::text::safe(&path.to_string_lossy()));
+                        unconfirmed = error;
+                    }
+                    Err(error) => {
+                        result = SaveResult::Uncertain;
+                        message = format!(
+                            "Saved {}. Session membership could not be confirmed: {error}",
+                            crate::text::safe(&path.to_string_lossy())
+                        );
+                        if let Some(state) = self.state_mut(id) {
+                            state.uncertain = Some(completion.job);
+                            state.pending_shared_save = Some(PendingSave {
+                                reservation,
+                                settlement: SaveSettlement::ConfirmedCopy(path),
+                            });
+                        }
                     }
                 }
             } else if result != SaveResult::Uncertain {
@@ -1748,6 +1821,11 @@ impl Coordinator {
             && self.state(id).is_some_and(|state| state.screen.modified)
         {
             message = "Saved captured revision; newer edits unsaved".into();
+        }
+        if let Some(error) = unconfirmed {
+            message.push_str(&format!(
+                ". Not confirmed on disk yet that the session has it: {error}"
+            ));
         }
         if let Some(pending) = pending {
             message.push('.');
@@ -1789,6 +1867,7 @@ impl Coordinator {
     pub(super) fn guard(&mut self, after: After) -> Result<(), Error> {
         self.waiting_guard = None;
         self.stream_guard = None;
+        self.close_beside = None;
         if let After::Close(id) = after
             && !self.close_target_in_scope(id)
         {
@@ -1914,7 +1993,7 @@ impl Coordinator {
                 After::Quit => self.guard_regular(after),
                 After::Close(tab) if self.state(tab).is_some_and(|state| state.live.is_some()) => {
                     self.retire_shared_tab(tab)
-                        .and_then(|()| self.remove_tab(tab))
+                        .and_then(|()| self.remove_guarded_tab(tab))
                         .map(|()| self.event(Event::Proceed(self.active_sequence, after)))
                 }
                 _ => self.check_guard(after, self.active_sequence),
@@ -2002,7 +2081,7 @@ impl Coordinator {
         false
     }
 
-    fn refresh_tab(&mut self, id: TabId, document: DocumentId) -> Result<(), Error> {
+    pub(super) fn refresh_tab(&mut self, id: TabId, document: DocumentId) -> Result<(), Error> {
         let info = self.read_info(document)?;
         let config = self.syntax.config();
         if let Some(state) = self.state_mut(id) {
@@ -2076,6 +2155,9 @@ impl TabState {
         self.screen.modified =
             info.dirty && (info.path.is_some() || info.len != 0 || self.uncertain.is_some());
         self.info = Some(info);
+        if let Some(edit) = &mut self.pending_edit {
+            edit.known = true;
+        }
         // A tab whose document is in hand is no longer a failed open.
         self.open_failed = false;
     }
@@ -2340,6 +2422,27 @@ mod tests {
         worker.add_new().unwrap();
         assert_eq!(worker.tabs.len(), crate::TAB_LIMIT);
         assert!(worker.tab.screen.document.is_some());
+    }
+
+    /// C9: a full undo history and the tab's own state fit its charge.
+    #[test]
+    fn tab_charge_covers_a_full_undo_history() {
+        let mut views = UndoViews::default();
+        let limit = document::StorageLimits::default().undo_transactions;
+        for step in 0..limit * 3 {
+            views.record(
+                Selections::default(),
+                Selections::default(),
+                u64::from(step >= limit),
+            );
+        }
+        assert_eq!(views.undoable() as u64, limit);
+        while views.undo().is_some() {}
+        while views.redo().is_some() {}
+        let state = size_of::<Tab>() + size_of::<TabSummary>();
+        assert!(state <= 4 << 10, "{state}");
+        // Everything but the queue has 16 KiB, four times its measured size.
+        assert!(views.heap_bytes() + (16 << 10) <= TAB_CHARGE);
     }
 
     /// Escape accepted against an opening tab still wins if Ready arrives before dispatch.

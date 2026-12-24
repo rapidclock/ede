@@ -60,7 +60,8 @@ impl Coordinator {
     /// Publish a finished cache write on the tab's row.
     ///
     /// A row that changed meanwhile (closed, moved, converted) drops the
-    /// prepared object. Returns the error to show when publishing failed.
+    /// prepared object. Returns the error to show when publishing failed. A
+    /// body that the catalog holds without the disk's confirmation is saved.
     pub(in crate::editor) fn finish_cache_save(
         &mut self,
         id: TabId,
@@ -81,7 +82,7 @@ impl Coordinator {
         }
         let shared = self.shared.as_ref()?;
         let result = shared.profile.call(move |registry| {
-            transact_tab(
+            transact_tab_made(
                 registry,
                 TabChange::RemoteCache {
                     at: authority,
@@ -91,15 +92,8 @@ impl Coordinator {
             )
         });
         match result {
-            Ok(row) => {
-                if let Some(attached) = self
-                    .tabs
-                    .iter_mut()
-                    .find(|tab| tab.id == id)
-                    .and_then(|tab| tab.shared.as_mut())
-                {
-                    attached.row = row;
-                }
+            Ok((row, _)) => {
+                self.adopt_own_row(id, |attached| attached.row = row);
                 None
             }
             Err(error) => Some(error.to_string()),

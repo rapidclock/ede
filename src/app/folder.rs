@@ -18,7 +18,6 @@ use crate::{
         Action,
         shared::{DeleteReply, DeleteRequest, EntryKind, EntryRequest, SessionRow, holds_root},
     },
-    input::CLICK_INTERVAL,
     recovery::{
         Id,
         catalog::{FolderPanel, folder},
@@ -1060,6 +1059,7 @@ impl AppState {
                 self.focus = Some(Control::Content);
             }
             self.dirty = true;
+            self.refresh_status();
         }
         // Focus leaving the name field (to the document, a dialog, another
         // control) cancels it, unless its request is already on its way.
@@ -1229,7 +1229,7 @@ impl AppState {
         let Some(message) = self.folder.as_ref().and_then(Panel::root_message) else {
             return false;
         };
-        self.notify(StatusMessage::new(Severity::Warning, &message));
+        self.show_notice(StatusMessage::new(Severity::Warning, &message));
         true
     }
 
@@ -1290,7 +1290,7 @@ impl AppState {
             field: NameField::new("", 0..0),
             error: None,
             request: None,
-            warning: outside.clone(),
+            warning: outside,
             location,
         });
         panel.sync_draft();
@@ -1300,9 +1300,7 @@ impl AppState {
         self.focus = Some(Control::FolderName);
         self.dirty = true;
         self.folder_revoke_field_paste();
-        if let Some(warning) = outside {
-            self.notify(warning);
-        }
+        self.refresh_status();
     }
 
     /// Whether the name field that was just opened has a row to show it.
@@ -1373,7 +1371,7 @@ impl AppState {
             field: NameField::new(&shown, selected),
             error: None,
             request: None,
-            warning: outside.clone(),
+            warning: outside,
             location,
         });
         panel.sync_draft();
@@ -1383,9 +1381,7 @@ impl AppState {
         self.focus = Some(Control::FolderName);
         self.dirty = true;
         self.folder_revoke_field_paste();
-        if let Some(warning) = outside {
-            self.notify(warning);
-        }
+        self.refresh_status();
     }
 
     /// Start Delete for `target` (the menu's), or for the selected row: open
@@ -1565,7 +1561,7 @@ impl AppState {
             }
             DeleteReply::Refused(reason) if current => {
                 self.folder_delete_close();
-                self.notify(StatusMessage::new(Severity::Warning, &reason));
+                self.show_notice(StatusMessage::new(Severity::Warning, &reason));
             }
             DeleteReply::Started if current => {
                 let Some(Modal::FolderDelete(dialog)) = &self.modal else {
@@ -1583,11 +1579,12 @@ impl AppState {
                     self.folder.as_ref().and_then(|p| p.deleting.as_ref())
                     && *running == id
                 {
+                    let start = format!("Deleting {name}…");
                     let text = format!(
-                        "Deleting {name}… {deleted} {} deleted",
+                        "{start} {deleted} {} deleted",
                         if deleted == 1 { "item" } else { "items" }
                     );
-                    self.message(&text);
+                    self.continue_notice(&start, &text);
                 }
             }
             DeleteReply::Done(result) => {
@@ -1632,7 +1629,7 @@ impl AppState {
                         for folder in listed {
                             panel.relist(&folder);
                         }
-                        self.notify(StatusMessage::new(Severity::Warning, &reason));
+                        self.show_notice(StatusMessage::new(Severity::Warning, &reason));
                     }
                 }
             }
@@ -1656,6 +1653,12 @@ impl AppState {
         }
     }
 
+    /// The warning of a name edit that acts outside the opened folder. It has
+    /// the status row until the edit ends.
+    pub(super) fn folder_warning(&self) -> Option<&StatusMessage> {
+        self.folder.as_ref()?.edit.as_ref()?.warning.as_ref()
+    }
+
     /// Close the name field without changing anything.
     pub(crate) fn folder_cancel_edit(&mut self) {
         let Some(panel) = self.folder.as_mut() else {
@@ -1668,6 +1671,7 @@ impl AppState {
             }
             self.dirty = true;
             self.folder_revoke_field_paste();
+            self.refresh_status();
         }
     }
 
@@ -1739,12 +1743,9 @@ impl AppState {
                     "The folder changed while the name was edited. Press Enter to continue.".into()
                 }
             });
-            let warning = edit.warning.clone();
             panel.sync_draft();
             self.dirty = true;
-            if let Some(warning) = warning {
-                self.notify(warning);
-            }
+            self.refresh_status();
             return None;
         }
         let location = edit.location.clone();
@@ -1893,7 +1894,9 @@ impl AppState {
         if open {
             panel.edit = None;
             panel.sync_draft();
+            self.refresh_status();
         }
+        let panel = self.folder.as_mut()?;
         let Ok(relative) = path.strip_prefix(&panel.root).map(Path::to_path_buf) else {
             return None;
         };
@@ -2283,6 +2286,12 @@ impl AppState {
                 self.focus = layout.next_folder(self.focus, command == Command::FocusPrevious);
                 Some(None)
             }
+            // In a window too small to draw the panel. Nothing hidden is pressed.
+            Command::Activate | Command::Newline
+                if !self.focus.is_some_and(|focus| layout.contains(focus)) =>
+            {
+                Some(None)
+            }
             Command::Activate | Command::Newline => Some(match self.focus {
                 Some(Control::FolderTree | Control::FolderRow(_)) => self.folder_activate(),
                 Some(Control::FolderOptions) => {
@@ -2612,6 +2621,7 @@ impl AppState {
             _ => {}
         }
         let panel = self.folder.as_mut()?;
+        let interval = self.click_interval;
         let point = (mouse.column, mouse.row).into();
         match mouse.kind {
             MouseEventKind::Drag(MouseButton::Left) if panel.dragging => {
@@ -2699,7 +2709,7 @@ impl AppState {
                         *previous == index
                             && *shown == entry
                             && *y == mouse.row
-                            && now.duration_since(*at) <= CLICK_INTERVAL
+                            && now.duration_since(*at) <= interval
                     });
                 if double {
                     panel.click = None;
@@ -3804,6 +3814,173 @@ mod tests {
         );
     }
 
+    /// A press that the terminal left out is known only when the button is up
+    /// again. It completes a double-click all the same.
+    #[test]
+    fn a_missed_press_completes_a_double_click() {
+        use crate::input::{CLICK_INTERVAL, Input};
+        let root = fixture();
+        for (input, opens) in [
+            (Input::Pointer as fn(MouseEvent) -> Input, false),
+            (|press| Input::MissedPress(press, Instant::now()), true),
+        ] {
+            let mut app = folder_app(root.path(), None);
+            let (layout, _) = frame(&mut app, 80, 24);
+            let y = row_y(&layout, 3);
+            assert!(press(&mut app, &layout, 4, y).is_none());
+            let click = app.folder.as_mut().unwrap().click.as_mut().unwrap();
+            click.3 -= CLICK_INTERVAL + std::time::Duration::from_millis(1);
+            let down = MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 4,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            };
+            let intent = app.input(input(down), &layout);
+            assert_eq!(intent.is_some(), opens, "{intent:?}");
+        }
+    }
+
+    /// The panel stays on the screen beside a dialog. A click on it closes the
+    /// dialog, and a quick second one is on the entry there.
+    #[test]
+    fn a_double_click_beside_a_dialog_reaches_the_panel() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        let (layout, _) = frame(&mut app, 80, 24);
+        let y = row_y(&layout, 1);
+        app.modal = Some(Modal::GoTo(String::new()));
+        let (layout, _) = frame(&mut app, 80, 24);
+        assert!(press(&mut app, &layout, 4, y).is_none());
+        assert!(app.modal.is_none());
+        assert_ne!(selected(&app), "src");
+        let (layout, _) = frame(&mut app, 80, 24);
+        assert!(press(&mut app, &layout, 4, y).is_none());
+        assert_eq!(selected(&app), "src");
+    }
+
+    /// A click on a row chooses what the buttons above the rows are for. The
+    /// second click of a double-click presses none of them, also when it is a
+    /// cell off.
+    #[test]
+    fn a_double_click_on_a_row_presses_no_button() {
+        use crate::app::clicks::tests::spared_buttons;
+        let root = fixture();
+        let start = || folder_app(root.path(), None);
+        let mut spared = Vec::new();
+        for (width, height) in [(60, 10), (120, 10)] {
+            let area = Rect::new(0, 0, width, height);
+            let none = |_: &mut AppState, intent: Option<Intent>| assert!(intent.is_none());
+            spared.extend(spared_buttons(area, start, none));
+        }
+        for button in (0..4).map(Control::FolderAction) {
+            let pair = (Control::FolderRow(0), button);
+            assert!(spared.contains(&pair), "{button:?}");
+        }
+    }
+
+    /// A menu can cover buttons of the panel. A click beside the menu closes it,
+    /// and a quick second one that is a cell off is not on what it covered.
+    #[test]
+    fn a_double_click_beside_a_menu_spares_the_panel_under_it() {
+        use crate::app::{clicks::tests::near, tab_menu::tests::right_click};
+        let root = fixture();
+        let mut buttons = 0;
+        for actions in [true, false] {
+            let start = || {
+                let mut app = folder_app(root.path(), None);
+                let (layout, _) = frame(&mut app, 80, 24);
+                if actions {
+                    app.command(Command::Menu, &layout);
+                } else {
+                    let tab = layout.target_area(Control::Tab(TabId(1))).unwrap();
+                    right_click(&mut app, Rect::new(0, 0, 80, 24), tab.x + 1, tab.y);
+                }
+                app
+            };
+            let menu = frame(&mut start(), 80, 24).0.overlay.unwrap();
+            let covers = |cell: (u16, u16)| menu.contains(cell.into());
+            for first in (1..22).flat_map(|y| (1..22).map(move |x| (x, y))) {
+                for second in near(first).filter(|cell| !covers(first) && covers(*cell)) {
+                    let mut app = start();
+                    let (layout, _) = frame(&mut app, 80, 24);
+                    assert!(press(&mut app, &layout, first.0, first.1).is_none());
+                    assert!(app.modal.is_none());
+                    let (layout, _) = frame(&mut app, 80, 24);
+                    let there = layout.hit(second.0, second.1);
+                    buttons += usize::from(matches!(
+                        there,
+                        Some(Control::FolderAction(_) | Control::FolderOptions)
+                    ));
+                    let taken = app.pointer_press;
+                    assert!(press(&mut app, &layout, second.0, second.1).is_none());
+                    assert_eq!(app.pointer_press, taken, "{first:?} {second:?} {there:?}");
+                }
+            }
+        }
+        assert!(buttons > 0);
+    }
+
+    /// The divider can lie under a dialog's **Close**, or beside it. The second
+    /// click of a double-click there does not take hold of it.
+    #[test]
+    fn a_double_click_on_close_leaves_the_divider() {
+        let root = fixture();
+        let mut under = 0;
+        for width in 24..=38 {
+            let saved = FolderPanel {
+                width,
+                ..FolderPanel::default()
+            };
+            let mut app = folder_app(root.path(), Some(saved));
+            let (layout, _) = frame(&mut app, 80, 24);
+            let divider = layout.folder.unwrap().divider.unwrap();
+            assert!(app.command(Command::Help, &layout).is_none());
+            let (layout, _) = frame(&mut app, 80, 24);
+            let close = layout.target_area(Control::HelpClose).unwrap();
+            let x = divider.x.clamp(close.x, close.right() - 1);
+            if x.abs_diff(divider.x) > 1 {
+                continue;
+            }
+            press(&mut app, &layout, x, close.y);
+            let (layout, _) = frame(&mut app, 80, 24);
+            let there = layout.hit(divider.x, close.y);
+            assert_eq!(there, Some(Control::FolderDivider));
+            let down = MouseEventKind::Down(MouseButton::Left);
+            let dragging = |app: &mut AppState| {
+                mouse(app, &layout, down, divider.x, close.y);
+                app.folder.as_ref().unwrap().dragging
+            };
+            assert!(!dragging(&mut app), "{width}");
+            app.forget_click();
+            assert!(dragging(&mut app), "{width}");
+            under += 1;
+        }
+        assert!(under > 2);
+    }
+
+    /// A drag leaves the divider in another cell, where the next one can take
+    /// hold of it at once.
+    #[test]
+    fn the_divider_can_be_dragged_on_at_once() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        for _ in 0..3 {
+            let (layout, _) = frame(&mut app, 80, 24);
+            let divider = layout.folder.unwrap().divider.unwrap();
+            let left = MouseButton::Left;
+            for (kind, x) in [
+                (MouseEventKind::Down(left), divider.x),
+                (MouseEventKind::Drag(left), divider.x + 1),
+                (MouseEventKind::Up(left), divider.x + 1),
+            ] {
+                mouse(&mut app, &layout, kind, x, divider.y);
+            }
+            let width = app.folder.as_ref().unwrap().effective_width(80);
+            assert_eq!(width, Some(divider.x + 1));
+        }
+    }
+
     /// F17. A row deeper than the panel is wide keeps its indicator and a
     /// clipped label: indentation stops short of the last cells.
     #[test]
@@ -4132,6 +4309,43 @@ mod tests {
         assert_eq!(app.focus, Some(Control::Content));
     }
 
+    /// Enter and Space press nothing in a window too small to draw the panel,
+    /// where it can still have the focus.
+    #[test]
+    fn a_panel_that_is_not_drawn_is_not_pressed() {
+        let root = fixture();
+        for focus in [
+            Control::FolderTree,
+            Control::FolderOptions,
+            Control::FolderCollapse,
+            Control::FolderAction(0),
+            Control::FolderAction(1),
+            Control::FolderAction(2),
+            Control::FolderAction(3),
+        ] {
+            for (width, height) in [(120, 24), (39, 7)] {
+                for key in [KeyCode::Enter, KeyCode::Char(' ')] {
+                    let mut app = folder_app(root.path(), None);
+                    app.focus = Some(focus);
+                    let (layout, _) = frame(&mut app, width, height);
+                    assert_eq!(app.focus, Some(focus));
+                    let input = match key {
+                        KeyCode::Enter => Input::Key(KeyEvent::new(key, KeyModifiers::NONE)),
+                        _ => Input::Text(" ".into()),
+                    };
+                    let before = labels(&app);
+                    let intent = app.input(input, &layout);
+                    let pressed = intent.is_some()
+                        || app.modal.is_some()
+                        || app.folder_naming()
+                        || app.folder.as_ref().unwrap().collapsed
+                        || labels(&app) != before;
+                    assert_eq!(pressed, !layout.too_small(), "{focus:?}, {key:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn folder_commands_are_rebindable_listed_and_refused_outside_folder_sessions() {
         assert!(
@@ -4417,6 +4631,13 @@ mod tests {
         );
         let delete = layout.target_area(Control::FolderMenuItem(3)).unwrap();
         assert_eq!(buffer[(delete.x + 1, delete.y)].fg, Color::Red);
+        // Shift+F10 opens a menu in the Tabs pane too, but nothing from here.
+        key(&mut app, &layout, KeyCode::F(10), KeyModifiers::SHIFT);
+        assert_eq!(
+            menu(&app).target,
+            Some((PathBuf::from("b.txt"), Kind::File))
+        );
+        assert_eq!(app.focus, Some(Control::FolderMenuItem(0)));
         // Escape closes it with no effect.
         key(&mut app, &layout, KeyCode::Esc, KeyModifiers::NONE);
         assert!(app.modal.is_none());
@@ -4973,6 +5194,31 @@ mod tests {
         assert_eq!(app.focus, Some(Control::FolderMenuItem(0)));
     }
 
+    /// The menu stays whole and inside a window that becomes smaller while it
+    /// is open, wherever in the panel it was opened.
+    #[test]
+    fn the_context_menu_stays_inside_a_smaller_window() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        let tree = frame(&mut app, 80, 24).0.folder.unwrap().tree;
+        assert!(tree.height > 10);
+        for y in tree.y..tree.bottom() {
+            let mut app = folder_app(root.path(), None);
+            let (layout, _) = frame(&mut app, 80, 24);
+            right_click(&mut app, &layout, 6, y);
+            assert!(matches!(app.modal, Some(Modal::FolderMenu(_))), "{y}");
+            for (width, height) in [(80, 24), (72, 13), (40, 8), (120, 40)] {
+                let (layout, _) = frame(&mut app, width, height);
+                let menu = layout.overlay.unwrap();
+                assert_eq!(menu.intersection(layout.area), menu, "{y} {width}x{height}");
+                for item in 0..5 {
+                    let item = Control::FolderMenuItem(item);
+                    assert!(layout.contains(item), "{y} {width}x{height} {item:?}");
+                }
+            }
+        }
+    }
+
     /// The selected row is reverse video while the panel has focus, and
     /// white on a fixed dark grey (not dim reverse video) while it does not.
     #[test]
@@ -5209,6 +5455,79 @@ mod tests {
         settle(app);
     }
 
+    /// A double-click asks no more than one question, wherever the next one has
+    /// its button: Delete can be where the Actions menu's item was, and Delete
+    /// Anyway is where Delete was, and there again when more files have unsaved
+    /// edits by then. A later click presses it.
+    #[test]
+    fn a_double_click_on_delete_only_asks() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        settle(&mut app);
+        select_entry(&mut app, "src");
+        let draw = |app: &mut AppState| frame(app, 80, 16).0;
+        let layout = draw(&mut app);
+        key(&mut app, &layout, KeyCode::Delete, KeyModifiers::NONE);
+        wait_ready(&mut app);
+        let confirm = draw(&mut app).target_area(Control::FolderDeleteConfirm);
+        let at = confirm.map(|area| (area.x + 1, area.y)).unwrap();
+        let layout = draw(&mut app);
+        key(&mut app, &layout, KeyCode::Esc, KeyModifiers::NONE);
+
+        let command = |(category, (_, commands)): (_, &(_, &[Command]))| {
+            let mut commands = commands.iter();
+            let row = commands.position(|command| *command == Command::DeleteFolderEntry)?;
+            Some((category, row))
+        };
+        let mut categories = crate::app::menu::GROUPS.iter().enumerate();
+        let (category, row) = categories.find_map(command).unwrap();
+        app.modal = Some(Modal::Menu(crate::app::menu::Menu {
+            category,
+            row,
+            commands_focused: true,
+        }));
+        let layout = draw(&mut app);
+        assert_eq!(layout.hit(at.0, at.1), Some(Control::MenuItem(row)));
+        let later = crate::input::CLICK_INTERVAL * 2;
+        let click = |app: &mut AppState| {
+            let layout = draw(app);
+            press(app, &layout, at.0, at.1)
+        };
+        assert!(click(&mut app).is_none());
+        wait_ready(&mut app);
+        assert!(draw(&mut app).contains(Control::FolderDeleteConfirm));
+        assert!(click(&mut app).is_none());
+        crate::app::clicks::tests::age_last_click(&mut app, later);
+        let request = sent_delete(click(&mut app));
+        app.event(crate::editor::Event::FolderDelete(
+            request.id,
+            DeleteReply::Unsaved(vec![main_rs()]),
+        ));
+        let there = draw(&mut app).hit(at.0, at.1);
+        assert_eq!(there, Some(Control::FolderDeleteAnyway));
+        assert!(click(&mut app).is_none());
+        crate::app::clicks::tests::age_last_click(&mut app, later);
+        let request = sent_delete(click(&mut app));
+        assert_eq!(request.confirmed, Some(vec![main_rs().path]));
+        // Another window has edited one more file by now.
+        let new_rs = crate::editor::shared::UnsavedFile {
+            path: "/p/src/new.rs".into(),
+            label: "new.rs in src".into(),
+        };
+        let more = vec![main_rs(), new_rs];
+        app.event(crate::editor::Event::FolderDelete(
+            request.id,
+            DeleteReply::Unsaved(more.clone()),
+        ));
+        for _ in 0..3 {
+            assert!(click(&mut app).is_none());
+        }
+        crate::app::clicks::tests::age_last_click(&mut app, later);
+        let request = sent_delete(click(&mut app));
+        let paths = more.into_iter().map(|file| file.path).collect();
+        assert_eq!(request.confirmed, Some(paths));
+    }
+
     /// D1. Delete by key, menu and button: the confirmation counts a
     /// folder exactly, focuses Cancel, and Cancel, Escape and an outside
     /// click change nothing. Delete appears only once counting finished.
@@ -5322,6 +5641,7 @@ mod tests {
         ));
         assert!(app.modal.is_none());
         assert_eq!(app.status.text(), "Wait for main.rs to finish saving.");
+        assert_eq!(app.status.severity, Severity::Warning);
         assert!(root.path().join("src").exists());
     }
 
@@ -5423,22 +5743,25 @@ mod tests {
         let renaming = format!("Renaming outside proj: {}", real.join("docs").display());
         assert_eq!(app.status.text(), renaming);
         // The editor's next screen carries the tab's own message; the
-        // warning stays while the name is edited, then the tab's returns.
+        // warning stays while the name is edited, also before a notice.
+        // Then the notice shows, and the tab's message after that.
         let mut screen = app.screen.clone();
         screen.message = "Ready".into();
         app.update(screen.clone(), false);
         assert_eq!(app.status.text(), renaming);
+        app.message("b.txt — Saved");
+        assert_eq!(app.status.text(), renaming);
         app.folder.as_mut().unwrap().edit = None;
         app.update(screen, false);
+        assert_eq!(app.status.text(), "b.txt — Saved");
+        app.end_notice();
         assert_eq!(app.status.text(), "Ready");
-        app.status = StatusMessage::new(Severity::Info, "");
         app.folder_begin_new(None, false);
         assert_eq!(
             app.status.text(),
             format!("Creating outside proj: {}", real.join("docs").display())
         );
         app.folder.as_mut().unwrap().edit = None;
-        app.status = StatusMessage::new(Severity::Info, "");
 
         // The link itself, and an entry inside the folder: no warning.
         for entry in ["ext", "inner"] {
@@ -5448,8 +5771,59 @@ mod tests {
             assert!(delete_dialog(&app).outside.is_none(), "{entry}");
             app.modal = None;
             app.folder_begin_rename(None);
-            assert_eq!(app.status.text(), "", "{entry}");
+            assert_eq!(app.status.text(), app.screen.message, "{entry}");
             app.folder.as_mut().unwrap().edit = None;
+        }
+    }
+
+    /// The warning of a name edit outside the folder goes with the edit. What
+    /// the window had to say meanwhile was not lost with a letter of the name:
+    /// it shows after the edit.
+    #[test]
+    fn the_outside_warning_ends_with_the_edit() {
+        const FAILED: &str = "Export did not publish: disk full";
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("proj");
+        let outside = fixture.path().join("elsewhere");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(outside.join("docs")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("ext")).unwrap();
+        for (export, rename) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut app = folder_app(&root, None);
+            app.folder
+                .as_mut()
+                .unwrap()
+                .set_expanded(Path::new("ext"), true);
+            settle(&mut app);
+            let message = app.screen.message.clone();
+            select_entry(&mut app, "ext/docs");
+            app.folder_begin_rename(None);
+            let warning = app.status.clone();
+            assert!(warning.text().starts_with("Renaming outside proj: "));
+            let (layout, _) = frame(&mut app, 80, 24);
+            if export {
+                app.message("b.txt — Saved");
+                app.event(crate::editor::Event::Exported(FAILED.into()));
+                app.present_export_feedback();
+                app.status_drawn();
+            }
+            type_text(&mut app, &layout, "docs2");
+            assert_eq!(app.status, warning);
+            if rename {
+                let intent = key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+                answer(&mut app, intent).unwrap();
+                fs::rename(outside.join("docs2"), outside.join("docs")).unwrap();
+            } else {
+                key(&mut app, &layout, KeyCode::Esc, KeyModifiers::NONE);
+            }
+            assert!(app.folder.as_ref().unwrap().edit.is_none());
+            if export {
+                assert_eq!(app.status.text(), "b.txt — Saved");
+                app.present_export_feedback();
+                assert_eq!(app.status.text(), FAILED);
+            } else {
+                assert_eq!(app.status.text(), message);
+            }
         }
     }
 
@@ -5480,10 +5854,10 @@ mod tests {
             std::os::unix::fs::symlink("../outside", root.join("alias")).unwrap();
         };
 
-        app.status = StatusMessage::new(Severity::Info, "");
         select_entry(&mut app, "alias/notes.txt");
         app.folder_begin_rename(None);
-        assert_eq!(app.status.text(), "", "inside the folder: no warning");
+        let message = app.screen.message.clone();
+        assert_eq!(app.status.text(), message, "inside the folder: no warning");
         retarget();
         let (layout, _) = frame(&mut app, 80, 24);
         type_text(&mut app, &layout, "renamed");
@@ -5513,10 +5887,9 @@ mod tests {
         // New File the same way: the field opened for `alias` inside.
         fs::remove_file(root.join("alias")).unwrap();
         std::os::unix::fs::symlink("inside", root.join("alias")).unwrap();
-        app.status = StatusMessage::new(Severity::Info, "");
         select_entry(&mut app, "alias");
         app.folder_begin_new(None, false);
-        assert_eq!(app.status.text(), "");
+        assert_eq!(app.status.text(), message);
         retarget();
         let (layout, _) = frame(&mut app, 80, 24);
         type_text(&mut app, &layout, "extra.txt");
@@ -5630,14 +6003,21 @@ mod tests {
             request.id,
             DeleteReply::Started,
         ));
-        // While it runs, other panel changes wait.
+        let progress = |app: &mut AppState, deleted| {
+            let reply = DeleteReply::Progress(deleted);
+            app.event(crate::editor::Event::FolderDelete(request.id, reply));
+            app.status.text().to_owned()
+        };
+        assert_eq!(progress(&mut app, 1), "Deleting src… 1 item deleted");
+        assert_eq!(progress(&mut app, 3), "Deleting src… 3 items deleted");
+        // While it runs, other panel changes wait. Progress leaves the reason,
+        // and does not take the row back after the next key either: the editor
+        // reports it there.
         app.folder_begin_rename(None);
         assert_eq!(app.status.text(), WAIT_FOR_DELETE);
-        app.event(crate::editor::Event::FolderDelete(
-            request.id,
-            DeleteReply::Progress(3),
-        ));
-        assert_eq!(app.status.text(), "Deleting src… 3 items deleted");
+        assert_eq!(progress(&mut app, 4), WAIT_FOR_DELETE);
+        app.end_notice();
+        assert_eq!(progress(&mut app, 5), app.screen.message);
         fs::remove_dir_all(root.path().join("src")).unwrap();
         app.event(crate::editor::Event::FolderDelete(
             request.id,
@@ -6030,6 +6410,7 @@ mod tests {
         app.input(Input::Command(Command::NewFolderFile), &layout);
         assert!(draft(&app).is_none());
         assert!(app.status.text().starts_with("Folder not found: "));
+        assert_eq!(app.status.severity, Severity::Warning);
         key(&mut app, &layout, KeyCode::F(10), KeyModifiers::SHIFT);
         assert!(app.modal.is_none());
         key(&mut app, &layout, KeyCode::Char('b'), KeyModifiers::CONTROL);
@@ -6673,7 +7054,7 @@ mod tests {
         app.screen.tabs = vec![TabSummary::sample(TabId(1), "real.txt"), link].into();
         app.screen.tab = Some(TabId(1));
         app.screen.path = Some(root.join("real.txt"));
-        app.open_tab_details(Some(TabId(2)), true);
+        app.open_tab_details(Some(TabId(2)), None);
         let details = app.tab_details();
         assert!(
             details.starts_with(&format!(

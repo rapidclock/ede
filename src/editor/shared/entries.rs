@@ -558,8 +558,9 @@ impl Coordinator {
         }
         self.search.invalidate_documents();
         if let Some(error) = unconfirmed {
-            self.tab.screen.message =
-                format!("Renamed. The session update is not yet confirmed: {error}");
+            self.event(Event::Notice(format!(
+                "Renamed. The session update is not yet confirmed: {error}"
+            )));
         }
         Ok(to)
     }
@@ -611,7 +612,7 @@ impl Coordinator {
             if let Some(warning) = state.watch.warning.take()
                 && state.screen.message == warning
             {
-                state.screen.message.clear();
+                state.screen.message = READY.into();
             }
             state.watch = Watch::default();
         }
@@ -859,6 +860,25 @@ pub(in crate::editor::shared) mod tests {
         );
     }
 
+    /// The warning about a file on disk goes with the file's old name. An empty
+    /// row in its place would be news, and end a notice of the window.
+    #[test]
+    fn a_rename_ends_the_disk_warning_quietly() {
+        let root = tempfile::tempdir().unwrap();
+        let options = options(root.path());
+        let file = root.path().join("a.txt");
+        fs::write(&file, "a").unwrap();
+        let mut local = window(&options);
+        local.open_and_switch(&file).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        let warning = "Changed on disk; local edits preserved";
+        local.tab.watch.warning = Some(warning.into());
+        local.tab.screen.message = warning.into();
+        local.rename_entry(&file, OsStr::new("b.txt")).unwrap();
+        assert!(local.tab.watch.warning.is_none());
+        assert!(local.tab.screen.is_ready());
+    }
+
     /// Renaming a symlink moves only tabs opened through the link itself;
     /// a tab on what it points to stays. A tab reached through another
     /// spelling still blocks the rename while it saves.
@@ -890,6 +910,8 @@ pub(in crate::editor::shared) mod tests {
         local.action(Action::Insert("y".into())).unwrap();
         local.action(Action::Save(None)).unwrap();
         assert!(local.saving.is_some() || !local.saves.is_empty());
+        assert_eq!(local.tab.screen.message, "Saving");
+        assert_eq!(local.tab.screen.routine, "Saving");
         assert_eq!(
             local.rename_entry(&file, OsStr::new("d.txt")),
             Err("Wait for c.txt to finish saving.".into())
@@ -2555,6 +2577,8 @@ pub(in crate::editor::shared) mod tests {
 
         let notes = root.path().join("notes");
         let moved = notes.join("a.txt");
+        let (events, inbox) = std::sync::mpsc::sync_channel(256);
+        local.events = events;
         assert_eq!(
             local.rename_entry(&docs, OsStr::new("notes")),
             Ok(notes.clone())
@@ -2566,10 +2590,10 @@ pub(in crate::editor::shared) mod tests {
         );
         assert!(notes.exists() && !docs.exists(), "the rename was undone");
         assert_eq!(local.tab.screen.path.as_deref(), Some(moved.as_path()));
+        let told: Vec<_> = inbox.try_iter().collect();
         assert!(
-            local.tab.screen.message.contains("not yet confirmed"),
-            "{}",
-            local.tab.screen.message
+            matches!(&told[..], [Event::Notice(text)] if text.contains("not yet confirmed")),
+            "{told:?}"
         );
         // The catalog names the new path: a peer and a new window follow.
         settle(&mut peer, |peer| {

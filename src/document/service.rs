@@ -436,6 +436,19 @@ impl StorageService {
     pub(crate) fn reserve_interaction(&self, bytes: usize) -> Result<Permit, Error> {
         self.resources.buffers.acquire(bytes)
     }
+    /// Charge one open tab's editor state to the tab allowance, which document
+    /// work never draws on.
+    pub(crate) fn reserve_tab(&self, bytes: usize) -> Result<Permit, Error> {
+        self.resources.tabs.acquire(bytes)
+    }
+    /// Unreserved bytes of the document buffer pool and of the tab allowance.
+    #[cfg(test)]
+    pub(crate) fn headroom(&self) -> (usize, usize) {
+        (
+            self.resources.buffers.available(),
+            self.resources.tabs.available(),
+        )
+    }
 
     /// Spawn the mutation, read, and preparation workers over one resource pool.
     pub fn new(options: OpenOptions) -> Result<Self, Error> {
@@ -761,6 +774,7 @@ fn prepare_opens(
         let request = std::mem::replace(&mut envelope.request, Request::New);
         let result = (|| {
             envelope.cancel.check()?;
+            super::platform::check_descriptors()?;
             let permit = resources.buffers.acquire(4096)?;
             let progress = |update| {
                 if let Ok(mut slot) = envelope.progress.lock() {
@@ -1220,7 +1234,10 @@ fn execute(
             let permit = resources.buffers.acquire(4096)?;
             let document = match request {
                 Request::Adopt(value) => value.take(&envelope.cancel)?,
-                _ => Document::new_shared(options.clone(), resources)?,
+                _ => {
+                    super::platform::check_descriptors()?;
+                    Document::new_shared(options.clone(), resources)?
+                }
             };
             Ok(install(
                 envelope.document,

@@ -99,10 +99,7 @@ impl Coordinator {
                     return None;
                 }
                 let clean = if attached.is_scratch() {
-                    let mark = self.shared_mark(tab.id)?;
-                    attached
-                        .acknowledged
-                        .is_some_and(|ack| ack.same_content(mark))
+                    self.is_stored(tab.id)
                 } else {
                     !state.screen.modified
                 };
@@ -113,6 +110,22 @@ impl Coordinator {
             self.release_shared_dirty(id, at)?;
         }
         Ok(())
+    }
+
+    /// Whether the catalog has the text that this scratch has now. The claim can
+    /// stay on for all that: a Save As that nobody has confirmed holds it, and so
+    /// does an edit that waits for its caret.
+    fn is_stored(&self, id: TabId) -> bool {
+        let stored = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == id)
+            .and_then(|tab| tab.shared.as_ref()?.acknowledged);
+        self.state(id)
+            .is_some_and(|state| state.pending_edit.as_ref().is_none_or(|edit| edit.known))
+            && stored
+                .zip(self.shared_mark(id))
+                .is_some_and(|(stored, now)| stored.same_content(now))
     }
 
     pub(super) fn release_shared_dirty(
@@ -248,14 +261,18 @@ impl Coordinator {
             self.scratch_conflict(id);
             return Ok(true);
         }
-        if let Some(id) = self
-            .tabs
+        let last = shared.checkpoint_turn;
+        let last = self.tabs.iter().position(|tab| Some(tab.id) == last);
+        let (before, after) = self.tabs.split_at(last.map_or(0, |index| index + 1));
+        if let Some(id) = after
             .iter()
+            .chain(before)
             .find(|tab| {
                 tab.shared.as_ref().is_some_and(|attached| {
                     attached.is_scratch()
                         && attached.claim
                         && !attached.conflicted
+                        && !self.is_stored(tab.id)
                         && self
                             .state(tab.id)
                             .is_some_and(|state| !state.screen.loading)
@@ -265,6 +282,10 @@ impl Coordinator {
             })
             .map(|tab| tab.id)
         {
+            self.shared
+                .as_mut()
+                .expect("shared profile")
+                .checkpoint_turn = Some(id);
             self.start_checkpoint(id, CheckpointKind::Publish)?;
             return Ok(true);
         }
@@ -292,6 +313,11 @@ impl Coordinator {
     }
 
     fn start_checkpoint(&mut self, id: TabId, kind: CheckpointKind) -> Result<(), Error> {
+        // The mark has to be that of the text which is stored.
+        let pending = self.state(id).filter(|state| state.pending_edit.is_some());
+        if let Some(document) = pending.and_then(|state| state.screen.document) {
+            self.refresh_tab(id, document)?;
+        }
         let mark = self.shared_mark(id).ok_or(Error::Busy)?;
         let tab = self
             .tabs
@@ -478,17 +504,12 @@ impl Coordinator {
         if matches!(kind, CheckpointKind::Publish) {
             self.follow_own_checkpoint(base, &row);
         }
-        if let Some(attached) = self
-            .tabs
-            .iter_mut()
-            .find(|entry| entry.id == tab)
-            .and_then(|entry| entry.shared.as_mut())
-        {
+        self.adopt_own_row(tab, |attached| {
             attached.row = row;
             attached.acknowledged = Some(mark);
             attached.loaded = Some(attached.authority());
             attached.conflicted = false;
-        }
+        });
         if matches!(kind, CheckpointKind::KeepSeparate(_)) {
             self.release_shared_dirty(tab, authority)?;
             // The private document stays tied to the local tab and its undo history.
@@ -505,7 +526,7 @@ impl Coordinator {
         }
         if let Some(state) = self.state_mut(tab) {
             state.attention = false;
-            state.screen.message = "Scratch checkpoint retained".into();
+            state.screen.report_routine("Scratch checkpoint retained");
         }
         let shared = self.shared.as_mut().expect("shared profile");
         shared.refresh_after_publication();
@@ -646,6 +667,7 @@ impl Coordinator {
             }
         }
         self.publish_session_view(session, self.tab.screen.tab)?;
+        self.save_all_collapsed();
         let shared = self.shared.as_mut().ok_or(Error::Closed)?;
         shared
             .profile
@@ -722,6 +744,381 @@ mod tests {
                     shared.checkpoint.is_none() && shared.checkpoint_ack.is_none()
                 })
         });
+    }
+
+    /// The disk refuses twice in a row to confirm that a scratch was closed. The
+    /// catalog has it all the same, so the tab goes and the user hears what is
+    /// open. A later scratch is stored, and Quit ends.
+    #[test]
+    fn a_close_that_stays_uncertain_holds_up_nothing() {
+        use crate::editor::shared::tests::FailSync;
+        let root = tempfile::tempdir().unwrap();
+        let fail = Arc::new(FailSync::default());
+        let options = Options {
+            faults: Some(fail.clone()),
+            ..profile(&root)
+        };
+        let (mut local, inbox) = window(&options, false);
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("discarded".into())).unwrap();
+        let closed = local.tab.screen.tab.unwrap();
+        let entry = local.tabs.iter().find(|entry| entry.id == closed);
+        let label = entry.unwrap().label.clone();
+        inbox.try_iter().count();
+        fail.arm();
+        local.action(Action::RemoveTab(closed)).unwrap();
+        assert!(fail.is_over());
+        assert!(local.tabs.iter().all(|entry| entry.id != closed));
+        let told: Vec<_> = inbox
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Notice(message) => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, [format!("Closed {label}. {}", FailSync::OPEN)]);
+
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("kept".into())).unwrap();
+        let kept = local.tab.screen.tab.unwrap();
+        checkpointed(&mut local, kept);
+        local.action(Action::FinishQuit).unwrap();
+        pump(&mut local, |local| local.quit_ready);
+        drop(local);
+        let (mut next, _inbox) = window(&options, false);
+        pump(&mut next, |next| next.tab.screen.document.is_some());
+        assert_eq!(contents(&mut next), "kept");
+        let rows = next.tabs.iter().filter(|entry| entry.shared.is_some());
+        assert_eq!(rows.count(), 1, "the closed one is gone");
+    }
+
+    /// The disk refuses twice in a row to confirm the tab of a Save As. The file
+    /// is there and the catalog has the tab, so it is saved, and the user hears
+    /// what is open. A later scratch is stored, and Quit ends.
+    #[test]
+    fn a_save_as_that_stays_uncertain_holds_up_nothing() {
+        use crate::editor::{SaveResult, shared::tests::FailSync, tests::saved};
+        let root = tempfile::tempdir().unwrap();
+        let fail = Arc::new(FailSync::default());
+        let options = Options {
+            faults: Some(fail.clone()),
+            ..profile(&root)
+        };
+        let (mut local, inbox) = window(&options, false);
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("text".into())).unwrap();
+        let tab = local.tab.screen.tab.unwrap();
+        checkpointed(&mut local, tab);
+        let path = root.path().join("saved.txt");
+        inbox.try_iter().count();
+        fail.arm();
+        local.action(Action::Save(Some(path.clone()))).unwrap();
+        saved(&mut local);
+        assert!(fail.is_over());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "text");
+        let expected = format!(
+            "Saved {}. Not confirmed on disk yet that the session has it: \
+             injected directory sync failure",
+            path.display()
+        );
+        assert_eq!(local.tab.screen.message, expected);
+        assert!(
+            inbox
+                .try_iter()
+                .any(|event| matches!(event, Event::Saved(id, SaveResult::Saved, _) if id == tab))
+        );
+
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("kept".into())).unwrap();
+        let kept = local.tab.screen.tab.unwrap();
+        checkpointed(&mut local, kept);
+        local.switch_tab(tab).unwrap();
+        local.action(Action::Insert(" and more".into())).unwrap();
+        local.action(Action::Save(None)).unwrap();
+        saved(&mut local);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "text and more");
+        local.action(Action::FinishQuit).unwrap();
+        pump(&mut local, |local| local.quit_ready);
+        drop(local);
+        let (mut next, _inbox) = window(&options, false);
+        let mut found = Vec::new();
+        let rows = next.tabs.iter().filter(|entry| entry.shared.is_some());
+        for id in rows.map(|entry| entry.id).collect::<Vec<_>>() {
+            next.switch_tab(id).unwrap();
+            pump(&mut next, |next| {
+                next.tab.screen.document.is_some() && !next.tab.screen.loading
+            });
+            found.push((next.tab.screen.path.clone(), contents(&mut next)));
+        }
+        let expected = [(Some(path), "text and more".into()), (None, "kept".into())];
+        assert_eq!(found, expected);
+    }
+
+    /// The disk does not confirm the file that a scratch is saved as. The text of
+    /// the scratch is stored once and not again and again, and Quit ends once the
+    /// user has given up that save.
+    #[test]
+    fn a_scratch_with_an_uncertain_save_as_is_stored_once() {
+        use crate::{
+            document::OpenOptions,
+            editor::{
+                shared::tests::FailSync,
+                tests::{coordinator, saved},
+            },
+        };
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let fail = Arc::new(FailSync::default());
+        let mut local = coordinator(OpenOptions {
+            faults: Some(fail.clone()),
+            ..OpenOptions::default()
+        });
+        let (events, inbox) = std::sync::mpsc::sync_channel(256);
+        local.events = events;
+        local.shared = Some(Shared::new(options.clone()).unwrap());
+        local.attach_startup(false, None).unwrap();
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("text".into())).unwrap();
+        let tab = local.tab.screen.tab.unwrap();
+        fail.arm();
+        let path = root.path().join("saved.txt");
+        local.action(Action::Save(Some(path))).unwrap();
+        saved(&mut local);
+        let job = local.tab.uncertain.expect("an uncertain save");
+
+        pump(&mut local, |local| local.is_stored(tab));
+        let stored = attached(&local, tab).content();
+        for _ in 0..50 {
+            local.shared.as_mut().unwrap().checkpoint_due = Instant::now();
+            local.poll_background();
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(attached(&local, tab).content(), stored);
+
+        let after = After::QuitTab(tab);
+        inbox.try_iter().count();
+        local.action(Action::Guard(after)).unwrap();
+        local.action(Action::Discard(after, None)).unwrap();
+        local.action(Action::Discard(after, Some(job))).unwrap();
+        let answers: Vec<_> = inbox.try_iter().collect();
+        assert!(
+            matches!(
+                answers[..],
+                [
+                    Event::Guard(_, _, true),
+                    Event::Uncertain(..),
+                    Event::Proceed(..)
+                ]
+            ),
+            "{answers:?}"
+        );
+        local.action(Action::FinishQuit).unwrap();
+        pump(&mut local, |local| local.quit_ready);
+    }
+
+    /// An edit is made, but where its caret goes could not be read. The new text
+    /// is stored all the same, and Quit ends, whichever tab is shown.
+    #[test]
+    fn an_edit_without_its_caret_is_stored() {
+        use crate::{document::TextRange, editor::CommittedEdit};
+        for (parked, looked) in [(false, false), (false, true), (true, false), (true, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let options = profile(&root);
+            let (mut local, _inbox) = window(&options, false);
+            local.action(Action::New).unwrap();
+            let other = local.tab.screen.tab.unwrap();
+            local.action(Action::New).unwrap();
+            local.action(Action::Insert("text".into())).unwrap();
+            let tab = local.tab.screen.tab.unwrap();
+            pump(&mut local, |local| local.is_stored(tab));
+            let row = attached(&local, tab).row.id;
+            let stored = attached(&local, tab).content();
+
+            local.admit_shared_edit(tab).unwrap();
+            let edit = Request::Replace {
+                document: local.document().unwrap(),
+                expected: local.tab.info.as_ref().unwrap().revision,
+                range: TextRange::new(0, 0).unwrap(),
+                text: "X".into(),
+            };
+            local.call(edit).unwrap();
+            local.tab.pending_edit = Some(CommittedEdit {
+                known: false,
+                before: local.tab.screen.position.into(),
+                endpoints: vec![1],
+                primary: 0,
+                history_pruned: 0,
+            });
+            if looked {
+                local.cancel.cancel();
+                local.reconcile_edit().unwrap_err();
+                local.begin();
+            }
+            if parked {
+                local.action(Action::Switch(other)).unwrap();
+            }
+            pump(&mut local, |local| attached(local, tab).content() != stored);
+            local.action(Action::FinishQuit).unwrap();
+            pump(&mut local, |local| local.quit_ready);
+            assert!(local.state(tab).unwrap().pending_edit.is_some());
+            drop(local);
+
+            let (mut next, _inbox) = window(&options, false);
+            let loaded = |next: &mut Coordinator| {
+                next.tab.screen.document.is_some() && !next.tab.screen.loading
+            };
+            pump(&mut next, loaded);
+            let edited = next.tabs.iter().find(|entry| {
+                let attached = entry.shared.as_ref();
+                attached.is_some_and(|attached| attached.row.id == row)
+            });
+            let edited = edited.unwrap().id;
+            next.action(Action::Switch(edited)).unwrap();
+            pump(&mut next, loaded);
+            assert_eq!(contents(&mut next), "Xtext");
+        }
+    }
+
+    /// Typing on while the file is saved takes nothing from what is said about
+    /// the disk.
+    #[test]
+    fn a_save_as_that_stays_uncertain_says_so_after_typing() {
+        use crate::editor::shared::tests::FailSync;
+        let root = tempfile::tempdir().unwrap();
+        let fail = Arc::new(FailSync::default());
+        let options = Options {
+            faults: Some(fail.clone()),
+            ..profile(&root)
+        };
+        let (mut local, _inbox) = window(&options, false);
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("text".into())).unwrap();
+        let tab = local.tab.screen.tab.unwrap();
+        checkpointed(&mut local, tab);
+        let path = root.path().join("saved.txt");
+        fail.arm();
+        local.action(Action::Save(Some(path.clone()))).unwrap();
+        local.action(Action::Insert(" and more".into())).unwrap();
+        pump(&mut local, |local| {
+            local.saving.is_none() && local.completed_save.is_none()
+        });
+        assert!(fail.is_over());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "text");
+        assert_eq!(contents(&mut local), "text and more");
+        assert_eq!(
+            local.tab.screen.message,
+            "Saved captured revision; newer edits unsaved. Not confirmed on disk yet \
+             that the session has it: injected directory sync failure"
+        );
+    }
+
+    /// After the catalog has taken a change, the window's own state file is not
+    /// writable: a directory is in its place.
+    #[derive(Debug, Default)]
+    struct BlockState {
+        armed: AtomicBool,
+        state: std::sync::OnceLock<PathBuf>,
+    }
+
+    impl BlockState {
+        /// The disk works again.
+        fn end(&self) {
+            assert!(!self.armed.load(Ordering::Acquire), "it was in the way");
+            let state = self.state.get().unwrap();
+            std::fs::remove_dir(state).unwrap();
+            std::fs::rename(state.with_extension("kept"), state).unwrap();
+        }
+    }
+
+    impl FaultInjector for BlockState {
+        fn check(&self, point: IoPoint) -> io::Result<()> {
+            if point == IoPoint::DirectorySync && self.armed.swap(false, Ordering::AcqRel) {
+                let state = self.state.get().unwrap();
+                std::fs::rename(state, state.with_extension("kept"))?;
+                std::fs::create_dir(state)?;
+            }
+            Ok(())
+        }
+    }
+
+    /// A close takes the row from the catalog and then the claim from the
+    /// window's own state file. When the second step fails, the tab is closed all
+    /// the same: a tab without a row could never be closed, and Quit not end.
+    #[test]
+    fn a_close_does_not_depend_on_the_windows_state_file() {
+        let root = tempfile::tempdir().unwrap();
+        let block = Arc::new(BlockState::default());
+        let options = Options {
+            faults: Some(block.clone()),
+            ..profile(&root)
+        };
+        let (mut local, _inbox) = window(&options, false);
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("discarded".into())).unwrap();
+        let closed = local.tab.screen.tab.unwrap();
+        assert!(attached(&local, closed).claim);
+        let instances = std::fs::read_dir(options.root.join("instances")).unwrap();
+        let states: Vec<_> = instances
+            .map(|entry| entry.unwrap().path().join("state"))
+            .filter(|state| state.exists())
+            .collect();
+        let [state] = &states[..] else {
+            panic!("one window: {states:?}");
+        };
+        block.state.set(state.clone()).unwrap();
+        block.armed.store(true, Ordering::Release);
+        local.action(Action::RemoveTab(closed)).unwrap();
+        assert!(local.tabs.iter().all(|entry| entry.id != closed));
+        block.end();
+
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("kept".into())).unwrap();
+        let kept = local.tab.screen.tab.unwrap();
+        checkpointed(&mut local, kept);
+        local.action(Action::FinishQuit).unwrap();
+        pump(&mut local, |local| local.quit_ready);
+        drop(local);
+        let (mut next, _inbox) = window(&options, false);
+        pump(&mut next, |next| next.tab.screen.document.is_some());
+        assert_eq!(contents(&mut next), "kept");
+        let rows = next.tabs.iter().filter(|entry| entry.shared.is_some());
+        assert_eq!(rows.count(), 1, "the closed one is gone");
+    }
+
+    /// Checkpoints take turns. A scratch that can't be stored does not keep the
+    /// others from it, and has its own turn also while they are typed in.
+    #[test]
+    fn a_failing_checkpoint_lets_the_others_go_on() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut local, _inbox) = window(&profile(&root), false);
+        hold_checkpoints(&mut local);
+        let mut scratch = |text: &str| {
+            local.action(Action::New).unwrap();
+            local.action(Action::Insert(text.into())).unwrap();
+            local.tab.screen.tab.unwrap()
+        };
+        let (failing, kept) = (scratch("failing"), scratch("kept"));
+        // Its row is gone, and the window does not know.
+        let LoadAuthority(at, content) = attached(&local, failing).authority();
+        let profile = &local.shared.as_ref().unwrap().profile;
+        profile
+            .call(move |registry| {
+                transact(registry, Change::Tab(TabChange::Remove { at, content }))
+            })
+            .unwrap();
+        checkpointed(&mut local, kept);
+        assert!(attached(&local, failing).claim);
+
+        let message = |local: &Coordinator| local.state(failing).unwrap().screen.message.clone();
+        for _ in 0..3 {
+            local.state_mut(failing).unwrap().screen.message.clear();
+            pump(&mut local, |local| {
+                if !attached(local, kept).claim {
+                    local.action(Action::Insert("x".into())).unwrap();
+                }
+                message(local).starts_with("Scratch checkpoint failed: ")
+            });
+        }
     }
 
     /// Hold scratch checkpoints far in the future so the test decides when they run.
@@ -964,6 +1361,7 @@ mod tests {
         });
         let state = local.state(tab).unwrap();
         assert_eq!(state.screen.message, "Scratch checkpoint retained");
+        assert_eq!(state.screen.routine, state.screen.message);
         assert!(!state.attention);
         // The text is durable for a fresh window.
         let (mut fresh, _) = window(&options, false);
@@ -971,6 +1369,49 @@ mod tests {
             fresh.tab.screen.document.is_some() && !fresh.tab.screen.loading
         });
         assert_eq!(contents(&mut fresh), "uncertain");
+    }
+
+    /// Stage 02 of tab grouping: the row an old publication returns once it is
+    /// confirmed does not take back a pin that another window made since.
+    #[test]
+    fn a_late_acknowledgement_keeps_a_newer_placement() {
+        use crate::recovery::catalog::Placement;
+        let root = tempfile::tempdir().unwrap();
+        let gate = Arc::new(UnconfirmedSync::default());
+        let options = with_faults(&root, gate.clone());
+        let (mut local, _inbox) = window(&options, false);
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("text".into())).unwrap();
+        let tab = local.tab.screen.tab.unwrap();
+        gate.armed.store(true, Ordering::Release);
+        pump(&mut local, |local| {
+            local.shared.as_ref().unwrap().checkpoint_ack.is_some()
+        });
+
+        let (mut peer, told) = window(&profile(&root), false);
+        let request = PlacementRequest::TogglePin(peer.tab.screen.tab.unwrap());
+        peer.action(Action::Placement(request)).unwrap();
+        let mut told = told.try_iter();
+        assert!(told.any(
+            |event| matches!(event, Event::Notice(message) if message.starts_with("Pinned "))
+        ));
+
+        gate.release.store(true, Ordering::Release);
+        local.shared.as_mut().unwrap().checkpoint_due = Instant::now() + Duration::from_secs(3600);
+        let deadline = crate::test_support::deadline();
+        while attached(&local, tab).row.placement != Placement::Pinned {
+            assert!(Instant::now() < deadline, "the pin was never observed");
+            local.poll_background();
+            thread::sleep(Duration::from_millis(5));
+        }
+        let shared = local.shared.as_mut().unwrap();
+        assert!(shared.checkpoint_ack.is_some());
+        shared.checkpoint_due = Instant::now();
+        pump(&mut local, |local| {
+            let shared = local.shared.as_ref().unwrap();
+            shared.checkpoint_ack.is_none() && shared.generation.is_some()
+        });
+        assert_eq!(attached(&local, tab).row.placement, Placement::Pinned);
     }
 
     /// F3b: an unconfirmed checkpoint during Quit cancels the quit and

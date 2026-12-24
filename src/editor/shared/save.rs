@@ -1,7 +1,6 @@
 //! Save jobs are admitted against current membership before their filesystem publication.
 
 use super::*;
-use crate::recovery::profile::transact_protected_tab;
 
 #[derive(Clone, Copy)]
 pub(in crate::editor) struct SaveReservation {
@@ -171,33 +170,37 @@ impl Coordinator {
     }
 
     /// Publish a new named membership after the create-only file has been confirmed.
+    /// Returns what is wrong when only the disk's confirmation of it is open:
+    /// the tab has its new row then, as in every other window.
     pub(in crate::editor) fn confirm_shared_save_as(
         &mut self,
         tab: TabId,
         reservation: SaveReservation,
         path: &Path,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<io::Error>, Error> {
         let dirty = self.state(tab).is_some_and(|state| state.screen.modified);
         let path = path.to_owned();
         let shared = self.shared.as_mut().ok_or(Error::Closed)?;
-        let row = shared.profile.call(move |registry| {
+        let (row, unconfirmed) = shared.profile.call(move |registry| {
             let confirmed = if registry.pending() == Some(reservation.request) {
                 registry.resolve(reservation.request)?;
                 Some(registry.published_tab(reservation.request)?)
             } else {
                 registry.converted_save_as(reservation.at, reservation.request, &path)?
             };
-            let row = if let Some(row) = confirmed {
-                row
+            let (row, unconfirmed) = if let Some(row) = confirmed {
+                (row, None)
             } else {
-                transact_protected_tab(
-                    registry,
-                    reservation.request,
-                    TabChange::Convert {
-                        at: reservation.at,
-                        kind: NewTab::Named(path),
-                    },
-                )?
+                let change = Change::Tab(TabChange::Convert {
+                    at: reservation.at,
+                    kind: NewTab::Named(path),
+                });
+                let made = transact_made(registry, reservation.request, change);
+                if made.is_err() {
+                    registry.protect_receipt(reservation.request);
+                }
+                let (_, unconfirmed) = made?;
+                (registry.published_tab(reservation.request)?, unconfirmed)
             };
             registry.rebind_work(
                 reservation.at,
@@ -205,24 +208,23 @@ impl Coordinator {
                 reservation.request,
                 dirty,
             )?;
-            Ok(row)
+            Ok((row, unconfirmed))
         })?;
-        if let Some(attached) = self
-            .tabs
-            .iter_mut()
-            .find(|entry| entry.id == tab)
-            .and_then(|entry| entry.shared.as_mut())
-        {
+        shared.refresh_after_publication();
+        let mut guard = shared.close_guard.take();
+        self.adopt_own_row(tab, |attached| {
             attached.row = row;
             attached.claim = dirty;
             attached.loaded = Some(attached.authority());
-            if let Some((pending, authority)) = &mut shared.close_guard
-                && *pending == tab
+            if let Some(guard) = &mut guard
+                && guard.tab == tab
             {
-                *authority = attached.authority();
+                guard.authority = attached.authority();
             }
+        });
+        if let Some(shared) = &mut self.shared {
+            shared.close_guard = guard;
         }
-        shared.refresh_after_publication();
-        Ok(())
+        Ok(unconfirmed)
     }
 }

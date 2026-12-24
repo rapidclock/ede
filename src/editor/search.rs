@@ -504,6 +504,12 @@ impl State {
         self.stream_anchor = None;
     }
 
+    /// Forget the current match, which belongs to the tab that was shown.
+    pub(super) fn leave_match(&mut self) {
+        self.status.current = None;
+        self.clear_stream_anchor();
+    }
+
     /// At most one stream can hold publication. If All Open had to release an
     /// earlier extent, only its former EOF boundary can change an accepted match.
     fn navigation_candidate(
@@ -711,7 +717,10 @@ impl State {
             && self.run.is_none()
             && matches!(
                 action,
-                Action::Guard(_) | Action::RemoveTab(_) | Action::FinishQuit
+                Action::Guard(_)
+                    | Action::GuardInSection(..)
+                    | Action::RemoveTab(_)
+                    | Action::FinishQuit
             )
         {
             self.drop_opening();
@@ -721,7 +730,10 @@ impl State {
             && self.status.replacing
             && matches!(
                 action,
-                Action::Guard(_) | Action::RemoveTab(_) | Action::FinishQuit
+                Action::Guard(_)
+                    | Action::GuardInSection(..)
+                    | Action::RemoveTab(_)
+                    | Action::FinishQuit
             )
         {
             self.cancel(false);
@@ -1872,13 +1884,11 @@ impl State {
                             target.top = mapping.top;
                             target.left = mapping.left;
                             target.preferred = mapping.before.preferred;
-                            target.redo_views.clear();
-                            target
-                                .undo_views
-                                .push_back((before, mapping.position.into()));
-                            for _ in 0..report.history_pruned.min(target.undo_views.len() as u64) {
-                                target.undo_views.pop_front();
-                            }
+                            target.undo_views.record(
+                                before,
+                                mapping.position.into(),
+                                report.history_pruned,
+                            );
                             target.screen.view = None;
                         }
                     }

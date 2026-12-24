@@ -47,7 +47,18 @@ impl Category {
                 | C::SaveAs
                 | C::RetryRefresh
                 | C::Recovery => Self::Files,
-                C::Tabs | C::PreviousTab | C::NextTab | C::CloseTab | C::TabDetails => Self::Tabs,
+                C::Tabs
+                | C::PreviousTab
+                | C::NextTab
+                | C::CloseTab
+                | C::TabDetails
+                | C::TogglePinTab
+                | C::AddTabToGroup
+                | C::RemoveTabFromGroup
+                | C::CollapseTabGroup
+                | C::CloseTabsToLeft
+                | C::CloseTabsToRight
+                | C::TabContextMenu => Self::Tabs,
                 C::Find
                 | C::Replace
                 | C::FindNext
@@ -140,6 +151,9 @@ pub(super) fn command_label(context: Context, command: Command) -> &'static str 
         C::Paste => "Paste",
         C::Newline => "Insert line break",
         C::Tab => "Insert tab",
+        // Their full names differ only past the narrow width.
+        C::CloseTabsToLeft => "Close left tabs",
+        C::CloseTabsToRight => "Close right tabs",
         C::Move(Movement::Home, false) if context != Context::Editor => "First item",
         C::Move(Movement::End, false) if context != Context::Editor => "Last item",
         C::Move(Movement::Start, false) if context != Context::Editor => "Start of list",

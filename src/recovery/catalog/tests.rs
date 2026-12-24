@@ -173,7 +173,7 @@ fn migration_keeps_overflow_and_missing_objects_in_the_owning_session() {
     let fixture = tempfile::tempdir().unwrap();
     let options = options(fixture.path());
     let mut old = Store::open(options.clone()).unwrap();
-    let count = PAGE_ENTRIES + 3;
+    let count = crate::TAB_LIMIT + 5;
     let document = Document::new(OpenOptions::default()).unwrap();
     let cancel = Cancellation::default();
     let mut ids = Vec::new();
@@ -244,6 +244,7 @@ fn catalog_round_trips_native_path_and_view_binding() {
         session: default.id,
         order: 0,
         membership: 2,
+        placement: Placement::Ungrouped,
         kind: TabKind::Named {
             path: std::ffi::OsString::from_vec(b"/tmp/file-\xff".to_vec()).into(),
             diagnostic: String::new(),
@@ -275,6 +276,58 @@ fn catalog_round_trips_native_path_and_view_binding() {
     .confirmed()
     .unwrap();
     assert_eq!(Reader::open(&path).unwrap().nth(1).unwrap().unwrap(), named);
+}
+
+/// C5: the audit accepts a session with exactly the tab limit, however many
+/// more scratches Recovery retains, and never publishes one tab more.
+#[test]
+fn audit_accepts_a_full_session_and_rejects_one_tab_more() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    upgrade(&options).unwrap();
+    let path = options.root.join("catalog");
+    let Record::Session(default) = Reader::open(&path).unwrap().next().unwrap().unwrap() else {
+        panic!("missing default session");
+    };
+    let publish_tabs = |generation, ordinary: usize| {
+        let tabs = (0..ordinary + 2).map(|order| {
+            Record::Tab(Tab {
+                id: Id(0x100 + order as u128),
+                session: default.id,
+                order: order as u64,
+                membership: 1,
+                placement: Placement::Ungrouped,
+                kind: if order < ordinary {
+                    TabKind::Named {
+                        path: format!("/tmp/file-{order}").into(),
+                        diagnostic: String::new(),
+                    }
+                } else {
+                    TabKind::Scratch {
+                        content: 1,
+                        creator: Id(0x71),
+                        object: Id(0x72),
+                        len: 4,
+                        format: Format::default(),
+                        recovery: true,
+                        diagnostic: String::new(),
+                    }
+                },
+                view: None,
+            })
+        });
+        let records = std::iter::once(Record::Session(default.clone())).chain(tabs);
+        publish(&options, generation, records.map(Ok))
+    };
+    publish_tabs(2, crate::TAB_LIMIT)
+        .unwrap()
+        .confirmed()
+        .unwrap();
+    assert_eq!(audit::validate(&path).unwrap(), 2);
+    let full = fs::read(&path).unwrap();
+    let error = publish_tabs(3, crate::TAB_LIMIT + 1).err().unwrap();
+    assert_eq!(error.to_string(), "Session has too many ordinary tabs");
+    assert_eq!(fs::read(&path).unwrap(), full);
 }
 
 #[test]
@@ -653,6 +706,7 @@ fn move_batch_rechecks_peer_and_checkpoint_before_publication() {
                     checkpoint: None,
                 },
             ],
+            group: None,
         })
     };
     let before = || fs::read(options.root.join("catalog")).unwrap();
@@ -1136,6 +1190,11 @@ fn every_kind(options: &Options) -> Vec<u8> {
             session: default.id,
             order,
             membership: 2,
+            placement: match id {
+                0x64 => Placement::Pinned,
+                0x65 => Placement::Group(Id(0x91)),
+                _ => Placement::Ungrouped,
+            },
             kind,
             view,
         })
@@ -1203,6 +1262,34 @@ fn every_kind(options: &Options) -> Vec<u8> {
             },
             None,
         ),
+        tab(
+            0x64,
+            3,
+            TabKind::Named {
+                path: "/tmp/pinned.txt".into(),
+                diagnostic: String::new(),
+            },
+            None,
+        ),
+        tab(
+            0x65,
+            4,
+            TabKind::Stream {
+                owner: Id(0x73),
+                source: StreamSource::Follow,
+                label: "grouped.log".into(),
+                remote: None,
+            },
+            None,
+        ),
+        Record::Group(Group {
+            id: Id(0x91),
+            session: default.id,
+            created: 2,
+            name: "Docs".into(),
+            color: 3,
+            collapsed: true,
+        }),
         Record::Receipt(Receipt {
             instance: Id(0x81),
             request: Id(0x82),

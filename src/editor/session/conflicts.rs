@@ -186,7 +186,6 @@ impl Coordinator {
         state.screen.pointer_press = None;
         state.screen.view = None;
         state.undo_views.clear();
-        state.redo_views.clear();
         state.parked_cursor = Some((0, 0));
         state.top = 0;
         state.left = 0;

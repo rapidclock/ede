@@ -6,6 +6,7 @@ use crate::{
     command::Command,
     editor::{After, LineEndingStatus, TabId, TabSummary},
     picker::{self, Mode},
+    recovery::Id,
     settings::{ClipboardUnit, Context},
     syntax::{Choice, Foreground, Status as SyntaxStatus, ViewKey},
     text::safe,
@@ -23,7 +24,13 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 mod folder;
 pub(crate) use folder::FolderLayout;
+mod groups;
 mod search;
+mod strip;
+mod tab_menu;
+mod tabs;
+use strip::tab_label_width;
+pub(crate) use strip::{StripAnchor, StripStart, TabScroll, anchor_at, edge, has_anchor};
 
 /// Blank terminal cells between adjacent buttons in the header and dialogs.
 const BUTTON_GAP: u16 = 1;
@@ -48,19 +55,6 @@ const WORKSPACE_BUTTONS: [Control; 4] = [
 ];
 /// Leave room for a heading and close target before using normal button spacing.
 const MIN_TAB_STRIP_WIDTH: u16 = 12;
-/// Widest tab heading label, including its markers and trailing space.
-const MAX_TAB_LABEL: u16 = 30;
-/// Narrowest a heading label shrinks before tabs are hidden behind arrows.
-const MIN_TAB_LABEL: u16 = 16;
-/// Cells reserved at the strip's left edge while tabs are hidden: `‹`, two
-/// digits (the tab limit is 64) and the first heading's left divider.
-const LEFT_ARROW_SLOT: u16 = 4;
-/// Widest right arrow: two digits and `›`.
-const MAX_ARROW: u16 = 3;
-/// Fewest heading cells (label and `×`) worth keeping arrows for.
-const MIN_ARROWED_HEADING: u16 = 3;
-/// Cells between the strip and the header buttons: `│` and a blank.
-const STRIP_DIVIDER: u16 = 2;
 /// Rules, the folder divider and the status row use the terminal's own
 /// foreground and background, so they read on light and dark themes alike.
 /// Blue for folders and for switching (Tabs, Switch): a fixed shade from
@@ -133,21 +127,30 @@ pub(crate) enum Control {
     Tab(TabId),
     TabClose(TabId),
     TabDivider,
-    /// `‹N`: shift the tab strip one tab toward the start.
+    /// `║`: ends the pinned tabs' area. Not interactive, like `TabDivider`.
+    PinDivider,
+    /// The slot for the pinned tabs that the strip has no room for.
+    TabPins,
+    /// A group's chip in the tab strip: collapses or expands the group.
+    TabGroup(Id),
+    /// `‹N`: shift the tab strip one unit toward the start.
     TabStripPrev,
-    /// `N›`: shift the tab strip one tab toward the end.
+    /// `N›`: shift the tab strip one unit toward the end.
     TabStripNext,
     TabList,
-    TabListRow(TabId),
-    TabMark(TabId),
-    TabAll,
-    TabClear,
-    TabMove,
-    MoveHere,
-    TabListClose,
+    TabsRow(crate::app::tabs::Row),
+    TabsButton(crate::app::tabs::Button),
+    /// Leaves the Tabs pane, or the session list of a move.
     TabListBack,
-    TabListSwitch,
-    TabListDetails,
+    MoveHere,
+    /// The group chooser's list, with the name field of a new group.
+    GroupList,
+    GroupRow(crate::recovery::Id),
+    /// **+ New Group**, the last row of the list.
+    GroupNew,
+    /// The new group's name. It takes clicks; the list has its focus.
+    GroupName,
+    GroupAdd,
     RecoveryList,
     RecoveryRow(usize),
     RecoveryOpen,
@@ -233,6 +236,8 @@ pub(crate) enum Control {
     /// A context menu item: 0 **New File**, 1 **New Folder**, 2 **Rename**,
     /// 3 **Delete**, 4 **Refresh**.
     FolderMenuItem(u8),
+    /// An item of the context menu of tabs and groups.
+    TabMenuItem(crate::app::tab_menu::Item),
 }
 impl Control {
     /// Resolve buttons/menu items to the shared command handler.
@@ -255,6 +260,8 @@ impl Control {
             | Self::SearchSurface
             | Self::TabClose(_)
             | Self::TabDivider
+            | Self::PinDivider
+            | Self::TabGroup(_)
             | Self::TabStripPrev
             | Self::TabStripNext
             | Self::FolderAction(_)
@@ -262,7 +269,8 @@ impl Control {
             | Self::FolderRow(_)
             | Self::FolderDivider
             | Self::FolderName
-            | Self::FolderMenuItem(_) => None,
+            | Self::FolderMenuItem(_)
+            | Self::TabMenuItem(_) => None,
             Self::FolderOptions => Some(Command::FolderOptions),
             Self::FolderCollapse | Self::FolderExpand => Some(Command::ToggleFolderPanel),
             Self::FolderRetry => Some(Command::RefreshFolderPanel),
@@ -272,9 +280,13 @@ impl Control {
             Self::Content
             | Self::PathField
             | Self::Tab(_)
-            | Self::TabMark(_)
-            | Self::TabListRow(_)
+            | Self::TabList
+            | Self::TabsRow(_)
             | Self::SessionRow(_)
+            | Self::GroupList
+            | Self::GroupRow(_)
+            | Self::GroupNew
+            | Self::GroupName
             | Self::PickerRow(_) => None,
             Self::RecoveryRow(_) | Self::RecoveryList => None,
             Self::RetryRefresh => Some(Command::RetryRefresh),
@@ -284,6 +296,7 @@ impl Control {
             Self::TogglePoll | Self::DetailsPoll => Some(Command::TogglePoll),
             Self::RefreshRemote | Self::DetailsRefresh => Some(Command::RefreshRemote),
             Self::Menu => Some(Command::Menu),
+            Self::TabPins => Some(Command::Tabs),
             Self::SaveErrorAs => Some(Command::SaveAs),
             Self::KeepEditing => Some(Command::Cancel),
             Self::Tabs => Some(Command::Tabs),
@@ -297,6 +310,69 @@ impl Control {
             | Self::SessionBack => Some(Command::Cancel),
             _ => Some(Command::Activate),
         }
+    }
+    /// A button that answers a dialog. The next question, or the same one after
+    /// a refusal, can have it in the same place for something else.
+    pub(crate) fn answers(self) -> bool {
+        use settings_ui::Button;
+        match self {
+            Self::SettingsButton(Button::Remove | Button::Back | Button::Discard)
+            | Self::MoveHere
+            | Self::GroupAdd
+            | Self::RetryRefresh
+            | Self::PickerOpen
+            | Self::PathSubmit
+            | Self::PathCancel
+            | Self::ConfirmSave
+            | Self::ConfirmDiscard
+            | Self::FolderDeleteAnyway
+            | Self::DetailsClose
+            | Self::DetailsCloseTab
+            | Self::KeepEditing
+            | Self::OpenSavedVersion
+            | Self::KeepSeparateScratch
+            | Self::DiscardScratchEdits
+            | Self::RecoveryErrorRetry => true,
+            Self::TabsButton(button) => button.places(),
+            _ => false,
+        }
+    }
+    /// A click on it chooses what the buttons next to it are for: a row, a step
+    /// to another page or key, or a field that names a folder or a group.
+    pub(crate) fn chooses(self) -> bool {
+        use settings_ui::Button;
+        matches!(
+            self,
+            Self::TabsRow(_)
+                | Self::SessionRow(_)
+                | Self::SessionNext
+                | Self::RecoveryRow(_)
+                | Self::RecoveryPrevious
+                | Self::RecoveryNext
+                | Self::FolderRow(_)
+                | Self::PathField
+                | Self::GroupName
+                | Self::SettingsButton(Button::PreviousKey | Button::NextKey)
+        )
+    }
+    /// A button for what was chosen.
+    pub(crate) fn is_for_choice(self) -> bool {
+        matches!(
+            self,
+            Self::TabsButton(_)
+                | Self::SessionSwitch
+                | Self::SessionRename
+                | Self::SessionClose
+                | Self::MoveHere
+                | Self::RecoveryOpen
+                | Self::RecoveryRetry
+                | Self::RecoveryDiscard
+                | Self::FolderAction(_)
+                | Self::PickerOpen
+                | Self::PickerOpenFolder
+                | Self::GroupAdd
+                | Self::SettingsButton(settings_ui::Button::Remove)
+        )
     }
     /// Compact display labels fit the minimum 40×8 geometry.
     fn label(self) -> &'static str {
@@ -324,8 +400,8 @@ impl Control {
             Self::Content
             | Self::PathField
             | Self::Tab(_)
-            | Self::TabMark(_)
-            | Self::TabListRow(_)
+            | Self::TabsRow(_)
+            | Self::TabsButton(_)
             | Self::LanguageRow(_)
             | Self::PickerList
             | Self::PickerRow(_)
@@ -363,17 +439,16 @@ impl Control {
             Self::SessionPrevious => "Prev",
             Self::TabClose(_) => "×",
             Self::TabDivider => "│",
+            Self::PinDivider => "║",
+            Self::TabPins => "▪",
+            Self::TabGroup(_) => "▸",
             Self::TabStripPrev => "‹",
             Self::TabStripNext => "›",
             Self::PaneOutside => "",
-            Self::TabAll => "Select All",
-            Self::TabClear => "Clear Selection",
-            Self::TabMove => "Move to another Session",
             Self::MoveHere => "Move Here",
-            Self::TabListClose => "Close Tab(s)",
+            Self::GroupList | Self::GroupRow(_) | Self::GroupNew | Self::GroupName => "",
+            Self::GroupAdd => "Add Here",
             Self::TabListBack => "Back",
-            Self::TabListSwitch => "Switch",
-            Self::TabListDetails => "Details",
             Self::PickerUp => "Up",
             Self::PickerOpen => "Open",
             Self::PickerOpenFolder => PICKER_OPEN_FOLDER,
@@ -408,7 +483,7 @@ impl Control {
             Self::FolderOptionsRefresh => "Refresh",
             Self::FolderOptionsClose => "Close",
             Self::FolderRetry => "Retry",
-            Self::FolderName => "",
+            Self::FolderName | Self::TabMenuItem(_) => "",
             Self::FolderMenuItem(index) => {
                 folder::MENU_LABELS[usize::from(index) % folder::MENU_LABELS.len()]
             }
@@ -444,8 +519,15 @@ pub(crate) struct Signature {
     settings_save_state: Option<crate::settings::SaveState>,
     /// The session button's width follows the active session's name.
     session: Option<String>,
-    /// First tab of a scrolled tab strip; `None` follows the active tab.
-    strip_first: Option<TabId>,
+    /// Where the tab strip was scrolled to; `None` follows the active tab.
+    strip_first: Option<StripStart>,
+    /// The strip's pinned tabs and chips; empty under help or a dialog.
+    strip_sections: strip::Sections,
+    /// The open Tabs pane's rows and buttons.
+    tabs_pane: Option<tabs::Key>,
+    /// The context menu of a tab or group, over what the other fields
+    /// describe.
+    tab_menu: Option<tab_menu::Key>,
     /// The side panel's session, chosen width, collapsed flag, action row,
     /// tree revision and first row: everything that moves its targets or
     /// the document.
@@ -459,22 +541,18 @@ impl Signature {
     pub(crate) fn scroll_view(&self) -> (bool, u8) {
         (self.help, self.modal)
     }
+
+    /// Take the widths of the tab and group labels from `next`, if it has the
+    /// same tabs in the same places.
+    fn take_label_widths(&mut self, next: &Self) {
+        let ids = |signature: &Self| signature.tabs.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        if ids(self) == ids(next) && self.strip_sections.only_widths_differ(&next.strip_sections) {
+            self.tabs.clone_from(&next.tabs);
+            self.strip_sections.clone_from(&next.strip_sections);
+        }
+    }
 }
 
-/// The tab strip's visible window, kept for scrolling and arrow labels.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct TabScroll {
-    /// The strip's cells; the wheel scrolls it anywhere inside.
-    pub(crate) area: Rect,
-    /// Index of the first visible tab; this many are hidden on the left.
-    pub(crate) start: usize,
-    /// One past the last visible tab.
-    pub(crate) end: usize,
-    /// Tab count; `total - end` are hidden on the right.
-    pub(crate) total: usize,
-    /// The largest useful `start`: the one that just shows the last tab.
-    pub(crate) last_start: usize,
-}
 /// Immutable frame geometry; hidden surfaces have no hit targets.
 #[derive(Clone, Debug)]
 pub(crate) struct LayoutSnapshot {
@@ -495,15 +573,43 @@ pub(crate) struct LayoutSnapshot {
     pub(crate) dialog_scroll_limit: u16,
     /// Rows used by the bottom button group of a dialog that wraps its buttons.
     dialog_button_rows: u16,
+    /// Rows used by the notice above the session list, if there is one.
+    notice_rows: u16,
     /// The file picker's separator row between its list and Path field, when
     /// the picker is tall enough to draw one.
     picker_rule: Option<u16>,
     /// The tab strip's window, when the workspace shows one.
     pub(crate) tab_scroll: Option<TabScroll>,
+    /// The cells of the rule under the strip that show a group's color.
+    group_rules: Vec<strip::GroupRule>,
     /// The folder side panel, when a folder session shows one.
     pub(crate) folder: Option<FolderLayout>,
+    /// The layout of the surface under the context menu of a tab or group. It
+    /// is drawn first and takes no input.
+    under: Option<Box<Self>>,
 }
 impl LayoutSnapshot {
+    /// The layout of the editor or the dialog on the screen, which a context
+    /// menu of a tab or group may partly cover.
+    pub(crate) fn surface(&self) -> &Self {
+        self.under.as_deref().unwrap_or(self)
+    }
+
+    /// Keep the document as the layout before this one had it, when nothing
+    /// that the document depends on has changed.
+    pub(crate) fn keep_document(&mut self, previous: &Self) {
+        let covered = |layout: &Self| layout.surface().overlay.is_some();
+        if previous.area == self.area
+            && previous.content() == self.content()
+            && covered(previous) == covered(self)
+        {
+            self.document_generation = previous.document_generation;
+            if let Some(under) = &mut self.under {
+                under.document_generation = previous.document_generation;
+            }
+        }
+    }
+
     /// The non-modal window covers part of the editor's otherwise full viewport.
     pub(crate) fn search_bounds(&self) -> Option<Rect> {
         self.search_window
@@ -513,10 +619,11 @@ impl LayoutSnapshot {
     /// never changes what an unmoved control does.
     ///
     /// That state is the welcome flag, which flips when startup finishes
-    /// preparing the document, and the session button's label. Every other
+    /// preparing the document, the session button's label, and the widths of
+    /// the tab labels, which change while other tabs load. Every other
     /// signature input, the terminal size, and the generation-independent
     /// geometry checks stay with the caller. Use this together with an exact
-    /// target comparison before keeping a pointer press across the change.
+    /// target comparison before keeping a press on a control across the change.
     pub(crate) fn only_background_changed(&self, next: &Self) -> bool {
         if self.area != next.area {
             return false;
@@ -531,24 +638,7 @@ impl LayoutSnapshot {
         {
             (old.4, old.5) = (new.4, new.5);
         }
-        before == next.signature
-    }
-
-    /// Tab badges can resize labels without changing any part of the Find dialog.
-    pub(crate) fn only_tab_label_widths_changed(&self, next: &Self) -> bool {
-        if self.area != next.area
-            || self.search_window.is_none()
-            || self.search_window != next.search_window
-            || !self.signature.tabs.iter().map(|(id, _)| id).eq(next
-                .signature
-                .tabs
-                .iter()
-                .map(|(id, _)| id))
-        {
-            return false;
-        }
-        let mut before = self.signature.clone();
-        before.tabs.clone_from(&next.signature.tabs);
+        before.take_label_widths(&next.signature);
         before == next.signature
     }
 
@@ -642,9 +732,12 @@ impl LayoutSnapshot {
             search_details_scroll_limit: 0,
             dialog_scroll_limit: 0,
             dialog_button_rows: 1,
+            notice_rows: 0,
             picker_rule: None,
             tab_scroll: None,
+            group_rules: Vec::new(),
             folder: None,
+            under: None,
         };
         if area.width < 40 || area.height < 8 {
             return result;
@@ -664,7 +757,7 @@ impl LayoutSnapshot {
     }
     /// Stable key for changes that invalidate pointer capture or hit geometry.
     pub fn signature(app: &AppState) -> Signature {
-        let (modal, detail) = match &app.modal {
+        let (modal, detail) = match app.surface() {
             Some(Modal::ReplaceAll(_)) => (11, 0),
             None => (0, 0),
             Some(Modal::Menu(menu)) => (1, menu.layout_key()),
@@ -710,18 +803,23 @@ impl LayoutSnapshot {
             Some(Modal::ScratchConflict(conflict, _)) => (22, conflict.tab.0),
             Some(Modal::PersistenceError(_)) => (10, 0),
             Some(Modal::Open(dialog)) => (6, dialog.highlight as u64),
-            Some(Modal::Tabs(tab)) => (
-                7,
-                tab.map_or(0, |tab| tab.0) << 1 | u64::from(!app.marked_tabs.is_empty()),
-            ),
+            // What moves its targets is in `tabs_pane`.
+            Some(Modal::Tabs(_)) => (7, 0),
             Some(Modal::Sessions(dialog)) => (
                 20,
                 dialog.revision
                     ^ ((dialog.highlight as u64) << 32)
                     ^ (u64::from(dialog.busy()) << 62)
                     ^ (u64::from(dialog.closing.is_some()) << 61)
-                    ^ (u64::from(dialog.error.is_some()) << 63),
+                    // The length of the notice decides where the rows are.
+                    ^ (dialog.error.as_ref().map_or(0, |e| e.len().min(4095) as u64 + 1) << 48),
             ),
+            Some(Modal::GroupChooser(dialog)) => {
+                (27, dialog.revision ^ ((dialog.highlight as u64) << 32))
+            }
+            Some(Modal::RenameGroup(_)) => (28, 0),
+            // Its key is in `tab_menu`.
+            Some(Modal::TabMenu(_)) => (29, 0),
             Some(Modal::SessionName { .. }) => (21, 0),
             Some(Modal::CloseSession(dialog)) => (
                 23,
@@ -737,7 +835,7 @@ impl LayoutSnapshot {
                     .map_or(0, |text| text.width() as u64),
             ),
         };
-        let (picker_revision, picker_request) = match &app.modal {
+        let (picker_revision, picker_request) = match app.surface() {
             Some(Modal::Open(dialog)) => (dialog.revision, dialog.generation),
             Some(Modal::Recovery(dialog) | Modal::DiscardRecovery(dialog, _)) => {
                 (dialog.revision, dialog.generation)
@@ -754,7 +852,7 @@ impl LayoutSnapshot {
                 .tabs
                 .iter()
                 .map(|tab| {
-                    let width = if app.help || app.modal.is_some() {
+                    let width = if app.help || app.surface().is_some() {
                         0
                     } else {
                         tab_label_width(tab)
@@ -781,6 +879,19 @@ impl LayoutSnapshot {
                 .as_ref()
                 .map(|session| session.label.clone()),
             strip_first: app.strip_first(),
+            strip_sections: if app.help || app.surface().is_some() {
+                strip::Sections::default()
+            } else {
+                strip::Sections::new(&app.screen)
+            },
+            tabs_pane: match app.surface() {
+                Some(Modal::Tabs(pane)) => Some(tabs::Key::new(&app.screen, pane)),
+                _ => None,
+            },
+            tab_menu: match &app.modal {
+                Some(Modal::TabMenu(menu)) => Some(tab_menu::Key::new(&app.screen, menu)),
+                _ => None,
+            },
             folder: app.folder.as_ref().map(|panel| {
                 (
                     panel.session,
@@ -796,6 +907,17 @@ impl LayoutSnapshot {
     }
     /// Modal targets replace all underlying controls, including at tiny sizes.
     pub fn for_app(area: Rect, app: &AppState, generation: u64) -> Self {
+        let mut result = Self::for_surface(area, app, generation);
+        if let Some(Modal::TabMenu(menu)) = &app.modal
+            && !result.too_small()
+        {
+            result.add_tab_menu(app, menu);
+        }
+        result
+    }
+
+    /// The layout without a tab's or group's context menu.
+    fn for_surface(area: Rect, app: &AppState, generation: u64) -> Self {
         let mut result = Self::new(area, app.help, generation);
         result.signature = Self::signature(app);
         if app.settings.starting {
@@ -822,7 +944,7 @@ impl LayoutSnapshot {
                 panel,
             )
         });
-        if app.modal.is_none() {
+        if app.surface().is_none() {
             if !app.help {
                 result.targets.retain(|target| {
                     target.control != Control::Content
@@ -879,7 +1001,7 @@ impl LayoutSnapshot {
         // Go To leaves Find where it is: the editor keeps laying the
         // document out above the Find window, so the target it reveals is
         // not hidden once the prompt closes. Only the targets go.
-        if matches!(app.modal, Some(Modal::GoTo(_))) && !app.help {
+        if matches!(app.surface(), Some(Modal::GoTo(_))) && !app.help {
             if app.search.open {
                 result.add_search_window(app);
             } else if app.search.minimized {
@@ -887,7 +1009,7 @@ impl LayoutSnapshot {
             }
         }
         result.targets.clear();
-        let overlay = if matches!(app.modal, Some(Modal::Settings)) {
+        let overlay = if matches!(app.surface(), Some(Modal::Settings)) {
             let width = area.width.min(100);
             let height = (area.height - 1).min(30);
             Rect::new(
@@ -896,7 +1018,7 @@ impl LayoutSnapshot {
                 width,
                 height,
             )
-        } else if let Some(Modal::SearchDetails(report)) = &app.modal {
+        } else if let Some(Modal::SearchDetails(report)) = app.surface() {
             let width = result.overlay_rect(76, 22).width - 2;
             let lines = search::details(report, width).line_count(width);
             let overlay = result.overlay_rect(76, (lines + 5).clamp(8, 22) as u16);
@@ -904,15 +1026,21 @@ impl LayoutSnapshot {
                 .saturating_sub(usize::from(overlay.height - 3))
                 .min(usize::from(u16::MAX)) as u16;
             overlay
-        } else if matches!(app.modal, Some(Modal::GoTo(_))) {
+        } else if matches!(app.surface(), Some(Modal::GoTo(_))) {
             result.go_to_rect(app.active_line_count())
-        } else if matches!(app.modal, Some(Modal::FolderOptions)) {
+        } else if matches!(app.surface(), Some(Modal::FolderOptions)) {
             result.overlay_rect(40, 8)
-        } else if matches!(app.modal, Some(Modal::FolderDelete(_))) {
+        } else if let Some(Modal::GroupChooser(dialog)) = app.surface() {
+            result.group_chooser_rect(dialog)
+        } else if matches!(app.surface(), Some(Modal::RenameGroup(_))) {
+            result.group_rename_rect()
+        } else if matches!(app.surface(), Some(Modal::Tabs(_))) {
+            result.tabs_rect(&app.screen)
+        } else if matches!(app.surface(), Some(Modal::FolderDelete(_))) {
             result.overlay_rect(64, 12)
-        } else if let Some(Modal::FolderMenu(menu)) = &app.modal {
+        } else if let Some(Modal::FolderMenu(menu)) = app.surface() {
             folder::menu_rect(area, menu)
-        } else if matches!(app.modal, Some(Modal::CloseSession(_))) && area.height < 12 {
+        } else if matches!(app.surface(), Some(Modal::CloseSession(_))) && area.height < 12 {
             // Consent text must stay readable at 40×8: use every row for the dialog.
             let width = result.overlay_rect(76, 22).width;
             Rect::new(
@@ -925,7 +1053,7 @@ impl LayoutSnapshot {
             result.overlay_rect(76, 22)
         };
         result.overlay = Some(overlay);
-        if let Some(Modal::ReplaceAll(request)) = &app.modal {
+        if let Some(Modal::ReplaceAll(request)) = app.surface() {
             // Home, End and paging stop at the text's ends; see `move_replace_all_text`.
             let width = overlay.width.saturating_sub(2);
             let lines = Paragraph::new(replace_all_text(app, request))
@@ -936,7 +1064,7 @@ impl LayoutSnapshot {
                 .min(usize::from(u16::MAX)) as u16;
         }
         let y = overlay.bottom() - 2;
-        match &app.modal {
+        match app.surface() {
             Some(Modal::Settings) => {
                 if let Some(draft) = &app.settings_ui {
                     let compact = settings_compact(overlay);
@@ -1107,7 +1235,7 @@ impl LayoutSnapshot {
                 let rows = overlay.height.saturating_sub(3);
                 result.list_rows = rows;
                 let start = list_start(*row, rows);
-                let count = match &app.modal {
+                let count = match app.surface() {
                     Some(Modal::SyntaxTheme { config, .. }) => config.themes().count(),
                     _ => Choice::options().count(),
                 };
@@ -1163,6 +1291,8 @@ impl LayoutSnapshot {
                     Rect::new(right - GO_TO_CANCEL.width() as u16, overlay.y, 3, 1),
                 );
             }
+            Some(Modal::GroupChooser(dialog)) => result.add_group_chooser(overlay, dialog),
+            Some(Modal::RenameGroup(_)) => result.add_group_rename(overlay),
             Some(Modal::SessionName { .. }) => {
                 result.add(
                     Control::PathField,
@@ -1222,12 +1352,23 @@ impl LayoutSnapshot {
                         .map(|(control, width)| (control, compact_width(control, width)))
                         .collect()
                 };
-                let notice = u16::from(dialog.error.is_some() || dialog.busy());
                 // Paging controls take their own row above the buttons.
                 let paging = u16::from(dialog.next.is_some() || !dialog.previous.is_empty());
                 // Lay out the buttons first so the list knows how many rows remain.
+                let with_dismiss = dialog_buttons(inner, y, Some(button(dismiss)), &group);
+                // A notice wraps when the window has the rows for it, and is cut otherwise.
+                let notice = if dialog.error.is_some() || dialog.busy() {
+                    let lines = wrapped_rows(&sessions_notice(dialog), inner.width);
+                    let room = overlay
+                        .height
+                        .saturating_sub(3 + with_dismiss.1 + paging)
+                        .max(1);
+                    lines.min(usize::from(room)) as u16
+                } else {
+                    0
+                };
+                result.notice_rows = notice;
                 let (buttons, button_rows) = if ready {
-                    let with_dismiss = dialog_buttons(inner, y, Some(button(dismiss)), &group);
                     // Back gives way rather than leave the list without a row;
                     // Escape and an outside click still dismiss the pane.
                     if overlay.height < 3 + with_dismiss.1 + notice + paging {
@@ -1252,7 +1393,12 @@ impl LayoutSnapshot {
                 result.list_rows = rows;
                 result.add(
                     Control::SessionList,
-                    Rect::new(overlay.x + 1, overlay.y + 1, overlay.width - 2, rows),
+                    Rect::new(
+                        overlay.x + 1,
+                        overlay.y + 1 + notice,
+                        overlay.width - 2,
+                        rows,
+                    ),
                 );
                 for (line, row) in dialog
                     .rows
@@ -1364,72 +1510,7 @@ impl LayoutSnapshot {
                 result.add(Control::ConfirmDiscard, Rect::new(overlay.x + 1, y, 10, 1));
                 result.add(Control::ConfirmCancel, Rect::new(overlay.x + 13, y, 10, 1));
             }
-            Some(Modal::Tabs(selected)) => {
-                let highlight = app
-                    .screen
-                    .tabs
-                    .iter()
-                    .position(|tab| Some(tab.id) == *selected);
-                let x = overlay.x + 1;
-                let inner = Rect::new(x, overlay.y, overlay.width - 2, overlay.height);
-                let group = if highlight.is_some() {
-                    let full = [
-                        Control::TabListDetails,
-                        Control::TabListSwitch,
-                        Control::TabMove,
-                        Control::TabListClose,
-                    ]
-                    .map(button);
-                    let back = button(Control::TabListBack).1;
-                    let one_row = full
-                        .iter()
-                        .map(|(_, width)| width + BUTTON_GAP)
-                        .sum::<u16>()
-                        + back
-                        <= inner.width;
-                    if one_row {
-                        full.to_vec()
-                    } else {
-                        full.map(|(control, width)| (control, compact_width(control, width)))
-                            .to_vec()
-                    }
-                } else {
-                    Vec::new()
-                };
-                let (buttons, button_rows) =
-                    dialog_buttons(inner, y, Some(button(Control::TabListBack)), &group);
-                let rows = overlay.height.saturating_sub(3 + button_rows);
-                result.list_rows = rows;
-                if highlight.is_some() {
-                    result.add(Control::TabAll, Rect::new(x, overlay.y + 1, 12, 1));
-                    if !app.marked_tabs.is_empty() {
-                        result.add(Control::TabClear, Rect::new(x + 13, overlay.y + 1, 17, 1));
-                    }
-                }
-                result.add(
-                    Control::TabList,
-                    Rect::new(x, overlay.y + 2, overlay.width - 2, rows),
-                );
-                for (row, tab) in app
-                    .screen
-                    .tabs
-                    .iter()
-                    .skip(list_start(highlight.unwrap_or(0), rows))
-                    .take(rows as usize)
-                    .enumerate()
-                {
-                    let y = overlay.y + 2 + row as u16;
-                    result.add(Control::TabMark(tab.id), Rect::new(x, y, 3, 1));
-                    result.add(
-                        Control::TabListRow(tab.id),
-                        Rect::new(x + 4, y, overlay.width - 6, 1),
-                    );
-                }
-                for (control, area) in buttons {
-                    result.add(control, area);
-                }
-                result.dialog_button_rows = button_rows;
-            }
+            Some(Modal::Tabs(pane)) => result.add_tabs_pane(overlay, app, pane),
             Some(Modal::Open(dialog)) => {
                 // Rows: border, message, list, [rule], Path, buttons, border.
                 // A box too short for one list row beside the rule drops it.
@@ -1620,7 +1701,7 @@ impl LayoutSnapshot {
                     None
                 } else {
                     app.details_stream()
-                        .filter(|_| matches!(app.modal, Some(Modal::TabDetails { .. })))
+                        .filter(|_| matches!(app.surface(), Some(Modal::TabDetails { .. })))
                 };
                 let controls: &[(Control, u16)] = match stream {
                     Some(stream) if stream.remote.is_some() => {
@@ -1667,7 +1748,7 @@ impl LayoutSnapshot {
                     }
                 }
             }
-            None => {}
+            Some(Modal::TabMenu(_)) | None => {}
         }
         result
     }
@@ -1899,96 +1980,6 @@ impl LayoutSnapshot {
         rows
     }
 
-    /// Lay out the first-row tab strip left of the header buttons.
-    ///
-    /// Headings get their label (at most [`MAX_TAB_LABEL`] cells), a `×`
-    /// close target and, between tabs, a divider. When they do not all fit,
-    /// labels shrink toward [`MIN_TAB_LABEL`] cells first; then a window of
-    /// tabs is shown with a counted arrow (`‹N`, `N›`) on each side that hides
-    /// tabs. The window starts at [`AppState::strip_first`] when the strip was
-    /// scrolled, and otherwise ends with the active tab. Spare cells go back
-    /// to shrunk labels evenly.
-    fn add_tab_strip(&mut self, app: &AppState) {
-        let tabs = &app.screen.tabs;
-        let strip_right = self
-            .target_area(Control::Sessions)
-            .or_else(|| self.target_area(Control::Tabs))
-            .expect("workspace button geometry")
-            .x;
-        if tabs.is_empty() {
-            return;
-        }
-        // A divider and a blank cell separate the strip from the header
-        // buttons. The last heading's right divider may share the divider.
-        let area = Rect::new(
-            self.area.x,
-            self.area.y,
-            (strip_right - self.area.x).saturating_sub(STRIP_DIVIDER),
-            1,
-        );
-        self.add(Control::TabDivider, Rect::new(area.right(), area.y, 1, 1));
-        let total = tabs.len();
-        let natural: Vec<u16> = tabs.iter().map(tab_label_width).collect();
-        // While any tab is hidden, the left arrow keeps a fixed slot. Whether
-        // the arrows fit is decided once, for two-digit counts on both sides,
-        // so the headings never jump as a count gains a digit.
-        let overflow = strip_window(area.width, &natural, 0, Arrows::Plain).end < total;
-        let arrows = if !overflow {
-            Arrows::Plain
-        } else if area.width >= LEFT_ARROW_SLOT + 1 + MAX_ARROW + MIN_ARROWED_HEADING {
-            Arrows::Slot
-        } else {
-            Arrows::None
-        };
-        let fit = |start: usize| strip_window(area.width, &natural, start, arrows);
-        let active = tabs
-            .iter()
-            .position(|t| Some(t.id) == app.screen.tab)
-            .unwrap_or_default();
-        let last_start = (0..total).find(|&s| fit(s).end == total).unwrap_or(0);
-        let start = app
-            .strip_first()
-            .and_then(|first| tabs.iter().position(|t| t.id == first))
-            .map(|first| first.min(last_start))
-            .unwrap_or_else(|| {
-                (0..=active)
-                    .find(|&s| fit(s).end > active)
-                    .unwrap_or(active)
-            });
-        let window = fit(start);
-        self.tab_scroll = Some(TabScroll {
-            area,
-            start,
-            end: window.end,
-            total,
-            last_start,
-        });
-        if window.prev > 0 {
-            self.add(
-                Control::TabStripPrev,
-                Rect::new(area.x, area.y, window.prev, 1),
-            );
-        }
-        // The first heading's left divider ends the arrow slot.
-        let mut x = area.x + window.left;
-        self.add(Control::TabDivider, Rect::new(x - 1, area.y, 1, 1));
-        for (tab, label) in tabs[start..window.end].iter().zip(window.labels) {
-            self.add(Control::Tab(tab.id), Rect::new(x, area.y, label, 1));
-            x += label;
-            self.add(Control::TabClose(tab.id), Rect::new(x, area.y, 1, 1));
-            x += 1;
-            // A right divider beside or on the header divider would double it.
-            if x + 1 < area.right() {
-                self.add(Control::TabDivider, Rect::new(x, area.y, 1, 1));
-            }
-            x += 1;
-        }
-        if window.next > 0 {
-            let x = area.right() - window.next;
-            self.add(Control::TabStripNext, Rect::new(x, area.y, window.next, 1));
-        }
-    }
-
     pub fn list_rows(&self) -> u16 {
         self.list_rows
     }
@@ -2069,9 +2060,11 @@ impl LayoutSnapshot {
             !matches!(
                 control,
                 Control::PickerRow(_)
-                    | Control::TabListRow(_)
-                    | Control::TabMark(_)
+                    | Control::TabsRow(_)
                     | Control::SessionRow(_)
+                    | Control::GroupRow(_)
+                    | Control::GroupNew
+                    | Control::GroupName
                     | Control::RecoveryRow(_)
                     | Control::SearchSurface
                     | Control::Search(
@@ -2081,6 +2074,7 @@ impl LayoutSnapshot {
                     )
                     | Control::SearchResult(_)
                     | Control::TabDivider
+                    | Control::PinDivider
                     | Control::FolderOptions
                     | Control::FolderCollapse
                     | Control::FolderExpand
@@ -2380,11 +2374,11 @@ fn dialog_buttons(
     (targets, rows.len() as u16)
 }
 
-/// Narrow layouts use a short label for the two long Tabs pane actions.
+/// The short label that a button takes in a narrow Sessions pane, if it has
+/// one.
 fn compact_label(control: Control) -> Option<&'static str> {
     match control {
-        Control::TabMove => Some("Move"),
-        Control::TabListClose | Control::SessionClose => Some("Close"),
+        Control::SessionClose => Some("Close"),
         _ => None,
     }
 }
@@ -2423,6 +2417,25 @@ fn render_session_folder(
     buffer.set_stringn(area.x + start, area.y, &text, usize::from(cells), style);
 }
 
+/// How many rows `text` takes when it wraps in `cells` cells.
+fn wrapped_rows(text: &str, cells: u16) -> usize {
+    let text = Paragraph::new(text).wrap(Wrap { trim: false });
+    text.line_count(cells)
+}
+
+/// Fit `text`, wrapped in `cells` cells, into `rows` rows, replacing its tail
+/// with `…` when it needs more.
+fn fit_rows(text: &str, cells: u16, rows: u16) -> String {
+    let fits = |text: &str| wrapped_rows(text, cells) <= usize::from(rows);
+    if fits(text) {
+        return text.to_owned();
+    }
+    let cut = |end: usize| format!("{}…", &text[..end]);
+    let ends: Vec<_> = text.grapheme_indices(true).map(|(at, _)| at).collect();
+    let fitting = ends.partition_point(|end| fits(&cut(*end)));
+    cut(fitting.checked_sub(1).map_or(0, |last| ends[last]))
+}
+
 /// Open mode's folder button label, then its compact forms for narrow dialogs.
 const PICKER_OPEN_FOLDER_LABELS: [&str; 3] = ["Open Folder", "Folder", "Dir"];
 const PICKER_OPEN_FOLDER: &str = PICKER_OPEN_FOLDER_LABELS[0];
@@ -2456,160 +2469,32 @@ fn list_start(highlight: usize, rows: u16) -> usize {
     highlight.saturating_sub(rows.saturating_sub(1) as usize)
 }
 
-fn tab_text(tab: &TabSummary, active: bool) -> String {
-    format!(
-        "{}{}{}{}{} {}{}",
-        if active { ">" } else { " " },
-        if tab
-            .stream
-            .as_ref()
-            .is_some_and(|stream| stream.remote.is_some())
-        {
-            "@"
-        } else {
-            ""
-        },
+/// A tab's markers and name, as the tab strip and the Tabs pane show them.
+fn tab_text(tab: &TabSummary) -> String {
+    let remote = tab
+        .stream
+        .as_ref()
+        .is_some_and(|stream| stream.remote.is_some());
+    let progress = if tab.waiting {
+        "…"
+    } else if tab.loading {
+        "↓"
+    } else if tab.saving {
+        "↑"
+    } else if tab.queued_save {
+        "⇡"
+    } else {
+        ""
+    };
+    let text = format!(
+        "{}{}{}{progress} {}{}",
+        if remote { "@" } else { "" },
         if tab.modified { "*" } else { "" },
         if tab.attention { "!" } else { "" },
-        if tab.waiting {
-            "…"
-        } else if tab.loading {
-            "↓"
-        } else if tab.saving {
-            "↑"
-        } else if tab.queued_save {
-            "⇡"
-        } else {
-            ""
-        },
         if tab.scratch { "~" } else { "" },
         tab.label
-    )
-}
-
-fn strip_label(tab: &TabSummary) -> String {
-    format!("{} ", tab_text(tab, false).trim_start())
-}
-
-/// A heading label's natural width: markers, name and trailing space, capped
-/// at [`MAX_TAB_LABEL`] cells.
-fn tab_label_width(tab: &TabSummary) -> u16 {
-    strip_label(tab).width().min(usize::from(MAX_TAB_LABEL)) as u16
-}
-
-/// A heading label fitted to `cells`: truncated with `…` and still followed
-/// by the space before its `×`.
-fn strip_text(tab: &TabSummary, cells: u16) -> String {
-    let label = strip_label(tab);
-    if label.width() <= usize::from(cells) {
-        return label;
-    }
-    format!(
-        "{} ",
-        fit_cells(label.trim_end(), cells.saturating_sub(1).max(1))
-    )
-}
-
-/// How a tab strip marks hidden tabs.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Arrows {
-    /// Every tab fits, or is measured as if it might: arrows only for
-    /// hidden sides, no slot.
-    Plain,
-    /// Tabs are hidden and the arrows fit at any count: a fixed left slot.
-    Slot,
-    /// Tabs are hidden but the strip is too narrow for arrows.
-    None,
-}
-
-/// The headings a tab strip shows from one start, and their label widths.
-#[derive(Debug, Default)]
-struct StripWindow {
-    /// One past the last visible tab.
-    end: usize,
-    /// Label cells of each visible tab, from `start` to `end`.
-    labels: Vec<u16>,
-    /// Column of the first heading, after the left arrow or its slot.
-    left: u16,
-    /// Width of the `‹N` arrow, or 0 when there is none.
-    prev: u16,
-    /// Width of the `N›` arrow, or 0 when there is none.
-    next: u16,
-}
-
-/// Cells a counted arrow uses.
-fn arrow_width(hidden: usize) -> u16 {
-    if hidden == 0 {
-        0
-    } else {
-        hidden.to_string().len() as u16 + 1
-    }
-}
-
-/// Fit as many headings from `start` as their shrunk labels allow in
-/// `width` cells, keeping room for the arrows of hidden tabs.
-///
-/// The strip is `width` cells followed by the header divider. Headings start
-/// after a left divider: at the left edge, or with `slot` after the fixed
-/// [`LEFT_ARROW_SLOT`] that holds the left arrow whether or not it is shown,
-/// so the headings keep their column while scrolling. Each heading is its
-/// label, its `×` and a right divider; the last right divider may fall on
-/// the header divider. The right arrow sits directly before the header
-/// divider. At least one heading is always shown.
-fn strip_window(width: u16, natural: &[u16], start: usize, arrows: Arrows) -> StripWindow {
-    let total = natural.len();
-    let least = |index: usize| natural[index].min(MIN_TAB_LABEL);
-    // Cells outside the headings' labels and close targets.
-    let frame = |left: u16, next: u16, count: usize| {
-        // Right dividers, less the last one when it can share the header divider.
-        left + count as u16 + next - u16::from(next == 0)
-    };
-    let arrows = |end: usize| {
-        let (prev, next) = if arrows == Arrows::None {
-            (0, 0)
-        } else {
-            (arrow_width(start), arrow_width(total - end))
-        };
-        let left = if arrows == Arrows::Slot {
-            LEFT_ARROW_SLOT
-        } else {
-            1
-        };
-        (prev, next, left, frame(left, next, end - start))
-    };
-    let needed = |end: usize| -> u16 {
-        (start..end).map(|index| least(index) + 1).sum::<u16>() + arrows(end).3
-    };
-    let end = (start + 1..=total)
-        .rev()
-        .find(|&end| needed(end) <= width)
-        .unwrap_or(start + 1);
-    let count = end - start;
-    let (prev, next, left, reserved) = arrows(end);
-    // Labels and close targets share what the dividers and arrows leave.
-    let mut free = width.saturating_sub(reserved).saturating_sub(count as u16);
-    let mut labels: Vec<u16> = (start..end).map(|index| least(index).min(free)).collect();
-    free -= labels.iter().sum::<u16>().min(free);
-    while free > 0 {
-        let mut grew = false;
-        for (offset, label) in labels.iter_mut().enumerate() {
-            if free > 0 && *label < natural[start + offset] {
-                *label += 1;
-                free -= 1;
-                grew = true;
-            }
-        }
-        if !grew {
-            break;
-        }
-    }
-    StripWindow {
-        end,
-        labels,
-        left,
-        prev,
-        next,
-    }
+    );
+    text.trim_start().to_owned()
 }
 
 /// One numbered row of the line-number gutter.
@@ -2654,10 +2539,13 @@ fn render_gutter(frame: &mut Frame<'_>, area: Rect, gutter: u16, rows: &[GutterR
 
 /// Render a prepared view without performing text reads or recomputing Unicode boundaries.
 pub(crate) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapshot) {
-    render_workspace(frame, app, layout);
+    render_workspace(frame, app, layout.surface());
     frame
         .buffer_mut()
         .set_style(layout.status_row(), STATUS_BAR_STYLE);
+    if let Some(Modal::TabMenu(menu)) = &app.modal {
+        tab_menu::render(frame, app, layout, menu);
+    }
 }
 
 /// Paint workspace surfaces and controls before applying the full status row colors.
@@ -2673,7 +2561,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
         let hint = app.settings.applied.map.portable_hint(context, command);
         let text = if app.settings.starting {
             "Escape uses defaults".to_owned()
-        } else if matches!(app.modal, Some(Modal::Settings))
+        } else if matches!(app.surface(), Some(Modal::Settings))
             && app
                 .settings_ui
                 .as_ref()
@@ -2698,6 +2586,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             row,
         );
     }
+    strip::render_rules(frame, layout);
     // The live-tab buttons are drawn over the rule, which shows between them.
     if app.screen.tabs.is_empty()
         && let Some(button) = layout
@@ -2939,13 +2828,25 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
         search::render_bar(frame, app, layout, bar);
     }
     if let Some(overlay) = layout.overlay {
-        if matches!(app.modal, Some(Modal::Settings)) {
+        if matches!(app.surface(), Some(Modal::Settings)) {
             render_settings(frame, app, layout, overlay);
             return;
         }
-        frame.render_widget(Clear, overlay);
-        if let Some(Modal::GoTo(field)) = &app.modal {
+        clear_box(frame, overlay);
+        if let Some(Modal::GoTo(field)) = app.surface() {
             render_go_to(frame, app, layout, overlay, field);
+            return;
+        }
+        if let Some(Modal::GroupChooser(dialog)) = app.surface() {
+            groups::render(frame, app, layout, overlay, dialog);
+            return;
+        }
+        if let Some(Modal::RenameGroup(dialog)) = app.surface() {
+            groups::render_rename(frame, app, layout, overlay, dialog);
+            return;
+        }
+        if let Some(Modal::Tabs(pane)) = app.surface() {
+            tabs::render(frame, app, layout, overlay, pane);
             return;
         }
         let activate = app
@@ -2955,12 +2856,15 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             .portable_hint(Context::Dialog, Command::Activate);
         let language_title = format!(" Language — {activate} to apply ");
         let theme_title = format!(" Syntax Theme — {activate} to apply ");
-        let tabs_title = format!(" Tabs — {activate} to switch ");
-        let close_title = match &app.modal {
+        let close_title = match app.surface() {
             Some(Modal::CloseSession(dialog)) => format!(" Close {} ", safe(&dialog.label)),
             _ => String::new(),
         };
-        let title = match &app.modal {
+        let move_title = match app.surface() {
+            Some(Modal::Sessions(dialog)) => move_title(dialog, overlay.width - 2),
+            _ => String::new(),
+        };
+        let title = match app.surface() {
             Some(Modal::Settings) => unreachable!(),
             Some(Modal::ReplaceAll(_)) => " Replace all — confirm scope ",
             Some(Modal::Menu(_)) => " Actions (wheel/arrows) ",
@@ -2976,8 +2880,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 }
                 Mode::SaveRemote => " Save As (new path) ",
             },
-            Some(Modal::Tabs(_)) => &tabs_title,
-            Some(Modal::Sessions(d)) if d.moving.is_some() => " Move to session ",
+            Some(Modal::Sessions(d)) if d.moving.is_some() => &move_title,
             Some(Modal::Sessions(d)) if d.closing.is_some() => " Move scratches to ",
             Some(Modal::CloseSession(d))
                 if d.stage == crate::app::closing::Stage::ConfirmDiscard =>
@@ -2992,7 +2895,15 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Some(Modal::SessionName { session: None, .. }) => " New session ",
             Some(Modal::Recovery(_)) => " Recovery — retained scratches ",
             Some(Modal::DiscardRecovery(..)) => " Discard retained scratch? ",
-            Some(Modal::GoTo(_)) => unreachable!("Go To draws its own box"),
+            Some(
+                Modal::GoTo(_)
+                | Modal::GroupChooser(_)
+                | Modal::RenameGroup(_)
+                | Modal::Tabs(_)
+                | Modal::TabMenu(_),
+            ) => {
+                unreachable!("draws its own box")
+            }
             Some(Modal::OpenUrl(_)) => " Open Remote File ",
             Some(Modal::Confirm(_, Some(_))) => " Destination may have changed ",
             Some(Modal::Confirm(..)) if app.stream_confirmation.is_some() => {
@@ -3014,30 +2925,22 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             None => " Help ",
         };
         let mut block = Block::default().title(title).borders(Borders::ALL);
-        if matches!(app.modal, Some(Modal::Tabs(_))) {
-            block = block
-                .title_bottom(format!(
-                    " {} of {} marked ",
-                    app.marked_tabs.len(),
-                    app.screen.tabs.len()
-                ))
-                .border_style(Style::default().fg(ACCENT_BLUE));
-        } else if matches!(
-            app.modal,
+        if matches!(
+            app.surface(),
             Some(Modal::Sessions(_) | Modal::SessionName { .. } | Modal::CloseSession(_))
         ) {
             block = block.border_style(Style::default().fg(ACCENT_ORANGE));
         }
         frame.render_widget(block, overlay);
-        if let Some(Modal::Menu(menu)) = app.modal {
+        if let Some(&Modal::Menu(menu)) = app.surface() {
             render_actions(frame, app, layout, overlay, menu);
             return;
         }
-        if matches!(app.modal, Some(Modal::FolderOptions)) {
+        if matches!(app.surface(), Some(Modal::FolderOptions)) {
             folder::render_options(frame, app, layout);
             return;
         }
-        if let Some(Modal::FolderMenu(menu)) = &app.modal {
+        if let Some(Modal::FolderMenu(menu)) = app.surface() {
             folder::render_menu(frame, app, layout, menu);
             return;
         }
@@ -3048,14 +2951,19 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             overlay.height
                 - 3
                 - u16::from(
-                    (matches!(app.modal, Some(Modal::SaveConflict(..))) && overlay.width < 48)
-                        || (matches!(app.modal, Some(Modal::ScratchConflict(..)))
+                    (matches!(app.surface(), Some(Modal::SaveConflict(..))) && overlay.width < 48)
+                        || (matches!(app.surface(), Some(Modal::ScratchConflict(..)))
                             && overlay.width < 64)
-                        || matches!(app.modal, Some(Modal::CloseSession(_))
+                        || matches!(app.surface(), Some(Modal::CloseSession(_))
                             if layout.dialog_button_rows > 1),
                 ),
         );
-        let text = match &app.modal {
+        // The rows of the session list come right after its notice.
+        let inner = match layout.notice_rows {
+            0 => inner,
+            rows => Rect::new(inner.x, inner.y, inner.width, rows),
+        };
+        let text = match app.surface() {
             Some(Modal::Settings) => unreachable!(),
             Some(Modal::ReplaceAll(request)) => replace_all_text(app, request),
             Some(
@@ -3064,26 +2972,21 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 | Modal::SyntaxTheme { .. }
                 | Modal::SearchDetails(_)
                 | Modal::GoTo(_)
+                | Modal::GroupChooser(_)
+                | Modal::RenameGroup(_)
                 | Modal::OpenUrl(_)
                 | Modal::SessionName { .. }
                 | Modal::Open(_)
                 | Modal::Tabs(_)
                 | Modal::FolderOptions
-                | Modal::FolderMenu(_),
+                | Modal::FolderMenu(_)
+                | Modal::TabMenu(_),
             ) => String::new(),
             Some(Modal::Sessions(dialog)) => {
-                if dialog.loading {
-                    "Loading sessions…".into()
-                } else if let Some(error) = &dialog.error {
-                    safe(error)
-                } else if dialog.pending.is_some() {
-                    "Moving tabs…".into()
-                } else if dialog.close_busy {
-                    "Moving scratches and closing…".into()
-                } else if dialog.choosing() && dialog.rows.is_empty() {
-                    "No destination. Create a session.".into()
-                } else {
-                    String::new()
+                let notice = sessions_notice(dialog);
+                match layout.notice_rows {
+                    0 => notice,
+                    rows => fit_rows(&notice, inner.width, rows),
                 }
             }
             Some(Modal::CloseSession(dialog)) => dialog.text(),
@@ -3187,7 +3090,10 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                     "Click outside a pane to dismiss it. Confirmations need a choice.".into(),
                     "Selection modifiers vary; tmux: copy mode.".into(),
                     "Tab × closes that tab. Tabs lists hidden entries.".into(),
-                    "In Tabs, > marks the active tab. Details inspects the selected tab.".into(),
+                    "In the header, ▪ marks a pinned tab. Click a group's name to collapse or expand it."
+                        .into(),
+                    "In Tabs, the bottom border names what the buttons act on.".into(),
+                    "In Tabs, Space checks a tab: Multi Select acts on several at once.".into(),
                     "In the header, reverse video marks the active tab. * modified, ! attention."
                         .into(),
                     "Tabs: … waiting, ↓ loading, ⇡ queued save, ↑ saving".into(),
@@ -3228,9 +3134,9 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 lines.join("\n")
             }
         };
-        if let Some(Modal::Open(dialog)) = &app.modal {
+        if let Some(Modal::Open(dialog)) = app.surface() {
             render_picker_body(frame, app, layout, dialog, inner);
-        } else if let Some(Modal::SessionName { text, .. }) = &app.modal {
+        } else if let Some(Modal::SessionName { text, .. }) = app.surface() {
             frame.render_widget(
                 Paragraph::new("Name (optional)"),
                 Rect::new(inner.x, inner.y, inner.width, 1),
@@ -3247,10 +3153,10 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                     Rect::new(inner.x, inner.y + 2, inner.width, 1),
                 );
             }
-        } else if let Some(Modal::OpenUrl(field)) = &app.modal {
+        } else if let Some(Modal::OpenUrl(field)) = app.surface() {
             render_open_url(frame, app, field, inner);
         } else {
-            let paragraph = if let Some(Modal::SearchDetails(report)) = &app.modal {
+            let paragraph = if let Some(Modal::SearchDetails(report)) = app.surface() {
                 search::details(report, inner.width)
             } else {
                 Paragraph::new(text)
@@ -3259,7 +3165,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 paragraph.wrap(Wrap { trim: false }).scroll((
                     if app.help
                         || matches!(
-                            app.modal,
+                            app.surface(),
                             Some(
                                 Modal::Details(..)
                                     | Modal::SearchDetails(_)
@@ -3294,47 +3200,11 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
         {
             continue;
         }
-        if target.control == Control::TabDivider {
-            frame.render_widget(Paragraph::new("│"), target.area);
+        if strip::render(frame, app, layout, target.control, target.area) {
             continue;
         }
         if AppState::folder_control(target.control) {
             // Drawn by `folder::render`.
-            continue;
-        }
-        if let (Control::TabStripPrev | Control::TabStripNext, Some(scroll)) =
-            (target.control, layout.tab_scroll)
-        {
-            let label = if target.control == Control::TabStripPrev {
-                format!("‹{}", scroll.start)
-            } else {
-                format!("{}›", scroll.total - scroll.end)
-            };
-            let mut style = Style::default().add_modifier(Modifier::BOLD);
-            if app.focus == Some(target.control) {
-                style = style.add_modifier(Modifier::UNDERLINED);
-            }
-            frame.render_widget(Paragraph::new(label).style(style), target.area);
-            continue;
-        }
-        if let Control::Tab(id) | Control::TabClose(id) = target.control {
-            if let Some(tab) = app.screen.tabs.iter().find(|tab| tab.id == id) {
-                let active = app.screen.tab == Some(id);
-                let label = if target.control == Control::TabClose(id) {
-                    "×".to_owned()
-                } else {
-                    strip_text(tab, target.area.width)
-                };
-                let mut style = if active {
-                    Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
-                } else {
-                    Style::default()
-                };
-                if app.focus == Some(target.control) {
-                    style = style.add_modifier(Modifier::UNDERLINED);
-                }
-                frame.render_widget(Paragraph::new(label).style(style), target.area);
-            }
             continue;
         }
         if matches!(target.control, Control::WelcomeOpen | Control::WelcomeNew) {
@@ -3357,7 +3227,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             frame.render_widget(Paragraph::new(label).style(style), target.area);
             continue;
         }
-        let row = match (target.control, &app.modal) {
+        let row = match (target.control, app.surface()) {
             (Control::SessionRow(id), Some(Modal::Sessions(dialog))) if !dialog.loading => dialog
                 .rows
                 .iter()
@@ -3404,22 +3274,6 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                     format!("[{label}]")
                 };
                 Some((text, focused))
-            }
-            (Control::TabMark(id), _) => Some((
-                if app.marked_tabs.contains(&id) {
-                    "[x]"
-                } else {
-                    "[ ]"
-                }
-                .to_owned(),
-                app.marked_tabs.contains(&id),
-            )),
-            (Control::TabListRow(id), _) => {
-                app.screen.tabs.iter().find(|tab| tab.id == id).map(|tab| {
-                    let highlighted =
-                        matches!(app.modal, Some(Modal::Tabs(Some(highlight))) if highlight == id);
-                    (tab_text(tab, app.screen.tab == Some(id)), highlighted)
-                })
             }
             (Control::PickerRow(index), Some(Modal::Open(dialog))) => {
                 dialog.row(index).map(|row| {
@@ -3480,11 +3334,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             _ => None,
         };
         if let Some((label, focused)) = row {
-            let style = if focused
-                && matches!(
-                    target.control,
-                    Control::TabListRow(_) | Control::SessionRow(_)
-                ) {
+            let style = if focused && matches!(target.control, Control::SessionRow(_)) {
                 HIGHLIGHT_STYLE
             } else if focused {
                 FOCUS_STYLE
@@ -3494,19 +3344,10 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             let label_width = label.width() as u16;
             frame.render_widget(Paragraph::new(label).style(style), target.area);
             if let (Control::SessionRow(id), Some(Modal::Sessions(dialog))) =
-                (target.control, &app.modal)
+                (target.control, app.surface())
                 && let Some(row) = dialog.rows.iter().find(|row| row.id == id)
             {
                 render_session_folder(frame.buffer_mut(), target.area, label_width, row);
-            }
-            // The Tabs bar spans the whole row, checkbox and gap included.
-            if let (true, Control::TabListRow(id)) = (focused, target.control)
-                && let Some(mark) = layout.target_area(Control::TabMark(id))
-            {
-                frame.buffer_mut().set_style(
-                    Rect::new(mark.x, target.area.y, target.area.x - mark.x, 1),
-                    HIGHLIGHT_STYLE,
-                );
             }
             continue;
         }
@@ -3566,18 +3407,33 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             );
             continue;
         }
-        let focused = app.focus == Some(target.control);
-        let title = button_label(app, target);
-        let label = if focused {
-            format!(">{title}<")
-        } else {
-            format!("[{title}]")
-        };
-        let color = button_color(app, target.control);
-        let style = button_style(color, focused);
-        frame.render_widget(Paragraph::new(label).style(style), target.area);
+        render_button(
+            frame,
+            &button_label(app, target),
+            button_color(app, target.control),
+            app.focus == Some(target.control),
+            target.area,
+        );
     }
 }
+
+/// A button in its role color: `[label]`, or `>label<` while it has the focus.
+fn render_button(
+    frame: &mut Frame<'_>,
+    label: &str,
+    color: Option<Color>,
+    focused: bool,
+    area: Rect,
+) {
+    let label = if focused {
+        format!(">{label}<")
+    } else {
+        format!("[{label}]")
+    };
+    let style = button_style(color, focused);
+    frame.render_widget(Paragraph::new(label).style(style), area);
+}
+
 /// Give feedback the full width before placing document fields at the right.
 fn render_status_bar(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapshot) {
     let status = layout.status_row();
@@ -3661,7 +3517,7 @@ fn footer_messages(app: &AppState, layout: &LayoutSnapshot, width: u16) -> Strin
             .portable_hint(Context::Dialog, Command::Cancel);
         return format!("Waiting for tab state or save | {cancel} cancels");
     }
-    if app.modal.is_none() && !app.help && app.reports_clipboard() {
+    if app.surface().is_none() && !app.help && app.reports_clipboard() {
         return app.status.text().to_owned();
     }
     let severity = match app.status.severity {
@@ -3790,9 +3646,11 @@ fn render_actions(
     );
 }
 
-/// Highlighted list rows share one look in Sessions, the chooser and Tabs.
+/// Highlighted list rows share one look in Sessions, the chooser and Tabs. The
+/// text is black like that of the group chips: iTerm2 brightens bold text in one
+/// of the first eight colors, which makes gray of their black.
 const HIGHLIGHT_STYLE: Style = Style::new()
-    .fg(Color::Black)
+    .fg(Color::Indexed(16))
     .bg(Color::Cyan)
     .add_modifier(Modifier::BOLD);
 
@@ -3867,7 +3725,7 @@ fn button_label(app: &AppState, target: &Target) -> String {
 /// The details dialogs' close button: **Dismiss** on an alert (an open or
 /// close error), which leaves any tab it is about open, else **Close**.
 fn details_close_label(app: &AppState) -> &'static str {
-    if matches!(app.modal, Some(Modal::Details(..))) {
+    if matches!(app.surface(), Some(Modal::Details(..))) {
         "Dismiss"
     } else {
         Control::DetailsClose.label()
@@ -3880,20 +3738,43 @@ fn button_color(app: &AppState, control: Control) -> Option<Color> {
         // The theme's blue is unreadably dark on some profiles (Terminal.app's
         // default dark); Tabs already takes the fixed blue.
         Control::Sessions => ACCENT_ORANGE,
-        Control::Tabs | Control::SessionSwitch | Control::TabListSwitch => ACCENT_BLUE,
+        Control::Tabs | Control::SessionSwitch => ACCENT_BLUE,
         Control::Menu => Color::Magenta,
         Control::Quit
         | Control::SessionClose
-        | Control::TabListClose
         | Control::CloseDiscardAll
         | Control::CloseConfirm
         | Control::FolderDeleteConfirm
         | Control::FolderDeleteAnyway => Color::Red,
-        Control::SessionNew | Control::MoveHere => Color::Green,
-        Control::PathSubmit if matches!(app.modal, Some(Modal::SessionName { .. })) => Color::Green,
-        Control::SessionRename | Control::TabMove => ACCENT_ORANGE,
+        Control::SessionNew | Control::MoveHere | Control::GroupAdd => Color::Green,
+        Control::PathSubmit
+            if matches!(
+                app.surface(),
+                Some(Modal::SessionName { .. } | Modal::RenameGroup(_))
+            ) =>
+        {
+            Color::Green
+        }
+        Control::SessionRename => ACCENT_ORANGE,
         _ => return None,
     })
+}
+
+/// Clear the place of a box over the surface that is already drawn. A wide
+/// character that reaches into it from the left goes as a whole: a terminal
+/// would show its second half where the border belongs.
+fn clear_box(frame: &mut Frame<'_>, area: Rect) {
+    let buffer = frame.buffer_mut();
+    if let Some(left) = area.x.checked_sub(1) {
+        for y in area.y..area.bottom() {
+            if let Some(cell) = buffer.cell_mut((left, y))
+                && cell.symbol().width() > 1
+            {
+                cell.set_symbol(" ");
+            }
+        }
+    }
+    frame.render_widget(Clear, area);
 }
 
 /// A button's look: its role color, or [`FOCUS_STYLE`] while focused, so
@@ -3912,7 +3793,7 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
         return;
     };
     let compact = settings_compact(overlay);
-    frame.render_widget(Clear, overlay);
+    clear_box(frame, overlay);
     frame.render_widget(
         Block::default()
             .title(draft.title(&app.settings, &app.config_location, overlay.width))
@@ -4162,7 +4043,7 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
         }
     }
     if let Some(popup) = layout.settings_unit_popup {
-        frame.render_widget(Clear, popup);
+        clear_box(frame, popup);
         frame.render_widget(Block::bordered(), popup);
         for target in &layout.targets {
             if let Control::SettingsUnit(unit) = target.control {
@@ -4645,6 +4526,41 @@ fn paint_syntax(
         }
     }
 }
+/// What the session list says above its rows.
+fn sessions_notice(dialog: &crate::app::sessions::Dialog) -> String {
+    if dialog.loading {
+        "Loading sessions…".into()
+    } else if let Some(error) = &dialog.error {
+        safe(error)
+    } else if dialog.pending.is_some() {
+        "Moving tabs…".into()
+    } else if dialog.close_busy {
+        "Moving scratches and closing…".into()
+    } else if dialog.choosing() && dialog.rows.is_empty() {
+        "No destination. Create a session.".into()
+    } else {
+        String::new()
+    }
+}
+
+/// The title of the session list while it chooses a destination, in `cells`
+/// cells. For a group it names what moves, and a long name is cut before the
+/// tab count after it.
+fn move_title(dialog: &crate::app::sessions::Dialog, cells: u16) -> String {
+    let moving = dialog.moving.as_ref();
+    let Some((name, tabs)) = moving.and_then(|selection| selection.group()) else {
+        return " Move to session ".into();
+    };
+    let (name, count) = (safe(name), groups::tab_count(tabs));
+    let full = format!(" Move group {name} · {count} to session ");
+    if full.width() <= usize::from(cells) {
+        return full;
+    }
+    let around = format!(" Move group  · {count} ").width() as u16;
+    let name = fit_cells(&name, cells.saturating_sub(around).max(1));
+    format!(" Move group {name} · {count} ")
+}
+
 /// Body of the Replace All confirmation, shared by drawing and the scroll limit.
 fn replace_all_text(app: &AppState, request: &crate::editor::search::SearchRequest) -> String {
     format!(
@@ -4757,11 +4673,13 @@ mod tests {
         }
     }
 
-    /// Only the welcome flag and session label count as background changes;
-    /// any other signature input or a resize does not.
+    /// Only the welcome flag, the session label and the widths of tab labels
+    /// count as background changes; any other signature input or a resize does
+    /// not.
     #[test]
-    fn only_background_changed_accepts_only_welcome_and_session() {
-        let base = LayoutSnapshot::new(WIDE, false, 1);
+    fn only_background_changed_accepts_only_background_state() {
+        let mut base = LayoutSnapshot::new(WIDE, false, 1);
+        base.signature.tabs = vec![(TabId(1), 9), (TabId(2), 9)];
         let changed = |edit: fn(&mut LayoutSnapshot)| {
             let mut next = base.clone();
             edit(&mut next);
@@ -4776,9 +4694,9 @@ mod tests {
         assert!(!changed(|next| {
             next.signature.active = Some(crate::editor::TabId(1));
         }));
-        assert!(!changed(
-            |next| next.signature.tabs = vec![(crate::editor::TabId(1), 9)]
-        ));
+        assert!(changed(|next| next.signature.tabs[1].1 = 7));
+        assert!(!changed(|next| next.signature.tabs.swap(0, 1)));
+        assert!(!changed(|next| next.signature.tabs.truncate(1)));
         assert!(!changed(|next| next.signature.modal = 15));
         assert!(!changed(|next| next.signature.settings_starting = true));
         assert!(!changed(|next| next.signature.settings_epoch = 1));
@@ -4977,7 +4895,7 @@ mod tests {
         let mut app = long_tabs();
         let (layout, buffer) = draw(&mut app, WIDE);
         let header = line(&buffer, 0);
-        assert!(header.starts_with("‹4 │quarterly-"), "{header}");
+        assert!(header.starts_with("‹4  │quarterly-"), "{header}");
         assert!(!header.contains('›'), "{header}");
         for id in [5, 6] {
             let area = layout.target_area(Control::Tab(TabId(id))).unwrap();
@@ -5018,7 +4936,7 @@ mod tests {
         click(&mut app, &layout, Control::TabStripPrev);
         let (layout, buffer) = draw(&mut app, WIDE);
         let header = line(&buffer, 0);
-        assert!(header.starts_with("‹3 │quarterly-"), "{header}");
+        assert!(header.starts_with("‹3  │quarterly-"), "{header}");
         assert!(header.contains("1›│ [Work]"), "{header}");
         assert!(layout.target_area(Control::Tab(TabId(4))).is_some());
         assert_eq!(
@@ -5033,7 +4951,11 @@ mod tests {
             pointer(&mut app, &layout, kind, 20);
         }
         let (layout, buffer) = draw(&mut app, WIDE);
-        assert!(line(&buffer, 0).starts_with("‹1 │"), "{}", line(&buffer, 0));
+        assert!(
+            line(&buffer, 0).starts_with("‹1  │"),
+            "{}",
+            line(&buffer, 0)
+        );
         pointer(&mut app, &layout, MouseEventKind::ScrollUp, 20);
         let (layout, buffer) = draw(&mut app, WIDE);
         assert!(!line(&buffer, 0).contains('‹'), "{}", line(&buffer, 0));
@@ -5049,7 +4971,7 @@ mod tests {
         }
         let (_, buffer) = draw(&mut app, WIDE);
         assert!(
-            line(&buffer, 0).starts_with("‹4 │"),
+            line(&buffer, 0).starts_with("‹4  │"),
             "stops at the last tab"
         );
         // The stored position is the clamped one, so a narrower window keeps it.
@@ -5059,7 +4981,11 @@ mod tests {
         // Scrolling past the end is not remembered: one notch back moves.
         pointer(&mut app, &layout, MouseEventKind::ScrollUp, 20);
         let (layout, buffer) = draw(&mut app, WIDE);
-        assert!(line(&buffer, 0).starts_with("‹3 │"), "{}", line(&buffer, 0));
+        assert!(
+            line(&buffer, 0).starts_with("‹3  │"),
+            "{}",
+            line(&buffer, 0)
+        );
         pointer(&mut app, &layout, MouseEventKind::ScrollDown, 20);
         let (layout, _) = draw(&mut app, WIDE);
 
@@ -5120,7 +5046,7 @@ mod tests {
             }
             pointer(&mut app, &layout, MouseEventKind::ScrollUp, 20);
         }
-        assert!(columns.iter().all(|&x| x == 4), "{columns:?}");
+        assert!(columns.iter().all(|&x| x == 5), "{columns:?}");
 
         // The last heading's divider and the header divider never double up,
         // and the right arrow sits directly before the header divider.
@@ -5173,11 +5099,62 @@ mod tests {
         app.screen.tab = Some(TabId(20));
         let (layout, buffer) = draw(&mut app, WIDE);
         assert!(
-            line(&buffer, 0).starts_with("‹18│quarterly-"),
+            line(&buffer, 0).starts_with("‹18 │quarterly-"),
             "{}",
             line(&buffer, 0)
         );
-        assert_eq!(layout.target_area(Control::Tab(TabId(19))).unwrap().x, 4);
+        assert_eq!(layout.target_area(Control::Tab(TabId(19))).unwrap().x, 5);
+    }
+
+    /// C6. With 150 tabs both arrows show three-digit counts whole, the
+    /// headings keep their column. Arrows need a strip of 11 cells with up to
+    /// 100 tabs and 13 beyond; a narrower one has none.
+    #[test]
+    fn tab_strip_shows_three_digit_counts_at_the_tab_limit() {
+        let labels: Vec<String> = (1..=crate::TAB_LIMIT)
+            .map(|n| format!("quarterly-release-planning-{n}.txt"))
+            .collect();
+        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let last = TabId(crate::TAB_LIMIT as u64);
+        // Strips of 13 cells, the narrowest with arrows at this many tabs.
+        let narrow = Rect::new(0, 0, 42, 8);
+        let mut app = workspace("Work", &labels);
+        for (active, area, prev, next) in [
+            (TabId(1), WIDE, 0, 148),
+            (last, WIDE, 148, 0),
+            (TabId(1), narrow, 0, 149),
+            (last, narrow, 149, 0),
+            (TabId(125), narrow, 124, 25),
+            (TabId(26), narrow, 25, 124),
+        ] {
+            app.screen.tab = Some(active);
+            let (layout, buffer) = draw(&mut app, area);
+            let header = line(&buffer, 0);
+            let scroll = layout.tab_scroll.unwrap();
+            assert_eq!((scroll.start, scroll.total - scroll.end), (prev, next));
+            if prev > 0 {
+                assert!(header.starts_with(&format!("{:<4}│", format!("‹{prev}"))));
+            }
+            if next > 0 {
+                assert!(header.contains(&format!("{next}›│")), "{header}");
+            }
+            let first = app.screen.tabs[scroll.start].id;
+            assert_eq!(layout.target_area(Control::Tab(first)).unwrap().x, 5);
+        }
+        for (count, narrowest) in [(2, 11), (11, 11), (100, 11), (101, 13), (150, 13)] {
+            let mut app = workspace("Work", &labels[..count]);
+            app.screen.tab = Some(TabId(1));
+            for width in 40..=43 {
+                let (layout, _) = draw(&mut app, Rect::new(0, 0, width, 8));
+                let strip = layout.tab_scroll.unwrap().area.width;
+                assert_eq!(strip, width - 29);
+                assert_eq!(
+                    layout.contains(Control::TabStripNext),
+                    strip >= narrowest,
+                    "{count} tabs in {strip} cells"
+                );
+            }
+        }
     }
 
     /// U6. A scroll position does not return after switching away and back,
@@ -5491,9 +5468,9 @@ mod tests {
         }
     }
 
-    /// U2. Header buttons, pane borders and list highlights use the role colors.
+    /// U2. Header buttons use the role colors.
     #[test]
-    fn buttons_borders_and_highlights_use_role_colors() {
+    fn header_buttons_use_role_colors() {
         let mut app = workspace("Work", &["a.txt", "b.txt"]);
         let (layout, buffer) = draw(&mut app, WIDE);
         for (control, color) in [
@@ -5507,133 +5484,6 @@ mod tests {
             let area = layout.target_area(control).unwrap();
             assert_eq!(buffer[(area.x + 1, 0)].fg, color, "{control:?}");
         }
-
-        app.modal = Some(Modal::Tabs(Some(TabId(2))));
-        app.marked_tabs.insert(TabId(1));
-        // Keep focus on the list so no button shows the focus color.
-        app.focus = Some(Control::TabList);
-        let (layout, buffer) = draw(&mut app, WIDE);
-        let overlay = layout.overlay.unwrap();
-        assert_eq!(
-            buffer[(overlay.x, overlay.y)].fg,
-            ACCENT_BLUE,
-            "Tabs border"
-        );
-        for (control, color) in [
-            (Control::TabListSwitch, Some(ACCENT_BLUE)),
-            (Control::TabMove, Some(ACCENT_ORANGE)),
-            (Control::TabListClose, Some(Color::Red)),
-            (Control::TabListDetails, None),
-            (Control::TabAll, None),
-            (Control::TabClear, None),
-        ] {
-            let area = layout.target_area(control).unwrap();
-            let cell = &buffer[(area.x + 1, area.y)];
-            assert_eq!(cell.fg, color.unwrap_or(Color::Reset), "{control:?}");
-        }
-        let row = layout.target_area(Control::TabListRow(TabId(2))).unwrap();
-        let cell = &buffer[(row.right() - 1, row.y)];
-        assert_eq!(
-            (cell.bg, cell.fg),
-            (Color::Cyan, Color::Black),
-            "full-width bar"
-        );
-        // The bar also covers the checkbox and the gap before the label.
-        let mark = layout.target_area(Control::TabMark(TabId(2))).unwrap();
-        for x in mark.x..row.x {
-            assert_eq!(buffer[(x, row.y)].bg, Color::Cyan, "cell {x}");
-        }
-        let other = layout.target_area(Control::TabListRow(TabId(1))).unwrap();
-        assert_eq!(buffer[(other.x + 2, other.y)].bg, Color::Reset);
-        assert!(line(&buffer, overlay.bottom() - 1).contains(" 1 of 2 marked "));
-    }
-
-    /// U4. Tabs puts the selection buttons on top, checkboxes on the left, Back
-    /// at the bottom left and the actions right-aligned, in focus order.
-    #[test]
-    fn tabs_pane_layout_and_focus_order() {
-        let mut app = workspace("Work", &["a.txt", "b.txt", "c.txt"]);
-        app.modal = Some(Modal::Tabs(Some(TabId(1))));
-        let (layout, buffer) = draw(&mut app, WIDE);
-        let overlay = layout.overlay.unwrap();
-        let (left, right, bottom) = (overlay.x + 1, overlay.right() - 1, overlay.bottom() - 2);
-        assert_eq!(
-            layout.target_area(Control::TabAll),
-            Some(Rect::new(left, overlay.y + 1, 12, 1))
-        );
-        assert!(!layout.contains(Control::TabClear), "nothing marked");
-        assert_eq!(
-            layout.target_area(Control::TabMark(TabId(1))),
-            Some(Rect::new(left, overlay.y + 2, 3, 1))
-        );
-        assert_eq!(
-            layout.target_area(Control::TabListRow(TabId(1))).unwrap().x,
-            left + 4
-        );
-        assert_eq!(
-            layout.target_area(Control::TabListBack),
-            Some(Rect::new(left, bottom, 6, 1))
-        );
-        let actions = "[Details] [Switch] [Move to another Session] [Close Tab(s)]";
-        assert!(
-            line(&buffer, bottom).contains(&format!("{actions}│")),
-            "{}",
-            line(&buffer, bottom)
-        );
-        assert_eq!(
-            layout.target_area(Control::TabListClose).unwrap().right(),
-            right
-        );
-        assert_eq!(layout.list_rows(), overlay.height - 4);
-
-        app.marked_tabs.insert(TabId(2));
-        app.focus = Some(Control::TabList);
-        let (layout, buffer) = draw(&mut app, WIDE);
-        assert_eq!(
-            layout.target_area(Control::TabClear),
-            Some(Rect::new(left + 13, overlay.y + 1, 17, 1))
-        );
-        assert!(line(&buffer, overlay.y + 1).contains("[Select All] [Clear Selection]"));
-        let order = [
-            Control::TabAll,
-            Control::TabClear,
-            Control::TabList,
-            Control::TabListBack,
-            Control::TabListDetails,
-            Control::TabListSwitch,
-            Control::TabMove,
-            Control::TabListClose,
-        ];
-        for pair in order.windows(2) {
-            assert_eq!(
-                layout.next(Some(pair[0]), false),
-                Some(pair[1]),
-                "after {:?}",
-                pair[0]
-            );
-        }
-
-        // At 40×8 the actions use compact labels on the row above Back.
-        let (layout, buffer) = draw(&mut app, COMPACT);
-        let overlay = layout.overlay.unwrap();
-        let bottom = overlay.bottom() - 2;
-        assert_eq!(layout.target_area(Control::TabListBack).unwrap().y, bottom);
-        let above = line(&buffer, bottom - 1);
-        assert!(
-            above.contains("│ [Details] [Switch] [Move] [Close]│"),
-            "{above}"
-        );
-        assert_eq!(
-            layout.target_area(Control::TabListClose).unwrap().right(),
-            overlay.right() - 1
-        );
-        assert_eq!(
-            layout.list_rows(),
-            1,
-            "selection row, one list row, two button rows"
-        );
-        assert!(layout.contains(Control::TabListRow(TabId(1))));
-        assert!(layout.contains(Control::TabClear));
     }
 
     #[test]
@@ -5682,7 +5532,7 @@ mod tests {
         use std::sync::Arc;
 
         fn set_status(app: &mut AppState, severity: Severity, message: &str) {
-            app.notify(StatusMessage::new(severity, message));
+            app.show_notice(StatusMessage::new(severity, message));
         }
 
         let mut failures = Vec::new();
@@ -6202,8 +6052,10 @@ mod tests {
     }
 
     /// Click a control anywhere on screen and return what it asks for.
+    /// A click on `control` that is no part of a double-click.
     fn press_control(app: &mut AppState, layout: &LayoutSnapshot, control: Control) -> String {
         let area = layout.target_area(control).expect("visible control");
+        app.forget_click();
         let mut intent = None;
         for kind in [
             MouseEventKind::Down(MouseButton::Left),
@@ -6738,7 +6590,7 @@ mod tests {
         app.screen.stream = Some(remote_stream(PollStatus::default()));
         app.modal = Some(crate::app::Modal::TabDetails {
             tab: Some(TabId(1)),
-            from_tabs: false,
+            pane: None,
             resolved: None,
         });
         for width in [40, 41, 42, 80] {
@@ -6835,7 +6687,7 @@ mod tests {
         app.screen.tabs = vec![TabSummary::sample(TabId(1), "a.txt"), parked].into();
         app.modal = Some(crate::app::Modal::TabDetails {
             tab: Some(TabId(2)),
-            from_tabs: false,
+            pane: None,
             resolved: None,
         });
         for width in [40u16, 50, 60, 80] {
@@ -6869,7 +6721,7 @@ mod tests {
         app.screen.tabs = vec![TabSummary::sample(TabId(1), "a.txt"), parked].into();
         app.modal = Some(crate::app::Modal::TabDetails {
             tab: Some(TabId(2)),
-            from_tabs: false,
+            pane: None,
             resolved: None,
         });
         let text = app.tab_details();
@@ -6902,7 +6754,7 @@ mod tests {
     #[test]
     fn remote_tabs_are_marked_with_at() {
         let mut tab = TabSummary::sample(TabId(1), "data.json");
-        assert_eq!(tab_text(&tab, false), "  data.json");
+        assert_eq!(tab_text(&tab), "data.json");
         tab.stream = Some(crate::editor::StreamStatus {
             remote: Some(std::sync::Arc::new(crate::remote::Status {
                 requested: crate::remote::Url::parse("https://example.com/data.json").unwrap(),
@@ -6910,9 +6762,9 @@ mod tests {
             })),
             ..Default::default()
         });
-        assert_eq!(tab_text(&tab, true), ">@ data.json");
+        assert_eq!(tab_text(&tab), "@ data.json");
         tab.stream.as_mut().unwrap().remote = None;
-        assert_eq!(tab_text(&tab, false), "  data.json");
+        assert_eq!(tab_text(&tab), "data.json");
     }
 
     /// Section selectors and action colors remain legible at both supported layouts.

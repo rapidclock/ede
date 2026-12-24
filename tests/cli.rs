@@ -42,7 +42,7 @@ fn informational_flags_and_argument_errors() {
     for args in [
         vec!["--unknown"],
         vec!["--help", "extra"],
-        vec!["file"; 65],
+        vec!["file"; ede::TAB_LIMIT + 1],
         vec!["--follow"],
         vec!["--follow", "first", "second"],
         vec!["first", "--follow", "second"],
@@ -106,9 +106,9 @@ fn folder_arguments_must_stand_alone() {
 #[test]
 fn incompatible_stream_startup_leaves_input_unread() {
     let mut safe_paths = vec!["--safe-config"];
-    safe_paths.extend(["file"; 64]);
+    safe_paths.extend(["file"; ede::TAB_LIMIT]);
     for args in [
-        vec!["file"; 64],
+        vec!["file"; ede::TAB_LIMIT],
         vec!["--follow", "file"],
         safe_paths,
         vec!["--safe-config", "--follow", "file"],
@@ -132,14 +132,14 @@ fn incompatible_stream_startup_leaves_input_unread() {
     }
 }
 
-/// F12: a pipe takes one of the 64 startup slots. 63 files with a pipe
-/// pass the startup limit (and stop later, at the redirected stdout); 64
+/// F12: a pipe takes one of the 150 startup slots. 149 files with a pipe
+/// pass the startup limit (and stop later, at the redirected stdout); 150
 /// are a usage error. Neither reads the pipe.
 #[test]
 fn pipe_takes_one_of_the_startup_slots() {
     for (count, code, message) in [
-        (63, 1, "requires terminal"),
-        (64, 2, "Maximum 64 startup tabs, including Stdin"),
+        (149, 1, "requires terminal"),
+        (150, 2, "Maximum 150 startup tabs, including Stdin"),
     ] {
         let (read, write_end) = pipe().unwrap();
         write(&write_end, b"retain me").unwrap();
@@ -160,6 +160,24 @@ fn pipe_takes_one_of_the_startup_slots() {
             .unwrap();
         assert_eq!(retained, "retain me");
     }
+}
+
+/// C1: more files than a session holds are a usage error that names the
+/// limit, before the terminal or the profile is touched.
+#[test]
+fn too_many_file_arguments_name_the_limit() {
+    let output = command()
+        .args(vec!["file"; ede::TAB_LIMIT + 1])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("expected at most 150 file paths"),
+        "{stderr}"
+    );
+    assert_plain(&output.stderr);
 }
 
 /// Reject a pipe before consuming any bytes; retain a duplicate reader to prove this.

@@ -259,7 +259,7 @@ pub(super) fn render_bar(
     layout: &LayoutSnapshot,
     bar: Rect,
 ) {
-    frame.render_widget(Clear, bar);
+    clear_box(frame, bar);
     frame.render_widget(
         Block::default()
             .title(search_title(app))
@@ -362,7 +362,7 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
     } else {
         status.message.clone()
     };
-    frame.render_widget(Clear, window);
+    clear_box(frame, window);
     frame.render_widget(
         Block::default()
             .title(search_title(app))
@@ -687,7 +687,7 @@ mod tests {
             app.search.open = true;
             app.search.replace = true;
             app.field_error = Some(
-                "Too many files: 70 need tabs, 64 free. Close tabs or narrow the search. \
+                "Too many files: 170 need tabs, 150 free. Close tabs or narrow the search. \
                  Padding that can never fit in one footer row of any window."
                     .into(),
             );
@@ -781,7 +781,7 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             for (replace, title) in [(false, "Find"), (true, "Find & Replace")] {
                 let mut app = AppState::new();
-                app.notify(crate::status::StatusMessage::new(
+                app.show_notice(crate::status::StatusMessage::new(
                     crate::status::Severity::Info,
                     "Ready",
                 ));

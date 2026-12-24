@@ -10,6 +10,7 @@ use crate::{
         OpenProgress, Request, Response, SaveOutcome, SaveTarget, Snapshot, StorageService,
         TextRange,
     },
+    recovery::catalog::registry::KeptElsewhere,
     spool::Spool,
     syntax,
     text::{
@@ -48,7 +49,7 @@ use recovery::{RetainedScratch, Retention};
 #[cfg(test)]
 pub(crate) use session::DocumentCounts;
 pub(crate) use session::absolute;
-pub(crate) use session::{LineEndingStatus, TabId, TabSummary};
+pub(crate) use session::{GroupSummary, LineEndingStatus, TabId, TabSummary};
 use session::{OpenJob, RunningSave, SaveIntent, Tab, TabState, WaitingGuard};
 /// Tab-local input revokes prepared refreshes while queued intentions retain their charge.
 #[derive(Default)]
@@ -113,6 +114,8 @@ impl ClipboardTransfer {
 /// exit, so a blocked source still cannot hold the exit.
 const CAPTURE_EXIT_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// The message of a tab with nothing to report.
+pub(crate) const READY: &str = "Ready";
 pub(crate) const COPIED_INTERNALLY: &str = "Copied internally";
 pub(crate) const CUT_INTERNALLY: &str = "Cut internally";
 impl ViewControl {
@@ -139,6 +142,7 @@ impl ViewControl {
             Action::Size { .. }
                 | Action::Switch(_)
                 | Action::CycleTab(_)
+                | Action::CollapseGroup { .. }
                 | Action::New
                 | Action::Open(_)
                 | Action::OpenRetained { .. }
@@ -153,6 +157,7 @@ impl ViewControl {
             Action::Guard(after) | Action::SaveGuard(after, _) | Action::Discard(after, _) => {
                 after.target().or(current)
             }
+            Action::GuardInSection(tab, ..) => Some(*tab),
             Action::RecoveryPage { .. }
             | Action::DiscardRetained { .. }
             | Action::SetLanguage(..)
@@ -308,6 +313,15 @@ pub(crate) enum Action {
     ListSessions(Option<crate::recovery::catalog::registry::Cursor>),
     DismissSessions,
     MoveTabs(shared::MoveRequest),
+    /// Pin, unpin or group tabs, or change a group.
+    Placement(shared::PlacementRequest),
+    /// Collapse or expand a group in this window. It can change the active
+    /// tab, so it is ordered and admitted like a tab switch.
+    CollapseGroup {
+        session: crate::recovery::Id,
+        id: crate::recovery::Id,
+        collapsed: bool,
+    },
     CloseSession(shared::CloseCommand),
     SelectSession(crate::recovery::Id),
     NewSession(String),
@@ -339,6 +353,11 @@ pub(crate) enum Action {
     Save(Option<PathBuf>),
     SaveGuard(After, Option<PathBuf>),
     Guard(After),
+    /// Guard the close of a tab that a batch closes because of where it sits.
+    /// The tab is skipped when another window has put it elsewhere. The last
+    /// tab, if any, is the one beside which the batch closes tabs: the window
+    /// shows it when its own tab is closed.
+    GuardInSection(TabId, crate::recovery::catalog::Placement, Option<TabId>),
     Discard(After, Option<JobId>),
     Size {
         width: u16,
@@ -388,7 +407,38 @@ pub(crate) enum ClickSelection {
     Word,
     Line,
 }
+
+/// What an action is about, which decides where a failure of it is told.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Subject {
+    /// The tab that shows. The failure is its message.
+    Tab,
+    /// The session. The tab that shows would still tell of the failure after the
+    /// action has worked.
+    Session,
+    /// The tab that is to be closed. It need not be the one that shows.
+    Closing(TabId),
+}
+
 impl Action {
+    fn subject(&self) -> Subject {
+        match self {
+            Self::RemoveTab(tab) => Subject::Closing(*tab),
+            Self::Placement(_)
+            | Self::CollapseGroup { .. }
+            | Self::ListSessions(_)
+            | Self::SelectSession(_)
+            | Self::NewSession(_)
+            | Self::OpenFolder(_)
+            | Self::RenameSession(..)
+            | Self::SaveFolderPanel(..)
+            | Self::RecoveryPage { .. }
+            | Self::OpenRetained { .. }
+            | Self::DiscardRetained { .. } => Subject::Session,
+            _ => Subject::Tab,
+        }
+    }
+
     /// Input that can move the original caret or change which document owns it.
     pub(crate) fn invalidates_clipboard_target(&self) -> bool {
         match self {
@@ -401,7 +451,9 @@ impl Action {
                         Self::Search(_)
                             | Self::SearchPage(search::results::PageRequest { jump: Some(_), .. })
                             | Self::Guard(_)
+                            | Self::GuardInSection(..)
                             | Self::RemoveTab(_)
+                            | Self::CollapseGroup { .. }
                             | Self::New
                             | Self::Open(_)
                             | Self::OpenSavedVersion(_)
@@ -428,6 +480,7 @@ impl Action {
             }
             Self::Insert(text) => text.capacity(),
             Self::MoveTabs(request) => request.tabs.capacity() * size_of::<TabId>(),
+            Self::Placement(request) => request.bytes(),
             Self::NewSession(name) => name.capacity(),
             Self::RenameSession(_, previous, name) => {
                 previous.as_ref().map_or(0, String::capacity) + name.capacity()
@@ -531,8 +584,11 @@ fn scrolls_combine(v: i64, h: i64, next_v: i64, next_h: i64) -> bool {
 /// UI-facing asynchronous control event, kept separate from the replaceable screen slot.
 #[derive(Clone, Debug)]
 pub(crate) enum Event {
-    MoveWaiting(Arc<shared::MoveGate>, String),
-    Moved(Arc<shared::MoveGate>, Result<(), String>),
+    MoveWaiting(Arc<shared::RequestGate>, String),
+    Moved(Arc<shared::RequestGate>, Result<(), String>),
+    /// The answer to a [`shared::PlacementRequest`] that a dialog waits for:
+    /// done, with the outcome in the status row, or why the dialog stays open.
+    Placed(Arc<shared::RequestGate>, Result<(), shared::NotPlaced>),
     CloseSurvey(Arc<shared::CloseSummary>),
     /// Open the guarded Save As picker for a scratch of the closing session.
     CloseSaveAs(u64, TabId, String),
@@ -540,6 +596,7 @@ pub(crate) enum Event {
     CloseCommitting(u64),
     /// A published close is waiting for its sync to be confirmed.
     CloseWaiting(u64, String),
+    /// A session was closed, with what the status row says about it, or not.
     Closed(u64, Result<String, shared::CloseFailure>),
     Exported(String),
     StreamGuard(u64, After, String),
@@ -554,7 +611,17 @@ pub(crate) enum Event {
     Saved(TabId, SaveResult, String),
     /// A submitted removal failed while closing this tab.
     RemoveFailed(TabId, String),
-    RemoveSkipped(TabId),
+    /// This tab was to be closed, and another window keeps it.
+    RemoveKept {
+        tab: TabId,
+        name: String,
+        reason: String,
+    },
+    /// An approved removal was not made. `true`: the tab is still open.
+    RemoveSkipped(TabId, bool),
+    /// What became of the window rather than of a tab, for the status row. The
+    /// message of a tab that comes to the front with it would be no news.
+    Notice(String),
     Failure(String),
     OpenFailed(String),
     /// A tab that stays open, marked `!`, failed to load: the message and
@@ -608,7 +675,10 @@ pub(crate) struct Screen {
     pub can_replace: bool,
     pub search: Arc<search::Status>,
     pub tab: Option<TabId>,
+    /// The session's tabs in display order.
     pub tabs: Arc<[TabSummary]>,
+    /// Its groups in display order.
+    pub groups: Arc<[GroupSummary]>,
     pub reserved_paths: Arc<[Arc<Path>]>,
     pub document: Option<DocumentId>,
     pub view: Option<Arc<View>>,
@@ -626,13 +696,50 @@ pub(crate) struct Screen {
     pub path: Option<PathBuf>,
     pub modified: bool,
     pub loading: bool,
+    /// What the status row says for this tab.
     pub message: String,
+    /// The last message set by [`Self::report_routine`]. While it equals
+    /// `message`, there is no news.
+    routine: String,
     pub acknowledged: u64,
     /// The Copy/Cut responsible for a retained clipboard status, independent of layout ACKs.
     pub clipboard_sequence: Option<u64>,
     pub pointer_press: Option<u64>,
 }
 impl Screen {
+    /// Say how things stand: a live tab's state, progress, an empty window.
+    ///
+    /// Such a message changes by itself and asks nothing of the user, so a
+    /// notice of the window stays before it (see [`Self::is_routine`]).
+    pub(crate) fn report_routine(&mut self, message: impl Into<String>) {
+        self.message = message.into();
+        self.routine.clone_from(&self.message);
+    }
+
+    /// Say something that may have been [routine](Self::report_routine) before
+    /// and is not now.
+    pub(crate) fn report_news(&mut self, message: impl Into<String>) {
+        self.message = message.into();
+        self.routine.clear();
+    }
+
+    /// Whether `message` tells the user nothing to act on or to know.
+    pub(crate) fn is_routine(&self) -> bool {
+        self.loading || self.is_ready() || self.message == self.routine
+    }
+
+    /// Whether the tab is usable and has nothing to report.
+    pub(crate) fn is_ready(&self) -> bool {
+        !self.loading && self.message == READY
+    }
+
+    /// Whether the source of a live tab, or its latest check, has failed since
+    /// `last`, in a new way.
+    pub(crate) fn has_failed_since(&self, last: &Self) -> bool {
+        let failure = |screen: &Self| Some(screen.stream.as_ref()?.failure()?.to_owned());
+        failure(self).is_some_and(|reason| failure(last) != Some(reason))
+    }
+
     /// The name Auto language detection uses; see [`syntax::Choice::detection_path`].
     pub(crate) fn detection_path(&self, config: &syntax::Config) -> Option<&Path> {
         let remote = self
@@ -667,6 +774,7 @@ impl Default for Screen {
             search: Arc::default(),
             tab: None,
             tabs: Arc::default(),
+            groups: Arc::default(),
             reserved_paths: Arc::default(),
             document: None,
             view: None,
@@ -679,6 +787,7 @@ impl Default for Screen {
             modified: false,
             loading: true,
             message: "Preparing document".into(),
+            routine: String::new(),
             acknowledged: 0,
             clipboard_sequence: None,
             pointer_press: None,
@@ -696,6 +805,8 @@ struct QueueBudget {
 }
 /// A committed transaction whose caret lookup must survive transient read failure/cancellation.
 struct CommittedEdit {
+    /// The tab's `info` is from after this edit.
+    known: bool,
     /// The selection set the edit started from, for Undo.
     before: Selections,
     /// Where each selection's caret belongs in the new revision, in document
@@ -991,15 +1102,17 @@ impl Editor {
             Action::Size { .. }
                 | Action::Scroll(..)
                 | Action::Guard(_)
+                | Action::GuardInSection(..)
                 | Action::Switch(_)
                 | Action::CycleTab(_)
+                | Action::CollapseGroup { .. }
                 | Action::RemoveTab(_)
         ) {
             self.view_cancel.layout.fetch_add(1, Ordering::AcqRel) + 1
         } else {
             self.view_cancel.layout.load(Ordering::Acquire)
         };
-        let navigation_epoch = if matches!(inner, Action::Guard(_)) {
+        let navigation_epoch = if matches!(inner, Action::Guard(_) | Action::GuardInSection(..)) {
             self.view_cancel.navigation.fetch_add(1, Ordering::AcqRel) + 1
         } else {
             self.view_cancel.navigation.load(Ordering::Acquire)
@@ -1189,6 +1302,9 @@ struct Coordinator {
     /// bound, so their working files are removed before the process ends.
     capture_threads: Arc<crate::stream::Threads>,
     stream_guard: Option<After>,
+    /// The tab beside which the batch under way closes tabs. It is shown when
+    /// the batch closes the active one. Each new guard sets or clears it.
+    close_beside: Option<TabId>,
     quit_ready: bool,
     settings_generation: u64,
     default_line_ending: document::Newline,
@@ -1285,6 +1401,7 @@ impl Coordinator {
             reader_slots: Arc::default(),
             capture_threads: Arc::default(),
             stream_guard: None,
+            close_beside: None,
             quit_ready: false,
             settings_generation: 0,
             default_line_ending: document::Newline::default(),
@@ -1340,10 +1457,7 @@ impl Coordinator {
                     // Move the admitted payload; cloning would retain an extra
                     // uncharged String while the active envelope still owns it.
                     let action = std::mem::replace(&mut envelope.action, Action::ClearSelection);
-                    let removing = match action {
-                        Action::RemoveTab(tab) => Some(tab),
-                        _ => None,
-                    };
+                    let subject = action.subject();
                     let result = if envelope.reject_read_only {
                         Err(Error::ReadOnly)
                     } else {
@@ -1352,18 +1466,7 @@ impl Coordinator {
                     let closed = matches!(result, Err(Error::Closed));
                     self.acknowledged = envelope.sequence;
                     if let Err(error) = result {
-                        self.tab.screen.message = if self.tab.pending_edit.is_some() {
-                            format!("Edit committed; caret lookup pending: {error}")
-                        } else {
-                            error.to_string()
-                        };
-                        if !matches!(error, Error::Cancelled | Error::ReadOnly) {
-                            let message = self.tab.screen.message.clone();
-                            self.event(match removing {
-                                Some(tab) => Event::RemoveFailed(tab, message),
-                                None => Event::Failure(message),
-                            });
-                        }
+                        self.report_failure(subject, &error);
                     }
                     let storage_available = self.poll_background();
                     self.publish();
@@ -1436,6 +1539,35 @@ impl Coordinator {
             *slot = Some(self.tab.screen.clone());
         }
     }
+    /// Tell why an action failed, in the status row and in an alert.
+    fn report_failure(&mut self, subject: Subject, error: &Error) {
+        let mut message = error.to_string();
+        if let Subject::Closing(tab) = subject
+            && matches!(error, Error::Io(error) if KeptElsewhere::matches(error))
+        {
+            return self.event(Event::RemoveKept {
+                tab,
+                name: self.shared_name(tab),
+                reason: message,
+            });
+        }
+        if subject == Subject::Tab {
+            if self.tab.pending_edit.is_some() {
+                message = format!("Edit committed; caret lookup pending: {message}");
+            }
+            self.tab.screen.message.clone_from(&message);
+        } else {
+            self.event(Event::Notice(message.clone()));
+        }
+        if matches!(error, Error::Cancelled | Error::ReadOnly) {
+            return;
+        }
+        self.event(match subject {
+            Subject::Closing(tab) => Event::RemoveFailed(tab, message),
+            Subject::Tab | Subject::Session => Event::Failure(message),
+        });
+    }
+
     /// Send rare control events with bounded backpressure and shutdown cancellation.
     fn event(&self, mut event: Event) {
         loop {
@@ -1485,7 +1617,7 @@ impl Coordinator {
                 job.cancel();
             }
             while let Some(progress) = job.take_progress() {
-                self.tab.screen.message = match progress {
+                let message = match progress {
                     OpenProgress::Preview { text, raw_bytes } => {
                         self.tab.screen.preview = Some(text);
                         format!("Loading {raw_bytes} bytes (read-only preview)")
@@ -1494,6 +1626,7 @@ impl Coordinator {
                         format!("Preparing {completed}/{total} bytes")
                     }
                 };
+                self.tab.screen.report_routine(message);
                 self.publish();
             }
             if let Some(completion) = self.service.try_recv()? {
@@ -1800,7 +1933,8 @@ impl Coordinator {
                 | self.poll_retention()?
                 | self.poll_refreshes()?
                 | self.poll_deletions()
-                | self.poll_search()?;
+                | self.poll_search()?
+                | self.settle_shown()?;
             let mut syntax = std::mem::take(&mut self.syntax);
             let syntax_changed = syntax.poll(self);
             self.syntax = syntax;
@@ -2001,6 +2135,7 @@ impl Coordinator {
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 self.tab.pending_edit = Some(CommittedEdit {
+                    known: false,
                     before,
                     endpoints,
                     primary,
@@ -2030,7 +2165,7 @@ impl Coordinator {
             self.tab.screen.message = if history_pruned > 0 {
                 format!("History pruned: {history_pruned} undo entries")
             } else {
-                "Ready".into()
+                READY.into()
             };
             self.tab.preferred = None;
             self.tab.preferred_all.clear();
@@ -2062,11 +2197,9 @@ impl Coordinator {
         let edit = self.tab.pending_edit.take().expect("committed edit");
         let (after, _) = Selections::normalized(&carets, edit.primary);
         self.tab.set_selections(after.clone());
-        self.tab.redo_views.clear();
-        self.tab.undo_views.push_back((edit.before, after));
-        for _ in 0..edit.history_pruned.min(self.tab.undo_views.len() as u64) {
-            self.tab.undo_views.pop_front();
-        }
+        self.tab
+            .undo_views
+            .record(edit.before, after, edit.history_pruned);
         self.tab.preferred = None;
         self.tab.preferred_all.clear();
         Ok(())
@@ -2168,9 +2301,10 @@ impl Coordinator {
     }
     /// Handle one ordered user intention, leaving state intact on a failed edit.
     ///
-    /// Admitting `Guard`, `Switch`, `CycleTab` or `RemoveTab` advances the
-    /// layout epoch (see [`Editor::submit`]), which cancels a layout still
-    /// queued for the active tab, such as the resize after a pane closes.
+    /// Admitting `Guard`, `Switch`, `CycleTab`, `CollapseGroup` or `RemoveTab`
+    /// advances the layout epoch (see [`Editor::submit`]), which cancels a
+    /// layout still queued for the active tab, such as the resize after a pane
+    /// closes.
     /// These actions lay the active tab out only when they change it, so
     /// afterwards a loaded active tab without a view is laid out again rather
     /// than left blank until the next input.
@@ -2181,9 +2315,17 @@ impl Coordinator {
         };
         let restore_view = matches!(
             inner,
-            Action::Guard(_) | Action::Switch(_) | Action::CycleTab(_) | Action::RemoveTab(_)
+            Action::Guard(_)
+                | Action::GuardInSection(..)
+                | Action::Switch(_)
+                | Action::CycleTab(_)
+                | Action::CollapseGroup { .. }
+                | Action::RemoveTab(_)
         );
         self.dispatch(action)?;
+        if !self.parked_action {
+            self.settle_shown()?;
+        }
         if restore_view
             && self.tab.screen.view.is_none()
             && self.tab.screen.document.is_some()
@@ -2229,6 +2371,10 @@ impl Coordinator {
             ));
             return Ok(());
         }
+        // Where a tab sits does not depend on the caret or on a pending edit.
+        if let Action::Placement(request) = action {
+            return self.change_placement(request);
+        }
         if let Action::CloseSession(command) = action {
             self.close_command(command);
             return Ok(());
@@ -2249,6 +2395,10 @@ impl Coordinator {
                     export.defer(action, self.active_sequence);
                     return Ok(());
                 }
+                Action::GuardInSection(tab, ..) if *tab == export.tab => {
+                    export.defer(action, self.active_sequence);
+                    return Ok(());
+                }
                 Action::CancelGuard => export.cancel_deferred(),
                 _ => {}
             }
@@ -2260,8 +2410,7 @@ impl Coordinator {
             return Ok(());
         }
         if search::clears_anchor(&action) {
-            self.search.status.current = None;
-            self.search.clear_stream_anchor();
+            self.search.leave_match();
         }
         if matches!(
             action,
@@ -2284,6 +2433,7 @@ impl Coordinator {
         if !matches!(
             action,
             Action::Guard(_)
+                | Action::GuardInSection(..)
                 | Action::Discard(..)
                 | Action::Save(_)
                 | Action::SaveGuard(..)
@@ -2293,6 +2443,7 @@ impl Coordinator {
                 | Action::ForTab(..)
                 | Action::Switch(_)
                 | Action::CycleTab(_)
+                | Action::CollapseGroup { .. }
                 | Action::RemoveTab(_)
                 | Action::CancelOpen(_)
                 | Action::CancelActiveOpen(_)
@@ -2368,7 +2519,7 @@ impl Coordinator {
                     self.list_shared_recovery(generation, cursor, previous)?;
                 }
             }
-            Action::MoveTabs(_) | Action::CloseSession(_) => {
+            Action::MoveTabs(_) | Action::Placement(_) | Action::CloseSession(_) => {
                 unreachable!("handled before edit reconciliation")
             }
             Action::ListSessions(after) => self.list_sessions(after)?,
@@ -2483,12 +2634,20 @@ impl Coordinator {
             }
             Action::Switch(tab) => self.switch_tab(tab)?,
             Action::CycleTab(backwards) => self.cycle_tab(backwards)?,
+            Action::CollapseGroup {
+                session,
+                id,
+                collapsed,
+            } => self.collapse_group(session, id, collapsed)?,
             Action::RemoveTab(tab) if self.close_target_present(tab) => {
                 self.settle_pending_save(tab, false)?;
                 self.retire_shared_tab(tab)?;
-                self.remove_tab(tab)?;
+                self.remove_guarded_tab(tab)?;
             }
-            Action::RemoveTab(tab) => self.event(Event::RemoveSkipped(tab)),
+            Action::RemoveTab(id) => {
+                let open = self.tabs.iter().any(|tab| tab.id == id);
+                self.event(Event::RemoveSkipped(id, open));
+            }
             Action::CancelOpen(tab) => self.cancel_open(tab)?,
             Action::CancelActiveOpen(switch) => self.cancel_active_open(switch)?,
             Action::CancelGuard => {
@@ -2516,6 +2675,9 @@ impl Coordinator {
                 }
             }
             Action::Guard(after) => self.guard(after)?,
+            Action::GuardInSection(tab, section, beside) => {
+                self.guard_in_section(tab, section, beside)?;
+            }
             Action::SaveGuard(after, path) => self.save_for_guard(after, path)?,
             Action::Discard(after, acknowledged) => self.discard(after, acknowledged),
             Action::ForTab(tab, action) => self.tab_action(tab, *action)?,
@@ -2781,14 +2943,14 @@ impl Coordinator {
                         // Without a recorded view the carets cannot describe
                         // the restored text: keep the primary alone.
                         self.tab.single();
-                        if command == Command::Undo {
-                            if let Some(entry) = self.tab.undo_views.pop_back() {
-                                self.tab.set_selections(entry.0.clone());
-                                self.tab.redo_views.push(entry);
-                            }
-                        } else if let Some(entry) = self.tab.redo_views.pop() {
-                            self.tab.set_selections(entry.1.clone());
-                            self.tab.undo_views.push_back(entry);
+                        let views = &mut self.tab.undo_views;
+                        let selections = if command == Command::Undo {
+                            views.undo()
+                        } else {
+                            views.redo()
+                        };
+                        if let Some(selections) = selections {
+                            self.tab.set_selections(selections);
                         }
                         self.tab.whole_word = false;
                     }
@@ -2832,6 +2994,29 @@ mod tests {
     /// Worker-side fixture uses the real service without a terminal or shared user files.
     pub(super) fn coordinator(options: OpenOptions) -> Coordinator {
         coordinator_with_profile(options, None)
+    }
+
+    /// Start a standard-input stream in the active session and wait for its first bytes.
+    pub(super) fn stream(local: &mut Coordinator) -> (TabId, std::fs::File) {
+        use std::io::Write;
+        let (read, write) = nix::unistd::pipe().unwrap();
+        let mut writer = std::fs::File::from(write);
+        local
+            .add_stream(crate::stream::Source::Stdin(read.into()), true)
+            .unwrap();
+        let tab = local.tab.screen.tab.unwrap();
+        writer.write_all(b"live").unwrap();
+        let deadline = crate::test_support::deadline();
+        while local
+            .state(tab)
+            .and_then(|state| state.info.as_ref())
+            .is_none_or(|info| info.len != 4)
+        {
+            assert!(Instant::now() < deadline, "stream bytes did not arrive");
+            local.poll_background();
+            thread::sleep(Duration::from_millis(5));
+        }
+        (tab, writer)
     }
 
     /// A coordinator whose saves publish under `profile`'s file-save lock,
@@ -3241,7 +3426,7 @@ mod tests {
         worker.action(Action::Command(Command::Copy)).unwrap();
         worker.action(Action::Insert("two".into())).unwrap();
         worker.action(Action::Insert("three".into())).unwrap();
-        assert_eq!(worker.tab.undo_views.len(), 2);
+        assert_eq!(worker.tab.undo_views.undoable(), 2);
         worker.action(Action::Command(Command::Undo)).unwrap();
         let before = contents(&mut worker);
         let position = worker.tab.screen.position;
@@ -3711,6 +3896,7 @@ mod tests {
             wait(&mut local, |local| {
                 local.tab.screen.message == "Refreshed from session"
             });
+            assert!(local.tab.screen.is_routine());
             assert_eq!(contents(&mut local), "peer");
             local.action(Action::Command(Command::Undo)).unwrap();
             assert_eq!(contents(&mut local), "base");
@@ -3804,6 +3990,7 @@ mod tests {
             assert!(Instant::now() < deadline, "peer refresh did not complete");
             thread::sleep(Duration::from_millis(2));
         }
+        assert!(local.tab.screen.is_routine());
         local
             .action(Action::Discard(After::Close(tab), None))
             .unwrap();
@@ -4681,6 +4868,7 @@ mod tests {
         assert!(matches!(response, Response::Changed { .. }));
         worker.tab.screen.view = None;
         worker.tab.pending_edit = Some(CommittedEdit {
+            known: false,
             before: before.into(),
             endpoints: vec![1],
             primary: 0,
@@ -4693,7 +4881,7 @@ mod tests {
                 .is_err()
         );
         assert!(worker.tab.pending_edit.is_some());
-        assert_eq!(worker.tab.undo_views.len(), 1);
+        assert_eq!(worker.tab.undo_views.undoable(), 1);
         let mut settings = crate::settings::Values::default();
         settings.set(crate::settings::Scalar::Timeout, Some(20));
         worker
@@ -4712,7 +4900,7 @@ mod tests {
         worker.action(Action::Command(Command::Redo)).unwrap();
         assert_eq!(contents(&mut worker), "Xab");
         assert_eq!(worker.tab.screen.position.caret, 1);
-        assert_eq!(worker.tab.undo_views.len(), 2);
+        assert_eq!(worker.tab.undo_views.undoable(), 2);
     }
     /// Document-start movement does not scan a long offscreen prefix just to compute its old column.
     #[test]
@@ -5078,7 +5266,7 @@ mod ordering_tests {
             Err(Error::Cancelled)
         ));
         assert_eq!(worker.snapshot().unwrap().len(), 0);
-        assert!(worker.tab.undo_views.is_empty());
+        assert_eq!(worker.tab.undo_views.undoable(), 0);
     }
     /// Cancel reaches Open before execution; a later admitted replacement remains usable.
     #[test]
@@ -6217,9 +6405,9 @@ mod search_tests {
 
     /// Maximum session membership retains bounded reports and survives repeated cancellation.
     #[test]
-    fn sixty_four_tabs_and_repeated_cancellation_stay_within_shared_budget() {
+    fn a_full_session_and_repeated_cancellation_stay_within_shared_budget() {
         let mut worker = super::tests::coordinator(OpenOptions::default());
-        for index in 0..64 {
+        for index in 0..crate::TAB_LIMIT {
             if index != 0 {
                 worker.add_new().unwrap();
             }
@@ -6230,10 +6418,10 @@ mod search_tests {
         request.browse = true;
         worker.action(Action::Search(request.clone())).unwrap();
         settle(&mut worker);
-        assert_eq!(worker.search.status.processed, 64);
-        assert_eq!(worker.search.status.changed, 64);
-        assert_eq!(worker.search.status.outcomes.len(), 64);
-        assert_eq!(worker.search.status.rows.count, 64);
+        assert_eq!(worker.search.status.processed, crate::TAB_LIMIT as u64);
+        assert_eq!(worker.search.status.changed, crate::TAB_LIMIT);
+        assert_eq!(worker.search.status.outcomes.len(), crate::TAB_LIMIT);
+        assert_eq!(worker.search.status.rows.count, crate::TAB_LIMIT as u64);
         assert!(!worker.search.status.rows.feedback_incomplete);
         worker.summarize();
         let active = worker.tab.screen.tab.unwrap();
@@ -6251,12 +6439,12 @@ mod search_tests {
             worker.action(Action::CancelSearch).unwrap();
             settle(&mut worker);
             assert!(!worker.search.status.busy);
-            assert!(worker.search.status.outcomes.len() <= 64);
+            assert!(worker.search.status.outcomes.len() <= crate::TAB_LIMIT);
         }
         worker.action(Action::Search(request)).unwrap();
         settle(&mut worker);
-        assert_eq!(worker.search.status.total(), 64);
-        assert_eq!(worker.search.status.rows.live, 64);
+        assert_eq!(worker.search.status.total(), crate::TAB_LIMIT as u64);
+        assert_eq!(worker.search.status.rows.live, crate::TAB_LIMIT as u64);
         let document = worker.document().unwrap();
         let Response::Stats { usage, .. } = worker.call(Request::Stats(document)).unwrap() else {
             panic!("expected storage usage");

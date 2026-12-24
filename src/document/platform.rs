@@ -12,6 +12,28 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Descriptors that opening a document leaves free, so that saving, search,
+/// the catalog and Quit still work in a process that can open no more tabs.
+const SPARE_DESCRIPTORS: u64 = 32;
+
+/// Refuse to open another document, with the system's own "Too many open
+/// files", when fewer than [`SPARE_DESCRIPTORS`] are free.
+///
+/// The open descriptors are counted, not probed: taking the spare ones even
+/// briefly could fail a save running in another thread. A system that does
+/// not list them is not checked, and an open then fails when none is left.
+pub(super) fn check_descriptors() -> io::Result<()> {
+    use nix::sys::resource::{Resource::RLIMIT_NOFILE, getrlimit};
+    let Ok(open) = fs::read_dir("/dev/fd") else {
+        return Ok(());
+    };
+    let (limit, _) = getrlimit(RLIMIT_NOFILE)?;
+    if (open.count() as u64).saturating_add(SPARE_DESCRIPTORS) > limit {
+        return Err(io::Error::from_raw_os_error(libc::EMFILE));
+    }
+    Ok(())
+}
+
 /// Copy a captured immutable prefix without holding an owner or shared cache lock.
 pub(super) fn copy_prefix(
     input: &File,

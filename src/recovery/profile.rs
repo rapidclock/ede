@@ -7,6 +7,7 @@ use super::{
 };
 use std::{
     io,
+    path::PathBuf,
     sync::mpsc::{self, Receiver, SyncSender},
     thread::{self, JoinHandle},
 };
@@ -83,18 +84,60 @@ impl Profile {
     }
 }
 
-/// Resolve the original receipt before letting a later publication replace it.
+/// Publish `change`, and take one that the disk has not confirmed for a failure.
+#[cfg(test)]
 pub(crate) fn transact(registry: &mut Registry, change: Change) -> io::Result<u64> {
     transact_request(registry, Id::fresh()?, change)
 }
 
+#[cfg(test)]
 pub(crate) fn transact_tab(registry: &mut Registry, change: TabChange) -> io::Result<Tab> {
-    let request = Id::fresh()?;
-    transact_request(registry, request, Change::Tab(change))?;
-    registry.published_tab(request)
+    let (tab, unconfirmed) = transact_tab_made(registry, change)?;
+    unconfirmed.map_or(Ok(tab), Err)
 }
 
-/// Keep a checkpoint or Save As acknowledgement bound to its original intent.
+/// As [`transact_made`], with the row that the change built.
+pub(crate) fn transact_tab_made(
+    registry: &mut Registry,
+    change: TabChange,
+) -> io::Result<(Tab, Option<io::Error>)> {
+    let request = Id::fresh()?;
+    let (_, unconfirmed) = transact_made(registry, request, Change::Tab(change))?;
+    Ok((registry.published_tab(request)?, unconfirmed))
+}
+
+/// Publish a new session and return its ID. One that only the disk has not
+/// confirmed is made: attaching to it reads the catalog, which confirms it.
+pub(crate) fn create_session(
+    registry: &mut Registry,
+    name: String,
+    folder: Option<PathBuf>,
+) -> io::Result<Id> {
+    let change = Change::Create { name, folder };
+    let (generation, _) = transact_made(registry, Id::fresh()?, change)?;
+    registry.created_at(generation)
+}
+
+/// Publish `change` as the generation returned, and tell what is wrong when only
+/// the disk has not confirmed it. The catalog has it by then: every window reads
+/// it, the next publication confirms it, and making it again would find it made.
+/// A caller that took it for a failure would go on without what every other
+/// window sees.
+pub(crate) fn transact_made(
+    registry: &mut Registry,
+    request: Id,
+    change: Change,
+) -> io::Result<(u64, Option<io::Error>)> {
+    match transact_request(registry, request, change) {
+        Ok(generation) => Ok((generation, None)),
+        Err(error) => match registry.unconfirmed(request) {
+            Some(generation) => Ok((generation, Some(error))),
+            None => Err(error),
+        },
+    }
+}
+
+/// Keep a checkpoint's acknowledgement bound to its original intent.
 pub(crate) fn transact_protected_tab(
     registry: &mut Registry,
     request: Id,
@@ -121,7 +164,7 @@ pub(crate) fn reap_streams(registry: &mut Registry, session: Id) -> io::Result<(
         } else {
             TabChange::Reap(dead.at, dead.owner)
         };
-        match transact(registry, Change::Tab(change)) {
+        match transact_made(registry, Id::fresh()?, Change::Tab(change)) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             result => {
                 result?;

@@ -223,7 +223,7 @@ impl Coordinator {
                 (set, _) = Selections::normalized(&all, primary);
                 set.whole_word = true;
                 if kind != Occurrence::All {
-                    return self.select_occurrences(set, "Ready", Reveal::Caret);
+                    return self.select_occurrences(set, READY, Reveal::Caret);
                 }
             } else if set.primary.selection().is_empty() {
                 self.tab.screen.message = "No word at caret".into();
@@ -325,11 +325,7 @@ impl Coordinator {
         });
         let (mut set, _) = Selections::normalized(&all, all.len() - 1);
         set.whole_word = whole_word;
-        let message = if wrapped {
-            "Wrapped to the top"
-        } else {
-            "Ready"
-        };
+        let message = if wrapped { "Wrapped to the top" } else { READY };
         self.select_occurrences(
             set,
             message,
@@ -1058,12 +1054,12 @@ mod tests {
         // Nothing to delete at any caret: no edit and no undo step.
         let mut worker = worker_with("ab");
         key(&mut worker, Command::Move(Movement::Finish, false));
-        let steps = worker.tab.undo_views.len();
+        let steps = worker.tab.undo_views.undoable();
         select(&mut worker, &[at(2, 2)], 0);
         click(&mut worker, 0, false, PointerGesture::Toggle);
         select(&mut worker, &[at(2, 2)], 0);
         key(&mut worker, Command::Delete);
-        assert_eq!(worker.tab.undo_views.len(), steps);
+        assert_eq!(worker.tab.undo_views.undoable(), steps);
     }
 
     /// A plain in-memory text with selections, for ASCII and LF: the edit
@@ -1240,11 +1236,11 @@ mod tests {
         key(&mut worker, Command::Copy);
         select(&mut worker, &[at(4, 7), at(12, 15)], 1);
         let before = selections(&worker);
-        let steps = worker.tab.undo_views.len();
+        let steps = worker.tab.undo_views.undoable();
         let unchanged = |worker: &mut Coordinator| {
             assert_eq!(contents(worker), "old one two one");
             assert_eq!(selections(worker), before);
-            assert_eq!(worker.tab.undo_views.len(), steps);
+            assert_eq!(worker.tab.undo_views.undoable(), steps);
             assert_eq!(clipboard(worker), "old");
         };
         fault.0.store(true, Ordering::Release);
@@ -1291,7 +1287,7 @@ mod tests {
         select(&mut worker, &[at(15, 19), at(0, 3), at(5, 5), at(9, 14)], 0);
         key(&mut worker, Command::Copy);
         assert_eq!(clipboard(&worker), "one\r\nthree\r\nfour");
-        let steps = worker.tab.undo_views.len();
+        let steps = worker.tab.undo_views.undoable();
         key(&mut worker, Command::Cut);
         assert_eq!(clipboard(&worker), "one\r\nthree\r\nfour");
         assert_eq!(contents(&mut worker), " two\r\n ");
@@ -1300,7 +1296,7 @@ mod tests {
             [0, 2, 6, 7],
             "the bare caret kept its place"
         );
-        assert_eq!(worker.tab.undo_views.len(), steps + 1);
+        assert_eq!(worker.tab.undo_views.undoable(), steps + 1);
         key(&mut worker, Command::Undo);
         assert_eq!(contents(&mut worker), "one two\r\nthree four");
         // A document without a line ending joins with the default, LF.
@@ -1349,10 +1345,10 @@ mod tests {
         select(&mut worker, &[at(8, 9), at(10, 11)], 0);
         key(&mut worker, Command::Paste);
         assert_eq!(contents(&mut worker), "one two\none two");
-        let steps = worker.tab.undo_views.len();
+        let steps = worker.tab.undo_views.undoable();
         key(&mut worker, Command::Undo);
         assert_eq!(contents(&mut worker), "one two\nx y");
-        assert_eq!(worker.tab.undo_views.len(), steps - 1);
+        assert_eq!(worker.tab.undo_views.undoable(), steps - 1);
     }
 
     /// A7 guard: a delayed cut or paste is bound to the whole selection set
@@ -1691,10 +1687,10 @@ mod tests {
         key(&mut worker, Command::Move(Movement::Right, false));
         assert_eq!(carets(&worker), [3, 11, 20]);
         select(&mut worker, &[at(0, 3), at(8, 11), at(17, 20)], 2);
-        let steps = worker.tab.undo_views.len();
+        let steps = worker.tab.undo_views.undoable();
         worker.action(Action::Insert("emu".into())).unwrap();
         assert_eq!(contents(&mut worker), "emu dog emu bird emu");
-        assert_eq!(worker.tab.undo_views.len(), steps + 1);
+        assert_eq!(worker.tab.undo_views.undoable(), steps + 1);
         key(&mut worker, Command::Undo);
         assert_eq!(contents(&mut worker), "cat dog cat bird cat");
         assert_eq!(ranges(&worker), [0..3, 8..11, 17..20]);

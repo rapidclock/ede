@@ -73,12 +73,13 @@ impl Coordinator {
             let content =
                 content_of(&row).ok_or_else(|| io::Error::other("Expected retained scratch"))?;
             let _pinned = registry.pin_scratch(at, content)?;
-            transact_tab(registry, TabChange::RestoreRetained(at))
+            transact_tab_made(registry, TabChange::RestoreRetained(at))
         });
         match result {
-            Ok(row) => {
+            Ok((row, unconfirmed)) => {
                 shared.refresh_after_publication();
                 self.configure_shared_row(local, row, true)?;
+                self.tell_unconfirmed("Opened the scratch", unconfirmed);
                 self.switch_tab(local)
             }
             Err(error) => {
@@ -95,11 +96,22 @@ impl Coordinator {
     ) -> Result<(), Error> {
         let LoadAuthority(at, content) = self.recovery_authority(generation, id)?;
         let shared = self.shared.as_mut().ok_or(Error::Closed)?;
-        shared.profile.call(move |registry| {
-            transact(registry, Change::Tab(TabChange::Remove { at, content }))
+        let (_, unconfirmed) = shared.profile.call(move |registry| {
+            let change = Change::Tab(TabChange::Remove { at, content });
+            transact_made(registry, Id::fresh()?, change)
         })?;
         shared.refresh_after_publication();
+        // The list reads the catalog, which confirms the change. When it fails,
+        // the scratch is gone all the same.
         self.list_shared_recovery(generation, None, false)
+            .map_err(|error| {
+                const DONE: &str = "Discarded the scratch";
+                let text = match unconfirmed {
+                    Some(open) => unconfirmed_text(DONE, &open),
+                    None => format!("{DONE}. The list could not be read: {error}"),
+                };
+                io::Error::other(text).into()
+            })
     }
 }
 
@@ -227,5 +239,85 @@ mod tests {
         let relisted = page(&inbox, 9);
         let ids: Vec<_> = relisted.rows.iter().map(|row| row.id).collect();
         assert_eq!(ids, [kept]);
+    }
+
+    /// What the disk does not confirm is made all the same: a scratch that is
+    /// opened or discarded leaves the page. The user hears what is open then;
+    /// the list that follows a discard has confirmed it.
+    #[test]
+    fn an_answer_that_stays_uncertain_is_made_and_reported() {
+        use crate::editor::shared::tests::FailSync;
+        let root = tempfile::tempdir().unwrap();
+        let fail = Arc::new(FailSync::default());
+        let options = crate::recovery::Options {
+            faults: Some(fail.clone()),
+            ..profile(&root)
+        };
+        let (mut local, inbox) = window(&options, true);
+        let session = local.session_scope().unwrap();
+        let opened = format!("Opened the scratch. {}", FailSync::OPEN);
+        for (open, expected) in [(true, vec![opened]), (false, Vec::new())] {
+            let scratch = retained_scratch(&options, session, "");
+            local.list_shared_recovery(9, None, false).unwrap();
+            assert_eq!(page(&inbox, 9).rows.len(), 1);
+            let tabs = local.tabs.len();
+            fail.arm();
+            if open {
+                local.open_shared_retained(9, scratch).unwrap();
+                assert_eq!(local.tabs.len(), tabs + 1);
+                assert_eq!(local.tab.screen.tab, local.tabs.last().map(|tab| tab.id));
+                local.list_shared_recovery(9, None, false).unwrap();
+            } else {
+                local.discard_shared_retained(9, scratch).unwrap();
+                assert_eq!(local.tabs.len(), tabs);
+            }
+            assert!(fail.is_over());
+            let (mut told, mut left) = (Vec::new(), None);
+            for event in inbox.try_iter() {
+                match event {
+                    Event::Notice(message) => told.push(message),
+                    Event::RecoveryPage(9, page) => left = Some(page.rows.len()),
+                    _ => {}
+                }
+            }
+            assert_eq!(told, expected);
+            assert_eq!(left, Some(0));
+        }
+    }
+
+    /// The list that follows a discard fails, and would have confirmed it or had
+    /// nothing to confirm. The user hears that the scratch is gone all the same.
+    #[test]
+    fn a_discard_is_told_when_the_list_after_it_fails() {
+        use crate::editor::shared::tests::FailSync;
+        let root = tempfile::tempdir().unwrap();
+        let fail = Arc::new(FailSync::default());
+        let options = crate::recovery::Options {
+            faults: Some(fail.clone()),
+            ..profile(&root)
+        };
+        let (mut local, inbox) = window(&options, true);
+        let session = local.session_scope().unwrap();
+        let unread = "The list could not be read: injected directory sync failure";
+        // The syncs that the disk accepts first, and those that it refuses then.
+        for (passes, refused, open) in [(0, 3, FailSync::OPEN), (1, 1, unread)] {
+            let scratch = retained_scratch(&options, session, "");
+            local.list_shared_recovery(9, None, false).unwrap();
+            assert_eq!(page(&inbox, 9).rows.len(), 1);
+            fail.arm();
+            fail.passes.store(passes, Ordering::Release);
+            fail.more.store(refused - 1, Ordering::Release);
+            let discard = Action::DiscardRetained {
+                generation: 9,
+                scratch,
+            };
+            assert_eq!(discard.subject(), Subject::Session);
+            let told = local.action(discard).unwrap_err();
+            assert!(fail.is_over());
+            assert_eq!(told.to_string(), format!("Discarded the scratch. {open}"));
+            assert_eq!(inbox.try_iter().count(), 0, "it is told once");
+            local.list_shared_recovery(9, None, false).unwrap();
+            assert_eq!(page(&inbox, 9).rows.len(), 0);
+        }
     }
 }

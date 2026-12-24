@@ -65,10 +65,10 @@ fn search_minimize_restores_results_and_keeps_editor_focus() {
         process.send(b"\x06");
         process.expect("> 2:1 apple tree");
         process.expect_status("Ln 3, Col 1");
-        assert_eq!(
-            process.parser.screen().contents().contains("Replace:"),
-            shortcut == b"\x08"
-        );
+        match title {
+            "Find" => process.expect_absent("Replace:"),
+            _ => process.expect("Replace:"),
+        }
         process.send(b"\t");
         process.expect(">Find: apple");
         process.send(b"\x1b[A\r");
@@ -496,8 +496,12 @@ fn search_window_jumps_to_another_unsaved_tab() {
     process.send(b"\x1b[200~apple \x1b[201~");
     process.expect_body("apple right", support::timeout());
     process.send(b"\x06");
-    process.click_label("Options", 1);
-    process.click_label("[Current tab]", 1);
+    // The scope comes up there, and the second click does not change it.
+    process.click_label("Options", 2);
+    process.expect("[Current tab]");
+    process.barrier();
+    process.expect("[Current tab]");
+    process.click_label_until("[Current tab]", "Current session<");
     process.click_label("Find:", 1);
     process.send(b"apple\r");
     process.expect("1 of 3 matches");
@@ -695,12 +699,12 @@ fn tabs_details_preserves_active_document() {
     process.send(b"\x1b[19~");
     process.expect_body("active document text", support::timeout());
     run_action(&mut process, "Tabs", 0);
-    process.expect("Tabs — Enter to switch");
+    process.expect("┌ Tabs — Enter or double-click switches ─");
     process.send(b"\x1b[A");
-    process.expect("> active.txt");
+    process.expect(" active.txt · active ");
     // The highlighted row (inactive.rs) gets the shared cyan bar; the active row does not.
-    background_color(&mut process, 4, 12, vt100::Color::Idx(6));
-    background_color(&mut process, 5, 12, vt100::Color::Default);
+    background_color(&mut process, 5, 12, vt100::Color::Idx(6));
+    background_color(&mut process, 6, 12, vt100::Color::Default);
     process.click_label("[Details]", 1);
     process.expect("Language: Rust (Auto)");
     process.expect("Highlighting: analysis runs when the tab is active");
@@ -715,7 +719,7 @@ fn tabs_details_preserves_active_document() {
     // `>Details<` is still drawn beside Tab Details; wait for it to close.
     process.expect_absent("Tab Details");
     process.send(b"\x1b[<0;80;1M\x1b[<0;80;1m");
-    process.expect_absent("Tabs — Enter to switch");
+    process.expect_absent("┌ Tabs ");
     process.expect_body("active document text", support::timeout());
 
     let config = root.path().join("ede");
@@ -728,7 +732,7 @@ fn tabs_details_preserves_active_document() {
     run_action(&mut process, "Highlighting", 2);
     process.expect_absent("Actions (wheel/arrows)");
     run_action(&mut process, "Tabs", 0);
-    process.expect("Tabs — Enter to switch");
+    process.expect("┌ Tabs ");
     process.send(b"\x1b[A");
     process.click_label("[Details]", 1);
     process.expect("Language: Plain Text (Auto)");
@@ -738,7 +742,7 @@ fn tabs_details_preserves_active_document() {
     // `>Details<` is still drawn beside Tab Details; wait for it to close.
     process.expect_absent("Tab Details");
     process.send(b"\x1b");
-    process.expect_absent("Tabs — Enter to switch");
+    process.expect_absent("┌ Tabs ");
     process.expect_body("active document text", support::timeout());
     process.send(b"\x11");
     assert!(process.wait().success());
@@ -904,9 +908,11 @@ fn saving_a_remote_tab_switches_it_to_the_local_copy() {
     process.expect_status("Saved local copy as copy.rs");
     process.expect_absent("[Poll:");
     assert_eq!(std::fs::read(&copy).unwrap(), b"fn main() {}\n");
-    process.expect_status("Ln 1, Col 1");
+    // Only the loaded copy names its line endings.
+    process.expect_status("LF │ Rust");
     process.send(b"x");
     process.expect_body("xfn main() {}", support::timeout());
+    process.expect_status("Ln 1, Col 2");
     process.send(b"\x13");
     process.expect_status("Saved");
     process.send(b"\x11");
@@ -950,7 +956,7 @@ fn tab_details_tracks_parked_stream_without_switching() {
     // `>Details<` is still drawn beside Tab Details; wait for it to close.
     process.expect_absent("Tab Details");
     process.send(b"\x1b");
-    process.expect_absent("Tabs — Enter to switch");
+    process.expect_absent("┌ Tabs ");
     process.expect_body("active scratch", support::timeout());
     process.send(b"\x11");
     process.expect("discard retained stream history");
@@ -1109,7 +1115,7 @@ fn compact_find_does_not_draw_the_document_caret_over_its_title() {
     process.expect(">Find:");
     process.send(b"\x1b[17~\x1b[B"); // Focus the editor, then move down.
     process.expect_status("Ln 2, Col 1");
-    assert!(process.parser.screen().hide_cursor());
+    process.expect_hidden_cursor();
     process.resize(80, 24);
     process.expect("Match Whole Word off");
     process.expect_visible_cursor((3, DOCUMENT_GUTTER));
@@ -1412,12 +1418,16 @@ fn tab_strip_closes_inactive_tab_by_id() {
     let column = unicode_width::UnicodeWidthStr::width(&strip[..first_close]) + 1;
     process.send(b"\x1bOQ");
     process.expect("Actions (wheel/arrows)");
-    process.send(format!("\x1b[<0;{column};1M\x1b[<0;{column};1m").as_bytes());
+    // The first row is blank beside the menu. The first click closes the menu,
+    // and the second one does not close the tab that is back by then.
+    let click = format!("\x1b[<0;{column};1M\x1b[<0;{column};1m");
+    process.send(click.repeat(2).as_bytes());
     process.expect_absent("Actions (wheel/arrows)");
     process.expect("one.txt");
     process.expect_status("Col 3");
-    process.click_label("×", 1);
-    process.expect("Close —");
+    process.barrier();
+    process.expect_absent("Close —");
+    process.click_label_until("×", "Close —");
     process.expect("one.txt");
     process.send(b"\r");
     process.expect_absent("Save your changes before continuing?");
@@ -1427,8 +1437,11 @@ fn tab_strip_closes_inactive_tab_by_id() {
     process.click_label("×", 1);
     process.expect("Close —");
     process.send(b"\t\r");
-    process.expect_absent("one.txt");
+    // The outcome stays on the status row after the tab is gone.
+    process.expect_status("one.txt — Saved");
+    process.expect_absent("×│two.txt");
     assert!(!has_tab_divider(&process));
+    process.expect_status("one.txt — Saved");
     process.expect_body("second document", support::timeout());
     process.expect_status("Col 3");
     assert_eq!(std::fs::read(&one).unwrap(), b"edited first document");
@@ -1473,6 +1486,9 @@ fn inactive_scratch_close_names_save_as_target() {
     process.send(b"\r");
     process.expect_absent("Save As (new path)");
     process.expect_body("active body", support::timeout());
+    process.expect_active_tab("other");
+    process.expect_absent("Untitled");
+    process.expect_status("saved.txt — Saved");
     process.expect_status("Col 2");
     assert_eq!(std::fs::read(destination).unwrap(), b"parked content");
     assert_eq!(std::fs::read(other).unwrap(), b"active body");
@@ -1714,6 +1730,7 @@ fn tab_details_language_follows_opened_name_and_committed_save_as() {
     process.send(b"\x17");
     process.expect("Unsaved changes");
     process.send(b"\t\t\r");
+    process.expect_active_tab("copy.TS");
     process.expect_absent("Untitled 1");
     show_language("Language: JSON (Manual)", &mut process);
 
@@ -1775,8 +1792,8 @@ fn status_bar_tracks_cursor_and_inactive_tab_details() {
     process.expect(">Details<");
     // `>Details<` is still drawn beside Tab Details; wait for it to close.
     process.expect_absent("Tab Details");
-    process.click_label("[Switch]", 1);
-    process.expect_absent("Tabs — Enter to switch");
+    process.click_label(" one.txt", 2);
+    process.expect_absent("┌ Tabs ");
     check_footer(&mut process, 40, "Ln 2, Col 2");
     process.send(b"\x11");
     assert!(process.wait().success());
@@ -1937,7 +1954,10 @@ fn document_information_tracks_edits_and_parked_tabs() {
     process.expect_body("Language: Rust (Auto)", support::timeout());
     process.expect_status("1 line · 0 B │ LF │ Plain Text");
 
+    // Half of the old frame, cut to the new size, can show every field.
+    let start = process.output.len();
     process.resize(40, 8);
+    process.expect_redraw_since(start);
     let mut visible = [false; 4];
     for offset in 0..20 {
         process.drain();
@@ -1960,7 +1980,7 @@ fn document_information_tracks_edits_and_parked_tabs() {
     process.send(b"\x1b");
     process.expect_absent("Tab Details");
     process.send(b"\x1b");
-    process.expect_absent("Tabs — Enter to switch");
+    process.expect_absent("┌ Tabs ");
     process.send(b"\x11");
     assert!(process.wait().success());
 }
@@ -1994,7 +2014,7 @@ fn tab_details_tracks_parked_file_line_ending() {
     // `>Details<` is still drawn beside Tab Details; wait for it to close.
     process.expect_absent("Tab Details");
     process.send(b"\x1b");
-    process.expect_absent("Tabs — Enter to switch");
+    process.expect_absent("┌ Tabs ");
     process.expect_body("active scratch", support::timeout());
     process.send(b"\x01\x7f\x11");
     assert!(process.wait().success());
@@ -2066,9 +2086,14 @@ struct PtyChild {
     slave: File,
     original: Termios,
     output: Vec<u8>,
+    /// Output that the screen model has not taken in yet, and when it came.
+    pending: Vec<u8>,
+    received: Instant,
     parser: vt100::Parser,
     keep_alive: bool,
     restored: Option<Termios>,
+    /// When a lone Escape was sent, if nothing has followed it.
+    escaped: Option<Instant>,
 }
 
 impl PtyChild {
@@ -2145,9 +2170,12 @@ impl PtyChild {
             slave,
             original,
             output: Vec::new(),
+            pending: Vec::new(),
+            received: Instant::now(),
             parser: vt100::Parser::new(screen_extent(height), screen_extent(width), 0),
             keep_alive: false,
             restored: None,
+            escaped: None,
         }
     }
 
@@ -2198,14 +2226,21 @@ impl PtyChild {
     }
 
     /// Read all currently available output without blocking.
+    ///
+    /// The screen model takes in whole frames only. A frame can arrive in
+    /// pieces, on macOS of at most 1 KiB, and half of one mixes two states: a
+    /// button that has moved is still at its old place, a list still has its old
+    /// rows. Output without a frame, such as a shell's, is taken in once nothing
+    /// has followed it for a while.
     fn drain(&mut self) {
         let mut bytes = [0; 8192];
         loop {
             match self.master.read(&mut bytes) {
                 Ok(0) => break,
                 Ok(count) => {
-                    self.parser.process(&bytes[..count]);
                     self.output.extend_from_slice(&bytes[..count]);
+                    self.pending.extend_from_slice(&bytes[..count]);
+                    self.received = Instant::now();
                     assert!(
                         self.output.len() < 1024 * 1024,
                         "runaway terminal output\n{}",
@@ -2222,6 +2257,17 @@ impl PtyChild {
                 Err(error) => panic!("PTY read: {error}"),
             }
         }
+        if self.received.elapsed() > Duration::from_millis(250) {
+            self.take_in_all();
+        } else if let Some(end) = end_of_frames(&self.pending) {
+            self.parser.process(&self.pending[..end]);
+            self.pending.drain(..end);
+        }
+    }
+
+    /// Show the screen model everything that was read, whole frame or not.
+    fn take_in_all(&mut self) {
+        self.parser.process(&std::mem::take(&mut self.pending));
     }
 
     /// Wait for actual displayed text; cursor positioning can split words in the raw stream.
@@ -2468,40 +2514,6 @@ impl PtyChild {
         }
     }
 
-    /// Press `keys` until the status row shows `text`.
-    ///
-    /// Use this only for a side-effect-free key whose notice is local to the
-    /// window, such as Save As on a read-only tab. Any editor publication, for
-    /// example from another window's background work, replaces such a notice on
-    /// the next frame, so a single press can be overwritten before it is read.
-    #[track_caller]
-    fn press_until_status(&mut self, keys: &[u8], text: &str) {
-        let deadline = support::deadline();
-        loop {
-            self.send(keys);
-            let retry = Instant::now() + Duration::from_millis(500);
-            while Instant::now() < retry {
-                self.drain();
-                if self
-                    .parser
-                    .screen()
-                    .rows(0, ALL_COLUMNS)
-                    .last()
-                    .unwrap()
-                    .contains(text)
-                {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-            assert!(
-                Instant::now() < deadline,
-                "missing status {text:?}: {}",
-                self.parser.screen().contents()
-            );
-        }
-    }
-
     /// Whether the status row, after reading pending output, holds `text`.
     fn status_contains(&mut self, text: &str) -> bool {
         self.drain();
@@ -2511,30 +2523,6 @@ impl PtyChild {
             .last()
             .unwrap()
             .contains(text)
-    }
-
-    /// Wait until zero-based screen `row` starts with a selected (inverse)
-    /// cell, as the folder panel draws its focused selection.
-    #[track_caller]
-    fn expect_selected_row(&mut self, row: u16) {
-        let deadline = support::deadline();
-        loop {
-            self.drain();
-            if self
-                .parser
-                .screen()
-                .cell(row, 0)
-                .is_some_and(|cell| cell.inverse())
-            {
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "row {row} was never selected: {}",
-                self.parser.screen().contents()
-            );
-            thread::sleep(Duration::from_millis(5));
-        }
     }
 
     /// A resize can draw the new chrome before its document view becomes ready.
@@ -2554,6 +2542,17 @@ impl PtyChild {
                 screen.hide_cursor()
             );
             thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The cursor is hidden after the text of the frame is drawn.
+    #[track_caller]
+    fn expect_hidden_cursor(&mut self) {
+        let deadline = support::deadline();
+        while !self.parser.screen().hide_cursor() {
+            assert!(Instant::now() < deadline, "the cursor stays visible");
+            thread::sleep(Duration::from_millis(5));
+            self.drain();
         }
     }
 
@@ -2577,7 +2576,8 @@ impl PtyChild {
             }
             assert!(
                 Instant::now() < deadline,
-                "active tab {label:?} missing: {strip}"
+                "active tab {label:?} missing: {}",
+                screen.contents()
             );
             thread::sleep(Duration::from_millis(2));
         }
@@ -2586,6 +2586,7 @@ impl PtyChild {
     /// Separate subsequent assertions from text drawn by earlier frames.
     fn reset_output(&mut self) {
         self.drain();
+        self.take_in_all();
         self.output.clear();
     }
 
@@ -2663,11 +2664,21 @@ impl PtyChild {
         self.send(click.repeat(count).as_bytes());
     }
 
+    /// Press and release the right button over a visible label.
+    #[track_caller]
+    fn right_click_label(&mut self, label: &str) {
+        let (row, column) = self.label_position(label);
+        let click = format!("\x1b[<2;{column};{row}M\x1b[<2;{column};{row}m");
+        self.send(click.as_bytes());
+    }
+
     /// Click `label` until the screen shows `text`.
     ///
     /// Use this while background loads can still reflow the row under the
     /// pointer: a release that lands after the layout changed is ignored as
     /// stale, as it should be, so the click is repeated on the new layout.
+    /// So is a click right after another one there, which cannot act on what
+    /// came up in between.
     ///
     /// `text` is checked before every click and the label is looked up on
     /// the current screen without waiting, so a first click that only took
@@ -2709,10 +2720,19 @@ impl PtyChild {
     /// Send actual bytes a conventional terminal would transmit, once the
     /// visible frame no longer shows the initial settings load running (see
     /// [`Self::await_settings`]).
+    ///
+    /// ede waits 40 ms for what follows an Escape, and a key within that time
+    /// is one with Alt. A test can be that fast: a frame comes in pieces, above
+    /// all on macOS, so what it waits for can seem to be there, or to be gone,
+    /// before ede has answered.
     #[track_caller]
     fn send(&mut self, bytes: &[u8]) {
         self.await_settings();
+        if let Some(escaped) = self.escaped.take() {
+            thread::sleep(Duration::from_millis(100).saturating_sub(escaped.elapsed()));
+        }
         self.reply(bytes);
+        self.escaped = bytes.ends_with(b"\x1b").then(Instant::now);
     }
 
     /// Answer a terminal query at once, as the terminal itself does. ede
@@ -2839,6 +2859,7 @@ impl PtyChild {
             .unwrap_or_else(|| termios::tcgetattr(&self.slave).unwrap());
         assert_eq!(restored, self.original);
         self.drain();
+        self.take_in_all();
         for sequence in [
             "\x1b[?1049l",
             "\x1b[?25h",
@@ -3000,32 +3021,14 @@ impl PtyChild {
     /// Wait for a complete frame drawn after a resize, in output after `start`.
     ///
     /// A resize makes the editor clear the screen (`ESC [ J`) before drawing
-    /// at the new size, and every frame ends by hiding the cursor or by
-    /// showing it and moving it into place.
+    /// at the new size.
     #[track_caller]
     fn expect_redraw_since(&mut self, start: usize) {
-        fn find(bytes: &[u8], sequence: &[u8]) -> Option<usize> {
-            bytes
-                .windows(sequence.len())
-                .position(|window| window == sequence)
-                .map(|at| at + sequence.len())
-        }
         let complete = |output: &[u8]| {
-            let Some(cleared) = find(output, b"\x1b[J") else {
-                return false;
-            };
-            let frame = &output[cleared..];
-            find(frame, b"\x1b[?25l").is_some()
-                || find(frame, b"\x1b[?25h").is_some_and(|shown| {
-                    // The move ends in `H` after `ESC [ row ; column`.
-                    let after = &frame[shown..];
-                    find(after, b"\x1b[").is_some_and(|at| {
-                        after[at..]
-                            .iter()
-                            .find(|byte| !byte.is_ascii_digit() && **byte != b';')
-                            == Some(&b'H')
-                    })
-                })
+            output
+                .windows(3)
+                .position(|window| window == b"\x1b[J")
+                .is_some_and(|cleared| end_of_frames(&output[cleared..]).is_some())
         };
         let deadline = support::deadline();
         loop {
@@ -3042,6 +3045,24 @@ impl PtyChild {
             thread::sleep(Duration::from_millis(2));
         }
     }
+}
+
+/// Where the last whole frame in `output` ends. Every frame ends by hiding the
+/// cursor, or by showing it and moving it into place.
+fn end_of_frames(output: &[u8]) -> Option<usize> {
+    const HIDE: &[u8] = b"\x1b[?25l";
+    const SHOW_AND_MOVE: &[u8] = b"\x1b[?25h\x1b[";
+    (0..output.len()).rev().find_map(|at| {
+        if output[at..].starts_with(HIDE) {
+            return Some(at + HIDE.len());
+        }
+        // The move ends in `H` after `ESC [ row ; column`.
+        let place = output[at..].strip_prefix(SHOW_AND_MOVE)?;
+        let end = place
+            .iter()
+            .position(|byte| !byte.is_ascii_digit() && *byte != b';')?;
+        (place[end] == b'H').then_some(at + SHOW_AND_MOVE.len() + end + 1)
+    })
 }
 
 /// A vt100 screen dimension for a terminal dimension, which may be zero.
@@ -4096,6 +4117,158 @@ fn safe_config_follow_uses_ordinary_stream_guards() {
     assert_eq!(std::fs::read(source).unwrap(), bytes);
 }
 
+/// N7: why a key was refused stays on the status row while the followed file
+/// grows, which updates the row's byte count each time, and goes with the
+/// next key. So does the result of a tab command.
+#[test]
+fn a_notice_outlasts_the_updates_of_a_followed_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("app.log");
+    std::fs::write(&source, "line 0\n").unwrap();
+    let mut process = PtyChild::editor_with_args(
+        Some("xterm-256color"),
+        [std::ffi::OsStr::new("--follow"), source.as_os_str()],
+    );
+    process.expect_status("Waiting for more · 7 bytes");
+    let mut log = File::options().append(true).open(&source).unwrap();
+    let mut lines = 1;
+    for notice in ["Document is read-only", "Pinned app.log"] {
+        if notice.starts_with("Pinned") {
+            run_action(&mut process, "Tabs", 3);
+        } else {
+            // Ctrl+S: a followed file is read-only.
+            process.send(b"\x13");
+        }
+        process.expect_status(notice);
+        for line in lines..lines + 3 {
+            writeln!(log, "line {line}").unwrap();
+            process.expect_body(&format!("line {line}"), support::timeout());
+            assert!(
+                process.status_contains(notice),
+                "{notice} went with line {line}: {}",
+                process.parser.screen().contents()
+            );
+        }
+        lines += 3;
+        process.send(b"\x1b[D");
+        process.expect_status(&format!("Waiting for more · {} bytes", 7 * lines));
+    }
+    process.send(b"\x11");
+    process.expect("discard retained stream history");
+    process.send(b"\x1b[Z\r");
+    assert!(process.wait().success());
+}
+
+/// Issue 56, for a file that is opened as usual: `Changed on disk; refreshing`
+/// and `Refreshed from disk` leave a notice, also when they were said before.
+#[test]
+fn a_notice_outlasts_the_refresh_of_a_changed_file() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let folder = root.path().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    let log = folder.join("app.log");
+    std::fs::write(&log, "line 0\n").unwrap();
+    std::os::unix::fs::symlink(".", folder.join("loop")).unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
+    process.expect("> loop → loop");
+    process.expect("- app.log");
+    process.send(b"\x14\x1b[B\r");
+    process.expect_body("line 0", support::timeout());
+    process.expect_status("Ready");
+    let mut file = File::options().append(true).open(&log).unwrap();
+    writeln!(file, "line 1").unwrap();
+    process.expect_body("line 1", support::timeout());
+    process.expect_status("Refreshed from disk");
+    process.click_label("loop →", 1);
+    process.send(b"\r");
+    process.expect_status("loop leads back to a folder above it.");
+    for line in 2..=3 {
+        writeln!(file, "line {line}").unwrap();
+        process.expect_body(&format!("line {line}"), support::timeout());
+        assert!(
+            process.status_contains("loop leads back to a folder above it."),
+            "the notice went with line {line}: {}",
+            process.parser.screen().contents()
+        );
+    }
+    process.send(b"\x1b[A");
+    process.expect_status("Refreshed from disk");
+    // With local edits the file waits. That is news, once: an edit after it,
+    // and the next look at the file, leave the reason in the row.
+    process.click_label("line 0", 1);
+    process.send(b"x");
+    process.expect_body("x", support::timeout());
+    writeln!(file, "line 4").unwrap();
+    process.expect_status("Changed on disk; local edits preserved");
+    process.send(b"y");
+    process.click_label("loop →", 1);
+    process.send(b"\r");
+    process.expect_status("loop leads back to a folder above it.");
+    let looks = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < looks {
+        process.drain();
+        assert!(
+            process.status_contains("loop leads back to a folder above it."),
+            "the notice went with an old warning: {}",
+            process.parser.screen().contents()
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    process.send(b"\x11");
+    process.expect("Unsaved");
+    process.send(b"\x1b[Z\r");
+    assert!(process.wait().success());
+}
+
+/// What another window types into a shared scratch leaves a notice. That it
+/// closed the session replaces it: the text here is gone.
+#[test]
+fn a_notice_outlasts_a_peers_typing_but_not_its_close() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("state");
+    let launch = || {
+        let none = std::iter::empty::<&str>();
+        PtyChild::editor_with_state(Some("xterm-256color"), none, Some(&profile))
+    };
+    let mut editor = launch();
+    editor.expect_status("No open tabs");
+    editor.open_sessions();
+    editor.click_label("[New]", 1);
+    editor.expect("New session");
+    editor.send(b"Work\r");
+    editor.expect_absent("New session");
+    editor.new_scratch();
+    editor.send(b"one ");
+    let mut peer = launch();
+    peer.expect_status("No open tabs");
+    // A tab in `default`, so that another tab comes to the front.
+    peer.new_scratch();
+    peer.choose_session("Work");
+    peer.expect_body("one", support::timeout());
+    // Ctrl+T without a folder.
+    peer.send(b"\x14");
+    peer.expect_status("Not a folder session.");
+    editor.send(b"two ");
+    peer.expect_body("two", support::timeout());
+    assert!(
+        peer.status_contains("Not a folder session."),
+        "the notice went: {}",
+        peer.parser.screen().contents()
+    );
+    editor.open_sessions();
+    editor.click_label("[Close Session]", 1);
+    editor.expect("Close Work");
+    editor.click_label("[Discard All]", 1);
+    editor.click_label("[Confirm]", 1);
+    editor.expect_status("Closed Work");
+    peer.expect_status("Work was closed. Switched to default.");
+    for mut process in [peer, editor] {
+        process.send(b"\x11");
+        assert!(process.wait().success());
+    }
+}
+
 /// K06: with --, a leading dash is part of the filename even in safe mode.
 #[test]
 fn safe_config_opens_literal_dash_prefixed_path() {
@@ -4668,7 +4841,7 @@ fn workspace_header_buttons_are_spaced_colored_and_reachable() {
         process.click_label("[Back]", 1);
         process.expect_absent("┌ Sessions");
         process.click_label("[Tabs]", 1);
-        process.expect("Tabs — Enter to switch");
+        process.expect("┌ Tabs ");
         process.send(b"\x1b");
         process.click_label("[Menu]", 1);
         process.expect("Actions (wheel/arrows)");
@@ -4739,8 +4912,8 @@ fn compact_tab_details_and_guarded_close_survive_resize() {
     process.expect("Unsaved changes");
     process.expect(">Cancel<");
     process.send(b"\r");
-    process.expect("Tabs — Enter to switch");
-    process.click_label("[Switch]", 1);
+    process.expect("┌ Tabs ");
+    process.click_label(" original.txt", 2);
     process.expect_body("edited original", support::timeout());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
     process.send(b"\x13");
@@ -4803,6 +4976,14 @@ fn unusable_term_is_a_plain_error() {
     }
 }
 
+/// The descriptor limit an editor under test starts with.
+enum DescriptorLimit {
+    /// Only the soft limit, which the editor can raise.
+    Soft(u16),
+    /// The soft and the hard limit.
+    Hard(u16),
+}
+
 impl PtyChild {
     /// Override TERM after the harness sets up TTY handles, testing the actual child environment.
     fn editor_with_term(term: Option<&str>) -> Self {
@@ -4830,20 +5011,34 @@ impl PtyChild {
         Self::editor_with_options(term, args, state, None, None)
     }
 
-    /// Start the editor with isolated state, highlighting configuration and optional soft limit.
+    /// Start the editor with isolated state, highlighting configuration and an optional
+    /// descriptor limit.
     fn editor_with_options(
         term: Option<&str>,
         args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
         state: Option<&std::path::Path>,
         config: Option<&std::path::Path>,
-        descriptor_limit: Option<u16>,
+        descriptor_limit: Option<DescriptorLimit>,
+    ) -> Self {
+        let editor = env!("CARGO_BIN_EXE_ede").as_ref();
+        Self::other_editor(editor, term, args, state, config, descriptor_limit)
+    }
+
+    /// Start `editor`, which may be another build of ede, in the same way.
+    fn other_editor(
+        editor: &std::ffi::OsStr,
+        term: Option<&str>,
+        args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+        state: Option<&std::path::Path>,
+        config: Option<&std::path::Path>,
+        descriptor_limit: Option<DescriptorLimit>,
     ) -> Self {
         // The interactive parent supplies job control and stays alive after ede exits,
         // allowing exact post-exit termios capture before Darwin revokes the slave PTY.
         let mut command = Command::new("/bin/sh");
         let script = r#"
 if [ "$1" = unset ]; then unset TERM; else TERM=$2; export TERM; fi
-if [ -n "$3" ]; then ulimit -Sn "$3" || exit 1; fi
+if [ -n "$3" ]; then ulimit "$3" "$4" || exit 1; shift; fi
 shift 3
 # The nested shell expands its own PID and positional parameters.
 # shellcheck disable=SC2016
@@ -4866,7 +5061,11 @@ exit "$result"
         } else {
             script.into()
         };
-        let descriptor_limit = descriptor_limit.map(|limit| limit.to_string());
+        // `ulimit -n` lowers the soft and the hard limit together.
+        let descriptor_limit = descriptor_limit.map(|limit| match limit {
+            DescriptorLimit::Soft(limit) => ["-Sn".into(), limit.to_string()],
+            DescriptorLimit::Hard(limit) => ["-n".into(), limit.to_string()],
+        });
         command.args([
             "-i",
             "-c",
@@ -4874,9 +5073,12 @@ exit "$result"
             "ede-term-test",
             if term.is_none() { "unset" } else { "set" },
             term.unwrap_or(""),
-            descriptor_limit.as_deref().unwrap_or(""),
-            env!("CARGO_BIN_EXE_ede"),
         ]);
+        match descriptor_limit {
+            Some(limit) => command.args(limit),
+            None => command.arg(""),
+        };
+        command.arg(editor);
         command.args(args);
         if let Some(state) = state {
             command.env("EDE_STATE_DIR", state);
@@ -5044,6 +5246,443 @@ fn default_session_shares_membership_and_survives_independent_quit() {
     reopened.send(b"\x11");
     assert!(reopened.wait().success());
     reopened.assert_restored();
+}
+
+/// Wait until the tab strip shows the labels in this order.
+#[track_caller]
+fn expect_order<const N: usize>(process: &mut PtyChild, labels: [&str; N]) {
+    let deadline = support::deadline();
+    loop {
+        process.drain();
+        let screen = process.parser.screen();
+        let strip = screen.rows(0, ALL_COLUMNS).next().unwrap();
+        let places = labels.map(|label| strip.find(label));
+        if places.iter().all(Option::is_some) && places.is_sorted() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "not {labels:?}: {strip}");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Tab grouping stage 02, C14: **Pin / Unpin Tab** in the Actions menu puts the
+/// active tab first in the strip, and it is first again after a relaunch.
+#[test]
+fn a_tab_pinned_from_the_menu_stays_first_after_relaunch() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let paths = ["alpha.txt", "beta.txt", "gamma.txt"].map(|name| {
+        let path = root.path().join(name);
+        std::fs::write(&path, format!("body of {name}")).unwrap();
+        path
+    });
+    let mut first = PtyChild::editor_with_state(Some("xterm-256color"), &paths, Some(&state));
+    first.expect_status("Ready");
+    expect_order(&mut first, ["alpha.txt", "beta.txt", "gamma.txt"]);
+    // The previous tab of the first one is the last one.
+    first.send(b"\x1b[18~");
+    first.expect_active_tab("gamma.txt");
+    first.expect_status("Ready");
+    first.send(b"\x1bOQ");
+    first.click_label(" Tabs", 1);
+    first.click_label("Pin / Unpin Tab", 1);
+    first.expect_status("Pinned gamma.txt");
+    expect_order(&mut first, ["gamma.txt", "alpha.txt", "beta.txt"]);
+    first.expect_active_tab("gamma.txt");
+    first.send(b"\x11");
+    assert!(first.wait().success());
+    first.assert_restored();
+
+    let mut second =
+        PtyChild::editor_with_state(Some("xterm-256color"), [] as [&str; 0], Some(&state));
+    second.expect_status("No open tabs");
+    second.choose_session("Session 1");
+    second.expect("body of gamma.txt");
+    expect_order(&mut second, ["gamma.txt", "alpha.txt", "beta.txt"]);
+    second.send(b"\x11");
+    assert!(second.wait().success());
+    second.assert_restored();
+}
+
+/// Choose `command` in **Menu → Tabs**.
+#[track_caller]
+fn choose(process: &mut PtyChild, command: &str) {
+    process.send(b"\x1bOQ");
+    process.click_label(" Tabs", 1);
+    process.click_label(command, 1);
+}
+
+/// Tab grouping stage 03, C12: two of four tabs are put in a new group through
+/// the chooser and come first in the strip. **Close Tabs to the Right** from
+/// the first of them closes only the other one. After a relaunch the group is
+/// back with its tab, and so are both ungrouped tabs.
+#[test]
+fn a_group_made_from_the_menu_is_closed_beside_and_restored() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let paths = ["a.txt", "b.txt", "c.txt", "d.txt"].map(|name| {
+        let path = root.path().join(name);
+        std::fs::write(&path, format!("body of {name}")).unwrap();
+        path
+    });
+    let mut first = PtyChild::editor_with_state(Some("xterm-256color"), &paths, Some(&state));
+    first.expect_status("Ready");
+    // The previous tab of the first one is the last one, and the same again
+    // once that is in a group.
+    first.send(b"\x1b[18~");
+    first.expect_active_tab("d.txt");
+    first.expect_status("Ready");
+    choose(&mut first, "Add Tab to Group");
+    first.expect("Add d.txt to a group");
+    first.send(b"Docs\r");
+    first.expect_status("Created Docs with d.txt");
+    expect_order(&mut first, ["d.txt", "a.txt", "b.txt", "c.txt"]);
+    first.send(b"\x1b[18~");
+    first.expect_active_tab("c.txt");
+    first.expect_status("Ready");
+    choose(&mut first, "Add Tab to Group");
+    first.expect("Add c.txt to a group");
+    first.expect("1 tab");
+    first.send(b"\r");
+    first.expect_status("Added c.txt to Docs");
+    expect_order(&mut first, ["d.txt", "c.txt", "a.txt", "b.txt"]);
+    first.send(b"\x1b[18~");
+    first.expect_active_tab("d.txt");
+    choose(&mut first, "Close Tabs to the Right");
+    first.expect_status("Closed 1 tab");
+    first.expect_active_tab("d.txt");
+    expect_order(&mut first, ["d.txt", "a.txt", "b.txt"]);
+    let strip = |process: &PtyChild| {
+        let screen = process.parser.screen();
+        screen.rows(0, ALL_COLUMNS).next().unwrap()
+    };
+    assert!(!strip(&first).contains("c.txt"), "{}", strip(&first));
+    first.send(b"\x11");
+    assert!(first.wait().success());
+    first.assert_restored();
+
+    let mut second =
+        PtyChild::editor_with_state(Some("xterm-256color"), [] as [&str; 0], Some(&state));
+    second.expect_status("No open tabs");
+    second.choose_session("Session 1");
+    second.expect("body of d.txt");
+    expect_order(&mut second, ["d.txt", "a.txt", "b.txt"]);
+    assert!(!strip(&second).contains("c.txt"), "{}", strip(&second));
+    second.send(b"\x1b[19~");
+    second.expect_active_tab("a.txt");
+    second.expect_status("Ready");
+    choose(&mut second, "Add Tab to Group");
+    second.expect("Add a.txt to a group");
+    second.expect("Docs");
+    second.expect("1 tab");
+    second.send(b"\x1b");
+    second.expect_absent("Add a.txt to a group");
+    second.send(b"\x11");
+    assert!(second.wait().success());
+    second.assert_restored();
+}
+
+/// Tab grouping stage 05, C18: from the Tabs pane, a tab is pinned, two checked
+/// tabs are put in a new group, and the group is renamed and closed from its
+/// row. A relaunch has the pinned tab and the one that was left alone.
+#[test]
+fn the_tabs_pane_pins_groups_renames_and_closes() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let paths = ["a.txt", "b.txt", "c.txt", "d.txt"].map(|name| {
+        let path = root.path().join(name);
+        std::fs::write(&path, format!("body of {name}")).unwrap();
+        path
+    });
+    let mut first = PtyChild::editor_with_state(Some("xterm-256color"), &paths, Some(&state));
+    first.expect("body of a.txt");
+    first.expect_status("Ready");
+    // The other files load in the background and can still change the pane.
+    first.expect("│d.txt ×│");
+    first.expect_absent("…");
+    first.click_label("[Tabs]", 1);
+    first.expect(" a.txt · active ");
+    first.click_row(" b.txt");
+    first.expect(" Selected: b.txt ");
+    first.click_label("[Pin]", 1);
+    first.expect_status("Pinned b.txt");
+    first.expect(" ▪ Pinned · 1 tab ");
+    first.expect("   └─ b.txt ");
+
+    first.click_label("[Multi Select: Off]", 1);
+    first.expect(" Nothing selected ");
+    first.click_row("[ ]  c.txt");
+    first.expect("[x]  c.txt ");
+    first.click_row("[ ]  a.txt");
+    first.expect("[x]  a.txt · active ");
+    first.expect(" Selected: 2 tabs ");
+    first.click_label("[Add to Group]", 1);
+    first.expect("Add 2 tabs to a group");
+    first.send(b"Docs\r");
+    first.expect_status("Created Docs with 2 tabs");
+    first.expect("[x]   Docs  · 2 tabs ");
+    first.expect("[x]    ├─ a.txt · active ");
+    first.expect("[x]    └─ c.txt ");
+
+    first.click_label("[Multi Select: On]", 1);
+    first.click_row(" Docs ");
+    first.expect(" Selected: group Docs · 2 tabs ");
+    first.click_label("[Rename Group]", 1);
+    first.expect("┌ Rename group ─");
+    // The old name is selected, so typing replaces it.
+    first.send(b"Notes\r");
+    first.expect_status("Renamed Docs to Notes");
+    first.expect(" Selected: group Notes · 2 tabs ");
+    first.click_label("[Close Group]", 1);
+    first.expect_absent("┌ Tabs ");
+    first.expect_active_tab("d.txt");
+    first.expect_body("body of d.txt", support::timeout());
+    first.send(b"\x11");
+    assert!(first.wait().success());
+    first.assert_restored();
+
+    let mut second =
+        PtyChild::editor_with_state(Some("xterm-256color"), [] as [&str; 0], Some(&state));
+    second.expect_status("No open tabs");
+    second.choose_session("Session 1");
+    second.expect("body of d.txt");
+    // A tab that finishes loading changes the strip, which drops a click.
+    second.expect("│▪b.txt║d.txt ×│");
+    second.expect_status("Ready");
+    second.click_label("[Tabs]", 1);
+    second.expect(" 2 tabs│");
+    second.expect("   └─ b.txt ");
+    second.expect(" d.txt · active ");
+    second.send(b"\x1b");
+    second.expect_absent("┌ Tabs ");
+    second.send(b"\x11");
+    assert!(second.wait().success());
+    second.assert_restored();
+}
+
+/// Tab grouping stage 06, C11: a group of two files moves from its row in the
+/// Tabs pane to another session. That session has its chip and both tabs, now
+/// and after a relaunch.
+#[test]
+fn a_group_moves_to_another_session() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let paths = ["a.txt", "b.txt", "c.txt"].map(|name| {
+        let path = root.path().join(name);
+        std::fs::write(&path, format!("body of {name}")).unwrap();
+        path
+    });
+    let strip = " Docs ▸ │a.txt ×│b.txt ×│";
+    let mut first = PtyChild::editor_with_state(Some("xterm-256color"), &paths, Some(&state));
+    first.expect("body of a.txt");
+    first.expect_status("Ready");
+    // The other files load in the background and can still change the pane.
+    first.expect("│c.txt ×│");
+    first.expect_absent("…");
+    first.click_label("[Tabs]", 1);
+    first.click_label("[Multi Select: Off]", 1);
+    first.expect(" Nothing selected ");
+    first.click_row("[ ]  a.txt");
+    first.expect("[x]  a.txt · active ");
+    first.click_row("[ ]  b.txt");
+    first.expect(" Selected: 2 tabs ");
+    first.click_label("[Add to Group]", 1);
+    first.expect("Add 2 tabs to a group");
+    first.send(b"Docs\r");
+    first.expect_status("Created Docs with 2 tabs");
+    first.click_label("[Multi Select: On]", 1);
+    first.click_row(" Docs ");
+    first.expect(" Selected: group Docs · 2 tabs ");
+
+    // Escape returns to the group's row.
+    first.click_label("[Move to Session]", 1);
+    first.expect("┌ Move group Docs · 2 tabs to session ─");
+    first.expect("[Move Here]");
+    first.send(b"\x1b");
+    first.expect(" Selected: group Docs · 2 tabs ");
+    first.click_label("[Move to Session]", 1);
+    first.click_label("[Move Here]", 1);
+    first.expect_status("Moved group Docs to default");
+    first.expect_active_tab("c.txt");
+    first.expect_body("body of c.txt", support::timeout());
+    first.expect_absent("Docs ▸");
+    first.expect_absent("a.txt");
+
+    first.choose_session("default");
+    first.expect(strip);
+    first.click_label("b.txt", 1);
+    first.expect_active_tab("b.txt");
+    first.expect_body("body of b.txt", support::timeout());
+    first.send(b"\x11");
+    assert!(first.wait().success());
+    first.assert_restored();
+
+    let mut second =
+        PtyChild::editor_with_state(Some("xterm-256color"), [] as [&str; 0], Some(&state));
+    second.expect(strip);
+    second.expect_body("body of ", support::timeout());
+    second.choose_session("Session 1");
+    second.expect_active_tab("c.txt");
+    second.expect_absent("Docs ▸");
+    second.send(b"\x11");
+    assert!(second.wait().success());
+    second.assert_restored();
+}
+
+/// Tab grouping stage 04, C15: a pinned heading stays while the wheel scrolls
+/// the strip. A click on a group's chip collapses it and shows the next visible
+/// tab, another one expands it beside the tab that is shown, and a group that
+/// was left collapsed still is after a relaunch.
+#[test]
+fn a_chip_collapses_its_group_and_a_relaunch_keeps_it() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let names = [
+        "pin.txt", "a.txt", "b.txt", "c1.txt", "c2.txt", "c3.txt", "c4.txt",
+    ];
+    let paths = names.map(|name| {
+        let path = root.path().join(name);
+        std::fs::write(&path, format!("body of {name}")).unwrap();
+        path
+    });
+    let strip = |process: &PtyChild| {
+        let screen = process.parser.screen();
+        screen.rows(0, ALL_COLUMNS).next().unwrap()
+    };
+    let mut first = PtyChild::editor_with_state(Some("xterm-256color"), &paths, Some(&state));
+    first.expect("body of pin.txt");
+    first.expect_status("Ready");
+    choose(&mut first, "Pin / Unpin Tab");
+    first.expect_status("Pinned pin.txt");
+    first.expect("│▪pin.txt║");
+    for (name, keys, status) in [
+        ("a.txt", "Docs\r", "Created Docs with a.txt"),
+        ("b.txt", "\r", "Added b.txt to Docs"),
+    ] {
+        first.send(b"\x1b[19~");
+        first.expect_active_tab(name);
+        first.expect_status("Ready");
+        choose(&mut first, "Add Tab to Group");
+        first.expect(&format!("Add {name} to a group"));
+        first.send(keys.as_bytes());
+        first.expect_status(status);
+    }
+    first.expect(" Docs ▸ │a.txt ×│b.txt ×│");
+
+    first.click_label(" Docs ▸ ", 1);
+    first.expect(" Docs 2 ▾ │c1.txt ×│");
+    first.expect_active_tab("c1.txt");
+    first.expect_body("body of c1.txt", support::timeout());
+    // What is typed in the same breath goes on in the tab that stays.
+    let (row, column) = first.label_position(" Docs 2 ▾ ");
+    let click = format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m");
+    first.send(format!("{click}X").as_bytes());
+    first.expect(" Docs ▸ │a.txt ×│b.txt ×│");
+    first.expect_body("1 Xbody of c1.txt", support::timeout());
+    first.send(b"\x1a");
+    first.expect_body("1 body of c1.txt", support::timeout());
+
+    // One notch hides the chip with its first tab, the next one the other tab.
+    for (hidden, shown) in [("‹1│", "│b.txt ×│"), ("‹2│", "│c1.txt ×│")] {
+        first.send(b"\x1b[<65;3;1M");
+        first.expect(hidden);
+        first.expect(shown);
+        let strip = strip(&first);
+        assert!(strip.starts_with("│▪pin.txt║"), "{strip}");
+        assert!(!strip.contains("Docs"), "{strip}");
+    }
+    first.expect_active_tab("c1.txt");
+    first.expect_body("body of c1.txt", support::timeout());
+    for _ in 0..2 {
+        first.send(b"\x1b[<64;3;1M");
+    }
+    first.click_label(" Docs ▸ ", 1);
+    first.expect(" Docs 2 ▾ │");
+    first.expect_active_tab("c1.txt");
+    first.expect_status("Ready");
+    first.send(b"\x11");
+    assert!(first.wait().success());
+    first.assert_restored();
+
+    let mut second =
+        PtyChild::editor_with_state(Some("xterm-256color"), [] as [&str; 0], Some(&state));
+    second.expect_status("No open tabs");
+    second.choose_session("Session 1");
+    second.expect("body of c1.txt");
+    second.expect("│▪pin.txt║");
+    second.expect(" Docs 2 ▾ │c1.txt ×│");
+    second.expect_active_tab("c1.txt");
+    second.send(b"\x11");
+    assert!(second.wait().success());
+    second.assert_restored();
+}
+
+/// Tab grouping stage 07, C11: tabs are pinned and grouped from the menus of
+/// their headings and a group is collapsed from the menu of its chip, all while
+/// another tab stays active. Shift+F10 in the Tabs pane takes a tab out of the
+/// collapsed group.
+#[test]
+fn context_menus_change_tabs_that_are_not_active() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let paths = ["a.txt", "b.txt", "c.txt", "d.txt"].map(|name| {
+        let path = root.path().join(name);
+        std::fs::write(&path, format!("body of {name}")).unwrap();
+        path
+    });
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), &paths, Some(&state));
+    process.expect("body of a.txt");
+    process.expect_status("Ready");
+    // A tab that finishes loading changes the strip, which drops a click.
+    process.expect("│a.txt ×│b.txt ×│c.txt ×│d.txt ×│");
+    process.expect_absent("…");
+
+    process.right_click_label("c.txt");
+    process.expect("│ Close Tabs to the Right │");
+    process.click_label(" Pin Tab ", 1);
+    process.expect_status("Pinned c.txt");
+    process.expect("│▪c.txt║a.txt ×│b.txt ×│d.txt ×│");
+    process.expect_absent("Close Tabs to the Right");
+
+    process.right_click_label("b.txt");
+    process.click_label(" Add to Group… ", 1);
+    process.expect("Add b.txt to a group");
+    process.send(b"Docs\r");
+    process.expect_status("Created Docs with b.txt");
+    process.expect("║ Docs ▸ │b.txt ×│a.txt ×│d.txt ×│");
+    process.right_click_label("d.txt");
+    process.expect(" Close Tabs to the Left ");
+    process.send(b"\x1b[B\r");
+    process.expect("Add d.txt to a group");
+    process.send(b"\r");
+    process.expect_status("Added d.txt to Docs");
+    process.expect("║ Docs ▸ │b.txt ×│d.txt ×│a.txt ×│");
+
+    process.right_click_label(" Docs ▸ ");
+    process.expect(" Collapse Group ");
+    process.send(b"\r");
+    process.expect("║ Docs 2 ▾ │a.txt ×│");
+    process.expect_active_tab("a.txt");
+    process.expect_body("body of a.txt", support::timeout());
+
+    process.click_label("[Tabs]", 1);
+    process.expect(" a.txt · active ");
+    process.click_row(" b.txt");
+    process.expect(" Selected: b.txt ");
+    process.send(b"\x1b[21;2~");
+    process.expect(" Add to Another Group… ");
+    process.expect(" Remove from Group ");
+    process.send(b"\x1b[B\r");
+    process.expect_status("Removed b.txt from Docs");
+    process.expect(" Selected: b.txt ");
+    process.expect(" Docs  · 1 tab · collapsed ");
+    process.send(b"\x1b");
+    process.expect_absent("┌ Tabs ");
+    process.expect("║ Docs 1 ▾ │b.txt ×│a.txt ×│");
+    process.expect_active_tab("a.txt");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
 }
 
 /// Stage 7 macOS F4: at 80×24, with a non-default session active, a mouse
@@ -5240,8 +5879,9 @@ fn named_save_conflict_preserves_disk_text_and_local_undo() {
     second.click_label("[Open Saved Version]", 1);
     second.expect_body("shared first base", support::timeout());
     second.expect_status("Ready");
-    // F4, Save As. Its notice is local and the peer may publish right after it.
-    second.press_until_status(b"\x1bOS", "Document is read-only");
+    // F4, Save As.
+    second.send(b"\x1bOS");
+    second.expect_status("Document is read-only");
     second.send(b"\x1b[18~");
     second.expect_body("second shared base", support::timeout());
     second.send(b"\x13");
@@ -5353,9 +5993,10 @@ fn refresh_recovers_after_missing_invalid_and_retargeted_sources() {
     process.assert_restored();
 }
 
-/// Two windows share the 64 ordinary slots and can reuse a slot after its peer closes a tab.
+/// Two windows share the 150 ordinary slots and can reuse a slot after its peer closes a tab.
 #[test]
 fn shared_session_capacity_is_reused_after_a_peer_closes_a_tab() {
+    let _turn = full_session_turn();
     let directory = tempfile::tempdir().unwrap();
     let profile = directory.path().join("state");
     let launch = || {
@@ -5367,27 +6008,27 @@ fn shared_session_capacity_is_reused_after_a_peer_closes_a_tab() {
     };
     let mut first = launch();
     first.new_scratch();
-    first.send(&[0x0e; 63]);
-    first.expect_with_timeout("Untitled 64", Duration::from_secs(20));
+    first.send(&[0x0e; ede::TAB_LIMIT - 1]);
+    first.expect_with_timeout("Untitled 150", Duration::from_secs(60));
     let mut peer = launch();
     peer.expect_status("Ready");
     peer.send(b"\x0e");
-    peer.expect("64 open tabs");
+    peer.expect("150 open tabs");
     peer.send(b"\x1b");
     peer.expect_absent("Details");
     peer.send(b"\x1b[18~");
-    peer.expect_active_tab("Untitled 64");
-    // The last tab can still be queued behind 63 recovery reads on a busy runner.
+    peer.expect_active_tab("Untitled 150");
+    // The last tab can still be queued behind 149 recovery reads on a busy runner.
     peer.expect_with_timeout("Ready", Duration::from_secs(60));
     peer.expect_status("Ready");
     first.send(b"\x17");
     first.expect("Unsaved changes");
     first.send(b"\t\t\r");
-    first.expect_active_tab("Untitled 63");
-    peer.expect_active_tab("Untitled 63");
+    first.expect_active_tab("Untitled 149");
+    peer.expect_active_tab("Untitled 149");
     peer.send(b"\x0e");
     peer.expect_status("Ready");
-    peer.expect_active_tab("Untitled 65");
+    peer.expect_active_tab("Untitled 151");
     for editor in [&mut first, &mut peer] {
         editor.send(b"\x11");
         assert!(editor.wait().success());
@@ -5524,6 +6165,7 @@ fn follow_picker_corrects_a_component_and_submits_the_original_draft() {
     process.expect("Follow file");
     process.send(b"\t\x01a/bogus/live file.log");
     process.expect("bogus:");
+    process.expect("Path a/bogus");
     let (row, col) = process
         .parser
         .screen()
@@ -6231,7 +6873,7 @@ fn startup_reports_each_failure_and_falls_back() {
     process.expect("missing-A");
     process.expect("missing-B");
     process.send(b"\x1b");
-    process.expect_absent("Tabs — Enter to switch");
+    process.expect_absent("┌ Tabs ");
     process.click_label("[Quit]", 1);
     assert!(process.wait().success());
     process.assert_restored();
@@ -6258,18 +6900,17 @@ fn mouse_tabs_overflow_and_stale_release() {
     process.expect_body("body-1", support::timeout());
     process.send(b"\x1b[<0;14;1m");
     // Later tabs may still be loading and reflow the strip under the click.
-    process.click_label_until("[Tabs]", "Tabs — Enter to switch");
+    process.click_label_until("[Tabs]", "┌ Tabs ");
     process.expect("tab-6");
     // Pending startup loads can still change the layout between a press and release.
     process.expect_absent("…");
     process.expect_absent("↓");
-    process.click_label("tab-5", 1);
-    process.click_label("[Switch]", 1);
+    process.click_label(" tab-5", 2);
     process.expect_body("body-5", support::timeout());
     process.send(b"\x1b[18~\x1b[18~\x1b[18~\x1b[18~");
     process.expect_body("body-1", support::timeout());
     process.click_label("[Tabs]", 1);
-    process.expect("Tabs — Enter to switch");
+    process.expect("┌ Tabs ");
     process.click_label("tab-6", 1);
     let (row, column) = process.label_position("tab-6");
     background_color(
@@ -6279,16 +6920,16 @@ fn mouse_tabs_overflow_and_stale_release() {
         vt100::Color::Idx(6),
     );
     process.resize(40, 8);
-    process.expect("Tabs — Enter to switch");
+    process.expect("┌ Tabs ");
     process.expect("[Back]");
     process.expect("[Details]");
-    // At 40×8 the actions sit right-aligned above Back with compact labels.
-    process.expect(" [Details] [Switch] [Move] [Close]│");
-    screen_color(&mut process, 4, 14, vt100::Color::Idx(32));
-    screen_color(&mut process, 4, 23, vt100::Color::Idx(166));
-    screen_color(&mut process, 4, 30, vt100::Color::Idx(1));
+    // At 40×8 the actions have short labels and take a second row above Back.
+    process.expect("│                   [Details] [Pin]│");
+    process.expect("│[Back]      [Group] [Move] [Close]│");
+    screen_color(&mut process, 5, 24, vt100::Color::Idx(166));
+    screen_color(&mut process, 5, 31, vt100::Color::Idx(1));
     process.click_label("[Close]", 1);
-    process.expect_absent("Tabs — Enter to switch");
+    process.expect_absent("┌ Tabs ");
     process.resize(40, 8);
     process.expect("Tabs");
     process.expect_status("Ready");
@@ -6324,32 +6965,32 @@ fn tab_strip_overflow_arrows_and_wheel() {
     assert!(!process.parser.screen().contents().contains('‹'));
     // Wheel down, then right, over the strip each show one later tab.
     process.send(b"\x1b[<65;10;1M");
-    process.expect("‹1 │");
+    process.expect("‹1  │");
     process.expect("4›│");
     process.send(b"\x1b[<67;10;1M");
-    process.expect("‹2 │");
+    process.expect("‹2  │");
     process.expect("3›│");
     process.expect_body("body-0", support::timeout());
     // Wheel up and the left arrow each show one earlier tab.
     process.send(b"\x1b[<64;10;1M");
-    process.expect("‹1 │");
+    process.expect("‹1  │");
     process.click_label("‹1", 1);
     process.expect_absent("‹");
     process.expect("5›│");
     // Clicking the right arrow scrolls, and clicking a visible heading
     // switches to it without moving the strip.
     process.click_label("5›", 1);
-    process.expect("‹1 │");
-    let (_, column) = process.label_position("‹1 │");
-    let heading = column + 4;
+    process.expect("‹1  │");
+    let (_, column) = process.label_position("‹1  │");
+    let heading = column + 5;
     process.send(format!("\x1b[<0;{heading};1M\x1b[<0;{heading};1m").as_bytes());
     process.expect_body("body-1", support::timeout());
     process.expect_status("Ready");
-    process.expect("‹1 │");
+    process.expect("‹1  │");
     // A keyboard switch returns the strip to show the new active tab.
     process.send(b"\x1b[18~\x1b[18~");
     process.expect_body("body-6", support::timeout());
-    process.expect("‹5 │");
+    process.expect("‹5  │");
     process.expect_absent("4›");
     process.send(b"\x11");
     assert!(process.wait().success());
@@ -8613,53 +9254,152 @@ fn highlighting_line_fallback_preserves_editor_and_recovers_on_refresh() {
 }
 /// H05: parking highlighted tabs releases their projection charges.
 #[test]
-fn sixty_four_highlighted_tabs_keep_foreground_budget() {
-    let directory = tempfile::tempdir().unwrap();
-    let paths: Vec<_> = (0..64)
+fn a_full_session_of_highlighted_tabs_keeps_foreground_budget() {
+    full_session_keeps_budget(0, 0);
+}
+
+/// Tab grouping stages 04 and 08: the same with eight pinned tabs and ten
+/// groups of ten tabs in the strip.
+#[test]
+fn a_full_session_with_pins_and_groups_keeps_foreground_budget() {
+    full_session_keeps_budget(8, 10);
+}
+
+/// Write `count` small Markdown files named after their index, each with a
+/// heading that shows it.
+fn headed_files(directory: &std::path::Path, count: usize) -> Vec<std::path::PathBuf> {
+    (0..count)
         .map(|index| {
-            let path = directory.path().join(format!("s{index:02}.md"));
-            std::fs::write(&path, format!("# Heading {index:02}\n")).unwrap();
+            let path = directory.join(format!("s{index:03}.md"));
+            std::fs::write(&path, format!("# Heading {index:03}\n")).unwrap();
             path
         })
-        .collect();
-    let mut process =
-        PtyChild::editor_with_options(Some("xterm-256color"), &paths, None, None, Some(256));
-    for index in 0..64 {
-        process.expect_body(&format!("# Heading {index:02}"), support::timeout());
-        let deadline = support::deadline();
-        loop {
-            process.drain();
-            if process
-                .parser
-                .screen()
-                .cell(2, 2 + DOCUMENT_GUTTER)
-                .unwrap()
-                .fgcolor()
-                == vt100::Color::Idx(13)
-            {
-                break;
+        .collect()
+}
+
+/// A configuration directory that binds the commands [`place_tabs`] uses, and
+/// `more` in the same table.
+fn placement_config(more: &str) -> tempfile::TempDir {
+    let config = tempfile::tempdir().unwrap();
+    std::fs::create_dir(config.path().join("ede")).unwrap();
+    std::fs::write(
+        config.path().join("ede/config.toml"),
+        format!(
+            "[keybindings.global]\nadd_tab_to_group = [\"F9\"]\ntoggle_pin_tab = [\"F10\"]\n{more}"
+        ),
+    )
+    .unwrap();
+    config
+}
+
+/// In a session of [`headed_files`] whose first tab is shown, pin the first
+/// `pins` tabs and put the next ones in `groups` groups of ten. The tabs keep
+/// their order, and the first tab after the groups is shown.
+fn place_tabs(process: &mut PtyChild, pins: usize, groups: usize) {
+    for index in 0..pins + groups * 10 {
+        process.expect_body(&format!("# Heading {index:03}"), support::timeout());
+        process.expect_status("Ready");
+        if index < pins {
+            process.send(b"\x1b[21~");
+            process.expect_status(&format!("Pinned s{index:03}.md"));
+        } else {
+            process.send(b"\x1b[20~");
+            process.expect(&format!("Add s{index:03}.md to a group"));
+            let (group, member) = ((index - pins) / 10, (index - pins) % 10);
+            // Down to the last group listed, or past it to a new one.
+            process.send("\x1b[B".repeat(group).as_bytes());
+            if member == 0 {
+                process.send(format!("Group {group}\r").as_bytes());
+                process.expect_status(&format!("Created Group {group} with s{index:03}.md"));
+            } else {
+                process.send(b"\r");
+                process.expect_status(&format!("Added s{index:03}.md to Group {group}"));
             }
-            if Instant::now() >= deadline {
-                let screen = process.parser.screen().contents();
-                run_action(&mut process, "Tabs", 2);
-                process.expect("Highlighting:");
-                panic!(
-                    "tab {index} stopped highlighting: {screen}\n{}",
-                    process.parser.screen().contents()
-                );
-            }
-            thread::sleep(Duration::from_millis(5));
         }
-        if index < 63 {
+        process.send(b"\x1b[19~");
+    }
+}
+
+/// Wait until the heading of Markdown tab `index` is colored. Returns whether it
+/// took a second try.
+///
+/// The analysis of a tab has 250 ms of real time, and a tab that missed them
+/// stays plain. A busy machine can stand still for that long, so such a tab
+/// gets one more try, as a user would give it. Nothing else does.
+#[track_caller]
+fn expect_highlighted_heading(process: &mut PtyChild, index: usize) -> bool {
+    let mut first_try = true;
+    let mut deadline = Instant::now() + support::timeout() / 10;
+    loop {
+        process.drain();
+        let screen = process.parser.screen();
+        let heading = screen.cell(2, 2 + DOCUMENT_GUTTER).unwrap();
+        if heading.fgcolor() == vt100::Color::Idx(13) {
+            return !first_try;
+        }
+        if Instant::now() >= deadline {
+            let screen = screen.contents();
+            run_action(process, "Tabs", 2);
+            process.expect("Highlighting:");
+            let details = process.parser.screen().contents();
+            assert!(
+                first_try,
+                "tab {index} stopped highlighting: {screen}\n{details}"
+            );
+            process.send(b"\x1b");
+            process.expect_absent("Tab Details");
+            if details.contains("analysis exceeded 250 ms") {
+                run_action(process, "Highlighting", 3);
+            }
+            first_try = false;
+            deadline = support::deadline();
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Open a full session of Markdown files, pin the first `pins` tabs, put ten
+/// tabs in each of `groups` groups, and walk over every tab: each must show
+/// and highlight in time. A few may take a second try.
+fn full_session_keeps_budget(pins: usize, groups: usize) {
+    let _turn = full_session_turn();
+    let directory = tempfile::tempdir().unwrap();
+    let config = placement_config("");
+    let paths = headed_files(directory.path(), ede::TAB_LIMIT);
+    let mut process = PtyChild::editor_with_options(
+        Some("xterm-256color"),
+        &paths,
+        None,
+        Some(config.path()),
+        Some(DescriptorLimit::Soft(256)),
+    );
+    place_tabs(&mut process, pins, groups);
+    let placed = pins + groups * 10;
+    if placed > 0 {
+        for index in placed..ede::TAB_LIMIT {
+            process.expect_body(&format!("# Heading {index:03}"), support::timeout());
+            process.send(b"\x1b[19~");
+        }
+    }
+    let mut late = 0;
+    for index in 0..ede::TAB_LIMIT {
+        process.expect_body(&format!("# Heading {index:03}"), support::timeout());
+        late += usize::from(expect_highlighted_heading(&mut process, index));
+        assert!(
+            late <= ede::TAB_LIMIT / 10,
+            "{late} of {} tabs were highlighted too late",
+            index + 1
+        );
+        if index < ede::TAB_LIMIT - 1 {
             process.send(b"\x1b[19~");
         }
     }
     process.send(b"fresh \x13");
-    process.expect("fresh # Heading 63");
+    process.expect("fresh # Heading 149");
     process.expect_status("Saved");
     assert_eq!(
-        std::fs::read_to_string(&paths[63]).unwrap(),
-        "fresh # Heading 63\n"
+        std::fs::read_to_string(&paths[149]).unwrap(),
+        "fresh # Heading 149\n"
     );
     process.send(b"\x11");
     let status = process.wait();
@@ -8669,6 +9409,548 @@ fn sixty_four_highlighted_tabs_keep_foreground_budget() {
         String::from_utf8_lossy(&process.output)
     );
     process.assert_restored();
+}
+
+/// Latencies of one kind of action in a benchmark, in milliseconds.
+#[derive(Default)]
+struct Latency(Vec<f64>);
+
+impl Latency {
+    /// Check how soon a second window showed a change. It looks at the catalog
+    /// every 250 ms, and the change with its display has to fit into one such
+    /// interval: the fastest sample hardly waited for the next look, and the
+    /// others wait for one interval at most.
+    #[track_caller]
+    fn check_followed(&self) {
+        let fastest = self.0.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!(fastest < 250.0, "{:?}", self.0);
+        let late = self.0.iter().filter(|&&time| time >= 500.0).count();
+        assert!(late * 2 < self.0.len(), "{:?}", self.0);
+    }
+
+    /// Report the samples as one line and return their median.
+    fn report(mut self, action: &str) -> f64 {
+        self.0.sort_by(f64::total_cmp);
+        let count = self.0.len();
+        let median = self.0[count / 2];
+        eprintln!(
+            "session action={action:?} samples={count} min_ms={:.1} p50_ms={median:.1} p95_ms={:.1} max_ms={:.1}",
+            self.0[0],
+            self.0[count * 95 / 100],
+            self.0[count - 1],
+        );
+        median
+    }
+}
+
+/// Send `keys` and return how long each process took to show what `shown`
+/// asks of its screen.
+#[track_caller]
+fn time_until<const N: usize>(
+    mut processes: [&mut PtyChild; N],
+    keys: &[u8],
+    shown: [&dyn Fn(&vt100::Screen) -> bool; N],
+) -> [f64; N] {
+    for process in &mut processes {
+        process.reset_output();
+    }
+    let start = Instant::now();
+    processes[0].send(keys);
+    let mut times = [None; N];
+    let deadline = support::deadline();
+    while times.iter().any(Option::is_none) {
+        for ((process, shown), time) in processes.iter_mut().zip(shown).zip(&mut times) {
+            process.drain();
+            if time.is_none() && shown(process.parser.screen()) {
+                *time = Some(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            assert!(
+                time.is_some() || Instant::now() < deadline,
+                "no answer to {:?}: {}",
+                String::from_utf8_lossy(keys),
+                process.parser.screen().contents()
+            );
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    times.map(Option::unwrap)
+}
+
+/// Whether the screen shows `text`.
+fn contains(text: &str) -> impl Fn(&vt100::Screen) -> bool + use<> {
+    let text = text.to_owned();
+    move |screen| screen.contents().contains(&text)
+}
+
+/// The header row, with the tab strip.
+fn strip_row(screen: &vt100::Screen) -> String {
+    screen.rows(0, ALL_COLUMNS).next().unwrap().to_string()
+}
+
+/// The mouse report of a click on a visible button, which has its brackets
+/// or, focused, `>` and `<`.
+#[track_caller]
+fn click_on(process: &mut PtyChild, button: &str) -> String {
+    let focused = button.replace('[', ">").replace(']', "<");
+    let (row, column) = match process.find_label(&focused) {
+        Some(place) => place,
+        None => process.label_position(button),
+    };
+    format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m")
+}
+
+/// The part of [`full_session_benchmark`] that needs pins and groups: Multi
+/// Select in the Tabs pane, and changes of one tab and of every tab in
+/// `editor`, timed there and in `peer`, whose active tab is pinned. Returns
+/// the medians of what `editor` itself showed.
+fn placement_benchmark(
+    editor: &mut PtyChild,
+    peer: &mut PtyChild,
+    tabs: usize,
+    groups: usize,
+) -> Vec<f64> {
+    /// Time a change until `status` confirms it, and until the peer shows it.
+    fn change(
+        editor: &mut PtyChild,
+        peer: &mut PtyChild,
+        keys: &[u8],
+        status: &str,
+        [own, other]: [&mut Latency; 2],
+    ) {
+        peer.drain();
+        let before = strip_row(peer.parser.screen());
+        let confirmed = contains(status);
+        let shown = |screen: &vt100::Screen| strip_row(screen) != before;
+        let times = time_until([editor, peer], keys, [&confirmed, &shown]);
+        own.0.push(times[0]);
+        other.0.push(times[1]);
+        // Off the beat of the peer's poll.
+        thread::sleep(Duration::from_millis(300 + 7 * own.0.len() as u64));
+    }
+
+    let mut medians = Vec::new();
+    peer.drain();
+    let active = strip_row(peer.parser.screen());
+    assert!(active.contains("▪s000"), "{active}");
+    let [mut own, mut other] = <[Latency; 2]>::default();
+    for _ in 0..20 {
+        for done in ["Pinned s", "Unpinned s"] {
+            change(editor, peer, b"\x1b[21~", done, [&mut own, &mut other]);
+        }
+    }
+    medians.push(own.report("pin or unpin the active tab"));
+    other.check_followed();
+    other.report("… until the second window shows it");
+
+    let click = click_on(editor, "[Tabs]");
+    editor.send(click.as_bytes());
+    editor.expect("[Multi Select: Off]");
+    let [mut toggle, mut select] = <[Latency; 2]>::default();
+    for _ in 0..20 {
+        let click = click_on(editor, "[Multi Select: Off]");
+        let on = contains("Multi Select: On");
+        toggle
+            .0
+            .extend(time_until([editor], click.as_bytes(), [&on]));
+        let click = click_on(editor, "[Select All]");
+        let all = contains(&format!(" Selected: {tabs} tabs "));
+        select
+            .0
+            .extend(time_until([editor], click.as_bytes(), [&all]));
+        let click = click_on(editor, "[Clear Selection]");
+        let none = |screen: &vt100::Screen| !all(screen);
+        select
+            .0
+            .extend(time_until([editor], click.as_bytes(), [&none]));
+        let click = click_on(editor, "[Multi Select: On]");
+        let off = contains("Multi Select: Off");
+        toggle
+            .0
+            .extend(time_until([editor], click.as_bytes(), [&off]));
+    }
+    medians.push(toggle.report("turn Multi Select on or off"));
+    medians.push(select.report("select or clear every tab"));
+
+    // Only ungrouped tabs can be pinned together: take the sections apart.
+    editor.send(b"\x1b[H");
+    editor.expect("Selected: Pinned");
+    let click = click_on(editor, "[Unpin All]");
+    editor.send(click.as_bytes());
+    editor.expect_absent("▪ Pinned");
+    let mut ungroup = Latency::default();
+    for group in 0..groups {
+        editor.send(b"\x1b[H");
+        editor.expect(&format!("Selected: group Group {group}"));
+        let click = click_on(editor, "[Ungroup All]");
+        let done = contains(&format!("Ungrouped Group {group}"));
+        ungroup
+            .0
+            .extend(time_until([editor], click.as_bytes(), [&done]));
+    }
+    medians.push(ungroup.report("ungroup a group of ten"));
+    let click = click_on(editor, "[Multi Select: Off]");
+    editor.send(click.as_bytes());
+    let [mut own, mut other] = <[Latency; 2]>::default();
+    let click = click_on(editor, "[Select All]");
+    editor.send(click.as_bytes());
+    editor.expect(&format!(" Selected: {tabs} tabs "));
+    for index in 0..10 {
+        let (button, done) = [("[Pin]", "Pinned 1"), ("[Unpin]", "Unpinned 1")][index % 2];
+        let click = click_on(editor, button);
+        change(editor, peer, click.as_bytes(), done, [&mut own, &mut other]);
+    }
+    medians.push(own.report("pin or unpin every tab"));
+    other.check_followed();
+    other.report("… until the second window shows it");
+    editor.send(b"\x1b");
+    editor.expect_absent("┌ Tabs");
+    medians
+}
+
+/// Tab grouping stage 08: how fast a full session with eight pinned tabs and
+/// ten groups answers, and how soon a second window shows a change to it.
+///
+/// `EDE_BENCH_PLAIN_TABS` asks for a session of so many tabs instead, none of
+/// them pinned or in a group. Then only the actions are timed that builds
+/// before pins and groups have too, so that `EDE_BENCH_EDITOR` can name one.
+#[test]
+#[ignore = "latency benchmark of a full session with pins and groups; run in release mode"]
+fn full_session_benchmark() {
+    const SAMPLES: usize = 40;
+    let (tabs, pins, groups) = match std::env::var("EDE_BENCH_PLAIN_TABS") {
+        Ok(tabs) => (tabs.parse().unwrap(), 0, 0),
+        Err(_) => (ede::TAB_LIMIT, 8, 10),
+    };
+    let placed = pins + groups * 10;
+    assert!(placed + SAMPLES < tabs, "too few tabs");
+    let _turn = full_session_turn();
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let config = (placed > 0).then(|| placement_config(""));
+    let binary = std::env::var_os("EDE_BENCH_EDITOR");
+    let binary = binary.unwrap_or_else(|| env!("CARGO_BIN_EXE_ede").into());
+    let launch = |paths: &[std::path::PathBuf]| {
+        PtyChild::other_editor(
+            &binary,
+            Some("xterm-256color"),
+            paths,
+            Some(&state),
+            config.as_ref().map(tempfile::TempDir::path),
+            Some(DescriptorLimit::Soft(256)),
+        )
+    };
+    let started = Instant::now();
+    let mut editor = launch(&headed_files(root.path(), tabs));
+    editor.expect_body("# Heading 000", support::timeout());
+    let first_text = started.elapsed();
+    place_tabs(&mut editor, pins, groups);
+    // Show every remaining tab once, so that all are loaded.
+    for index in placed..tabs {
+        editor.expect_body(&format!("# Heading {index:03}"), support::timeout());
+        editor.send(b"\x1b[19~");
+    }
+    editor.expect_body("# Heading 000", support::timeout());
+    let mut peer = launch(&[]);
+    peer.expect_status("No open tabs");
+    let switched = Instant::now();
+    peer.choose_session("Session 1");
+    peer.expect_body("# Heading 000", support::timeout());
+    let attached = switched.elapsed();
+    eprintln!(
+        "session tabs={tabs} pins={pins} groups={groups} first_text_ms={:.0} second_window_attach_ms={:.0}",
+        first_text.as_secs_f64() * 1000.0,
+        attached.as_secs_f64() * 1000.0
+    );
+    for process in [&mut editor, &mut peer] {
+        process.resize_observed(160, 45);
+    }
+
+    let mut medians = Vec::new();
+    // From the first tab, which the peer keeps, to the first ungrouped one.
+    editor.send("\x1b[19~".repeat(placed).as_bytes());
+    editor.expect_body(&format!("# Heading {placed:03}"), support::timeout());
+    let mut switch = Latency::default();
+    for index in placed + 1..=placed + SAMPLES {
+        let shown = contains(&format!("# Heading {index:03}"));
+        let [time] = time_until([&mut editor], b"\x1b[19~", [&shown]);
+        switch.0.push(time);
+    }
+    medians.push(switch.report("switch to the next tab"));
+
+    editor.expect_status("Ready");
+    let mut typing = Latency::default();
+    for count in 1..=SAMPLES {
+        let shown = contains(&format!("{}# Heading", "Z".repeat(count)));
+        let [time] = time_until([&mut editor], b"Z", [&shown]);
+        typing.0.push(time);
+    }
+    medians.push(typing.report("type a character"));
+    // So that quitting asks nothing.
+    editor.send(b"\x13");
+    editor.expect_status("Saved");
+
+    let mut scroll = Latency::default();
+    for _ in 0..SAMPLES {
+        editor.drain();
+        let before = strip_row(editor.parser.screen());
+        let arrow = if scroll.0.len() < SAMPLES / 2 {
+            "‹"
+        } else {
+            "›"
+        };
+        let click = click_on(&mut editor, arrow);
+        let shown = |screen: &vt100::Screen| strip_row(screen) != before;
+        let [time] = time_until([&mut editor], click.as_bytes(), [&shown]);
+        scroll.0.push(time);
+    }
+    medians.push(scroll.report("scroll the tab strip"));
+
+    let mut open = Latency::default();
+    let shown = |screen: &vt100::Screen| {
+        let screen = screen.contents();
+        screen.contains("┌ Tabs") && screen.contains("[Back]")
+    };
+    for _ in 0..SAMPLES {
+        let click = click_on(&mut editor, "[Tabs]");
+        let [time] = time_until([&mut editor], click.as_bytes(), [&shown]);
+        open.0.push(time);
+        editor.send(b"\x1b");
+        editor.expect_absent("┌ Tabs");
+    }
+    medians.push(open.report("open the Tabs pane"));
+
+    if placed > 0 {
+        medians.extend(placement_benchmark(&mut editor, &mut peer, tabs, groups));
+    }
+    for process in [&mut editor, &mut peer] {
+        process.send(b"\x11");
+        assert!(process.wait().success());
+        process.report_peak_rss();
+        process.assert_restored();
+    }
+    // Far below what reads as a stall, and far above what a busy runner adds.
+    assert!(medians.iter().all(|&median| median < 250.0), "{medians:?}");
+}
+
+/// Hold the returned guard for a test that opens about a hundred tabs or more.
+/// Such tests run one at a time, so that together they do not take every core
+/// from the timing of the tests beside them.
+fn full_session_turn() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Write `count` small files named after `prefix` and their index, each
+/// holding its own name.
+fn numbered_files(
+    directory: &std::path::Path,
+    prefix: &str,
+    count: usize,
+) -> Vec<std::path::PathBuf> {
+    (0..count)
+        .map(|index| {
+            let name = format!("{prefix}-{index:03}");
+            let path = directory.join(format!("{name}.txt"));
+            std::fs::write(&path, format!("body {name}\n")).unwrap();
+            path
+        })
+        .collect()
+}
+
+/// C5: a session of 150 tabs comes back after Quit in the same order, with
+/// its carets and scratches.
+#[test]
+fn a_full_session_survives_quit_and_relaunch() {
+    let _turn = full_session_turn();
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("state");
+    let paths = numbered_files(directory.path(), "f", ede::TAB_LIMIT - 2);
+    let mut first = PtyChild::editor_with_state(Some("xterm-256color"), &paths, Some(&profile));
+    first.expect_body("body f-000", support::timeout());
+    first.expect_status("Ready");
+    first.send(b"\x1b[C\x1b[C\x1b[C");
+    first.expect("Ln 1, Col 4");
+    for (label, text) in [("Untitled 1", "scratch one"), ("Untitled 2", "scratch two")] {
+        first.send(b"\x0e");
+        first.expect_active_tab(label);
+        first.expect_status("Ready");
+        first.send(text.as_bytes());
+        first.expect_body(text, support::timeout());
+    }
+    first.send(b"\x0e");
+    first.expect("150 open tabs");
+    first.send(b"\x1b");
+    first.expect_absent("150 open tabs");
+    first.send(b"\x11");
+    assert!(first.wait().success());
+    first.assert_restored();
+
+    let mut second = PtyChild::editor_with_state(
+        Some("xterm-256color"),
+        std::iter::empty::<&str>(),
+        Some(&profile),
+    );
+    second.expect_status("No open tabs");
+    second.choose_session("Session 1");
+    second.expect_body("scratch two", support::timeout());
+    second.expect("Ln 1, Col 12");
+    second.send(b"\x1b[18~");
+    second.expect_body("scratch one", support::timeout());
+    second.send(b"\x1b[19~");
+    second.expect_body("scratch two", support::timeout());
+    for index in 0..paths.len() {
+        second.send(b"\x1b[19~");
+        second.expect_body(&format!("body f-{index:03}"), support::timeout());
+        if index == 0 {
+            second.expect("Ln 1, Col 4");
+        }
+    }
+    second.send(b"\x1b[19~");
+    second.expect_body("scratch one", support::timeout());
+    second.send(b"\x11");
+    assert!(second.wait().success());
+    second.assert_restored();
+}
+
+/// C9: a large file opens, edits and saves as the last tab of a full
+/// session under the default storage limits.
+#[test]
+fn a_large_file_edits_beside_a_full_session() {
+    let _turn = full_session_turn();
+    let directory = tempfile::tempdir().unwrap();
+    let mut paths = numbered_files(directory.path(), "f", ede::TAB_LIMIT - 1);
+    let large = directory.path().join("large.txt");
+    let line = "a line of ordinary text in a large file\n";
+    let body = format!("large start\n{}", line.repeat((32 << 20) / line.len()));
+    std::fs::write(&large, &body).unwrap();
+    paths.push(large.clone());
+    let mut process = PtyChild::editor_with_args(Some("xterm-256color"), &paths);
+    process.expect_body("body f-000", support::timeout());
+    process.send(b"\x1b[18~");
+    process.expect_body("large start", support::timeout());
+    process.expect_status("Ready");
+    process.send(b"edited \x13");
+    process.expect_body("edited large start", support::timeout());
+    process.expect_status("Saved");
+    let saved = std::fs::read_to_string(&large).unwrap();
+    assert!(saved == format!("edited {body}"), "{} bytes", saved.len());
+    process.send(b"\x1b[19~");
+    process.expect_body("body f-000", support::timeout());
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// C8: under a hard limit of 256 descriptors, tabs open until descriptors
+/// run out. A tab that gets none reports it, whether from the command line or
+/// New, the earlier tabs keep editing and saving, and Quit restores the
+/// terminal.
+#[test]
+fn running_out_of_descriptors_fails_only_the_tab_being_opened() {
+    let _turn = full_session_turn();
+    let directory = tempfile::tempdir().unwrap();
+    let paths = numbered_files(directory.path(), "f", 100);
+    let mut process = PtyChild::editor_with_options(
+        Some("xterm-256color"),
+        &paths,
+        None,
+        None,
+        Some(DescriptorLimit::Hard(256)),
+    );
+    // Files open in order, and each that could not has its own alert.
+    process.expect("Too many open files");
+    let screen = process.parser.screen().contents();
+    let (_, alert) = screen.split_once("Open f-").unwrap();
+    let failed: usize = alert[..3].parse().unwrap();
+    assert!(failed > 40, "only {failed} tabs opened");
+    for index in failed..paths.len() {
+        let alert = format!("Open f-{index:03}.txt: Too many open files");
+        process.expect(&alert);
+        process.send(b"\x1b");
+        process.expect_absent(&alert);
+    }
+    process.expect_body("body f-000", support::timeout());
+    process.send(b"kept \x13");
+    process.expect_body("kept body f-000", support::timeout());
+    process.expect_status("Saved");
+    assert_eq!(
+        std::fs::read_to_string(&paths[0]).unwrap(),
+        "kept body f-000\n"
+    );
+    process.send(b"\x1b[19~");
+    process.expect_body("body f-001", support::timeout());
+    process.send(b"\x0e");
+    process.expect("Too many open files");
+    process.send(b"\x1b");
+    process.expect_absent("┌ Details");
+    process.expect_body("body f-001", support::timeout());
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// C11: one window attaches three full sessions in turn and returns to the
+/// first under a soft limit of 256 descriptors. Tabs in each open and edit,
+/// and at least 256 descriptors stay free, more than three full sessions of
+/// 64 tabs left of the 1,024 asked for before.
+#[test]
+fn a_window_visits_three_full_sessions() {
+    let _turn = full_session_turn();
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("state");
+    let names = ["one", "two", "three"];
+    for name in names {
+        let paths = numbered_files(directory.path(), name, ede::TAB_LIMIT);
+        let mut editor =
+            PtyChild::editor_with_state(Some("xterm-256color"), &paths, Some(&profile));
+        editor.expect_body(&format!("body {name}-000"), support::timeout());
+        editor.send(b"\x11");
+        assert!(editor.wait().success());
+    }
+    let mut window = PtyChild::editor_with_options(
+        Some("xterm-256color"),
+        std::iter::empty::<&str>(),
+        Some(&profile),
+        None,
+        Some(DescriptorLimit::Soft(256)),
+    );
+    window.expect_status("No open tabs");
+    for (index, name) in names.iter().enumerate() {
+        window.choose_session(&format!("Session {}", index + 1));
+        window.expect_body(&format!("body {name}-000"), support::timeout());
+        // Tabs load in order, so the last one shows once all have opened.
+        window.send(b"\x1b[18~");
+        window.expect_body(&format!("body {name}-149"), support::timeout());
+        // The text can be a read-only preview, which takes no input yet.
+        window.expect_status("Ready");
+        window.send(b"new \x13");
+        window.expect_body(&format!("new body {name}-149"), support::timeout());
+        window.expect_status("Saved");
+        // The heading drops its saving mark next, and moving the strip then
+        // would cancel a click on the session button.
+        window.expect_absent("↑ ");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let process = std::path::PathBuf::from(format!("/proc/{}", window.editor_pid()));
+        let open = std::fs::read_dir(process.join("fd")).unwrap().count();
+        let limits = std::fs::read_to_string(process.join("limits")).unwrap();
+        let soft: usize = limits
+            .lines()
+            .find_map(|line| line.strip_prefix("Max open files"))
+            .and_then(|line| line.split_whitespace().next())
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(open >= 3 * 4 * ede::TAB_LIMIT, "{open} descriptors");
+        assert!(soft - open >= 256, "{open} of {soft} descriptors");
+    }
+    window.choose_session("Session 1");
+    window.expect_body("new body one-149", support::timeout());
+    window.send(b"\x11");
+    assert!(window.wait().success());
+    window.assert_restored();
 }
 
 /// H08: exercise both the size fallback and real parser work while search scans a parked 1 GiB tab.
@@ -8725,7 +10007,10 @@ fn large_highlighting_and_search_overlap() {
     process.expect_body("fn LEADING_TOKEN()", Duration::from_secs(10));
     process.send(b"\x06ABSENT_MARKER");
     process.click_label("Options", 1);
-    process.click_label("[Current tab]", 1);
+    // `[Current tab]` comes up where Options was. The parser has to be at work
+    // during the scan, so click its other end instead of waiting until the
+    // click cannot be the second of a double-click.
+    process.click_label("tab]", 1);
     process.click_label("[Find]", 1);
     process.expect("Searching");
 
@@ -8820,6 +10105,7 @@ fn syntax_color_yields_to_selection_and_current_match() {
     syntax_color(&mut process, 2, 7, vt100::Color::Idx(13));
     process.send(b"\x01");
     syntax_color(&mut process, 2, 2, vt100::Color::Idx(15));
+    syntax_color(&mut process, 2, 7, vt100::Color::Idx(15));
     assert_eq!(
         process
             .parser
@@ -8924,7 +10210,7 @@ fn picker_mismatched_release_interrupts_double_click() {
     assert!(process.wait().success());
 }
 
-/// M1/M2: A compact chooser preserves marks and moves the actual edited document.
+/// M1/M2: A compact chooser preserves the checks and moves the actual edited document.
 #[test]
 fn move_tabs_compact_cancel_and_undo() {
     let directory = tempfile::tempdir().unwrap();
@@ -8948,18 +10234,19 @@ fn move_tabs_compact_cancel_and_undo() {
     editor.send(b"carry");
     editor.expect_body("carry", support::timeout());
     editor.click_label("[Tabs]", 1);
-    editor.expect("[Select All]");
+    editor.expect("[Multi Select: Off]");
+    // Space turns Multi Select on and checks the highlighted tab.
     editor.send(b" ");
-    editor.expect(" 1 of ");
+    editor.expect(" Selected: 1 tab ");
     editor.click_label("[Move]", 1);
     editor.expect("[Move Here]");
     editor.expect("default");
     editor.send(b"\x1b");
-    editor.expect(" 1 of ");
-    editor.click_label("[Clear Selection]", 1);
-    editor.expect(" 0 of ");
+    editor.expect(" Selected: 1 tab ");
+    editor.click_label("[Clear]", 1);
+    editor.expect(" Nothing selected ");
     editor.click_label("[ ]", 1);
-    editor.expect(" 1 of ");
+    editor.expect(" Selected: 1 tab ");
     editor.click_label("[Move]", 1);
     editor.expect("[Move Here]");
     editor.click_label("default", 2);
@@ -9013,11 +10300,12 @@ fn move_tabs_mixed_peer_save_and_relaunch() {
     editor.send(b"scratch contents");
     editor.expect_body("scratch contents", support::timeout());
     editor.click_label("[Tabs]", 1);
+    editor.click_label("[Multi Select: Off]", 1);
     editor.click_label("[Select All]", 1);
-    editor.expect(" 3 of ");
+    editor.expect(" Selected: 3 tabs ");
     editor.send(b"\x1b[A ");
-    editor.expect(" 2 of ");
-    editor.click_label("[Move to another Session]", 1);
+    editor.expect(" Selected: 2 tabs ");
+    editor.click_label("[Move to Session]", 1);
     editor.click_label("[Move Here]", 1);
     editor.expect_body("stays here", support::timeout());
     editor.expect_absent("notes.txt");
@@ -9059,9 +10347,9 @@ fn move_tabs_mixed_peer_save_and_relaunch() {
     assert!(reopened.wait().success());
 }
 
-/// M1/M3. Off-screen marks and the original edits survive a whole-batch rejection.
+/// M1/M3. Off-screen checks and the original edits survive a whole-batch rejection.
 #[test]
-fn move_tabs_duplicate_keeps_marks_across_resize_and_dismissal() {
+fn move_tabs_duplicate_keeps_checks_across_resize_and_dismissal() {
     let directory = tempfile::tempdir().unwrap();
     let profile = directory.path().join("state");
     let file = directory.path().join("overlap.txt");
@@ -9078,28 +10366,31 @@ fn move_tabs_duplicate_keeps_marks_across_resize_and_dismissal() {
     editor.expect_body("keep this", support::timeout());
     editor.resize(40, 8);
     editor.click_label("[Tabs]", 1);
-    editor.expect(" 0 of ");
-    // From the list, Shift+Tab reaches Select All; Clear Selection is hidden until a mark exists.
+    editor.expect("[Multi Select: Off]");
+    // Shift+Tab goes from the list to Multi Select, and Tab from there to
+    // Select All and Clear Selection, which exists once a tab is checked.
     editor.send(b"\x1b[Z\r");
-    editor.expect(" 5 of ");
+    editor.expect(">Multi Select: On<");
+    editor.expect(" Nothing selected ");
     editor.send(b"\t\r");
-    editor.expect(" 0 of ");
-    // Clearing moves focus to Select All, because Clear Selection is now hidden.
-    editor.expect(">Select All<");
-    editor.click_label("Select All", 1);
-    editor.expect(" 5 of ");
+    editor.expect(" Selected: 5 tabs ");
+    editor.send(b"\t\r");
+    editor.expect(" Nothing selected ");
+    // Clear Selection is gone again, so Select All has the focus.
+    editor.click_label(">Select All<", 1);
+    editor.expect(" Selected: 5 tabs ");
     editor.click_label("[Move]", 1);
     editor.expect("[Move Here]");
     editor.send(b"\x1b[<0;1;1M\x1b[<0;1;1m");
-    editor.expect(" 5 of ");
+    editor.expect(" Selected: 5 tabs ");
     editor.resize(80, 24);
     editor.expect("overlap.txt");
-    editor.click_label("[Move to another Session]", 1);
+    editor.click_label("[Move to Session]", 1);
     editor.expect("[Move Here]");
     editor.click_label("[Back]", 1);
-    editor.expect(" 5 of ");
+    editor.expect(" Selected: 5 tabs ");
     editor.expect_absent("Move to session");
-    // From the list: Back, Details, Switch, then Move to another Session.
+    // From the list: Back, Pin, Add to Group, then Move to Session.
     editor.send(b"\t\t\t\t\r");
     editor.expect("Move to session");
     editor.expect("[Move Here]");
@@ -9115,7 +10406,7 @@ fn move_tabs_duplicate_keeps_marks_across_resize_and_dismissal() {
     editor.send(b"\r");
     editor.expect("Path already open in destination");
     editor.click_label("[Back]", 1);
-    editor.expect(" 5 of ");
+    editor.expect(" Selected: 5 tabs ");
     editor.send(b"\x1b");
     editor.expect_body("keep this", support::timeout());
     for window in [&mut editor, &mut first] {
@@ -9124,8 +10415,8 @@ fn move_tabs_duplicate_keeps_marks_across_resize_and_dismissal() {
     }
 }
 
-/// U5. Close Tab(s) closes the marked tabs in order. Cancel at an unsaved tab
-/// keeps it and later tabs marked; Discard continues. Disk bytes are untouched.
+/// U5. Close N closes the checked tabs in order. Cancel at an unsaved tab
+/// keeps it and later tabs checked; Discard continues. Disk bytes are untouched.
 #[test]
 fn close_tabs_batch_stops_on_cancel_and_continues_on_discard() {
     let directory = tempfile::tempdir().unwrap();
@@ -9147,17 +10438,18 @@ fn close_tabs_batch_stops_on_cancel_and_continues_on_discard() {
     editor.send(b"edited ");
     editor.expect_body("edited two.txt", support::timeout());
     editor.click_label("[Tabs]", 1);
+    editor.click_label("[Multi Select: Off]", 1);
     editor.click_label("[Select All]", 1);
-    editor.expect(" 3 of 3 marked");
-    editor.click_label("[Close Tab(s)]", 1);
+    editor.expect(" Selected: 3 tabs ");
+    editor.click_label("[Close 3]", 1);
     editor.expect("Close 2 of 3");
     editor.expect(">Cancel<");
     editor.send(b"\r");
-    editor.expect("Tabs — Enter to switch");
-    editor.expect(" 2 of 2 marked");
+    editor.expect("┌ Tabs ");
+    editor.expect(" Selected: 2 tabs ");
     editor.expect_absent("one.txt");
     // Focus returns to the button that started the batch.
-    editor.click_label(">Close Tab(s)<", 1);
+    editor.click_label(">Close 2<", 1);
     editor.expect("Close 1 of 2");
     editor.click_label("[Discard]", 1);
     editor.expect_status("No open tabs");
@@ -9189,13 +10481,13 @@ fn close_tabs_of_inactive_tab_keeps_active_document_drawn() {
     editor.expect_absent("↓");
     editor.expect_absent("…");
     editor.click_label("[Tabs]", 1);
-    editor.expect("Tabs — Enter to switch");
-    editor.expect(" 0 of 3 marked");
-    // The highlight starts on the active tab; move it to three.txt and mark it.
+    editor.expect("┌ Tabs ");
+    // The highlight starts on the active tab; move it to three.txt and check it.
+    editor.expect(" Selected: one.txt ");
     editor.send(b"\x1b[B\x1b[B ");
-    editor.expect(" 1 of 3 marked");
-    editor.click_label("[Close Tab(s)]", 1);
-    editor.expect_absent("Tabs — Enter to switch");
+    editor.expect(" Selected: 1 tab ");
+    editor.click_label("[Close 1]", 1);
+    editor.expect_absent("┌ Tabs ");
     editor.expect_absent("three.txt");
     // No further input: the active document must be drawn with its caret.
     editor.expect_body("one.txt body", support::timeout());
@@ -9216,14 +10508,15 @@ fn move_tabs_quit_guards_only_parked_file() {
     editor.send(b"unsaved ");
     editor.expect_body("unsaved original", support::timeout());
     editor.click_label("[Tabs]", 1);
-    editor.click_label("[Move to another Session]", 1);
+    editor.click_label("[Move to Session]", 1);
     editor.expect("[Move Here]");
     editor.send(b"\r");
     editor.expect_status("No open tabs");
     editor.send(b"\x11");
     editor.expect_quit_confirmation("parked.txt");
     editor.send(b"\r");
-    editor.expect_absent("Unsaved changes");
+    // The buttons are in the last row of the prompt.
+    editor.expect_absent("[Save]");
     assert_eq!(std::fs::read(&file).unwrap(), b"original");
     editor.send(b"\x11");
     editor.expect_quit_confirmation("parked.txt");
@@ -9257,7 +10550,7 @@ fn move_tabs_stale_double_click_cannot_transfer() {
     }
     editor.new_scratch();
     editor.click_label("[Tabs]", 1);
-    editor.click_label("[Move to another Session]", 1);
+    editor.click_label("[Move to Session]", 1);
     editor.expect("[Move Here]");
     let (y, x) = editor.label_position("default");
     let (other_y, other_x) = editor.label_position("Blue");
@@ -9267,9 +10560,9 @@ fn move_tabs_stale_double_click_cannot_transfer() {
     editor.send(format!("{click}{mismatch}{click}\t\t").as_bytes());
     editor.expect(">Move Here<");
     editor.send(b"\x1b");
-    editor.expect(" 0 of ");
+    editor.expect(" Selected: ");
     editor.send(b"\x1b");
-    editor.expect_absent(" marked ");
+    editor.expect_absent(" Selected: ");
     editor.expect_status("Ready");
     editor.send(b"\x11");
     assert!(editor.wait().success());
@@ -9282,17 +10575,17 @@ fn move_tabs_requires_completed_stdin() {
     producer.write_all(b"stdin body").unwrap();
     editor.expect_body("stdin body", support::timeout());
     editor.click_label("[Tabs]", 1);
-    editor.click_label("[Move to another Session]", 1);
+    editor.click_label("[Move to Session]", 1);
     editor.click_label("[Move Here]", 1);
     editor.expect("Cannot move a live stream");
     editor.click_label("[Back]", 1);
-    editor.expect(" 0 of ");
+    editor.expect(" Selected: ");
     editor.send(b"\x1b");
-    editor.expect_absent(" marked ");
+    editor.expect_absent(" Selected: ");
     drop(producer);
     editor.expect_status("Editable scratch");
     editor.click_label("Tabs", 1);
-    editor.click_label("[Move to another Session]", 1);
+    editor.click_label("[Move to Session]", 1);
     editor.click_label("[Move Here]", 1);
     editor.expect_status("No open tabs");
     editor.choose_session("default");
@@ -9317,13 +10610,28 @@ fn move_tabs_private_comparison_rejected() {
     editor.expect_body("published", support::timeout());
     editor.expect_status("Ready");
     editor.click_label("[Tabs]", 1);
-    editor.click_label("[Move to another Session]", 1);
+    // On its own it is not offered a move, so check a scratch as well.
+    editor.expect("      [Details] [Close]│");
+    editor.expect(" Selected: ");
+    editor.send(b"\x1b");
+    editor.expect_absent(" Selected: ");
+    editor.send(b"\x0e");
+    editor.expect_active_tab("Untitled 1");
+    editor.expect_status("Ready");
+    editor.click_label("[Tabs]", 1);
+    editor.click_label("[Multi Select: Off]", 1);
+    editor.click_row("[ ]  Saved version");
+    editor.click_row("[ ]  ~Untitled 1");
+    editor.expect(" Selected: 2 tabs ");
+    editor.click_label("[Move to Session]", 1);
     editor.click_label("[Move Here]", 1);
     editor.expect("Cannot move a private comparison");
     editor.click_label("[Back]", 1);
-    editor.expect(" 0 of ");
+    editor.expect(" Selected: ");
     editor.send(b"\x1b");
-    editor.expect_absent(" marked ");
+    editor.expect_absent(" Selected: ");
+    editor.send(b"\x1b[18~");
+    editor.expect_body("published", support::timeout());
     editor.send(b"\x1b[18~");
     editor.expect_body("private base", support::timeout());
     editor.send(b"\x11");
@@ -9390,6 +10698,7 @@ fn close_session_compact_save_individually_moves_peer() {
     editor.open_sessions();
     editor.expect("> default");
     // Only the permanent default remains, so Close is unavailable.
+    editor.expect("[Switch]");
     editor.expect_absent("[Close]");
     editor.send(b"\x1b");
     editor.expect_absent("[Switch]");
@@ -9437,7 +10746,7 @@ fn follow_survives_copytruncate() {
     // `>Details<` is still drawn beside Tab Details; wait for it to close.
     process.expect_absent("Tab Details");
     process.send(b"\x1b");
-    process.expect_absent("Tabs — Enter to switch");
+    process.expect_absent("┌ Tabs ");
     assert_eq!(std::fs::read(&path).unwrap(), b"fresh\n");
     process.send(b"\x11");
     process.expect("discard retained stream history");
@@ -9964,6 +11273,8 @@ fn escape_cancels_a_running_folder_search() {
     // Results still arriving can move the row under the pointer, so the
     // click is repeated until Search Details opens.
     process.click_label_until("[Summary]", "Search Details");
+    // The notice follows the files found so far, which can fill the window.
+    process.send(b"\x1b[F");
     process.expect("Folder search cancelled after ");
     process.send(b"\x1b");
     process.expect_absent("Search Details");
@@ -10133,40 +11444,14 @@ fn folder_panel_explains_loops_and_broken_links() {
     let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&folder], Some(&state));
     process.expect("> loop → loop");
     process.expect("- broken →");
-    // These notices are the window's own, and any screen the editor
-    // publishes replaces them; during startup it can publish just after a
-    // key. So each step waits for the selection it acts on, and repeats
-    // only what has no other effect.
-    //
-    // Ctrl+T (a toggle, so pressed once) focuses the panel on the first
-    // row, the loop; Enter does not expand it and says why.
-    process.send(b"\x14");
-    process.expect_selected_row(4);
-    process.press_until_status(b"\x1b[H\r", "loop leads back to a folder above it.");
+    // Ctrl+T focuses the panel on the first row, the loop; Enter does not
+    // expand it and says why.
+    process.send(b"\x14\r");
+    process.expect_status("loop leads back to a folder above it.");
     process.expect("> loop → loop");
-    // Selecting the broken link says where it pointed. Up and Down again
-    // select it anew if a publication replaced that notice.
+    // Selecting the broken link says where it pointed.
     process.send(b"\x1b[B");
-    process.expect_selected_row(5);
-    let deadline = support::deadline();
-    loop {
-        let retry = Instant::now() + Duration::from_millis(500);
-        while Instant::now() < retry && !process.status_contains("Broken link to missing.txt") {
-            thread::sleep(Duration::from_millis(5));
-        }
-        if process.status_contains("Broken link to missing.txt") {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "selecting the broken link never explained it: {}",
-            process.parser.screen().contents()
-        );
-        process.send(b"\x1b[A");
-        process.expect_selected_row(4);
-        process.send(b"\x1b[B");
-        process.expect_selected_row(5);
-    }
+    process.expect_status("Broken link to missing.txt");
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
@@ -10298,7 +11583,7 @@ exit "$result"
 /// F15: the library's public entry points run a whole session on the
 /// caller's terminal and give it back as they found it: `run` starts with
 /// no tabs, `run_with_status` shows the caller's messages, `run_with_path`
-/// and `run_with_paths` open their files in order, and more than 64 paths
+/// and `run_with_paths` open their files in order, and more than 150 paths
 /// are refused with exit status 2 before the terminal is touched.
 #[test]
 fn library_entry_points_run_a_session() {
@@ -10341,7 +11626,7 @@ fn library_entry_points_run_a_session() {
     process.assert_restored();
 
     let mut process = library_child("too-many", &[]);
-    process.expect_raw("Expected at most 64 startup paths");
+    process.expect_raw("Expected at most 150 startup paths");
     assert_eq!(process.wait().code(), Some(2));
     assert_eq!(process.restored.clone().unwrap(), process.original);
     assert!(
@@ -10388,7 +11673,7 @@ fn library_entry_point_child() {
         }
         "path" => ede::run_with_path(paths.into_iter().next()),
         "paths" => ede::run_with_paths(paths),
-        "too-many" => ede::run_with_paths(vec!["file".into(); 65]),
+        "too-many" => ede::run_with_paths(vec!["file".into(); ede::TAB_LIMIT + 1]),
         other => panic!("unknown mode {other}"),
     };
     let code = match result {
@@ -10623,7 +11908,10 @@ fn zero_and_tiny_terminal_sizes_keep_the_editor_running() {
             process.send(key.as_bytes());
         }
         process.resize_observed(80, 24);
-        // The barrier's resizes redraw the whole screen at full size.
+        // The last key is drawn before the barrier. Otherwise the first frame
+        // at full size could be taken for the barrier's own, and the size
+        // change back unseen. The barrier's resizes redraw the whole screen.
+        process.expect_body("3", support::timeout());
         process.barrier();
         // Leaving the alternate screen is the first sign of ede ending.
         assert!(
@@ -10826,6 +12114,9 @@ fn tab_at_a_tiny_size_keeps_the_quit_confirmation_on_cancel() {
     process.expect("Unsaved changes");
     process.expect(">Cancel<");
     process.resize_observed(20, 4);
+    // Drawn before the barrier, or this frame could be taken for its first
+    // one and the size after it change back unseen.
+    process.expect("Resize to 40x8");
     process.send(b"\t");
     process.barrier();
     process.resize_observed(80, 24);

@@ -79,7 +79,10 @@ Folder**, **Rename** and **Delete**; right-click empty space below the tree to
 create in the folder itself. iTerm2 keeps right-clicks for its own menu
 unless Settings › Pointer › **Right click reported to apps, does not open
 menu** is on (and **^-Click reported to apps** for Control-click); Shift+F10
-works either way. The **+File**, **+Dir**, **Ren** and **Del**
+works there either way. GNOME Terminal, Ptyxis and Xfce Terminal keep Shift+F10
+for themselves, and tmux in macOS's Terminal.app takes it for another key; use
+the right-click there, or bind another key to `folder_context_menu` in the
+`folder` context. The **+File**, **+Dir**, **Ren** and **Del**
 buttons, Ctrl+R for Rename and the Delete key act on the selected row the same
 way. On a folder, New
 creates inside it; on a file, next to it. Type the name in the tree and press
@@ -150,7 +153,8 @@ track pathname replacement and common truncations. Tab Details reports the
 latest detected boundary. Up to four live sources share an 8 GiB payload cap,
 with a 2 GiB cap per source. A stopped capture keeps its committed prefix and
 offers **Export Retained Copy** to a new path. A failed EOF conversion also
-offers **Retry Finish**.
+offers **Retry Finish**. Other windows of the session show a live tab without its
+text, and cannot close it while the window that reads it is running.
 
 ### Remote files
 
@@ -162,7 +166,7 @@ pass it as an argument; arguments starting with `http://` or `https://` are
 URLs, and a `./` prefix keeps a URL-like name local. URL arguments open after
 local files once settings have loaded.
 
-A remote tab is marked `@` in the tab strip and the Tabs list. Its text is
+A remote tab is marked `@` in the tab strip and the Tabs pane. Its text is
 read-only, searchable, and highlighted from the URL's file name, or from the
 response Content-Type when the name is not recognized. The status bar shows
 `Remote | Downloaded · N bytes · read-only` when the download ends. Tab
@@ -214,6 +218,9 @@ followed files are not restored. On exit, ede waits up to 200 ms for stdin,
 followed files and downloads to stop and remove their working files under
 `TMPDIR`; one still blocked reading, such as a stalled download, may leave its
 folder behind.
+
+As with a live tab, other windows of the session show a remote tab without its
+text, and cannot close it while the window that opened it is running.
 
 HTTPS certificates are checked against the operating system's trust store
 only; ede bundles, stores, and remembers no certificates. A domain in **Allowed domains** also allows
@@ -284,41 +291,147 @@ columns, Up/Down to navigate, and Enter to activate. The wheel scrolls the
 column under the pointer. Suspend is under **Menu → Help** and in the Help pane.
 Resume with the shell's `fg` command.
 
+The status row at the bottom says what became of an action, or why nothing
+happened, and keeps saying it at least until your next key or click, unless the
+tab has something new to report. Otherwise it shows the state of the tab, such as
+`Ready`.
+
+A session holds up to 150 tabs. Each tab uses four of the files a process may have
+open; when the system's hard limit is too low for another tab, that tab reports
+`Too many open files` and the others keep working.
+
 New and Open add tabs, and switching restores each tab's caret, selection,
-scrolling, and undo history. Use the Tabs button or **Menu → Tabs → Tabs** to
-switch to or close a tab outside the strip. In the Tabs pane, `>` marks the active
-tab and a highlighted bar follows the selected row. **Details** inspects the
-selected tab and **Switch** opens it. **Back** dismisses the pane. **Menu → Tabs →
-Tab details** opens details for the active tab. Dividers separate tabs in the strip, where reverse
+scrolling, and undo history. The Tabs button or **Menu → Tabs → Tabs** opens the
+Tabs pane, described below, which lists every tab. **Menu → Tabs → Tab details**
+opens details for the active tab. Dividers separate tabs in the strip, where reverse
 video marks the active tab. The strip also marks modified (`*`), waiting (`…`), loading
 (`↓`), queued save (`⇡`), saving (`↑`), scratch (`~`), and attention (`!`).
 
+**Menu → Tabs → Pin / Unpin Tab** pins the active tab: pinned tabs come first in
+the strip and in the Tabs pane, in the order you pinned them. Choose it again to
+unpin the tab, which puts it first among the ungrouped tabs, after the pinned
+tabs and all groups. A pinned tab has a short heading that starts with `▪` and has
+no `×`; **Close tab** still closes it. The pinned headings stay in place while the
+rest of the strip scrolls, and take at most half of it. When they do not all fit,
+their names shrink, and then `▪+3` stands for the three that are not shown, or `▪15`
+for all of them in a narrow window. Click it to open the Tabs pane. Pins belong to
+the session, so every window showing it follows, and they are restored on relaunch.
+A pinned tab does not move to another session; unpin it first. A saved-version
+comparison is private to its window and cannot be pinned or grouped.
+
+A tab is pinned, in one group, or neither. To pin a tab of a group, take it out of
+the group first, and unpin a pinned tab before you put it in a group; otherwise the
+status row asks for that and nothing changes.
+
+**Menu → Tabs → Add Tab to Group** puts the active tab in a named group. Choose a
+group with Up/Down and press Enter, double-click it, or click **Add Here**. To
+make a new group, highlight **+ New Group** and type a name of up to 24 cells. No
+two groups of a session have the same name, whatever its case, and `Pinned` is
+reserved; the dialog says under the field what is wrong with a name. The group gets
+a random color that no other group has while one is free. Groups
+follow the pinned tabs in the strip and in the Tabs pane, each with its tabs
+side by side, and belong to the session as pins do. **Remove Tab from Group**
+takes the active tab out and puts it first among the ungrouped tabs. A group
+disappears with its last tab.
+
+In the strip, each group's tabs follow a chip with the group's name on its
+color, such as ` Docs ▸ `, and the line under them has the same color. Click the
+chip to collapse the group: the chip then stands for its tabs, as in
+` Docs 3 ▾ `, with `!` or `*` when one of them needs attention or is modified.
+Click it again to expand the group; the active tab stays the same.
+**Menu → Tabs → Collapse Tab Group** collapses the active tab's group. When that
+hides the active tab, the next visible tab is shown. Previous and Next Tab (F7
+and F8) skip collapsed groups; opening one of their tabs from the Tabs pane, or
+its file, expands the group. When every tab is in a collapsed group, the window
+offers **Open File** and **New Scratch** as an empty session does, and expanding a
+group shows its first tab. Each window collapses groups for itself. A window that
+opens the session later, also after a relaunch, starts with the groups collapsed as
+in the window that last changed them.
+
+From the keyboard, Shift+Tab moves from the text to the controls around it. Tab and
+Shift+Tab then go through them, the chips and `▪+3` included, and Enter or Space
+works like a click.
+
+**Close Tabs to the Left** and **Close Tabs to the Right** close the tabs on one
+side of the active tab, but only in its own part of the strip: from a grouped
+tab, tabs of the same group, and otherwise ungrouped tabs. Pinned tabs are never
+closed this way. Unsaved tabs ask first, as they do when you close tabs from the
+Tabs pane. A tab stays open while another window has unsaved work in it or reads
+it as a live or remote tab; ede closes the others and then names it.
+
 Tab headings show up to 30 cells; longer names end in `…`. When tabs do not
-all fit, headings shrink to 16 cells before any tab is hidden. Arrows with
+all fit, headings shrink to 16 cells, and group names to 8, before any tab is
+hidden. Arrows with
 counts, such as `‹2` and `3›`, show how many tabs are hidden on each side.
-Dividers mark both sides of every tab heading and separate the strip from
-the header buttons.
-Click an arrow, or turn the mouse wheel over the strip, to scroll it one tab
-at a time without switching tabs. Switching tabs brings the active tab back
-into view.
+The tabs of a hidden collapsed group count too. Dividers mark both sides of
+every tab heading and separate the strip from the header buttons; `║` ends the
+pinned tabs. Click an arrow, or turn the mouse wheel over the strip, to scroll
+it one tab or collapsed group at a time without switching tabs. Switching tabs
+brings the active tab back into view.
 
-In **Tabs**, press Space or click the checkbox at the start of a row to mark a
-tab. **Select All** and **Clear Selection** include rows outside the visible
-list. Enter or a double-click on a label opens that tab. **Move to another
-Session** and **Close Tab(s)** act on the marked tabs, or just the highlighted
-tab if none are marked. Narrow windows label them **Move** and **Close**.
+Right-click a tab heading or a group's chip for a menu of what applies to it: pin
+or unpin the tab, put it in a group or take it out, close it, or close the tabs on
+one side of it in its own part of the strip; collapse, rename, ungroup or close the
+group. The menu acts on what you clicked, and the active tab stays active unless
+you close it or collapse its group. **Menu → Tabs → Tab Context Menu** opens the
+menu of the active tab. In iTerm2, right-clicks need the setting described for the
+folder panel.
 
-**Close Tab(s)** closes its tabs in order with the normal close checks. An
+The **Tabs pane** lists the pinned tabs, each group with its tabs, and then the
+ungrouped tabs. ` · active` follows the name of the active tab. Move the
+highlight with the arrow keys, Page Up, Page Down, Home and End, or with a
+click. Enter or a double-click on a tab switches to it. Escape or **Back**
+closes the pane.
+
+The bottom border names what the buttons act on, and only the buttons that
+apply are shown:
+
+- On a tab: **Details**, **Pin** or **Unpin**, **Add to Group**, **Ungroup**,
+  **Move to Session** and **Close**.
+- On a group: **Rename Group**, **Ungroup All**, **Move to Session** and
+  **Close Group**.
+- On **Pinned**: **Unpin All** and **Close Pinned**.
+
+A right-click on a row, or Shift+F10 in the list for the highlighted one, opens a
+menu. It has these actions, but for a tab neither **Details** nor **Move to
+Session**. Instead it can also close the tabs to the left or right of the tab.
+Where Shift+F10 does not arrive, as in GNOME Terminal, Ptyxis, Xfce Terminal and
+in tmux in macOS's Terminal.app, bind another key to `tab_context_menu` in the
+`dialog` context.
+
+To act on several tabs at once, turn on **Multi Select**, or press Space on a
+row. Every row then has a checkbox. Space, Enter or a click checks a tab, and on
+a group or **Pinned** all its tabs. **Select All** and **Clear Selection** include
+rows outside the visible list. The buttons act on the checked tabs only, and
+nothing switches tabs until you turn **Multi Select** off, which clears the
+checks. A right-click on a checked tab, or Shift+F10 in the list, opens the same
+actions as a menu for all the checked tabs. Narrow windows shorten the button
+labels.
+
+Closing several tabs goes through them in order with the normal close checks. An
 unsaved tab asks Save / Discard / Cancel and shows progress such as
-`Close 2 of 3`. Cancel stops there: that tab and the later ones stay open and
-marked. If a save fails, dismissing the error returns to **Tabs** with the
-marks intact.
+`Close 2 of 3`. Cancel stops there: that tab and the later ones stay open, and
+you are back in the pane with them still checked. If a save fails, dismissing the
+error returns there too.
 
-**Move to another Session** transfers its tabs. Choose another session and
-press Enter, double-click its name, or click **Move Here**. Escape, **Back**, and an outside click return
-to the list with your marks intact.
+**Move to Session** transfers tabs. Choose another session and press Enter,
+double-click its name, or click **Move Here**. Escape, **Back**, and an outside
+click return to the pane as it was.
 
-Moved tabs appear at the end of the destination in their original order.
+Moved tabs appear at the end of the destination in their original order. Pinned
+tabs never move, and a grouped tab moves only with its group; when the selection
+has any, nothing moves and the status row says how many to unpin or ungroup.
+
+To move a whole group, turn **Multi Select** off, highlight the group's own row
+and click **Move to Session**. The group comes last among the groups of the
+destination, expanded and with its tabs in order. When a group there already has
+its name, `Docs` arrives as `Docs (2)`, with a long name cut to make room, and the
+status row says so. When its color is taken, it gets a random color that no other
+group there has while one is free. If another window changes the group while you
+choose, nothing moves; choose the session again to move the group as it is now. A
+group with a Stdin tab, a follower or a remote tab cannot move until you take that
+tab out of it.
+
 You stay in the source session. Switch sessions to resume editing with your
 selection and Undo history intact. Moving a file leaves unsaved changes in this
 window until you save. A full destination, duplicate path, live stream, private
@@ -337,12 +450,12 @@ to `default`. Cancel is selected initially. A session with scratches offers:
   or a failed save keeps the session open with the remaining scratches; files
   already saved stay on disk.
 - **Move All** moves every scratch, including those in Recovery, to another
-  session you choose. If that session lacks room for the whole set, nothing
-  moves and you can pick another.
+  session you choose. They arrive at its end, neither pinned nor in a group. If
+  that session lacks room for the whole set, nothing moves and you can pick another.
 
 Unsaved named files in this window ask Save / Discard / Cancel first. Unsaved
-work, a running save, or a live stream in another window blocks the close until
-it is resolved there. Other windows viewing the session switch to `default`
+work, a running save, or a live or remote tab in another window blocks the close
+until it is resolved there. Other windows viewing the session switch to `default`
 only after the close succeeds and show which session closed. A later session
 can reuse the closed session's number.
 
@@ -448,7 +561,7 @@ per-tab and per-file counts, outcomes, and how many files were skipped and why.
 Current session of a folder session it counts first, for example `Replace 42
 matches in 3 tabs and 7 unopened files?`, then opens each affected file as a
 tab with the change unsaved, one Undo step per file. Nothing is written to disk
-until you save. If the files would not fit in the session's 64 tabs, nothing is
+until you save. If the files would not fit in the session's 150 tabs, nothing is
 changed. When the search stopped at its 100,000-file limit, the confirmation
 says so: files past the limit are not changed.
 
@@ -514,9 +627,12 @@ copy mode inside tmux.
 
 With mouse capture enabled, click outside a pane to dismiss it. This includes
 the Find and Find & Replace windows. The click leaves the editor caret and
-underlying controls alone. Confirmations and guarded Save As require an explicit choice. Click a tab
-name in the header to switch or its × to close that tab. Each close uses the same
-save and discard checks as keyboard Close Tab.
+underlying controls alone. Confirmations and guarded Save As require an explicit choice.
+A double-click answers one question at most: its second click does nothing to a
+button or tab that has only just come up under the pointer, nor to a button for
+the row that the first one chose. Click a tab name in the header to switch or
+its × to close that tab; quick clicks on a × close one tab after another. Each
+close uses the same save and discard checks as keyboard Close Tab.
 
 ### Multiple carets
 
@@ -668,7 +784,7 @@ writes your edits to a new file. Editing can continue during saving; a save of
 older content leaves newer edits unsaved.
 Close protects every scratch, including empty ones, with Save / Discard / Cancel
 and Cancel selected initially. Quit automatically retains scratches and checks
-modified named tabs in creation order. Canceling a later prompt cancels Quit.
+modified named tabs in tab order. Canceling a later prompt cancels Quit.
 An uncertain save explicitly reports that the destination may have changed.
 
 Scratches checkpoint every five seconds and flush their final contents on normal
@@ -688,6 +804,19 @@ directory; the existing data is left untouched. Failed objects remain listed wit
 location and error so they can be repaired and retried. Persistence errors offer
 Retry, Save As, and Cancel; failed Close retries Close. Tab details keeps the
 checkpoint status and unresolved error visible.
+
+When you upgrade, quit the windows of older versions before you pin a tab, make a
+group or open more than 64 tabs in a session. ede 0.3.x cannot open a profile that
+has any of these: it reports `Unknown session record kind` or `Session has too many
+ordinary tabs` and leaves the data in place. A 0.3.x window that is still running
+shows the same message and keeps your text, but saves nothing: Save, Save As and Quit
+fail there. To get its unsaved text out, unpin, ungroup or close the extra tabs in the
+new version, and the old window saves again.
+
+ede 0.3.x also rejects a `config.toml` that binds one of the commands added for pins,
+groups and their menus, and falls back to its defaults with a warning. Those are
+`toggle_pin_tab`, `add_tab_to_group`, `remove_tab_from_group`, `collapse_tab_group`,
+`close_tabs_to_left`, `close_tabs_to_right` and `tab_context_menu`.
 
 Clean named tabs refresh automatically after external saves, including inactive
 tabs and rename saves. Local edits and paste reception prevent replacement;
@@ -844,8 +973,12 @@ that a command starts unbound and is available when its surface permits it.
 | --- | --- | --- |
 | `global` | `about` | — |
 | `global` | `actions` | F2 |
+| `global` | `add_tab_to_group` | — |
 | `global` | `cancel_search` | — |
 | `global` | `close_tab` | Ctrl+W / Cmd+W |
+| `global` | `close_tabs_to_left` | — |
+| `global` | `close_tabs_to_right` | — |
+| `global` | `collapse_tab_group` | — |
 | `global` | `export_retained` | — |
 | `global` | `find` | Ctrl+F / Cmd+F |
 | `global` | `find_next` | — |
@@ -870,6 +1003,7 @@ that a command starts unbound and is available when its surface permits it.
 | `global` | `refresh_remote` | — |
 | `global` | `reload_highlighting` | — |
 | `global` | `reload_settings` | — |
+| `global` | `remove_tab_from_group` | — |
 | `global` | `replace` | Ctrl+H / Shift+Cmd+H |
 | `global` | `replace_all` | — |
 | `global` | `replace_next` | — |
@@ -882,11 +1016,13 @@ that a command starts unbound and is available when its surface permits it.
 | `global` | `settings` | F5 |
 | `global` | `suspend` | — |
 | `global` | `syntax_theme` | — |
+| `global` | `tab_context_menu` | — |
 | `global` | `tab_details` | — |
 | `global` | `tabs` | — |
 | `global` | `toggle_folder_panel` | Ctrl+B |
 | `global` | `toggle_follow` | — |
 | `global` | `toggle_line_numbers` | — |
+| `global` | `toggle_pin_tab` | — |
 | `global` | `toggle_poll` | — |
 | `editor` | `backspace` | Backspace |
 | `editor` | `cancel` | Escape |
@@ -1021,6 +1157,7 @@ that a command starts unbound and is available when its surface permits it.
 | `dialog` | `save` | — |
 | `dialog` | `save_as` | F4 / Shift+Cmd+S |
 | `dialog` | `select_row` | — |
+| `dialog` | `tab_context_menu` | Shift+F10 |
 | `settings` | `accept_setting` | — |
 | `settings` | `activate` | Enter |
 | `settings` | `add_shortcut` | — |
@@ -1227,6 +1364,8 @@ cargo test --locked --test terminal isolated_tmux_editing_and_suspend_smoke \
   -- --ignored --exact --nocapture
 EDE_BENCH_CORPUS=ordinary cargo test --release --locked --test terminal \
   sustained_piped_capture_benchmark -- --ignored --exact --nocapture
+cargo test --release --locked --test terminal \
+  full_session_benchmark -- --ignored --exact --nocapture
 ```
 
 The opt-in interactive benchmark generates an allocated file, opens it in a real
@@ -1241,6 +1380,13 @@ counts and replaces one marker per MiB, measures input during a dense-match scan
 cancels, verifies the full saved output, and exercises Undo. Set
 `EDE_BENCH_MARKER_STRIDE_MIB=8` for an 8 MiB interval between matches when
 testing larger files within the existing undo budget.
+
+The full-session benchmark opens 150 tabs, eight of them pinned and a hundred in ten
+groups, and measures how soon the screen answers when you switch tabs, type, scroll
+the strip, open the Tabs pane, check every tab, and pin or ungroup tabs, and how soon a
+second window shows the change. `EDE_BENCH_PLAIN_TABS=64` measures a session of 64
+tabs without pins or groups instead, and `EDE_BENCH_EDITOR` names another `ede` binary
+to run, so that you can compare two versions.
 
 The resource probe runs the coordinator and UI against ordinary, dense, long-line
 and mixed Unicode files. It records managed allocation high waters, working-file

@@ -353,8 +353,8 @@ impl AppState {
         if !ours {
             // A close that was already publishing completes even if its
             // surface went away; never let the user believe it was canceled.
-            if let Ok(label) = result {
-                self.message(&format!("Closed {label}"));
+            if let Ok(outcome) = result {
+                self.message(&outcome);
                 self.dirty = true;
             }
             return;
@@ -362,13 +362,13 @@ impl AppState {
         self.dirty = true;
         self.capture = None;
         match result {
-            Ok(label) => {
+            Ok(outcome) => {
                 self.abort_guard();
                 self.close_plan = None;
                 self.close_progress = None;
                 self.modal = None;
                 self.focus = Some(Control::Content);
-                self.message(&format!("Closed {label}"));
+                self.message(&outcome);
             }
             Err(CloseFailure {
                 message: error,
@@ -703,6 +703,60 @@ mod tests {
         }
     }
 
+    /// A double-click asks no more than one question. Confirm is where Discard
+    /// All was, and Discard All can be where Close Session was, but only a
+    /// later click presses them.
+    #[test]
+    fn a_double_click_does_not_confirm_discard_all() {
+        use crate::{
+            app::{
+                clicks::tests::age_last_click,
+                groups::tests::{click_in, layout, missed_click_in},
+            },
+            input::CLICK_INTERVAL,
+        };
+        let stage = |app: &AppState| match &app.modal {
+            Some(Modal::CloseSession(dialog)) => dialog.stage,
+            modal => panic!("the dialog closed: {modal:?}"),
+        };
+        for area in [COMPACT, Rect::new(0, 0, 80, 24)] {
+            let work = row("Work", false);
+            let mut app = sessions_app(vec![row("default", true), work.clone()]);
+            app.session_click(work.id, 3);
+            let place = layout(&mut app, area).target_area(Control::SessionClose);
+            let at = place.unwrap();
+            let x = at.right() - 1;
+            assert!(click_in(&mut app, area, x, at.y).is_some());
+            app.close_survey(summary(work.id, 3, 0));
+            assert!(click_in(&mut app, area, x, at.y).is_none());
+            assert_eq!(stage(&app), Stage::Review, "{area}");
+            age_last_click(&mut app, CLICK_INTERVAL * 2);
+            let place = layout(&mut app, area).target_area(Control::CloseDiscardAll);
+            let at = place.unwrap();
+            let x = at.right() - 1;
+            assert!(click_in(&mut app, area, x, at.y).is_none());
+            assert_eq!(stage(&app), Stage::ConfirmDiscard);
+            let confirm = layout(&mut app, area).hit(x, at.y);
+            assert_eq!(confirm, Some(Control::CloseConfirm), "{area}");
+            for _ in 0..3 {
+                assert!(click_in(&mut app, area, x, at.y).is_none());
+            }
+            // One whose press the terminal left out is as quick, although it is
+            // known only from its release.
+            age_last_click(&mut app, CLICK_INTERVAL * 2);
+            assert!(missed_click_in(&mut app, area, x, at.y).is_none());
+            assert_eq!(stage(&app), Stage::ConfirmDiscard);
+            age_last_click(&mut app, CLICK_INTERVAL * 2);
+            assert!(matches!(
+                click_in(&mut app, area, x, at.y),
+                Some(Intent::Editor(Action::CloseSession(CloseCommand::Choose(
+                    9,
+                    CloseChoice::DiscardAll
+                ))))
+            ));
+        }
+    }
+
     /// Q1. At 40×8 the peer and unsaved-file warnings stay visible in every consent stage.
     #[test]
     fn compact_close_dialog_keeps_warnings_visible() {
@@ -775,10 +829,10 @@ mod tests {
         app.event(Event::CloseWaiting(9, "Retrying close sync: disk".into()));
         let text = rendered(&mut app);
         assert!(text.contains("Retrying close sync"), "{text}");
-        app.event(Event::Closed(9, Ok("Work".into())));
+        app.event(Event::Closed(9, Ok("Closed Work".into())));
         assert!(app.modal.is_none());
         // A late success for a surface that is gone is still reported.
-        app.event(Event::Closed(4, Ok("Other".into())));
+        app.event(Event::Closed(4, Ok("Closed Other".into())));
         assert!(
             app.status.text().contains("Closed Other"),
             "{:?}",
