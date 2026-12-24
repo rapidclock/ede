@@ -46,7 +46,8 @@ jobs:
   # The draft state is read from GitHub here, not from the event. When a PR
   # leaves draft within seconds of a push, GitHub may start only the run for
   # the push, whose event still says "draft". Everything runs unless GitHub
-  # answers that the PR is a draft.
+  # answers that the PR is a draft. "Re-run all jobs" reads the state again, so
+  # it starts the full set should a PR out of draft ever show only a draft run.
   scope:
     name: Choose jobs
     runs-on: ubuntu-latest
