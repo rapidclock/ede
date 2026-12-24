@@ -150,9 +150,11 @@ server and the result.
   page.
 - L24. Network off, edit two files, Quit, Keep Edits; reopen, Reconnect:
   the edits return; with one of the files changed on the server meanwhile,
-  Save stops with the conflict choices and the server's file stays. With
-  the server switched off for good: Save Copy to This Computer gets the
-  kept text out.
+  the status line says so, Save asks with Keep Editing in focus, Enter
+  leaves the server's file as it is, and Overwrite puts the text over it.
+  With the file changed once more while the dialog is open, Overwrite
+  replaces nothing and asks again. With the server switched off for good:
+  Save Copy to This Computer gets the kept text out.
 - L25. Two windows on one profile, each with its own connection; quit
   one.
 

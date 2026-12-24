@@ -171,9 +171,9 @@ Approved by the user on 2026-12-22, with the decisions and corrections of
 - Quitting while not connected can keep unsaved edits to server files:
   they are stored on this computer and return after Reconnect, with a
   warning before they overwrite a file that changed on the server.
-  Discard and Cancel stay. *(As specified in stage 11: the warning is
-  shown, and Save then stops with the conflict choices of `0.4.0`, which
-  have no "overwrite". See decision 24.)*
+  Discard and Cancel stay. *(As specified in stage 11: the status line
+  warns after Reconnect, and Save then asks with the conflict choices of
+  `0.4.0` and a fourth, Overwrite. See decision 25.)*
 - The server file on screen is checked for changes by others every 5
   seconds, other server Tabs when they are shown.
 - Working copies are readable only by the user and are deleted when the
@@ -396,6 +396,7 @@ removes.
 | 11 | 2026-12-24 | From a server's Session, a folder on the same server and anything on another server open in a new Session each time. Open in a server's Session opens in a new local Session. |
 | 12 | 2026-12-24 | Padding only in Open, Open Remote and the dialogs that belong to them. "HTTP(S)", not "web". |
 | 13 | 2026-12-24 | The staged plan, its proposals (the drop-time setting, the 5-second check, private working copies, moves, no switch for SSH, one place per launch, Follow File in a server's Session, the Session names) and its two corrections to the rules. One pull request per stage into the feature branch after checks and a separate review. All stages are written out first; stage 01 follows without a reading by the user. |
+| 25 | 2026-12-24 | Kept edits may be put over a file that changed on the server meanwhile. Asked "Allow overwriting a server file that changed while your edits were kept?", the user chose "Add an Overwrite button" at 12:32 Pacific: one step puts the text over the file, and the change made meanwhile is lost. After Reconnect the status line reads `Restored your kept edits to app.conf. The file changed on web1 meanwhile, Save asks before it replaces it.` The dialog at Save has Keep Editing, Open Saved Version, Save As and Overwrite. Save on this computer has no such button and gets none. Specified in [stage 11](11_quit_and_reopen.md#save-after-the-file-changed). |
 
 ### Made in these specifications
 
@@ -415,16 +416,11 @@ finds one of them wrong amends the stage and lists it under Amendments.
 | 21 | 08 | The state words `(reconnecting)`, `(paused)`, `(needs you)`, `(disconnected)` after the Session's name, and the Reconnect button in the Sessions pane. No dialog ever opens by itself during a drop; the user chooses Reconnect to answer a question. Restarts of the schedule are at least 5 seconds apart, and typing causes one at most once in 30 seconds. After a restart the schedule's times count from the restart. A login that drops again within 60 seconds does not reset the schedule. An answer ede can not read stops the tries. Menu commands Disconnect from Server and Reconnect to Server. A wake is noticed by a jump of the clock. A changed drop time applies at the next login. |
 | 22 | 09 | New, Rename and Delete on a server are refused while not connected and never run later. A delete or rename cut off by a drop is never retried; ede reports what the server shows. A delete removes only what was counted for the confirmation, and before it removes anything in a folder it checks that the folder's real path still lies under the entry the user confirmed. Folders on screen are checked every 5 seconds. The server follows link chains (no three-link limit). |
 | 23 | 10 | The server's `find` and `grep` only name candidate files; ede reads those and decides every match itself, so results equal a local search (hidden names and `.git` are judged by the names on the way, as locally), except that the server follows longer chains of links. With Match case off and a query outside ASCII, ede reads all files. Follow asks once a second over SFTP; when the answers differ it opens the path anew and compares the last 4 KiB, and only a mismatch means a replaced file. |
-| 24 | 11 | Kept edits are complete files in the recovery store (the file as last read, the text, and the text of a save that was cut off), without the undo history. They stay until the Tab is saved by a window that restored them, or discarded, so a crash after they came back does not lose them. **Save never writes over a file that changed on the server**: as in `0.4.0`, the conflict dialog offers Keep Editing, Open Saved Version and Save As, and no "overwrite". Everything in a Session that is not connected waits, untitled Tabs included; Save Copy to This Computer still works there for kept edits and untitled Tabs, so that text on this computer never depends on a server. Keeping is offered only at Quit. |
+| 24 | 11 | Kept edits are complete files in the recovery store (the file as last read, the text, and the text of a save that was cut off), without the undo history. They stay until the Tab is saved by a window that restored them, or discarded, so a crash after they came back does not lose them. **The details of Overwrite (decision 25):** Keep Editing has the focus and Overwrite has no key of its own; it replaces only the version its dialog named, through every step of a server save; a file that changed again asks again, with Overwrite for the newer version; a file that is gone or can not be read gets no Overwrite, and Save As writes it; an Overwrite cut by a drop is never made later by itself; no other conflict, on a server or on this computer, gets the button. Everything in a Session that is not connected waits, untitled Tabs included; Save Copy to This Computer still works there for kept edits and untitled Tabs, so that text on this computer never depends on a server. Keeping is offered only at Quit. |
 
 ### Open
 
-- **Kept edits and a file that changed on the server.** The approved rule
-  reads "with a warning before they overwrite a file that changed on the
-  server". Stage 11 shows the warning and then never overwrites (decision
-  24), as `0.4.0` never does for a file on this computer. Whether Save
-  should get a choice that overwrites was put to the user on 2026-12-24.
-  Stage 11 is amended before it is built if the answer asks for it.
+Nothing is open.
 
 ## Amendments
 
@@ -480,4 +476,7 @@ finds one of them wrong amends the stage and lists it under Amendments.
   out of the kept text. Corrected: text from the way to a server can
   only stop the tries, and what ede must know of an attempt is noted
   when its line arrives.
+- Decision, 2026-12-24: the user decided the point that the second
+  review had left open: kept edits can overwrite a file that changed on
+  the server (decision 25). Stage 11 was amended before it was built.
 - Stages: see each stage's validation record.
