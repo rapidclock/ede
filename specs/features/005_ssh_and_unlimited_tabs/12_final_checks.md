@@ -1,0 +1,211 @@
+# 12 — Final checks
+
+Stage version `0.5.0-dev.12`, then `0.5.0` at finalization. Base
+`feat/ssh-and-unlimited-tabs` with stages 01 to 11 merged. Implementation
+branch `stage/final_checks`.
+
+## Outcome
+
+The complete feature is verified on one candidate revision: in real
+terminals, against real servers on Linux and macOS, over a network that
+really drops, and against the previous release. The README describes all
+of it. Defects and small refinements found here are fixed in this stage
+and recorded below. After the final review and the user's approval the
+version becomes `0.5.0`; the user merges `feat/ssh-and-unlimited-tabs`
+into `main` and publishes.
+
+No new behaviour is designed in this stage. A finding that would change a
+rule the user approved stops the work on it until the user decides.
+
+## Environments
+
+- **This computer:** a Mac with Terminal.app (mouse reporting on) and
+  iTerm2 when available; Ubuntu with Ptyxis or GNOME Terminal; tmux on
+  either. One dark and one light palette each.
+- **Servers:**
+  - a Linux server with OpenSSH, reached over a real network;
+  - a Mac with Remote Login on, as a server whose file system ignores
+    capital letters;
+  - on one of them: an account that logs in with a key in ssh-agent, a key
+    with a passphrase, an account with a password only, an account that
+    allows only file transfer (`ForceCommand internal-sftp`), and a second
+    server reached through the first as a jump host;
+  - a host entry in `~/.ssh/config` with `User`, `Port`, `IdentityFile`
+    and `ServerAliveInterval`, and one with `RemoteCommand`.
+- **A laptop** that can sleep and can lose its network (Wi-Fi off, and a
+  change from one network to another).
+- An `ede 0.4.0` binary built from `main` at `49f8224` for the
+  cross-version checks.
+- Isolated `EDE_STATE_DIR` and `XDG_CONFIG_HOME`, and fixture files made
+  by a script kept in this stage's notes: 2,000 small source files, one
+  file of about 200 MiB, files with wide-character names, a folder tree of
+  5,001 entries, a log that grows.
+
+Checks that need the user's computers or servers are run by the user, or
+by a session on the user's computer; the record says who ran each and on
+what. Everything else is run by the implementer.
+
+## Live scenarios
+
+Each is run on the candidate revision and recorded with the terminal, the
+server and the result.
+
+**Unlimited Tabs**
+
+- L1. Open 2,000 files in one Session from the command line. Text shows
+  within 0.5 seconds; the strip counters, the arrows and the Tabs pane are
+  right; ede idles like a Session of 10 Tabs.
+- L2. Visit 40 Tabs in turn, editing each; return to the first: text, undo
+  history, carets, selection and scroll position are as left. No mark or
+  delay shows which Tabs slept.
+- L3. The Tabs pane filter: type, navigate, Multi Select with the filter,
+  clear, with mouse and keys.
+- L4. Find and Replace All across the 2,000-Tab Session; Undo in several
+  Tabs.
+- L5. Quit and reopen with 2,000 Tabs; a second window on the same
+  Session; a crash (`kill -9`) and the next start: no working files left,
+  first text within 0.5 seconds.
+- L6. `ede 0.4.0` on that profile: refused with `Session has too many
+  ordinary tabs`. On a profile that 0.5.0 used and left without more than
+  150 Tabs or a server's Session: opens. `ede 0.5.0` while `0.4.0` has the
+  profile open: refused with its text, and 0.4.0 then still saves.
+
+**SSH settings and logging in**
+
+- L7. Settings > SSH: hosts of the real ssh config are listed; add, edit
+  and delete an ede target; Global options; a bad option shows ssh's own
+  words; Values in effect match `ssh -G` typed in a terminal for three
+  targets. The ssh config's bytes and times are unchanged afterwards.
+- L8. Test on each account: ssh-agent (no question), passphrase,
+  password, file transfer only, through the jump host. A new server's
+  question; Cancel; Accept.
+- L9. A remembered password: asked once, not again after a drop; gone
+  after Disconnect and after quitting. Search the profile, the settings
+  folder and the socket folder for it. On macOS and on Linux.
+- L10. Replace the server's host key: the default refusal with its
+  dialog; `StrictHostKeyChecking=no` with a key (warning shown) and with a
+  password (refused with the text); `/dev/null` as well.
+
+**Server files and folders**
+
+- L11. Every row of "Where things open", from the menu and from the
+  command line, with mouse and keys, in both terminals.
+- L12. Edit and save files on the Linux and on the Mac server; a file
+  changed there by another program before Save (conflict choices); a
+  linked file; a file with a second hard link; a set-group-ID file; Save
+  As; Save Copy to This Computer; a name with wide characters; names that
+  differ only in capitals on the Mac server.
+- L13. The 200 MiB file: open, edit, save; times recorded.
+- L14. A folder Session on each server: expand, New File, New Folder,
+  Rename with open Tabs inside, Delete of a folder; a change made on the
+  server appears; the 5,001-entry folder.
+- L15. Pins, groups, moving Tabs between Sessions on the same target and
+  the refusals, highlighting, line numbers, copy in a local Session and
+  paste in a server's and back, with the system clipboard.
+- L16. Folder search on the Linux server, on the Mac server and on the
+  account that allows only file transfer; Replace All; Follow Remote File
+  on the growing log through a rotation.
+
+**Dropped connections**
+
+- L17. Wi-Fi off for 20 seconds while typing: the state word, no lost
+  key, Reconnected; a Save made in between arrives.
+- L18. Wi-Fi off for 15 minutes: the tries thin out as scheduled (watch
+  the Sessions pane); Wi-Fi on: the next try, or switching to the Session,
+  reconnects.
+- L19. Close the laptop's lid for 10 minutes with a server Session open;
+  open it: reconnected within seconds of waking, without a key press.
+- L20. Change from one network to another; a save cut off by pulling the
+  network during a 200 MiB save: after the reconnect ede reports the true
+  outcome and the server's file is whole.
+- L21. The drop time: set 10 seconds generally and 120 for one target;
+  freeze the network (a firewall rule that drops packets) and time both.
+- L22. A password-only server during a drop: reconnects with the
+  remembered password; after Disconnect, Needs you and the dialog on
+  Reconnect.
+
+**Quit and reopen**
+
+- L23. Quit with three server Sessions; reopen: dimmed, nothing connects
+  (watch the server's log), Reconnect each from the pane and from the
+  page.
+- L24. Network off, edit two files, Quit, Keep Edits; reopen, Reconnect:
+  the edits return; with one of the files changed on the server meanwhile,
+  Save asks.
+- L25. Two windows on one profile, each with its own connection; quit
+  one.
+
+**Whole**
+
+- L26. Corporate security software: on a computer with an endpoint agent
+  (when the user has one at hand), logging in, remembering a password and
+  quitting raise no alert and are not blocked. Recorded as run or not
+  available.
+- L27. A day of ordinary use by the user on their own servers, with
+  whatever they notice.
+
+## Performance
+
+Measured on the candidate with the release build, against 0.4.0 where
+0.4.0 can do it, and recorded:
+
+| Measure | Bound |
+| --- | --- |
+| 2,000 Tabs: time to first text | 0.5 s |
+| 2,000 Tabs: open descriptors while idle | under 100 |
+| 2,000 Tabs: processor use while idle | at most 1.5 times that of 10 Tabs |
+| 2,000 Tabs: memory | recorded |
+| Adding a Tab to the catalog at 150, 2,000 and 5 × 2,000 Tabs | recorded; no growth with the number of Tabs beyond 2 times |
+| Local 200 MiB file: open, typing, Save, 64 MiB paste | at most 1.5 times 0.4.0 (stage 01's rule) |
+| Server file of 1 MiB and 200 MiB: open and save, on the real link | recorded with the link's round trip time |
+| Folder of 5,000 entries on the real link | recorded |
+| Reconnect after a 20 second cut | recorded |
+
+A bound that is missed is a defect of this stage.
+
+## Security review
+
+A separate review of the whole feature, with the checks of the stages as
+evidence, of these claims:
+
+- No password, passphrase or one-time code is ever in a file, a command
+  line, an environment variable or a message.
+- ede never writes to the ssh config or to `known_hosts`; `ssh` does.
+- Nothing typed by the user or sent by a server reaches a shell on either
+  side except through the one quoting function, and nothing reaches `ssh`
+  as an option.
+- No `ssh` process and no socket outlives ede.
+- Working copies, kept edits and the socket folder are readable by the
+  user only.
+- A server can not make ede write outside its own folders, or loop, or
+  use unbounded memory.
+
+## README
+
+A final pass over the whole README: every section that mentions the
+150-Tab limit, temporary files, Open Remote File, Follow File, Sessions,
+Quit, Settings and the upgrade notes; the new "SSH" section; the list of
+what 0.5.0 does not do (a terminal inside ede, port forwarding, saving
+with `sudo`, Windows servers, files of two places in one Session,
+reconnecting by itself after reopening). No reference to these
+specifications. Every link resolves.
+
+## Regression and handoff
+
+- The full CI on Linux and macOS is green on the candidate, including the
+  steps that stages 06 and 07 added.
+- The stage tables of all stage files show their checks as run, or name
+  the agreed deferral.
+- A requirement trace in the Validation record: each numbered requirement
+  and each approved rule of the [overview](overview.md), with the stage
+  and the check or live scenario that shows it.
+- `Cargo.toml` and the `ede` entry in `Cargo.lock` become `0.5.0` only
+  after the final review and the user's approval, with no other change.
+
+## Implementation notes and amendments
+
+None yet.
+
+## Validation record
+
+Status: pending. Design draft; no check has been run.

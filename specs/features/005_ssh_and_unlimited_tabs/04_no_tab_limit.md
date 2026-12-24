@@ -1,0 +1,231 @@
+# 04 — No Tab limit
+
+Stage version `0.5.0-dev.4`. Base `feat/ssh-and-unlimited-tabs` with stages 01
+to 03 merged. Implementation branch `stage/no_tab_limit`.
+
+## Outcome
+
+A Session holds as many Tabs as the user opens. `TAB_LIMIT` and every message
+that names it are gone. The Tabs pane gets a box that filters its list by
+name. Find and Replace All across a Session work over Tabs that are asleep
+or not loaded, and Replace All is no longer refused for lack of free Tabs.
+
+The test target is 2,000 Tabs in one Session: text on screen within 0.5 s of
+launch, fewer than 100 open files, and an idle Instance that costs what one
+with 10 Tabs costs. The user can try a build after this stage.
+
+## The limit goes
+
+`TAB_LIMIT` and `OPEN_TAB_LIMIT` in [`src/lib.rs`](../../../src/lib.rs) are
+removed, with every use:
+
+| Where | Today | After |
+| --- | --- | --- |
+| `run_launch_with_config`, `run_session` in `src/lib.rs` | `Maximum 150 startup tabs, including Stdin`, `Expected at most 150 startup paths` | No maximum. Every file argument becomes a Tab; stage 03 loads only the one shown. |
+| `reserve_room` in `src/editor/session.rs` | `150 open tabs` | Only the Tab allowance decides (below). |
+| The audit in `catalog/audit.rs` | `Session has too many ordinary tabs` | Check removed. |
+| `prepare_move` in `registry/movement.rs` | At most 150 Tabs per move | Any number. |
+| Close Session's Move All in `registry/closing.rs` | `NAME has room for N more tabs; M scratches need to move`, `Destination exceeds 150 open tabs` | No refusal for room. |
+| `make_room_for_shared` in `src/editor/shared.rs` | Closes the oldest saved-version comparison Tabs to make room for shared Tabs | Removed; comparisons are closed only by the user. |
+| New File in the folder panel (`shared/entries.rs`) | Refused in a full Session | Not refused. |
+| Replace All over unopened files (`src/editor/search.rs`) | `Too many files: N need tabs, M free. Close tabs or narrow the search.` | Not refused ([below](#find-and-replace-across-a-session)). |
+| `restore_startup` in `src/editor/recovery.rs`, the legacy migration in `catalog.rs` | Rows beyond 150 stay in, or go to, Recovery | No overflow. Rows already in Recovery stay there until the user restores them, as today. |
+| `reap_streams` in `recovery/profile.rs` | Loops at most 150 times | Loops until no dead stream is left. |
+| The queue of open-error dialogs in `src/app.rs` | Capped at 150 | Capped at the new constant `OPEN_ERROR_LIMIT` = 150. |
+| `Action::bytes` in `src/editor.rs` | Adds `TAB_LIMIT` pointers to an action's charge | Charges the pointers the action really carries. |
+| `snapshot` in `registry/tabs.rs` | `Vec::with_capacity(TAB_LIMIT)` | Sized from the Session. |
+| `main` in `src/bin/ede.rs` | Reads at most 153 arguments; `ede: expected at most 150 file paths; use -- before dash-prefixed paths` | Reads every argument. A path that starts with `-` without `--` before it is refused with `ede: use -- before dash-prefixed paths`. |
+
+`DESCRIPTOR_TARGET` stays 4,096.
+
+What still bounds the number of Tabs:
+
+- **The Tab allowance** (`StorageLimits::tab_bytes`, 48 MiB). A Tab that is
+  asleep or not loaded is charged 1 KiB plus four times its path's length
+  (stage 03), so the default admits about 35,000 such Tabs over all Sessions
+  an Instance has visited. Past that, opening a Tab or attaching a Session
+  is refused with the existing `Storage resource limit: memory for open
+  tabs`, and nothing else changes.
+- **Disk**, with the existing reserve and messages.
+- **The catalog's memory**, about 250 bytes per Tab of the profile
+  (stage 02).
+
+## Older versions
+
+ede 0.4.x refuses a profile in which a Session has more than 150 ordinary
+Tabs with `Session has too many ordinary tabs` and leaves the data in place
+(its own audit; stage 02 keeps the catalog at rest in its format). The
+README says so where it describes upgrading, and that closing or moving Tabs
+in 0.5.0 until no Session has more than 150 makes the profile open in 0.4.x
+again.
+
+## Tab strip
+
+- The arrow slots show how many Tabs are hidden on each side. They have room
+  for three digits today (`‹149`, `149›`), guarded by a compile-time check
+  against `TAB_LIMIT`.
+- For Sessions of up to 999 Tabs nothing changes, cell for cell.
+- From 1,000 Tabs each slot is one cell wider for each further digit
+  (`‹1999`). As today, the width is decided once from the largest count the
+  Session's Tabs can reach, not from the counts shown, so scrolling never
+  adds or removes arrows. The narrowest strip that still draws arrows grows
+  by the same cells (13 cells above 100 Tabs today; 15 from 1,000; 17 from
+  10,000).
+- The strip lays out only what it draws plus one forward pass over the
+  Session's Tabs. Scrolling by wheel and arrows across 2,000 Tabs keeps the
+  interaction budget of the terminal tests.
+
+## Tabs pane: Filter
+
+The top row gains a field after the Multi Select buttons.
+
+```text
+┌ Tabs — Enter or double-click switches ───────────────────────────────┐
+│[Multi Select: Off] Filter [build_________________]    3 of 2,000 tabs│
+│                                                                      │
+│  Build  · 3 tabs                                                     │
+│   └─ build.rs                                                        │
+│                                                                      │
+│ rebuild.sh                                                           │
+│ build-plan.md                                                        │
+│                                                                      │
+│[Back]        [Details] [Pin] [Add to Group] [Move to Session] [Close]│
+└ Selected: rebuild.sh ────────────────────────────────────────────────┘
+```
+
+- **Field.** `Filter [` … `]`, at least 12 cells of text and at most 30. It
+  takes the cells between the buttons and the count. When the row cannot
+  hold the buttons, a 12-cell field and the count, the count is dropped
+  first (as today), then the field's label. The field uses the text field of
+  [`src/picker/field.rs`](../../../src/picker/field.rs): caret movement,
+  selection, paste, delete, at most 256 characters.
+- **Matching.** A Tab matches when the filter's text occurs in the Tab's
+  name as the pane shows it, including the path hint that tells equal names
+  apart. Case is ignored (Unicode simple case folding, as group names are
+  compared). The text is taken literally; there are no wildcards. Leading
+  and trailing blanks count.
+- **What the list shows with a filter.** The Tabs that match, in their
+  usual order and sections. The Pinned row is shown when a pinned Tab
+  matches. A group's row is shown when one of its Tabs matches, and then
+  only the matching Tabs under it; when the group's own name matches, all of
+  its Tabs are shown. Tree lines are drawn for the rows shown. Section rows
+  keep their real counts (`· 3 tabs`) and their `· collapsed` mark; a
+  collapsed group shows its matching Tabs as it shows its Tabs today.
+- **Count.** Without a filter `2,000 tabs` as today (with thousands
+  separators from 1,000). With one, `3 of 2,000 tabs`.
+- **No match.** The list shows the one dim line `No tab matches "TEXT"` and
+  the pane has no action buttons.
+- **Highlight.** When the filter changes and the highlighted row is no
+  longer shown, the highlight moves to the first Tab row shown, or to the
+  first row if there is none.
+- **Focus and keys.** Focus order: Multi Select, Select All, Clear
+  Selection, Filter, the list, Back, then the action buttons. The pane
+  still opens with the list focused.
+  - A printable character other than Space typed while the list has focus
+    goes to the filter: focus moves to the field and the character is
+    entered. Paste while the list has focus does the same.
+  - In the field, Up, Down, Page Up and Page Down move the highlight in the
+    list and keep focus in the field. Enter acts as it does in the list
+    (switch to the highlighted Tab; with Multi Select on, check it).
+  - Escape in the field clears a filter that has text; with an empty filter
+    it closes the pane as today. Escape elsewhere in the pane clears a
+    filter first and closes the pane when there is none.
+  - The Find command's key, pressed while the pane is open, focuses the
+    field.
+- **Multi Select.** Checks stay when the filter changes, so Tabs can be
+  collected with several filters. Select All checks the Tabs shown, in
+  addition to those already checked. Clear Selection clears every check.
+  The bottom border counts all checked Tabs and says how many are hidden:
+  `Selected: 7 tabs · 4 not shown`. The buttons act on every checked Tab,
+  shown or not, and their labels count them (`[Close 7]`).
+- **Section actions.** The buttons of a group row and of the Pinned row act
+  on the whole section, as today, whatever the filter shows.
+- **Height.** The pane keeps the height it had when it opened while a filter
+  is typed. Nothing moves under the pointer.
+- **Life.** The filter is empty each time the pane opens.
+- Drawing the pane costs what its visible rows cost. Opening it with 2,000
+  Tabs and each key typed into the filter stay within the pane's existing
+  frame budget.
+
+## Find and Replace across a Session
+
+"Current session" searches every Tab of the Session; in a folder Session it
+also searches the folder's files that are not open
+([`src/editor/search.rs`](../../../src/editor/search.rs),
+[`search/folder.rs`](../../../src/editor/search/folder.rs)). That stays.
+What changes is how Tabs that are not awake are read:
+
+| Tab | Find |
+| --- | --- |
+| Awake | From its document, as today. |
+| Asleep | Woken, read, and left to sleep again. At most 4 Tabs are awake for a search at a time, beyond the 12 of stage 03. A Tab woken only for a search does not count as used. |
+| Not loaded, a named file | Read from the file on disk by the scanner that reads a folder's unopened files, without loading the Tab and without creating working files. |
+| Not loaded, a scratch or a cached HTTP(S) copy | Read from its object in the recovery store the same way. |
+
+- Results, counts and messages do not say whether a Tab was awake. A match
+  in a not loaded Tab is listed under the Tab, and choosing it loads the Tab
+  and goes to the match. If the file changed between the scan and the load,
+  the existing "Results changed" handling applies.
+- A not loaded Tab's file that cannot be read is reported in the Summary as
+  an unreadable unopened file is today, and the search goes on.
+- **Replace All** loads or wakes each Tab that has a match, a few at a time
+  (at most 4 in progress), replaces with one undo step per Tab as today, and
+  lets the Tab sleep with its unsaved edits. Unopened files of a folder
+  Session become Tabs as today, without a count of free Tabs. The
+  confirmation, the per-file outcomes and the Summary are unchanged.
+- Cancel stops after the Tabs in progress. What was replaced stays replaced
+  and is reported, as today.
+- The 100,000-file limit of a folder search stays.
+
+## README
+
+- "A session holds up to 150 tabs…" becomes: no fixed limit; Tabs that are
+  not in use are kept on disk and reopened when shown; only a few Tabs use
+  open files at a time.
+- The Replace All paragraph loses "If the files would not fit in the
+  session's 150 tabs, nothing is changed."
+- The Tabs pane section describes the filter and its keys.
+- The upgrade paragraph gains the 0.4.x refusal above.
+- The benchmark description is brought up to date.
+
+## Acceptance and checks
+
+Release build on Linux with `ulimit -Sn 256` unless a check says otherwise.
+"2,000 Tabs" is one Session of 2,000 named `.rs` files of 1 to 20 KiB, eight
+of them pinned and two hundred in ten groups.
+
+| Check | Criterion |
+| --- | --- |
+| C1 | `ede` with 2,000 file arguments starts: text of the shown Tab within 0.5 s; under 100 open descriptors then and after 60 s idle; one working folder. |
+| C2 | Relaunch with the 2,000 Tabs restored: the same three numbers hold. Order, pins, groups, the active Tab and its caret are as before Quit. |
+| C3 | Idle CPU over 60 s with 2,000 Tabs is within 1.5 times that with 10 Tabs. With five Sessions of 2,000 Tabs visited in turn, within 2 times. |
+| C4 | Visiting 200 of the 2,000 Tabs in turn (Next Tab), typing a character in every tenth: each switch shows text within the existing switch budget for a restored Tab; never more than 100 open descriptors (sampled every 10 ms); at the end every edited Tab still has its edit and Quit asks about each. |
+| C5 | Opening a 2,001st, then Tabs up to 2,200: no refusal. No source, test or README text names a Tab limit, and `git grep` finds no `TAB_LIMIT`. |
+| C6 | With `tab_bytes` set to 2 MiB in the test's limits, opening Tabs until the allowance is used up reports `Storage resource limit: memory for open tabs` on the Tab that does not fit; the others work; closing Tabs frees room. |
+| C7 | Move: 1,500 checked Tabs move to another Session in one action and back. Close Session with Move All moves 2,000 Tabs. Both keep order, pins and groups as the 0.4.0 rules say. |
+| C8 | The catalog audit accepts a Session with 2,000 ordinary Tabs. After a clean quit the at-rest catalog is refused by the frozen 0.4.0 audit (stage 02, C12) with `Session has too many ordinary tabs`; with 150 it is accepted. |
+| C9 | Strip: with 2,000 Tabs the arrows show four-digit counts without clipping at 80 and at 15 columns of strip; with 999 Tabs the layout equals 0.4.0's cell for cell (the existing strip tests, extended). Wheel and arrow scrolling from end to end stay in budget. |
+| C10 | Filter: each rule of the section is a unit test on the pane's state (`src/app/tabs.rs`) and the drawn rows (`src/ui/tabs.rs`): matching ignoring case, path hints, group-name match, section rows, counts, no match, highlight move, focus order, type-to-filter from the list, keys in the field, Escape, Multi Select with hidden checks, Select All on shown Tabs, section actions, fixed height, empty on reopen. |
+| C11 | A terminal test with 2,000 Tabs: open the pane, type a name, Enter switches to that Tab. Opening the pane and each key stay within the pane's frame budget. |
+| C12 | Find across the Session with 2,000 Tabs, 12 awake, 50 asleep with unsaved edits and the rest not loaded, where 30 Tabs have matches: every match is found, including those in unsaved edits of sleeping Tabs; the result equals that of the same search with every Tab awake (limits with `awake_tabs` 2,200); `work` gains no folder for a not loaded Tab; never more than 100 open descriptors. |
+| C13 | Replace All across the same Session: the 30 Tabs are changed with one undo step each and are unsaved; no other Tab is loaded; cancelling after the first few leaves the rest untouched and reports what was done. In a folder Session, Replace All over 400 unopened files with 100 Tabs open creates 400 Tabs with no refusal. |
+| C14 | The legacy migration fixture with more than 150 entries migrates all of them as ordinary Tabs. |
+| C15 | The numbers of this stage are recorded: first text, last descriptor count, idle CPU, switch time, pane open time, filter key time, memory in use, for 150, 2,000 and 10,000 Tabs, beside 0.4.0's for 150. |
+| Regression | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` with `ulimit -Sn 256`, the ignored tmux tests as CI runs them, and the CI benchmarks. The full-session benchmark runs at 150 Tabs with its cap unchanged, and a new one at 2,000 Tabs under the same 256 MiB cap. Tests that asserted a limit are rewritten to assert its absence. |
+
+Mutation checks:
+
+- With the stage 03 rule that puts Tabs to sleep disabled, C4's descriptor
+  bound fails.
+- With not loaded Tabs loaded for Find instead of read from disk, C12's
+  working folder count fails.
+- With hidden checked Tabs dropped from the pane's actions, C10's Multi
+  Select case fails.
+
+Live checks pending for [stage 12](12_final_checks.md): 2,000 Tabs in macOS
+Terminal and in a Linux terminal emulator, the filter with an input method,
+strip scrolling with four-digit counts.
+
+## Validation record
+
+Status: pending. Design draft; no check has been run.

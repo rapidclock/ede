@@ -1,0 +1,403 @@
+# SSH and unlimited Tabs
+
+Target release `0.5.0`, set by the user. Project name
+`ssh_and_unlimited_tabs`, branch `feat/ssh-and-unlimited-tabs`, based on
+`main` at `49f8224` (`0.4.0`). The user gave the requirements on 2026-12-22,
+answered a round of questions, and approved the rules below the same day.
+On 2026-12-24 the user reviewed mockups of the Open and Open Remote
+dialogs, decided the points listed under [Decisions](#decisions), and
+approved the staged plan with the instruction to write all twelve stages
+out and then build them one after another without waiting for a reading of
+these files. Merging into `main` and the release stay with the user, and so
+does any change to a rule recorded here as approved.
+
+## Requirements
+
+From the user's message of 2026-12-22.
+
+**The Tab limit**
+
+1. Abolish the limit on the number of Tabs in a Session (`TAB_LIMIT`).
+2. Do it by putting unused Tabs to sleep and resuming them, so that the
+   number of Tabs is practically unlimited while only a limited number of
+   files is held open, and so that the user notices nothing.
+
+**Files and folders over SSH**
+
+3. Open Remote opens a single file on a server over SSH, and a folder.
+4. A settings section for SSH, with pages as needed.
+5. Targets of the user's ssh config can be used.
+6. A password, when that is how the server logs in, is asked for in a
+   dialog.
+7. ede should not be in the business of storing secrets. ssh-agent and the
+   like are preferred; ede should not ask again at every interruption when
+   something like ssh-agent can take care of it.
+8. Targets can also be added in ede itself: host, port (22 by default) and
+   optional ssh options as key and value, among them `UserKnownHostsFile`,
+   `StrictHostKeyChecking`, the algorithms and the key to use, plus any
+   further valid ssh option the user types.
+9. Global ssh options apply to every connection; the same option on a
+   target, in ede or in the user's ssh config, overrides the global value.
+10. Reliability in the manner of mosh or Eternal Terminal: the connection
+    survives interruptions in the background.
+11. ede's own features work on server files: pins, groups, line numbers,
+    highlighting and the rest.
+12. One Session need not mix places: no local file in a server's Session
+    and no two servers in one Session. Other Sessions of the same Instance
+    may be on other servers or local.
+13. Differences between file systems are taken care of where they matter.
+14. After ede is closed and reopened, a server's Session is not
+    reconnected by itself. The Sessions pane has a Reconnect button; a
+    dimmed name shows that a Session is not connected; each Session is
+    reconnected on its own. This is not about short interruptions.
+15. Copy and paste work between local and server Sessions.
+16. Questions to the user are asked in plain words, with context, and
+    never mix Tab, Session and Instance.
+
+## Out of scope
+
+Not in `0.5.0`: a terminal inside ede; port forwarding; saving with `sudo`;
+Windows servers; files of two places in one Session; reconnecting by
+itself after ede is reopened; installing anything on a server; protecting
+unsaved edits to named files against a crash of ede (unchanged from
+`0.4.0`).
+
+## Terms
+
+- **Tab.** One open document.
+- **Session.** A named set of Tabs. A **local Session** holds files of
+  this computer. A **server's Session** is tied to one target.
+- **Instance.** One running ede. Several can share a profile.
+- **Target.** A server ede can connect to, known by a name: a host of the
+  user's ssh config, a target stored by ede, or a server typed in an
+  address.
+- **Connection.** One login from one Instance to one target, shared by
+  that Instance's Sessions on it.
+- **Working copy.** The private copy of a document that ede edits.
+- **ssh config.** The user's `~/.ssh/config` with its includes, then
+  `/etc/ssh/ssh_config`.
+- **Asleep.** A Tab whose working copy is on disk and closed. **Not
+  loaded.** A Tab whose file has not been read in this run.
+
+## Approved rules
+
+Approved by the user on 2026-12-22, with the decisions and corrections of
+2026-12-24 worked in. Each stage file turns its part into exact behaviour.
+
+### Unlimited Tabs
+
+- Tabs sleep by themselves. There is no setting and no mark.
+- A Tab that is on screen, loading, saving or receiving live input never
+  sleeps.
+- Unsaved edits, the undo history, carets, selections and the scroll
+  position survive sleeping.
+- Working files move from the system's temporary folder to ede's own
+  folder (Linux deletes old temporary files after ten days).
+- Find and Replace across a Session wake Tabs a few at a time. Replace
+  All is no longer refused for lack of free Tabs.
+- The Tabs pane gets a box that filters by name.
+- The test target is 2,000 Tabs in a Session.
+- ede 0.4.x refuses a profile that holds a Session with more than 150
+  Tabs or a server's Session.
+- ede 0.5.0 does not start while an older ede has the same profile open,
+  and says to quit that one first. *(Correction approved on 2026-12-24.)*
+
+### SSH options
+
+- For each option the first of these that sets it wins: the target's own
+  options in ede, the user's `~/.ssh/config` (including `Host *`),
+  `/etc/ssh/ssh_config`, ede's Global options, ssh's defaults. Options
+  that add up, such as `IdentityFile`, add up.
+- Settings shows the values in effect for each target.
+- A target in ede has a host, a port (22), a user, a key file, a jump
+  host, `UserKnownHostsFile`, `StrictHostKeyChecking`, the algorithms, and
+  free rows. `ssh` itself checks them before they are saved.
+- ede switches off options that would break it (`RemoteCommand` and the
+  like), stores its targets in its own settings, and never edits the ssh
+  config.
+- No switch turns SSH on. ede connects at launch only when it is given a
+  server address.
+- **Drop a silent connection after**: 45 seconds at first, for all
+  targets, and per target. A value in the user's ssh config wins over the
+  general one, and Settings shows the value in effect.
+
+### Passwords and questions
+
+- Every question of `ssh` (password, passphrase, one-time code, a new
+  server's fingerprint) is an ede dialog. Nothing typed there is written
+  to disk.
+- **Remember until ede closes**, ticked at first for password logins: one
+  small memory area that is kept out of swap and crash dumps; on Linux
+  also closed to inspection by other programs (not on macOS). It is
+  overwritten on Quit, on Disconnect and when the server refuses it. It
+  goes only to the `ssh` that ede started, and only for that server.
+  One-time codes are never remembered. It is not encrypted.
+- With `UserKnownHostsFile=/dev/null` ede asks every time.
+
+### A changed server key
+
+- By default `ssh` refuses, and ede stops reconnecting and shows why.
+- With `StrictHostKeyChecking=no`, a login with a key connects with a
+  warning, and a password login fails (the fix is `ssh-keygen -R`).
+- With `/dev/null` as well, it connects and nothing can notice.
+
+### Dropped connections
+
+- The working copy is complete and local. Typing, undo and Find carry on.
+  Save, opening and the folder tree wait.
+- Save writes a new file beside the old one and swaps it in. After a save
+  that was cut off, ede compares the server's file before it reports. If
+  the file changed meanwhile, the conflict choices of `0.4.0` apply.
+- Tries after 1, 2, 4, 8 and 16 seconds, then every 30 seconds for 10
+  minutes, then every 10 minutes until one hour after the drop, then a
+  pause. It starts again when the computer wakes, when the user switches
+  to, types in or saves in that Session, and on Reconnect.
+- A refused login stops it at once. So does a changed server key, unless
+  the user's options accept it.
+
+### Sessions on a server
+
+- A Session is local or tied to one target. Untitled Tabs and HTTP(S)
+  Tabs can sit in, and move to, any Session. Server Tabs move only
+  between Sessions on the same target; the move rules of `0.4.0` stay,
+  and a group with a server file moves only to a Session on the same
+  target.
+- Each Instance has its own Connection. Sessions of one Instance on one
+  target share a login.
+- Names: `site @ web1`, `Session 3 @ web1`. Renaming changes only the
+  first part.
+- After reopening: dimmed names, a Reconnect button each.
+- New, Rename and Delete in the folder panel act on the server.
+- Quitting while not connected can keep unsaved edits to server files:
+  they are stored on this computer and return after Reconnect, with a
+  warning before they overwrite a file that changed on the server.
+  Discard and Cancel stay.
+- The server file on screen is checked for changes by others every 5
+  seconds, other server Tabs when they are shown.
+- Working copies are readable only by the user and are deleted when the
+  Tab closes, when ede quits, and after a crash at the next start, except
+  kept edits.
+
+### Commands and addresses
+
+- **Open** means this computer in every Session. **Open Remote** (the new
+  name of Open Remote File) means a server or an HTTP(S) address, files
+  and folders. **Follow File** means this computer; **Follow Remote
+  File** is beside it in the Streams menu.
+- Open Remote is one dialog: a list of SSH servers and an Address field;
+  a picked server shows its folders, with a Server row and a Change
+  button. In a server's Session it starts on that server. The Session is
+  created only when the file or folder opens.
+- Addresses: `ssh://[user@]server[:port]/full/path`. No path means the
+  home folder. `/~` is answered with an error that asks for the full
+  path. A user or port left out comes from the target, the ssh config or
+  ssh's defaults. In the dialog's Path field `~/notes.txt` works.
+- Where things open:
+
+  | What is opened | From a local Session | From a Session on web1 |
+  | --- | --- | --- |
+  | A file on this computer | A Tab there | A new local Session |
+  | A folder on this computer | A new local Session | A new local Session |
+  | A file on web1 | A new Session on web1 | A Tab there |
+  | A folder on web1 | A new Session on web1 | A new Session on web1 |
+  | Anything on another server | A new Session on it | A new Session on it |
+  | An HTTP(S) address | A Tab there | A Tab there |
+
+- HTTP(S) Tabs are always fetched from this computer. Save As in a
+  server's Session saves on that server; **Save Copy to This Computer…**
+  is under Save As. After reopening they wait for Reconnect like the
+  Session's other Tabs.
+- Several files at launch must come from one place; HTTP(S) addresses can
+  join either. Other mixes are refused with the reason.
+- The dialogs say by themselves which part is SSH, and say "HTTP(S)",
+  never "web". The switch "Open remote files" is renamed "Open HTTP(S)
+  addresses".
+- Open, Open Remote and the dialogs that belong to them have one blank
+  cell inside their left and right edges.
+
+### File systems and the server
+
+- Whether capital letters matter is asked of the server.
+- Contents are compared before a file is saved over, because times on a
+  server are in whole seconds.
+- Files with ACLs, several hard links or special permissions are refused
+  as locally, checked with a read-only command first. On a login that
+  allows only file transfer the hard link is still refused, because the
+  server's listing shows it. *(Correction approved on 2026-12-24.)*
+- Names keep their exact bytes.
+- Nothing is installed on a server. ede uses SFTP and, for folder search,
+  the server's own `grep`. On a login that allows only file transfer ede
+  reads the files itself.
+
+## Interaction design
+
+The screens are in the stage files, drawn as text at the size ede draws
+them: the Tabs pane filter in [stage 04](04_no_tab_limit.md); the Settings
+pages in [stage 05](05_ssh_settings.md); ssh's questions and the
+changed-key dialog in [stage 06](06_logging_in.md); Open Remote, Save As
+and the menus in [stage 07](07_server_files.md); the Sessions pane with
+connection states in [stage 08](08_dropped_connections.md); the folder
+panel and the delete dialog in [stage 09](09_server_folders.md); Follow
+Remote File in [stage 10](10_server_search_and_follow.md); the page of a
+Session that is not connected and the Keep Edits question in [stage
+11](11_quit_and_reopen.md). The Open Remote screens follow the mockups the
+user accepted on 2026-12-24.
+
+Menu changes: File reads New, Open, Open Remote…, Save, Save As, Save
+Copy to This Computer…, Recovery, Retry refresh, Quit. Streams gains
+Follow Remote File… under Follow File…. Sessions gains Disconnect from
+Server and Reconnect to Server. Settings gains the section SSH.
+
+## Implementation research
+
+Measured on `0.4.0` with its limits raised, on a 4-core Linux machine:
+
+| Tabs | Open files | First text | Idle processor |
+| --- | --- | --- | --- |
+| 150 | 607 | 0.4 s | 5% |
+| 500 | 2,007 | 1.5 s | 20% |
+| 1,000 | 4,007 | 7.5 s | 39% |
+| 2,000 | 8,007 | 29 s | 79% |
+
+- Each Tab holds four open files; every Tab is loaded at launch; the file
+  monitor looks at every Tab. Hence stages 01 to 04.
+- Adding one Tab rewrites the whole catalog: 1.6 ms at 150 Tabs, 28 ms at
+  2,000, 570 ms with five Sessions of 2,000. Hence stage 02.
+- Reopening a Tab's four files takes about 10 µs; a look at 2,000 files
+  takes 3.3 ms.
+- OpenSSH 9.6: options on the command line override the user's ssh
+  config, so ede hands `ssh` a generated file in the approved order;
+  `ssh -G` validates keys and values and prints the values in effect; a
+  user's `RemoteCommand` breaks file transfer unless overridden;
+  `SSH_ASKPASS_REQUIRE=force` routes every question to a helper, with the
+  question as its one argument and no hint of its kind; a changed server
+  key asks nothing and ends with `Host key verification failed.`
+- One login whose own channel is the file transfer serves further
+  commands in 0.01 s each and ends by itself 2 seconds after its parent
+  is killed.
+- SFTP at 100 ms round trip: open 0.5 s, save 1.2 s, a folder of 5,000
+  entries 1.0 s with 8 requests in flight, 18 MiB/s.
+- `ServerAliveInterval 2` with `ServerAliveCountMax 3` ended a frozen
+  link after 6.0 s.
+- A login that allows only file transfer answers every command with exit
+  status 1.
+
+## Persistence
+
+| What | Where | Stage | Older ede |
+| --- | --- | --- | --- |
+| Working files | `<profile>/instances/<instance id>/work/` | 01 | Ignores the folder. |
+| The Session catalog while 0.5.0 runs | `catalog`, magic `EDECAT03`: a base and appended changes | 02 | Refuses with `Unsupported recovery catalog; existing data retained`. |
+| The Session catalog after the last 0.5.0 Instance quit | `catalog`, magic `EDECAT02`, as 0.4.0 writes it | 02 | Opens it, unless a row below is present. |
+| "This Instance is 0.5.0" | `instances/<instance id>/format` | 02 | Not read. 0.5.0 refuses to start beside an Instance without it. |
+| A Session with more than 150 Tabs | Ordinary rows | 04 | `Session has too many ordinary tabs`. |
+| A Session on a target, and a folder Session on a target | Record kinds `7` and `8` | 07, 09 | `Unknown session record kind`. |
+| A Tab with kept edits | Tab kind `5`, two files in the recovery store | 11 | Only inside kinds `7` and `8`. |
+| Targets, Global options, the drop time | `config.toml`, `[ssh]` | 05 | Rejects the file's unknown table and runs on defaults, with a warning. |
+| The socket folder | `instances/<instance id>/s/`, or a short folder named in `instances/<instance id>/sockets` | 06 | Not read. |
+| Passwords, passphrases, codes | Nowhere on disk | 06 | |
+
+## Stages
+
+Each stage is implemented on its `stage/` branch from
+`feat/ssh-and-unlimited-tabs`, tests first, and merged into it by a
+squashed pull request after its checks pass and a separate review, at the
+version in the table, with `Cargo.toml` and the `ede` entry in
+`Cargo.lock` in sync. The stage's validation record names `ede --version`.
+Stages are built in order. Stages 05 and 06 touch other code than 02 to
+04 and could be built beside them. The user can try a build after stages
+04, 08 and 12. The feature is finalized as `0.5.0` after the final review
+and the user's approval; the user merges into `main`.
+
+| Stage | Stage version | Observable outcome | Validation |
+| --- | --- | --- | --- |
+| [01 — Working files](01_working_files.md) | `0.5.0-dev.1` | Nothing changes on screen. Working files live in ede's own folder, and what a crash leaves behind is cleared at the next start. | [01 results](01_working_files.md#validation-record) |
+| [02 — Saved Tab list](02_saved_tab_list.md) | `0.5.0-dev.2` | Nothing changes on screen. Each change to the Session catalog writes only itself, however many Tabs there are. | [02 results](02_saved_tab_list.md#validation-record) |
+| [03 — Sleeping Tabs](03_sleeping_tabs.md) | `0.5.0-dev.3` | Unused Tabs hold no open files and almost no memory. Launch loads only the Tab on screen. Unsaved edits, undo, carets, selections and scroll position survive. | [03 results](03_sleeping_tabs.md#validation-record) |
+| [04 — No Tab limit](04_no_tab_limit.md) | `0.5.0-dev.4` | 2,000 Tabs in a Session, a name filter in the Tabs pane, and Find and Replace All across sleeping Tabs. | [04 results](04_no_tab_limit.md#validation-record) |
+| [05 — SSH settings](05_ssh_settings.md) | `0.5.0-dev.5` | Settings > SSH lists the ssh config's hosts and ede's targets, Global options and the drop time, shows the values in effect, and lets ssh check every option. | [05 results](05_ssh_settings.md#validation-record) |
+| [06 — Logging in](06_logging_in.md) | `0.5.0-dev.6` | A target's Test button logs in. ssh's questions are ede dialogs. A remembered password stays in memory only. A changed server key is handled as the options say. | [06 results](06_logging_in.md#validation-record) |
+| [07 — Server files](07_server_files.md) | `0.5.0-dev.7` | Open Remote opens a file on a server in a Session tied to that target; the user edits and saves it over SFTP. Save As names the server; Save Copy to This Computer. | [07 results](07_server_files.md#validation-record) |
+| [08 — Dropped connections](08_dropped_connections.md) | `0.5.0-dev.8` | The user keeps typing while ede reconnects on the agreed schedule. Saves wait and finish. A cut-off save is checked before ede reports it. | [08 results](08_dropped_connections.md#validation-record) |
+| [09 — Server folders](09_server_folders.md) | `0.5.0-dev.9` | Open Remote opens folders. The folder panel lists the server, with New, Rename and Delete. | [09 results](09_server_folders.md#validation-record) |
+| [10 — Folder search on the server, and Follow Remote File](10_server_search_and_follow.md) | `0.5.0-dev.10` | Find across a server's folder uses the server's grep to pick files, or reads them. Follow Remote File follows a growing file. | [10 results](10_server_search_and_follow.md#validation-record) |
+| [11 — Quit and reopen](11_quit_and_reopen.md) | `0.5.0-dev.11` | After reopening, server Sessions are dimmed with a Reconnect button each. Unsaved edits can be kept at Quit and return after Reconnect. | [11 results](11_quit_and_reopen.md#validation-record) |
+| [12 — Final checks](12_final_checks.md) | `0.5.0-dev.12`, then `0.5.0` | The whole feature passes live checks in real terminals against Linux and Mac servers, and the README describes it. | [12 results](12_final_checks.md#validation-record) |
+
+### Implementer handoff
+
+Read [AGENTS.md](../../../AGENTS.md), this overview, the assigned stage,
+and the validation records and "For later stages" notes of the stages
+before it. Start from `feat/ssh-and-unlimited-tabs` after the preceding
+stage has merged. Write the focused failing test first. Run the mutation
+checks the stage lists and record which assertion failed. Record live
+checks as pending until they run. Keep the README current with each
+stage's behaviour, without references to these specifications.
+
+When a stage teaches something that changes a later stage, correct the
+later stage's file in the same pull request and list the correction under
+[Amendments](#amendments). A stage's requirements are not reduced to fit
+the implementation. When something can not be built as written, or a
+correction would change one of the [approved rules](#approved-rules) or a
+decision of the user below, stop work on it and ask the user.
+
+Texts marked **Until stage N** in a stage file are stand-ins that stage N
+removes.
+
+## Decisions
+
+### By the user
+
+| # | Date | Decision |
+| --- | --- | --- |
+| 1 | 2026-12-22 | ede uses only what is on the server (SFTP, and the server's grep for folder search) and installs nothing. |
+| 2 | 2026-12-22 | ssh-agent first. For password-only servers ede may keep the password in memory for the life of the Instance, never on disk, done "in the most straightforward, simple and secure manner possible"; not encrypted, but locked, kept out of dumps and wiped. |
+| 3 | 2026-12-22 | The retry schedule, including the tries every 10 minutes up to one hour. A changed server key stops retries unless the user's ssh options accept it. |
+| 4 | 2026-12-22 | Quitting while not connected can keep unsaved edits for later. |
+| 5 | 2026-12-22 | The rules document as a whole. |
+| 6 | 2026-12-24 | The time after which a silent connection is dropped is a setting. |
+| 7 | 2026-12-24 | Open is always this computer; Open Remote (renamed) is always a server or an HTTP(S) address. ede never connects through the server of the Session the user is in. |
+| 8 | 2026-12-24 | Typed addresses hold the full path; `~` is not allowed in them. The user name goes before `@`. |
+| 9 | 2026-12-24 | The mockups: the server list with the Address field, the Server row with Change, Save As naming the server, Follow Remote File, Save Copy to This Computer, `~/` in the Path field, a home folder for an address without a path. |
+| 10 | 2026-12-24 | HTTP(S) Tabs can sit in any Session, are fetched from this computer, save where their Session is, and wait for Reconnect after reopening. |
+| 11 | 2026-12-24 | From a server's Session, a folder on the same server and anything on another server open in a new Session each time. Open in a server's Session opens in a new local Session. |
+| 12 | 2026-12-24 | Padding only in Open, Open Remote and the dialogs that belong to them. "HTTP(S)", not "web". |
+| 13 | 2026-12-24 | The staged plan, its proposals (the drop-time setting, the 5-second check, private working copies, moves, no switch for SSH, one place per launch, Follow File in a server's Session, the Session names) and its two corrections to the rules. One pull request per stage into the feature branch after checks and a separate review. All stages are written out first; stage 01 follows without a reading by the user. |
+
+### Made in these specifications
+
+These were chosen while writing the stages. The user has not seen them.
+Each can be changed without touching an approved rule; an implementer who
+finds one of them wrong amends the stage and lists it under Amendments.
+
+| # | Stage | Choice |
+| --- | --- | --- |
+| 14 | 01 | Working files are under `<profile>/instances/<instance id>/work/`; a background thread removes the trees a crash left. |
+| 15 | 02 | The catalog is a base plus appended changes while 0.5.0 runs (`EDECAT03`) and is written back in the 0.4.0 form when the last Instance quits, so that 0.4.x still opens profiles that hold nothing new. |
+| 16 | 03 | At most 12 Tabs are awake in an Instance (`AWAKE_TABS`). Files named on the command line are checked at launch only for existing and being readable; errors in their content show when the Tab is first shown. |
+| 17 | 04 | The filter's details: it matches the name and group name without regard to case, shows `3 of 2,000 tabs`, is empty when the pane reopens. A path that starts with `-` without `--` is refused with a shorter message now that no count is named. |
+| 18 | 05 | SSH is its own top-level section of Settings with the pages Targets, Global Options and Connection. The drop time S becomes `ServerAliveInterval` S/3 (rounded up) and `ServerAliveCountMax` 3, from 5 to 3,600 seconds. A target's name allows letters, digits, `.`, `_` and `-`. OpenSSH 8.4 or newer is required. Restore Defaults keeps the targets. |
+| 19 | 06 | One `ssh` process per Connection whose own channel is the file transfer. ssh's questions reach ede through a helper mode of the `ede` program and a socket in a private folder. Remember is offered on the passphrase dialog too (not ticked). A remembered answer is given at most once per login attempt. On Linux the process is marked not dumpable when the first answer is remembered. Settings shows what is remembered for a target, with Forget. Test also reports whether the login allows commands. The dialogs of ssh's questions have the padding of Open Remote. |
+| 20 | 07 | "Same target" means the same name with the same typed user and port. A typed path is taken byte for byte, with nothing decoded. Before every save ede reads the server's file and compares it; this costs a read of the file per save. ede does not save over files on a server without `posix-rename@openssh.com`. ACLs are looked for with `ls -ldn` (and `getfattr` where present); on a login that allows only file transfer they can not be seen. A file made by Save As on a server has mode 0600, as locally. Folder listings in dialogs stop at 50,000 entries. |
+| 21 | 08 | The state words `(reconnecting)`, `(paused)`, `(needs you)`, `(disconnected)` after the Session's name, and the Reconnect button in the Sessions pane. No dialog ever opens by itself during a drop; the user chooses Reconnect to answer a question. Typing restarts the schedule only when it is paused. Restarts are at least 5 seconds apart. Menu commands Disconnect from Server and Reconnect to Server. A wake is noticed by a jump of the clock. A changed drop time applies at the next login. |
+| 22 | 09 | New, Rename and Delete on a server are refused while not connected and never run later. A delete or rename cut off by a drop is never retried; ede reports what the server shows. Folders on screen are checked every 5 seconds. The server follows link chains (no three-link limit). |
+| 23 | 10 | The server's `find` and `grep` only name candidate files; ede reads those and decides every match itself, so results equal a local search. With Match case off and a query outside ASCII, ede reads all files. Follow asks once a second over SFTP and recognizes a replaced file by its values and by comparing the last 4 KiB. |
+| 24 | 11 | Kept edits are two complete files in the recovery store (the file as last read, and the text), without the undo history. They stay until the Tab is saved or discarded, so a crash after they came back does not lose them. Everything in a Session that is not connected waits, untitled Tabs included. Keeping is offered only at Quit. |
+
+## Amendments
+
+None yet.
+
+## Validation record
+
+- Design checked against `main` at `49f8224` (`0.4.0`): the code paths
+  named in the stage files were read, and the measurements under
+  [Implementation research](#implementation-research) were made on that
+  revision and with OpenSSH 9.6p1.
+- Baseline, 2026-12-24: `cargo test --workspace --locked` with `ulimit
+  -Sn 256` on `49f8224`: 1,647 tests passed, none failed.
+- Approval, 2026-12-22: the user approved the rules.
+- Approval, 2026-12-24: the user accepted the mockups and approved the
+  staged plan, with decisions 6 to 13.
+- Specification review: pending.
+- Stages: see each stage's validation record.
