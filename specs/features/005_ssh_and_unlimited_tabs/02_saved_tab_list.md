@@ -65,12 +65,18 @@ Journal mode:
 A block:
 
 ```text
- 0  4  length L of everything after this field, including the CRC
- 4  8  generation: the previous generation plus one
-12  4  operation count K, at least 1
-16  …  K operations
- …  4  CRC-32 of the block from its length field to its last operation
+ 0  4  "EDEB"
+ 4  4  length L of everything after byte 11, including the last CRC
+ 8  4  CRC-32 of bytes 0 to 7: the header's own check
+12  8  generation: the previous generation plus one
+20  4  operation count K, at least 1
+24  …  K operations
+ …  4  CRC-32 of the block from its first byte to its last operation
 ```
+
+The header has a check of its own so that a damaged length can not send
+the reader to a wrong place, and the four letters let the reader look for
+blocks behind bytes it can not read (Reading, step 3).
 
 An operation:
 
@@ -111,42 +117,48 @@ The Image sits behind a mutex inside `Registry`, because many readers take
    within the file, and that exactly N records fill B bytes; audit the base
    as a whole. Any other magic is refused as today (`Unsupported recovery
    catalog; existing data retained`).
-2. Read blocks in order from the end of the base. A block is **complete**
-   when its length field is between 21 and 4 MiB, the block lies wholly
-   inside the file, and its CRC matches. A complete block must also have a
-   generation one more than the previous and operations that decode and
-   apply (next section).
-3. **An unfinished append** is the one thing that is cut without an error.
-   It can only be the last thing in the file, and it is exactly one of:
-   - fewer than 4 bytes are left for a length field;
-   - every byte from here to the end of the file is zero;
-   - the length field is between 21 and 4 MiB and the block would reach
-     past the end of the file;
-   - the block ends exactly at the end of the file and its CRC does not
-     match.
+2. Read blocks in order from the end of the base. At a place that is not
+   the end of the file, a block is **complete** when its header is intact
+   (the four letters, a length between 21 and 4 MiB, the header's check),
+   it lies wholly inside the file, and its last CRC matches. A complete
+   block must also have a generation one more than the previous and
+   operations that decode and apply (next section); one that does not is
+   damage (step 4).
+3. When what starts at such a place P is **not** a complete block, ede
+   looks at everything from P to the end of the file:
+   - **A complete block starts somewhere after P.** ede searches for the
+     four letters and tests each place. Then changes that were made lie
+     behind bytes that can not be read. This is damage (step 4).
+   - **The rest is longer than one block can be** (4 MiB plus 12 bytes).
+     Damage.
+   - **Otherwise the rest is an unfinished append.** The holder of the
+     lock cuts the file at P and syncs it. No error is reported, because a
+     change whose block did not reach the disk whole was never
+     acknowledged.
+4. **Damage** is refused with the file left as it is: a base that fails
+   its checks; a complete block whose generation does not follow, or whose
+   operations do not decode (for example a record kind this ede does not
+   know) or do not apply; and the two cases of step 3. Startup, or the
+   operation, stops with the existing texts (`Recovery catalog is damaged
+   or truncated; existing data retained`, `Invalid session catalog
+   record`, `Unknown session record kind`, and the others).
 
-   The holder of the lock cuts the file back to the end of the last
-   complete block and syncs it. No error is reported, because a change
-   whose block did not reach the disk whole was never acknowledged.
-4. **Everything else is damage**, and is refused with the file left as it
-   is: a base that fails its checks; a block with a matching CRC whose
-   generation does not follow, or whose operations do not decode (for
-   example a record kind this ede does not know) or do not apply; a length
-   field outside 21 to 4 MiB that is not covered by step 3; a block with a
-   wrong CRC that is followed by further bytes. Startup, or the operation,
-   stops with the existing texts (`Recovery catalog is damaged or
-   truncated; existing data retained`, `Invalid session catalog record`,
-   `Unknown session record kind`, and the others).
+Why this is the right line:
 
-An append is one `write` of a whole block, made under the lock, and the
-next append starts only after the tail has been checked. A crash can
-therefore leave at most one unfinished block, as a prefix of it or as
-zeros, at the end of the file, which is what step 3 describes. A complete
-block is never cut: its change may have been acknowledged, and objects of
-the recovery store that it replaced may already be gone
-(`registry.rs` reclaims them after the commit). The one case that can not
-be told apart is damage inside the very last block; it is treated as an
-unfinished append.
+- An append is one write of a whole block, made under the lock, and the
+  next append starts only after the tail has been checked. So a crash
+  leaves at most one unfinished block at the end: a first part of it,
+  zeros, or, where the block crosses a page of the file system, zeros
+  followed by its later part. None of these holds a complete block, and
+  none is longer than a block.
+- A complete block is never cut, whatever lies before it: its change may
+  have been acknowledged, and objects of the recovery store that it
+  replaced may already be gone (`registry.rs` reclaims them after the
+  commit). A damaged length in an earlier block can not hide it, because
+  the search does not depend on lengths.
+- What can not be told apart is damage to the last block or blocks with
+  nothing complete behind them. Those bytes can not be read either way;
+  they are treated as an unfinished append.
 
 **Refreshing** the Image, under the lock, before any use of it:
 
@@ -165,10 +177,11 @@ rename can come back under its old number: seen on ext4.)
 - Another file at the path, or a shorter one: open it, load in full, sync
   the profile folder, and close the old descriptor.
 
-When that `sync_data` fails, the operation fails with the error, the
-Image's valid length does not advance, and the next refresh reads and
-syncs the same blocks again. When the cut of step 3 fails, the operation
-fails with the error and nothing else changes.
+When that `sync_data` fails, the Instance confirms by a compaction, as
+step 5 of [Writing](#writing) does. When that fails as well, the operation
+fails with the error and the Image does not advance. When the cut of step
+3 fails, the operation fails with the error and nothing else changes; the
+next refresh meets the same bytes and tries again.
 
 ## Applying and checking a change
 
@@ -213,18 +226,36 @@ Under the lock, after refreshing the Image:
 2. Check the recovery reserve as `publish` does today (`Options::reserve`).
 3. Append the block with one write at the Image's valid length.
 4. If the write fails, cut the file back to the valid length and report the
-   error. The change was not made. If that cut fails too, the Image is
-   marked as needing it: every later operation of this Instance first
-   tries the cut again and fails with its error while it does not
-   succeed. Other Instances treat what is there by the rules of Reading.
+   error. The change was not made. If that cut fails too, **nothing is
+   remembered and nothing is cut later from memory**: a write that failed
+   left less than the whole block, which is an unfinished append, and the
+   next refresh, by this or any Instance, cuts it by the rules of Reading.
+   (A cut "from memory" at a later time could remove a block that another
+   Instance has appended at that place meanwhile.)
 5. `sync_data`. On success the change is made: apply it to the Image and
-   answer `ChangeStatus::Committed`. On failure the block is whole in the
-   file and other Instances will read it, but it may not be durable: apply
-   it to the Image all the same, advance the valid length, remember that a
-   sync is owed, and answer `ChangeStatus::Uncertain` with the request ID,
-   as a failed directory sync is handled today. `resolve`, and every later
-   operation of this Instance, syncs first. `unconfirmed` answers from the
-   Image, so `transact_made` sees the change it is asking about.
+   answer `ChangeStatus::Committed`.
+
+   On failure nothing is known about what reached the disk, and syncing
+   again proves nothing: Linux reports a failed write-back once and then
+   answers success. `0.4.0` abandons a publication whose file can not be
+   synced. Here the block is already in the file, so the Instance, still
+   under the lock, **confirms by a compaction**: it writes the Image with
+   the change applied as a new catalog file, written and synced from
+   nothing and renamed over the old one ([Compaction](#compaction)).
+   - The compaction succeeds: the change is made, with the answer a
+     compaction gives today (`Committed`, or `Uncertain` when only the
+     sync of the folder failed).
+   - It fails before its rename: the Instance cuts its block off the
+     journal again and reports the error. The change was not made.
+   - That cut fails too: the block stays and other Instances will read
+     it. The Image takes the change, and the answer is
+     `ChangeStatus::Uncertain` with the request ID. `resolve`, and every
+     later operation of this Instance before anything else, tries the
+     compaction again; until one succeeds, nothing is reported as
+     committed and nothing that the change replaced is reclaimed.
+
+   `unconfirmed` answers from the Image, so `transact_made` sees the
+   change it is asking about.
 6. Fault injection points: `IoPoint::Write` before step 3 and
    `IoPoint::Sync` before step 5. A compaction keeps `IoPoint::Publish` and
    `IoPoint::DirectorySync`.
@@ -311,8 +342,8 @@ Where the README describes upgrading:
 | --- | --- |
 | C1 | Every kind of change (`Change` in `registry.rs`: new, close, move, views, place, dissolve, group rename, group view, retarget, Session create, rename, close, folder panel) applied through the journal gives the same records, in the same order, as 0.4.0's rewrite gives for the same sequence, also when the catalog holds receipts of Instances that are no longer running. The existing catalog tests pass unchanged against the new store. |
 | C2 | For a sequence of at least 50 mixed changes, the file is cut at every byte position inside each newly appended block and loaded. Every cut gives exactly the state before that change, with the file cut back to the previous block's end; the complete block gives the state after. No cut gives an error or any other state. |
-| C3 | **Unfinished or damaged.** In the last block, each single byte is changed in turn: the load gives the state before that change and cuts the block, except where the changed length field makes it one of the damage cases, which is refused. A tail of zeros is cut. In a block that is **not** the last, a changed byte is refused as damage with the file left untouched, and so are: a complete block with a generation that does not follow, a complete block holding a record of an unknown kind, and a complete block whose operations do not apply. A changed byte in the header, or one in the base that breaks a record or an invariant, is refused with the existing texts. In every refused case no object of the recovery store is removed. |
-| C4 | A write that fails part way (`IoPoint::Write`, and a short write through the fault injector) leaves the file at its old length and the change unmade; when the cut fails as well, the next operation retries it first and fails until it succeeds. A failed sync answers `Uncertain`, the Image holds the change, `unconfirmed` reports it, and `resolve` then answers committed with the same generation; a restart finds the change. A refresh whose sync fails returns the error and does not advance: the next refresh reads the same blocks again. |
+| C3 | **Unfinished or damaged.** In the last block, each single byte is changed in turn, the header's bytes included: the load gives the state before that change and cuts the block. A tail of zeros is cut, and so is a tail whose first part is zeros and whose rest is the later part of a block. In **every** block that is not the last, each single byte is changed in turn, the header's bytes included: every case is refused as damage with the file left untouched (a run over all bytes of a journal of 50 blocks; none is cut). An unreadable tail of more than 4 MiB plus 12 bytes is refused. Also refused: a complete block with a generation that does not follow, a complete block holding a record of an unknown kind, and a complete block whose operations do not apply. A changed byte in the header, or one in the base that breaks a record or an invariant, is refused with the existing texts. In every refused case no object of the recovery store is removed. |
+| C4 | **Failed writes.** A write that fails part way (`IoPoint::Write`, and a short write through the fault injector) leaves the file at its old length and the change unmade. With the cut failing as well, and two `Registry` values A and B on the profile: A's write and cut fail; B's next change cuts the leftover and appends its block; A's following operations leave B's block in place, and both end with the same Image and all of B's changes. **Failed syncs.** With `sync_data` failing once and then answering success, as Linux does: the change is confirmed by a compaction (the catalog is a new file) and answers committed, and a restart finds it. With the compaction failing too: the block is cut off, the change is reported as failed, and a restart does not find it. With the compaction and the cut failing: `Uncertain`, the Image holds the change, `unconfirmed` reports it, nothing it replaced is reclaimed, and `resolve` answers committed only after a compaction went through. In no case is a change reported as committed and then absent after a restart. A refresh whose sync fails does the same and does not advance when the compaction fails. |
 | C5 | Two Instances (two `Registry` values on one profile, on their own threads, released together by a barrier) each make 500 changes. Both end with the same Image, all 1,000 changes are there, generations are consecutive, and each Instance observed every generation of the other in order. |
 | C6 | A compaction by one Instance while another holds an older Image: the other's next observation loads the new file and sees every change. A compaction killed before its rename leaves the old catalog valid, and the stage file is swept at the next start. A compaction whose folder sync fails answers `Uncertain` and resolves as today. |
 | C7 | With five Sessions of 2,000 Tabs: adding a Tab grows the file by no more than the Tab's record, its Session's record (which the change rewrites because `membership` changes; a folder Session's can be tens of KiB), the receipt's put and 64 bytes; over 1,000 such changes no full load happens (a test counter); the median time of one change in a release build is under 20 ms on the Linux CI runner. The numbers for 150, 2,000 and 10,000 Tabs are recorded. |
@@ -334,9 +365,16 @@ Mutation checks:
 - With a complete block that fails to apply cut instead of refused, C3
   fails.
 - With the Image's descriptor closed between refreshes and the identity
-  taken from the path alone, C8's replace-twice case fails on a file
-  system that reuses the number (the test makes it so by keeping no other
-  file open), or is recorded as not reproducible there.
+  taken from the path alone, C8's replace-twice case fails on ext4, which
+  gives the number out again at once (199 of 200 rounds in a trial). On a
+  file system that does not (tmpfs), the check is recorded as not
+  reproducible there.
+- With the search for a complete block behind unreadable bytes removed,
+  C3's run over the earlier blocks fails: blocks are cut.
+- With a failed cut retried later from memory, C4's two-Registry case
+  fails: B's block is gone.
+- With a failed sync answered by syncing again, C4's "once, then success"
+  case reports committed without a new file.
 - With step 5's `sync_data` removed, C4's failed-sync case fails.
 - With the per-block invariant check removed, a test that asks for a Tab
   with a duplicate order fails at the load instead of at the change.

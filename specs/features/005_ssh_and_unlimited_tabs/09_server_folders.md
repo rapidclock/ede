@@ -125,13 +125,18 @@ server:
   - **A folder is entered only when it is still a real folder in its
     place.** SFTP names every entry by its full path, so a folder that
     someone swaps for a link during the deletion would lead ede elsewhere.
-    Before ede removes anything inside a folder, `LSTAT` must say it is a
-    folder and not a link, and `REALPATH` of it must be `REALPATH` of its
-    parent, a `/` and its name. Otherwise the deletion stops: `NAME
-    changed on web1; deletion stopped after N entries`.
-  - This check and the removal are two requests. A swap that lands
-    exactly between them is not caught; no SFTP client can close that
-    gap. The README says so, in the part about deleting on a server.
+    At the confirmation ede notes the real path of the entry to delete
+    (`REALPATH`). Before it removes the entries of any folder inside,
+    `LSTAT` must say that folder is a folder and not a link, and its
+    `REALPATH` must be exactly the noted path, a `/`, and the folder's
+    path below the entry. A link put in the place of the folder, or of
+    any folder above it, leads somewhere else and fails this comparison.
+    The check is made again before the folder itself is removed.
+    Otherwise the deletion stops: `NAME changed on web1; deletion stopped
+    after N entries`.
+  - A folder's check and the removals in it are separate requests. A
+    swap that lands between them is not caught; no SFTP client can close
+    that gap. The README says so, in the part about deleting on a server.
   - Files are removed with `REMOVE` and emptied folders with `RMDIR`,
     deepest first. The first error stops it; the status says how much was
     removed, and a long deletion shows its progress, as locally.
@@ -196,7 +201,7 @@ removal, which is true of every program that deletes over SFTP.
 | C4 | **Unreadable.** A folder without read permission shows the server's reason when expanded and does not break its siblings. The opened folder removed: `Folder not found`, Retry works after it is back, expanded folders return. |
 | C5 | **New File and New Folder.** Created on the server with the expected permissions for two different file-creation masks; an existing name is refused under the field; the new file opens in a Tab and saves. |
 | C6 | **Rename.** A file and a folder; an existing name is refused and nothing is replaced, also when the name appears between the question and the rename (fault hook); Tabs on the entry and inside a renamed folder follow with unsaved edits, in a second Session and a second Instance on the same target; a Session on another target with the same path is untouched; a file with a waiting save is refused with its text. |
-| C7 | **Delete.** A file; a folder of 300 entries with the count in the confirmation; a link to a folder (only the link goes); unsaved Tabs inside (second confirmation); the entry changed after the confirmation (nothing deleted); a file inside that can not be removed (stops, reports the count). **Swap:** a fault hook replaces a subfolder by a link to a folder outside the opened folder, once before ede enters it and once after two of its files are gone: the deletion stops with its text and the outside folder keeps every file. **Only what was counted:** a file created in a subfolder after the confirmation is still there afterwards, and the deletion stops at that subfolder. |
+| C7 | **Delete.** A file; a folder of 300 entries with the count in the confirmation; a link to a folder (only the link goes); unsaved Tabs inside (second confirmation); the entry changed after the confirmation (nothing deleted); a file inside that can not be removed (stops, reports the count). **Swap:** a fault hook replaces a subfolder by a link to a folder outside the opened folder, once before ede enters it and once after two of its files are gone: the deletion stops with its text and the outside folder keeps every file. The same with the link put in the place of a folder **above** the one ede is working in (two levels up), while the deletion is deep inside. **Only what was counted:** a file created in a subfolder after the confirmation is still there afterwards, and the deletion stops at that subfolder. |
 | C8 | **Not Connected.** In each state of stage 08 the four actions are refused with their text and send nothing; expanding waits and fills after the reconnect; the tree is listed again after a reconnect. |
 | C9 | **Cut in the middle.** The proxy cuts during a delete of 300 entries: the status text with the count, no retry, the rest still there. A rename and a New whose answer is lost: both outcomes are reported correctly after the reconnect (the stand-in server decides which happened), and Tabs move only in the confirmed case. |
 | C10 | **Changes by others.** A file created, removed and renamed on the server appears in an expanded folder within 6 seconds; folders that are not on screen cause no request. |
@@ -217,6 +222,8 @@ Mutation checks:
 - With links followed during a delete, C7 fails (the linked folder's
   contents would go).
 - With the folder check before entering removed, C7's swap case fails.
+- With the check comparing a folder only with its parent's real path,
+  C7's swap of a folder above fails (the outside folder loses files).
 - With the deletion listing folders afresh instead of using the counted
   list, C7's last case fails.
 - With `posix-rename` used whenever the names differ only in capitals,

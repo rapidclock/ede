@@ -29,7 +29,8 @@ rule the user approved stops the work on it until the user decides.
   - on one of them: an account that logs in with a key in ssh-agent, a key
     with a passphrase, an account with a password only, an account that
     allows only file transfer (`ForceCommand internal-sftp`), and a second
-    server reached through the first as a jump host;
+    server reached through the first as a jump host, once with a key the
+    jump host accepts and once with one it refuses;
   - a host entry in `~/.ssh/config` with `User`, `Port`, `IdentityFile`
     and `ServerAliveInterval`, one with `RemoteCommand`, and one reached
     with `CanonicalizeHostname` or a `Match final` block;
@@ -84,7 +85,9 @@ server and the result.
   every time, no box), password, file transfer only, through the jump
   host. The jump host from the Mac with its default profile folder, whose
   path holds a blank, with the jump host as an ede target and as an ssh
-  config host. A new server's question; Cancel; Accept. The account whose
+  config host. With the key the jump host refuses, Test says the login
+  was refused, and after a cut ede does not keep trying. A new server's
+  question; Cancel; Accept. The account whose
   start-up file prints a line: Test reports commands correctly, and with
   a file transfer program that runs through that shell, the "prints text"
   result.
@@ -201,8 +204,9 @@ evidence, of these claims:
   user only. The ssh folder's path is plain and short on every system.
 - ede's helper answers only a program that the login's own `ssh` started.
   A remembered password is given only for the same target, server and
-  question, at most once per attempt, and never in an attempt in which
-  the server's key was newly accepted.
+  question, at most once per attempt, only to the target's own `ssh`
+  and never to a jump host's, and never in an attempt in which the
+  server's key was newly accepted.
 - A server can not choose which dialog ede shows: text it writes can
   neither open the New server nor the Passphrase dialog, and text printed
   before the login can not change the result ede reports.
@@ -225,7 +229,8 @@ what 0.5.0 does not do (a terminal inside ede, port forwarding, saving
 with `sudo`, Windows servers, files of two places in one Session,
 reconnecting by itself after reopening, remembering a key's passphrase,
 keeping extended attributes and security labels when saving on a server,
-writing over a file that changed since it was opened). No reference to these
+remembering a jump host's password, writing over a file that changed
+since it was opened). No reference to these
 specifications. Every link resolves.
 
 ## Regression and handoff

@@ -53,6 +53,10 @@ share its state.
   when the network reports the connection gone.
 - A request is in flight and no byte arrives from the server for 60
   seconds (stage 07).
+- A command of [stage 06](06_logging_in.md#commands-on-the-server) stops
+  with status 255 while the Connection's `ssh` is alive: its socket is
+  gone ([stage 05](05_ssh_settings.md#edes-ssh-folder)), so no command
+  could reach it again.
 - After the computer wakes (below), a server that gives no sign of life
   within 10 seconds.
 
@@ -88,6 +92,10 @@ Times are measured from the drop.
   | Not trusted, Bad options, No file transfer, Garbled start | The first sentence of stage 06's text |
   | The Session's ede target is gone (stage 07) | `buildbox is no longer a target in Settings > SSH` |
 
+- The same holds through a jump host: stage 06 reads the jump's own
+  reason and not the line the outer `ssh` adds after it, so a jump host
+  that refuses the login or whose key changed ends the schedule and is
+  not tried for an hour.
 - A changed key that the user's options accept is not a failure: the try
   succeeds with the warning of stage 06.
 - **The schedule starts again from step 1**, with a try at once, when:
@@ -225,7 +233,7 @@ these tests are 6 seconds unless a check says otherwise.
 | C3 | **Freeze.** Freeze: no change for the drop time, then Reconnecting, measured between 5 and 9 seconds. The interface answers keys within 100 ms throughout. |
 | C4 | **The drop time is a setting.** General 12 s: a freeze is noticed after 11 to 16 s. A target's own 6 s wins over a general 30 s. An ssh config that sets `ServerAliveInterval 2` and `ServerAliveCountMax 2` wins over the general value (4 to 7 s). A value changed in Settings while connected applies after the next login and not before. |
 | C5 | **Refuse for an hour**, with the controlled clock: the state is Paused after the last try, with its text; no try is made afterwards. Each restart cause (wake, switching to the Session, Save, typing, Reconnect) starts a try at once and the schedule over; two causes within 5 seconds make one try; steady typing for two minutes restarts it at most five times; a cause while a try is running starts none, and Reconnect ends the running try and starts its own. **A connection that does not hold:** a server that accepts the login and cuts after 2 seconds, every time, is tried on the schedule's times (5 tries in the first 31 seconds, not one per second), reaches Paused after the hour, and a waiting save that fits into a 2-second window is written. **Unreadable answer:** a stand-in that sends a wrong answer after the login gives Needs you with its reason and no further try. |
-| C6 | **Needs you.** A server that asks for a password ede does not remember, one whose key changed, one that refuses the key, an unknown server, a key that needs its passphrase, and a Session whose ede target was deleted each end the schedule at the first try with their reason; no dialog opens and no key press is lost (a test types through the whole episode and finds every character in the Tab). Reconnect then shows the dialog or the text of stage 06. |
+| C6 | **Needs you.** A server that asks for a password ede does not remember, one whose key changed, one that refuses the key, an unknown server, a key that needs its passphrase, a jump host that refuses the key, a jump host whose key changed, and a Session whose ede target was deleted each end the schedule at the first try with their reason; no dialog opens and no key press is lost (a test types through the whole episode and finds every character in the Tab). Reconnect then shows the dialog or the text of stage 06. |
 | C7 | **Remembered password.** With a remembered password (stand-in `ssh`), the automatic try logs in without a dialog. After the server starts refusing it, the try ends as Needs you and the password is wiped. |
 | C8 | **Waiting saves.** Save while cut: the save waits with its text; after restore the server's file has the text and the Tab is clean. Two saves of two Tabs run in the order asked. Save, edit, Save again while cut: only the newer text is written. A file changed by someone else during the drop gives the conflict dialog after the reconnect. |
 | C9 | **Cut-off save.** For each step of a save, the proxy cuts at that step (through the fault hook of stage 07). After restore: for every step before the swap the save runs again and the file has the new text; for a cut after the swap was sent, each of the three rows of the table is produced (the stand-in server lets the test decide whether the swap happened) with its outcome. No leftover `.ede-save-` file remains. At no moment does the status line say Saved or failed before the check. |

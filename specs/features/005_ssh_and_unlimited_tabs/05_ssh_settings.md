@@ -72,15 +72,21 @@ Host *                          4. Global options, then ede's defaults
 - **Values are written as typed**, as `KEY VALUE` on one line, with no
   quoting or escaping by ede. What `ssh` makes of quotes, `#` and blanks
   in a value is what it would make of the same line in an ssh config.
-- **The two `Include` paths** are written in double quotes, with `\` before
-  a `"` or a `\` in the path. A path that holds `*`, `?`, `[` or a line
-  break can not be written so that `ssh` reads it as one file. ede then
-  refuses SSH with `ssh can not include PATH: its name holds a character
-  with a special meaning. ede needs a plain path to your ssh config.`
-- A relative `Include` inside `/etc/ssh/ssh_config` is looked up under
-  `~/.ssh` here and not under `/etc/ssh`, because `ssh` treats everything
-  under `-F` as a user file. Absolute paths, which the systems ede was
-  tested with use, are unaffected. The README says so.
+- **The two `Include` paths** are written in double quotes, which is what
+  lets a path hold blanks. A path that holds `*`, `?`, `[`, `"`, `\` or a
+  line break can not be written so that every supported `ssh` reads it as
+  one file (a backslash is taken twice, once by the quotes and once as a
+  pattern; `\"` inside quotes is not understood by the oldest supported
+  versions). ede then refuses SSH with `ssh can not include PATH: its
+  name holds a character with a special meaning. ede needs a plain path
+  to your ssh config.`
+- `ssh` treats everything under `-F` as a user's file. Two things follow
+  for `/etc/ssh/ssh_config`, and the README names both: a relative
+  `Include` inside it is looked up under `~/.ssh` and not under
+  `/etc/ssh` (absolute paths, which the systems ede was tested with use,
+  are unaffected); and the file and what it includes must not be writable
+  by others, or `ssh` stops with `Bad owner or permissions`, which ede
+  shows as it shows every refusal of `ssh`.
 - Options that ede needs to control are given on the command line with
   `-o`, where nothing can override them ([below](#options-ede-sets-itself)).
 - The user and the port of a typed address (`ssh://user@server:port/…`,
@@ -100,10 +106,26 @@ name found by canonicalization, are obtained in that second reading. A
 plain `Host *` block of ede's at the end would be read in the first, and
 so would win over them, which is against the order above.
 
-- Before it writes part 4, ede runs `ssh -v -G` on the file made of parts 1
-  to 3 for the name in question. When the messages hold a line that ends
-  with `re-parsing configuration`, part 4 is written under `Match final
-  all` in place of `Host *`; otherwise under `Host *`.
+- ede first writes the whole file with part 4 under `Host *` and runs
+  `ssh -v -G` on it for the name in question. When the messages hold a
+  line that ends with `re-parsing configuration`, the file is written
+  again with part 4 under `Match final all`. The probe uses the whole
+  file because a Global option can be the cause itself
+  (`CanonicalizeHostname yes`).
+- Five Global options stay under `Host *` in both cases:
+  `CanonicalizeHostname`, `CanonicalDomains`, `CanonicalizeFallbackLocal`,
+  `CanonicalizeMaxDots` and `CanonicalizePermittedCNAMEs`. `ssh` uses
+  them between its two readings, so under `Match final all` they would do
+  nothing. Tested with OpenSSH 9.6: placed so, a Global
+  `CanonicalizeHostname yes` takes effect, a user's `CanonicalizeHostname
+  no` for the host still wins over it, and a user's `Match canonical`
+  block wins over the other Global options.
+- The file is probed for the target's name. A jump host's `ssh` reads the
+  same file for another name; where the two differ in whether `ssh` reads
+  twice, a Global option can win over a `Match final` block of the user,
+  or lose to a plain block, for the jump host only. This is a known
+  limit, named in the README: Global options are meant for the targets
+  ede connects to.
 - `Match final all` is not used unconditionally, because it makes `ssh`
   read twice by itself, and a `Match canonical` block of the user would
   then apply where it does not in a terminal.
@@ -137,6 +159,15 @@ Rules:
   name with one more digit of the id, up to 8 times). Before every use ede
   checks, without following links, that it is a folder, owned by the user,
   with mode 0700.
+- **The folder can disappear while ede runs.** `$XDG_RUNTIME_DIR` is
+  removed when the user's last login ends, which can happen while ede
+  lives on in tmux, and `/tmp` is cleaned by age. When the folder is gone
+  or fails its checks, ede makes a new one by the same rules for
+  everything it starts from then on. A Connection whose socket went with
+  the old folder still has its `ssh`, but no command can reach it: the
+  first command that stops with status 255 while that `ssh` is alive ends
+  the Connection as a drop (stage 08), and the login that follows uses
+  the new folder.
 - When the folder is outside the profile, its path is written to
   `instances/<instance id>/ssh-folder`. `maintenance::remove_instance` and
   the sweep of [stage 01](01_working_files.md) remove the folder named
@@ -473,7 +504,13 @@ ProxyJump = "bastion"
 A section "SSH" under configuration: the three pages, the order of options
 with the four places, the drop time, the options ede sets itself, that ede
 reads `~/.ssh/config` and never writes it, the TOML keys with ranges, and
-the note about 0.4.x.
+the note about 0.4.x. Its limits, each in a sentence: OpenSSH 8.5 or newer
+on this computer; a path to the ssh config that holds `*`, `?`, `[`, `"`
+or a backslash is refused; `/etc/ssh/ssh_config` and what it includes are
+read as the user's files (relative `Include`, not writable by others);
+Global options are meant for the targets ede connects to and can rank
+differently for a jump host whose entry makes `ssh` read its
+configuration twice.
 
 ## Acceptance and checks
 
@@ -484,14 +521,14 @@ a test ssh config through a parameter of `src/ssh/`, not through `HOME`.
 | Check | Criterion |
 | --- | --- |
 | C1 | **Host names.** A table of ssh config texts gives the expected names: several patterns on one line, wildcards and negations left out, `Host=a`, quoted names, keyword case, comments, `Match` blocks skipped, `Include` with a relative path, a wildcard, `~`, a missing file, a loop and 17 levels; the 1,000 host and 1 MiB caps. |
-| C2 | **Order.** For a matrix of one parameter set in each subset of the four places (target, user's ssh config, system config, Global), `ssh -G` on the generated file reports the value of the first place in order. Run for `Port`, `Ciphers`, `StrictHostKeyChecking` and `ServerAliveInterval`. For `IdentityFile` it reports every value, in order. **Read twice:** with a user's ssh config that has `Match final all` setting `ServerAliveInterval 60`, and with one that sets `CanonicalizeHostname yes` and gives the value in a `Host` block for the full name, `ssh -G` reports the user's value and not the Global one, and the generated file's part 4 starts with `Match final all`; with neither, it starts with `Host *` and a `Match canonical` block of the user stays without effect. **Jump host:** the file generated for a target holds the block of a second ede target, and `ssh -G` for that second name on the same file reports its Host, Port and User. **Include paths:** a home folder whose path holds a blank and a `"` is included (its hosts' values are reported); one with a `*` gives the refusal. |
+| C2 | **Order.** For a matrix of one parameter set in each subset of the four places (target, user's ssh config, system config, Global), `ssh -G` on the generated file reports the value of the first place in order. Run for `Port`, `Ciphers`, `StrictHostKeyChecking` and `ServerAliveInterval`. For `IdentityFile` it reports every value, in order. **Read twice:** with a user's ssh config that has `Match final all` setting `ServerAliveInterval 60`, and with one that sets `CanonicalizeHostname yes` and gives the value in a `Host` block for the full name, `ssh -G` reports the user's value and not the Global one, and the generated file's part 4 starts with `Match final all`; with neither, it starts with `Host *` and a `Match canonical` block of the user stays without effect. **Jump host:** the file generated for a target holds the block of a second ede target, and `ssh -G` for that second name on the same file reports its Host, Port and User. **Include paths:** a home folder whose path holds a blank is included (its hosts' values are reported); one with a `*`, a `"` or a backslash gives the refusal. With a Global `CanonicalizeHostname yes` and a user's `Match canonical` block, the user's value wins (part 4 is under `Match final all`), the generated file holds the Global `CanonicalizeHostname` under `Host *`, and a user's `CanonicalizeHostname no` for the host is what `ssh -G` reports. |
 | C3 | **Drop time.** General 45 s gives interval 15 and count 3; 5 s gives 2 and 3; a target's 20 s gives 7 and 3 in the target's block and wins over an ssh config that sets 60 and 5; with the ssh config setting only the interval to 20, Values in effect shows `60 s (ServerAliveInterval 20 × 3)`. |
 | C4 | **Options ede sets itself.** With `RemoteCommand`, `RequestTTY force`, `LocalForward`, `ControlMaster auto` and `LogLevel QUIET` in the ssh config, `ssh -G` with ede's arguments reports ede's values. |
 | C5 | **Rules of rows.** Each rule of the target page and of option rows is a unit test: name characters and uniqueness, leading `-`, port range, value length and line breaks, repeated keys, each refused key with its text, the caps. |
 | C6 | **ssh's refusals.** A bad key, a bad cipher list and a bad `StrictHostKeyChecking` value in a target, and a bad key in Global options, each refuse Save, show `ssh`'s words under the right row, and leave `config.toml` untouched. Fixing the row saves. |
 | C7 | **No ssh, old ssh.** With `PATH` holding no `ssh`, and with stand-ins that report `OpenSSH_7.9` and `OpenSSH_8.4`, the pages show the two messages, Save works and adds the diagnostic. A stand-in that reports 8.5 is accepted and is not given `StdinNull` or `ForkAfterAuthentication`; one that reports 8.7 is given both. A stand-in that sleeps on `-G` lets Save finish after 5 seconds with the "not checked" diagnostic and leaves no process behind. |
 | C8 | **The ssh config is never written.** With the test ssh config and its included file read-only and their bytes, sizes and modification times recorded: after adding, editing and deleting targets, saving, opening Values in effect for an ede target and an ssh config host, and `[Add ede options for this host]`, all are unchanged. A unit test over `src/ssh/` finds no call that opens a path for writing except in ede's ssh folder. |
-| C9 | **Generated files and their folder.** Files are in ede's ssh folder, mode 0600, and gone after each `ssh -G`. Each candidate folder is chosen when the ones before it are too long or not plain (profile paths of 40, 90 and 200 bytes, and one of 30 bytes with a blank in it); mode 0700; an existing folder of another owner, a link and a folder with mode 0755 are refused; `ssh-folder` names an outside folder, and the sweep removes it after a killed Instance and removes nothing whose name has another form. A value with a line break can not reach a file (refused before). A value with `#`, quotes and blanks is in the file byte for byte as typed, and `ssh -G` reports for it what it reports for the same line in an ssh config. |
+| C9 | **Generated files and their folder.** Files are in ede's ssh folder, mode 0600, and gone after each `ssh -G`. Each candidate folder is chosen when the ones before it are too long or not plain (profile paths of 40, 90 and 200 bytes, and one of 30 bytes with a blank in it); mode 0700; an existing folder of another owner, a link and a folder with mode 0755 are refused; `ssh-folder` names an outside folder, and the sweep removes it after a killed Instance and removes nothing whose name has another form. With the folder removed while ede runs, the next `ssh -G` works from a new folder. A value with a line break can not reach a file (refused before). A value with `#`, quotes and blanks is in the file byte for byte as typed, and `ssh -G` reports for it what it reports for the same line in an ssh config. |
 | C10 | **Settings file.** Round trip of every field; comments and unrelated tables kept; a file with a refused key, a duplicate target name or a port of 0 is rejected with a diagnostic naming the key; Restore Defaults keeps targets; the 0.4.0 settings reader (existing test fixtures) rejects a file with `[ssh]`. |
 | C11 | **Pages.** Interface tests on the Settings state and drawn rows: sidebar with SSH and its three pages, compact layout, Targets with both lists and the empty case, the target page's rows and in-place edit, More options, Global Options, Connection with its two lines, Values in effect with `Asking ssh…`, a refusal and a timeout (a stand-in `ssh` that sleeps), All values, focus order and Back. |
 | C12 | A terminal test: open Settings, add a target, set Host, Port and Key file, Save, quit, relaunch: the target is listed and `config.toml` holds it. |
@@ -505,6 +542,8 @@ Mutation checks:
   fails.
 - With the plain-path rule of the ssh folder removed, C9's blank case
   fails.
+- With the probe run on parts 1 to 3 only, C2's Global
+  `CanonicalizeHostname` case fails.
 - With the `-o RemoteCommand=none` argument removed, C4 fails.
 - With the check for a line break in a value removed, C9 fails.
 - With the leading `-` rule for names removed, C5 fails, and a test shows

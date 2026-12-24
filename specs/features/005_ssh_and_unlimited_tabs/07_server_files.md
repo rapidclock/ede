@@ -246,14 +246,18 @@ the server. The old file stays whole until the new one is complete.
    when they are not as asked: `Save As required: unable to preserve
    ownership or permissions`.
 6. `fsync@openssh.com` when the server offers it, then `CLOSE`.
-7. **Check again.** ede takes the profile's file-save lock, which a local
-   save holds for the same steps
-   (`open_file_save_lock` in [`src/recovery.rs`](../../../src/recovery.rs)),
-   and keeps it through step 9, so that two Instances can not both pass
-   this check for one file. Then `REALPATH` and `LSTAT` as in step 1:
-   unchanged since step 1, else conflict. The lock is released when step 9
-   ends or the Connection does; the 60-second rule of [the SFTP
-   client](#the-sftp-client) bounds that.
+7. **Check again.** ede takes a lock and keeps it through step 9, so that
+   two Instances can not both pass this check for one file. A local save
+   holds the profile's file-save lock for the same steps
+   (`open_file_save_lock` in [`src/recovery.rs`](../../../src/recovery.rs)).
+   A server save uses a lock file of its own beside it,
+   `server-save.lock`, taken in the same way: these steps cross the
+   network, and a server that stops answering must never hold up saves
+   and renames of files on this computer, in this Instance or another.
+   Renames on a server (stage 09) take the same lock. Then `REALPATH` and
+   `LSTAT` as in step 1: unchanged since step 1, else conflict. The lock
+   is released when step 9 ends or the Connection does; the 60-second
+   rule of [the SFTP client](#the-sftp-client) bounds that.
 8. **Swap.** `posix-rename@openssh.com` of the new file onto the old path.
    This is the one step that changes the user's file.
 9. **Confirm.** `LSTAT` the path: a regular file of the size written, with
@@ -399,6 +403,9 @@ The check runs before every save over an existing file.
   else on that target in the Instance shares the Connection. It ends when
   the last Session on the target is closed, or the Open Remote dialog
   closes without a Session using it, and when ede quits.
+- A command that stops with status 255 while the Connection's `ssh` is
+  alive (its socket is gone, [stage 05](05_ssh_settings.md#edes-ssh-folder))
+  ends the Connection like a lost one.
 - **Until stage 08**, a lost connection is reported once, `Connection to
   web1 lost: REASON`. Tabs stay as they are, with their working copies.
   The next Save or Open Remote in that Session logs in again and may show
@@ -501,9 +508,12 @@ Mutation checks:
 - With step 7 removed, a test that changes the file after step 4 fails.
 - With the `REALPATH` comparison removed from steps 1 and 7, C8 fails.
 - With "no usable answer" treated as "save", C7 fails.
-- With the file-save lock taken out of steps 7 to 9, a test with two
-  Instances that both stand before step 7 (fault hook) lets both swap;
-  with it, the second sees a conflict.
+- With the lock taken out of steps 7 to 9, a test with two Instances
+  that both stand before step 7 (fault hook) lets both swap; with it, the
+  second sees a conflict.
+- With the profile's file-save lock used in its place, a local save in a
+  second Instance waits while a server save stands at step 8 against a
+  frozen proxy; with the lock of its own it completes at once.
 - With the check for a deleted ede target removed, C17 fails.
 - With the swap done as remove-then-rename, C6 fails.
 - With the single-quote rule removed from the function that writes a

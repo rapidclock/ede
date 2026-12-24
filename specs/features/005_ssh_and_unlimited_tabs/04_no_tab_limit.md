@@ -32,7 +32,7 @@ removed, with every use:
 | New File in the folder panel (`shared/entries.rs`) | Refused in a full Session | Not refused. |
 | Replace All over unopened files (`src/editor/search.rs`) | `Too many files: N need tabs, M free. Close tabs or narrow the search.` | Not refused ([below](#find-and-replace-across-a-session)). |
 | `restore_startup` in `src/editor/recovery.rs`, the legacy migration in `catalog.rs` | Rows beyond 150 stay in, or go to, Recovery | No overflow. Rows already in Recovery stay there until the user restores them, as today. |
-| `reap_streams` in `recovery/profile.rs` | Loops at most 150 times, and goes round again when a change answers `NotFound` | Loops until `dead_stream` finds none, or names a Tab it has already named in this call. |
+| `reap_streams` in `recovery/profile.rs` | Loops at most 150 times, and goes round again when a change answers `NotFound` | Loops until `dead_stream` finds none, or names the same Tab with the same authority twice in this call. A Tab that comes back with a new authority, because another Instance changed its row, is tried again. |
 | The queue of open-error dialogs in `src/app.rs` | Capped at 150 | Capped at the new constant `OPEN_ERROR_LIMIT` = 150. |
 | `Action::bytes` in `src/editor.rs` | Adds `TAB_LIMIT` pointers to an action's charge | Charges the pointers the action really carries. |
 | `snapshot` in `registry/tabs.rs`, `Rows::read` in `registry/placement.rs` | `Vec::with_capacity(TAB_LIMIT)` | Sized from the Session. |
@@ -175,19 +175,47 @@ What changes is how Tabs that are not awake are read:
 | Asleep | Woken, read, and left to sleep again. At most 4 Tabs are awake for a search at a time, beyond the 12 of stage 03. A Tab woken only for a search does not count as used. |
 | Not loaded, a named file | Read from the file on disk by the scanner that reads a folder's unopened files, without loading the Tab and without creating working files. |
 | Not loaded, a scratch or a cached HTTP(S) copy | Read from its object in the recovery store the same way. |
-| Not loaded, and the scanner would not read it in full | Loaded as a Tab, searched, and left to sleep. |
+| Not loaded, a file over 16 MiB | Loaded as a Tab, searched, and left to sleep. |
+| Not loaded, a file ede can not open (a NUL byte, or not valid UTF-8) | No text to search. Left out and left not loaded. |
 
 The scanner is made for files nobody opened: it leaves out files over
-16 MiB, files that are not text (a NUL byte) and files that are not valid
-UTF-8, and its walk leaves out hidden entries and `.git`. A Tab is searched
-in full today whatever its file is, and that must stay so. Therefore:
+16 MiB, files with a NUL byte and files that are not valid UTF-8, and its
+walk leaves out hidden entries and `.git`. For Tabs:
 
 - The scanner is given a not loaded Tab's file directly, so the rules about
-  hidden names and `.git` never apply to a Tab.
-- When the scanner meets one of its other three limits on a Tab's file, it
-  reports that instead of a result, and the Tab is loaded like any Tab and
-  searched from its document. It counts among the 4 Tabs a search may have
-  in progress and sleeps afterwards.
+  hidden names and `.git` never apply to a Tab. A Tab on `.env` is
+  searched like any other.
+- A Tab of any size is searched in full today. So when the scanner meets
+  its size limit on a Tab's file, it reports that instead of a result, and
+  the Tab is loaded like any Tab and searched from its document. It counts
+  among the 4 Tabs a search may have in progress and sleeps afterwards.
+- A file with a NUL byte or with bytes that are not UTF-8 can not be
+  opened by ede at all: in `0.4.0` its Tab is a failed Tab (`Cannot open
+  binary file`) and a search passes it by. That stays. Such a Tab is not
+  loaded for a search, and no error dialog appears because of one.
+
+**What a search keeps open.** Today the result list keeps one open file
+for every Tab with matches, and after a Replace All it also keeps, for
+every changed Tab, the text from before the change as a live snapshot,
+until the next Find. Measured on `0.4.0` with 40 Tabs: 165 open files,
+205 after a Find, 445 after a Replace All, and 80 working folders. About
+370 changed Tabs would use up all 4,096 descriptors, and a Tab whose
+snapshot is held can not sleep (stage 03). From this stage:
+
+- The matches of all Tabs of one search are in **one** working file. A
+  Tab's part is a range of it.
+- The rows of a Tab are drawn from its text when they scroll into view. A
+  sleeping Tab is woken for that and sleeps again; it counts among the 4
+  of the search and not as used. The results of a not loaded Tab are kept
+  as an unopened file's are today, with the text of their lines, so
+  drawing them loads nothing.
+- The text from before a Replace All is still kept for every changed Tab,
+  so that the list can show what was replaced, but **closed**: it is put
+  to sleep as a document is (its files by path, as in stage 03's sleeping
+  record) and opened only while its rows are drawn, at most 4 at a time.
+  It holds no lease on the Tab's document, so the Tab can sleep. Its
+  files are removed when the list is replaced by the next Find or
+  closed, as today.
 
 - Results, counts and messages do not say whether a Tab was awake. A match
   in a not loaded Tab is listed under the Tab, and choosing it loads the Tab
@@ -236,8 +264,8 @@ of them pinned and two hundred in ten groups.
 | C9 | Strip: with 2,000 Tabs the arrows show four-digit counts without clipping at 80 and at 15 columns of strip; with 999 Tabs the layout equals 0.4.0's cell for cell (the existing strip tests, extended). Wheel and arrow scrolling from end to end stay in budget. |
 | C10 | Filter: each rule of the section is a unit test on the pane's state (`src/app/tabs.rs`) and the drawn rows (`src/ui/tabs.rs`): matching ignoring case, path hints, group-name match, section rows, counts, no match, highlight move, focus order, type-to-filter from the list, keys in the field, Escape, Multi Select with hidden checks, Select All on shown Tabs, section actions, fixed height, empty on reopen. |
 | C11 | A terminal test with 2,000 Tabs: open the pane, type a name, Enter switches to that Tab. Opening the pane and each key stay within the pane's frame budget. |
-| C12 | Find across the Session with 2,000 Tabs, 12 awake, 50 asleep with unsaved edits and the rest not loaded, where 30 Tabs have matches: every match is found, including those in unsaved edits of sleeping Tabs; the result equals that of the same search with every Tab awake (limits with `awake_tabs` 2,200); `work` gains no folder for a not loaded Tab that the scanner can read; never more than 100 open descriptors. Among the not loaded Tabs with matches are a file of 17 MiB, a file with a NUL byte, a file that is not valid UTF-8, a file named `.env` and a file inside a `.git` folder: each gives the same matches as in 0.4.0, where every Tab is loaded. |
-| C13 | Replace All across the same Session: the 30 Tabs are changed with one undo step each and are unsaved; no other Tab is loaded; cancelling after the first few leaves the rest untouched and reports what was done. In a folder Session, Replace All over 400 unopened files with 100 Tabs open creates 400 Tabs with no refusal. The five special Tabs of C12 are replaced like the others. With 4,090 Tabs holding unsaved changes (limits lowered for the test where that is cheaper), a Replace All that would change 10 more Tabs changes nothing and gives the message above; one that would change 6 goes through. |
+| C12 | Find across the Session with 2,000 Tabs, 12 awake, 50 asleep with unsaved edits and the rest not loaded, where 30 Tabs have matches: every match is found, including those in unsaved edits of sleeping Tabs; the result equals that of the same search with every Tab awake (limits with `awake_tabs` 2,200); `work` gains no folder for a not loaded Tab that the scanner can read; never more than 100 open descriptors. Among the not loaded Tabs are a file of 17 MiB, a file named `.env` and a file inside a `.git` folder, each with matches: each gives the same matches as in 0.4.0, where every Tab is loaded. A file with a NUL byte and a file that is not valid UTF-8 give no result, as their failed Tabs give none in 0.4.0; they are not loaded and no dialog opens. With the result list scrolled from its first to its last row, the rows of every Tab are right and the descriptor bound holds throughout. |
+| C13 | Replace All across the same Session: the 30 Tabs are changed with one undo step each and are unsaved; no other Tab is loaded; cancelling after the first few leaves the rest untouched and reports what was done. In a folder Session, Replace All over 400 unopened files with 100 Tabs open creates 400 Tabs with no refusal. The three special Tabs of C12 that have matches are replaced like the others. After the Replace All over 400 files, with the result list still open: under 100 open descriptors; every changed Tab that is not on screen can sleep and does; scrolling the list shows the replaced text of the first and of the last changed Tab. With 4,090 Tabs holding unsaved changes (limits lowered for the test where that is cheaper), a Replace All that would change 10 more Tabs changes nothing and gives the message above; one that would change 6 goes through. |
 | C14 | The legacy migration fixture with more than 150 entries migrates all of them as ordinary Tabs. |
 | C15 | The numbers of this stage are recorded: first text, last descriptor count, idle CPU, switch time, pane open time, filter key time, memory in use, for 150, 2,000 and 10,000 Tabs, beside 0.4.0's for 150. |
 | Regression | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` with `ulimit -Sn 256`, the ignored tmux tests as CI runs them, and the CI benchmarks. The full-session benchmark runs at 150 Tabs with its cap unchanged, and a new one at 2,000 Tabs under the same 256 MiB cap. Tests that asserted a limit are rewritten to assert its absence. |
@@ -248,8 +276,10 @@ Mutation checks:
   bound fails.
 - With not loaded Tabs loaded for Find instead of read from disk, C12's
   working folder count fails.
-- With a not loaded Tab that the scanner cannot read in full skipped
-  instead of loaded, C12's special Tabs fail.
+- With a not loaded Tab over 16 MiB skipped instead of loaded, C12's
+  17 MiB Tab fails.
+- With the text from before a Replace All kept as a live snapshot, C13's
+  descriptor bound fails and its changed Tabs stay awake.
 - With Replace All's count of unsaved Tabs removed, C13's last case fails
   part way instead of before any change.
 - With hidden checked Tabs dropped from the pane's actions, C10's Multi

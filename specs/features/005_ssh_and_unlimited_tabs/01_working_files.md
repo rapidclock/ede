@@ -191,7 +191,7 @@ two empty folders of the test.
 | C4 | ede is killed with SIGKILL at each of these points: right after start with no Tab loaded; with 20 Tabs loaded; in the middle of loading a 64 MiB file; in the middle of a Save; during a Replace All across Tabs; while following a file. After each kill, the next start shows the same Tabs as 0.4.0 would, and within 5 seconds the dead Instance's folder is gone. |
 | C5 | A second Instance starts while the first is running with Tabs loaded. The first Instance's `work` is untouched, its Tabs still read, edit and save, and after the second quits the first one's folder is still complete. |
 | C6 | A dead Instance's `work` contains a symbolic link to a folder outside the profile with a file in it. After the sweep the link is gone and the outside folder and file are intact. |
-| C7 | The sweep's removal of a `work` holding 2 GiB in 2,000 files does not delay the start: first text appears within the same budget as with an empty profile, and another Instance's catalog change during the removal is not delayed by more than 100 ms. The same bound holds for another Instance's catalog change while an Instance with such a `work` quits. |
+| C7 | The sweep's removal of a `work` holding 2 GiB in 2,000 files does not delay the start: first text appears within the same budget as with an empty profile, and another Instance's catalog change during the removal is not delayed by more than 100 ms. The same bound holds for another Instance's catalog change while an Instance quits whose `work` holds 2 GiB that belong to no document (planted by a test hook; removing them took 1.6 s in a trial). |
 | C8 | With the profile on a file system of the test that is filled to below the reserve (a small loop or tmpfs mount where the platform allows it, otherwise a test hook that makes the reserve check of `Source::append` report too little free space; a failed write is a different path and does not count): opening a further file reports `insufficient working disk space` on that Tab; the other Tabs read, edit and quit normally; a scratch's last checkpoint is still there after relaunch. |
 | C9 | `work` cannot be created (the Instance's folder is made read-only by a test hook between `lease` and `work`): startup stops with `Recovery profile at ROOT is unusable: …`, the terminal is restored, and the next start removes the half-made folder. |
 | C10 | A unit test over the source tree finds no `tempfile::tempfile` (with or without call brackets: the result writer passes it as a function), `tempfile::tempdir`, `Builder::…tempdir()` without a parent, or `std::env::temp_dir` outside `#[cfg(test)]` code, except the one documented fallback in `Store::empty`. |
@@ -211,7 +211,9 @@ Mutation checks:
 - With the search result writer doing the same, C1 fails on its open-files
   check.
 - With `work` removed under the registry lock at exit, C7's second half
-  fails when the quitting Instance holds the 2 GiB.
+  fails. For this the 2 GiB are planted by a test hook directly in `work`,
+  outside any document's folder: the folders of documents are already
+  gone when step 2 starts, because `Shutdown::wait` removes them.
 
 ## Validation record
 
