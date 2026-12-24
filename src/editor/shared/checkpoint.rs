@@ -204,15 +204,20 @@ impl Coordinator {
                 return Ok(false);
             }
             let request = acknowledgement.request;
-            match shared.profile.call(move |registry| {
-                registry.resolve(request)?;
-                registry.published_tab(request)
-            }) {
-                Ok(row) => {
-                    shared.checkpoint_ack = None;
-                    self.apply_checkpoint(acknowledgement, row)?;
-                }
-                Err(error) => self.checkpoint_failed(acknowledgement, error, true),
+            let result = shared.profile.call(move |registry| {
+                let row = registry
+                    .resolve(request)
+                    .and_then(|_| registry.published_tab(request));
+                Ok((row, registry.pending() == Some(request)))
+            });
+            let (row, uncertain) = result.unwrap_or_else(|error| (Err(error), true));
+            if !uncertain {
+                shared.checkpoint_ack = None;
+            }
+            match row {
+                Ok(row) => self.apply_checkpoint(acknowledgement, row)?,
+                // When the disk did not keep it, the text is still to be stored.
+                Err(error) => self.checkpoint_failed(acknowledgement, error, uncertain),
             }
             return Ok(true);
         }
@@ -685,6 +690,7 @@ mod tests {
     use crate::document::{FaultInjector, IoPoint};
     use crate::editor::shared::closing::tests::{profile, window};
     use crate::editor::tests::contents;
+    use crate::test_support::ForgetfulDisk;
     use std::sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize},
@@ -1369,6 +1375,40 @@ mod tests {
             fresh.tab.screen.document.is_some() && !fresh.tab.screen.loading
         });
         assert_eq!(contents(&mut fresh), "uncertain");
+    }
+
+    /// A checkpoint that the disk did not keep was not made: the tab says so,
+    /// keeps its text, and stores it with the next one.
+    #[test]
+    fn a_checkpoint_that_the_disk_did_not_keep_is_made_again() {
+        let root = tempfile::tempdir().unwrap();
+        let disk = Arc::new(ForgetfulDisk::new(profile(&root).root.join("catalog")));
+        let options = with_faults(&root, disk.clone());
+        let (mut local, _inbox) = window(&options, false);
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("kept".into())).unwrap();
+        let tab = local.tab.screen.tab.unwrap();
+        disk.armed.store(true, Ordering::Release);
+        pump(&mut local, |local| {
+            local.shared.as_ref().unwrap().checkpoint_ack.is_some()
+        });
+        pump(&mut local, |local| {
+            local.shared.as_ref().unwrap().checkpoint_ack.is_none()
+        });
+        assert!(disk.forgot());
+        let state = local.state(tab).unwrap();
+        assert_eq!(
+            state.screen.message,
+            "Scratch checkpoint failed: The disk did not keep the change"
+        );
+        assert!(state.attention);
+        assert_eq!(contents(&mut local), "kept");
+        pump(&mut local, |local| !local.state(tab).unwrap().attention);
+        let (mut fresh, _) = window(&options, false);
+        pump(&mut fresh, |fresh| {
+            fresh.tab.screen.document.is_some() && !fresh.tab.screen.loading
+        });
+        assert_eq!(contents(&mut fresh), "kept");
     }
 
     /// Stage 02 of tab grouping: the row an old publication returns once it is

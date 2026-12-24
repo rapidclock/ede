@@ -22,13 +22,19 @@
 //! Linux reports a failed write once and then answers that all is well, so a
 //! second try proves nothing. The contents then go to a new file, which is
 //! written and synced from nothing (a *compaction*).
+//!
+//! Until that has gone through, the file may also stop giving back what the
+//! disk did not take. Another Instance then sees an unfinished append, cuts it
+//! off and puts its own change in the place. So an Image whose sync has failed
+//! is good only while the lock is held. The next time, the file is read again
+//! from the start, and what it has is what counts.
 
 use super::{
     Form, Options, Publication, codec,
     journal::{self, Key, Operation},
     next_generation, private_open,
     records::Records,
-    registry::instance_is_live,
+    registry::{instance_is_live, refuse_older},
     synchronize, write_catalog,
 };
 use crate::document::IoPoint;
@@ -62,15 +68,15 @@ pub(super) struct Image {
 }
 
 /// What the disk has not confirmed yet.
+///
+/// Whatever is read is synced under the same lock, so contents that are not
+/// confirmed are always ones whose sync has failed.
 #[derive(Default)]
 struct Unconfirmed {
-    /// The contents of the file.
+    /// The contents of the file. Only a compaction can confirm them.
     contents: bool,
     /// That this file is the profile's catalog: its name in the folder.
     name: bool,
-    /// The contents, and a sync of them has failed, so only a compaction can
-    /// confirm them.
-    lost: bool,
 }
 
 /// What an [`Image`] had to do, for tests.
@@ -92,11 +98,8 @@ impl Image {
         image.cut()?;
         // It may be renamed or appended by an Instance that ended before it
         // could sync.
-        image.unconfirmed = Unconfirmed {
-            contents: true,
-            name: true,
-            lost: false,
-        };
+        image.unconfirmed.name = true;
+        image.sync(options);
         Ok(image)
     }
 
@@ -136,27 +139,36 @@ impl Image {
         &self.records
     }
 
+    /// Whether the disk has what the Image has.
+    pub(super) fn is_confirmed(&self) -> bool {
+        !self.unconfirmed.contents && !self.unconfirmed.name
+    }
+
     /// Bring the Image to what the file has now.
     ///
     /// The disk may not have confirmed it yet. That is enough to tell that
     /// nothing has changed, or what a change of this Instance came to. Before
-    /// anything else [`Self::confirm`] is needed.
+    /// anything else [`Self::confirm`] is needed, under the same lock.
     pub(super) fn catch_up(&mut self, options: &Options) -> io::Result<()> {
         let present = fs::symlink_metadata(options.root.join("catalog"))?;
         let own = self.file.metadata()?;
         let same = (present.dev(), present.ino()) == (own.dev(), own.ino());
-        if same && present.len() == self.end {
-            return Ok(());
+        // The file may not give back any more what its disk did not take.
+        let doubtful = same && self.unconfirmed.contents;
+        if same && !doubtful {
+            if present.len() == self.end {
+                return Ok(());
+            }
+            if present.len() > self.end && !self.at_rest {
+                // Blocks are read as they come, so after an error the Image
+                // has those before it and the next call meets the rest again.
+                let read = self.follow().and_then(|()| self.cut());
+                self.sync(options);
+                return read;
+            }
         }
-        if same && present.len() > self.end && !self.at_rest {
-            // Blocks are read as they come, so after an error the Image has
-            // those before it and the next call meets the rest again.
-            self.unconfirmed.contents = true;
-            self.follow()?;
-            return self.cut();
-        }
-        #[cfg_attr(not(test), expect(unused_mut))]
         let mut image = Self::load(options)?;
+        image.unconfirmed.contents |= doubtful;
         #[cfg(test)]
         {
             image.activity.loads += self.activity.loads;
@@ -169,8 +181,9 @@ impl Image {
     }
 
     /// Give a catalog at rest the form it has while ede runs, which older
-    /// versions refuse. Without room on the disk it stays as it is: it can be
-    /// read, and the first change that finds room gives it that form.
+    /// versions refuse. It stays as it is without room on the disk, or beside
+    /// an older ede that has started meanwhile: it can be read, and the first
+    /// change that nothing stands in the way of gives it that form.
     pub(super) fn start_journal(&mut self, options: &Options) {
         if self.at_rest {
             let _ = self.compact(options, Form::Journal);
@@ -236,16 +249,18 @@ impl Image {
         Ok(())
     }
 
+    /// Ask the disk to keep the contents that were just read.
+    fn sync(&mut self, options: &Options) {
+        self.unconfirmed.contents |= sync(options, &self.file).is_err();
+    }
+
     /// Make sure that the disk has what the Image has. Until it does, nothing
-    /// may be acted on and no change reported as made.
+    /// may be acted on and no change reported as made. It comes after
+    /// [`Self::catch_up`], under the same lock.
     pub(super) fn confirm(&mut self, options: &Options) -> io::Result<()> {
         #[cfg(test)]
         options.check(IoPoint::CatalogLook)?;
-        if self.unconfirmed.contents && !self.unconfirmed.lost {
-            self.unconfirmed.lost = sync(options, &self.file).is_err();
-            self.unconfirmed.contents = self.unconfirmed.lost;
-        }
-        if self.unconfirmed.lost {
+        if self.unconfirmed.contents {
             return self.compact(options, Form::Journal)?.confirmed();
         }
         if self.unconfirmed.name {
@@ -308,7 +323,6 @@ impl Image {
         }
         self.end += bytes;
         self.unconfirmed.contents = true;
-        self.unconfirmed.lost = true;
         Ok(Publication::Uncertain(error))
     }
 
@@ -342,12 +356,12 @@ impl Image {
         }
         // The file no longer has the block, but the disk may. What this
         // Instance says and what others read must agree, so put it back.
-        if self.file.write_all_at(block, self.end).is_ok() {
+        if self.append(options, block).is_ok() {
             return false;
         }
-        let _ = self.file.set_len(self.end);
+        // At most a part of it is there now, which nobody takes for a change.
+        let _ = self.shorten(options);
         self.unconfirmed.contents = true;
-        self.unconfirmed.lost = true;
         true
     }
 
@@ -355,8 +369,14 @@ impl Image {
     /// the catalog. After an error the old one is still there.
     ///
     /// Receipts of Instances that are no longer running are left out.
+    ///
+    /// An older ede can have started while the catalog was at rest. It could
+    /// not go on with the other form, so then this is refused.
     pub(super) fn compact(&mut self, options: &Options, form: Form) -> io::Result<Publication> {
         let instances = options.root.join("instances");
+        if self.at_rest && form == Form::Journal {
+            refuse_older(&instances)?;
+        }
         let mut dead = Vec::new();
         for receipt in self.records.receipts() {
             if !instance_is_live(&instances, receipt.instance)? {
@@ -390,7 +410,7 @@ impl Image {
     /// Write the catalog as ede 0.2 to 0.4 read it, for the time that no ede
     /// runs.
     pub(super) fn put_to_rest(&mut self, options: &Options) -> io::Result<()> {
-        if self.at_rest && !self.unconfirmed.contents && !self.unconfirmed.name {
+        if self.at_rest && !self.unconfirmed.contents {
             return Ok(());
         }
         self.compact(options, Form::AtRest)?.confirmed()

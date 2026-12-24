@@ -2,7 +2,7 @@
 //! one block per change, and the format of ede 0.4 at rest.
 //!
 //! That a change leaves the records that ede 0.4 would have written is checked
-//! for every change of every test (see [`rewrite`](super::rewrite)).
+//! for every change of every test (see [`ede_0_4`](super::ede_0_4)).
 
 use super::{
     closing::tests::{batch, create, named, options, scratch},
@@ -19,7 +19,8 @@ use crate::recovery::{
     profile::{transact, transact_tab},
 };
 use std::{
-    os::unix::fs::MetadataExt,
+    io::Write,
+    os::unix::fs::{FileExt, MetadataExt},
     sync::{Arc, Barrier},
 };
 
@@ -698,8 +699,148 @@ fn a_change_of_another_instance_is_confirmed_before_it_is_used() {
     assert_eq!(view.generation, generation);
     let after = activity(&one);
     assert_eq!(after.compactions, before.compactions + 1);
-    assert_eq!(after.loads, before.loads);
+    // What it had read before the sync failed proves nothing the next time.
+    assert_eq!(after.loads, before.loads + 2);
     assert_eq!(known(&two), saved(&options));
+}
+
+/// C4: when a sync fails, the file may stop giving back what the disk did not
+/// take. Another Instance then puts its own change in the place. That one is
+/// not lost, whoever had read the first change, and the first one was not made.
+#[test]
+fn a_change_that_the_file_loses_was_not_made() {
+    for (other, length) in [
+        ("T", "shorter"),
+        ("Two", "as long"),
+        ("Two and more", "longer"),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let options = options(directory.path());
+        let script = Arc::new(Script::default());
+        let mut one = Registry::open(with(&options, &script)).unwrap();
+        let mut two = Registry::open(options.clone()).unwrap();
+        let mut reader = Registry::open(with(&options, &script)).unwrap();
+        let session = one.page(None).unwrap()[0].id;
+        let tab = scratch(&mut one, session, "text");
+        let (creator, object) = object_of(&tab).unwrap();
+        let object = options.object_path(creator, object);
+        for registry in [&two, &reader] {
+            known(registry);
+        }
+        let start = bytes(&options).len();
+
+        // Neither the change nor what the reader sees of it is confirmed.
+        script.refuse(IoPoint::JournalSync, 0, 2);
+        script.refuse(IoPoint::JournalCut, 0, 1);
+        script.refuse(IoPoint::Publish, 1, 1);
+        let request = Id::fresh().unwrap();
+        let status = one.change(request, creation("One")).unwrap();
+        assert!(matches!(status, ChangeStatus::Uncertain { .. }));
+        assert_eq!(names(&known(&reader).1), ["One"]);
+        assert!(script.is_over());
+        let end = bytes(&options).len();
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(catalog(&options))
+            .unwrap();
+        file.write_all_at(&vec![0; end - start], start as u64)
+            .unwrap();
+        transact(&mut two, creation(other)).unwrap();
+        let own = bytes(&options).len() - start;
+        let expected = match length {
+            "shorter" => own < end - start,
+            "as long" => own == end - start,
+            _ => own > end - start,
+        };
+        assert!(expected, "{length}: {own} and {}", end - start);
+
+        assert_eq!(names(&known(&reader).1), [other], "{length}");
+        transact(&mut reader, creation("Read")).unwrap();
+        assert_eq!(names(&saved(&options).1), [other, "Read"], "{length}");
+        assert_eq!(one.unconfirmed(request), None);
+        let error = one.resolve(request).unwrap_err();
+        assert_eq!(error.to_string(), "The disk did not keep the change");
+        assert_eq!(one.pending(), None);
+        assert!(object.exists());
+        // The same request makes the change when it comes again.
+        let status = one.change(request, creation("One")).unwrap();
+        assert!(matches!(status, ChangeStatus::Committed(_)));
+        for registry in [&one, &two, &reader] {
+            assert_eq!(known(registry), saved(&options), "{length}");
+        }
+        assert_eq!(names(&saved(&options).1), [other, "Read", "One"]);
+    }
+}
+
+/// C4: nor is an open change made because its own Instance asks first.
+#[test]
+fn an_open_change_ends_when_the_file_has_lost_it() {
+    for resolve in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let options = options(directory.path());
+        let script = Arc::new(Script::default());
+        let mut one = Registry::open(with(&options, &script)).unwrap();
+        let start = bytes(&options);
+        script.refuse(IoPoint::JournalSync, 0, 1);
+        script.refuse(IoPoint::JournalCut, 0, 1);
+        script.refuse(IoPoint::Publish, 1, 1);
+        let request = Id::fresh().unwrap();
+        one.change(request, creation("Lost")).unwrap();
+        assert_eq!(one.pending(), Some(request));
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(catalog(&options))
+            .unwrap();
+        file.set_len(start.len() as u64).unwrap();
+        if resolve {
+            one.resolve(request).unwrap_err();
+            assert_eq!(one.pending(), None);
+        }
+        // Another one says once that the first was lost, if nobody knows yet.
+        let next = transact(&mut one, creation("Next"));
+        assert_eq!(next.is_ok(), resolve);
+        if let Err(error) = next {
+            assert_eq!(
+                error.to_string(),
+                "The disk did not keep an earlier change. Try again."
+            );
+            transact(&mut one, creation("Next")).unwrap();
+        }
+        assert_eq!(names(&saved(&options).1), ["Next"]);
+        assert_eq!(known(&one), saved(&options));
+    }
+}
+
+/// C4: a change whose block is off the file, but maybe not off the disk, was
+/// not made. The next look puts a new file in the place, also when it finds
+/// nothing new.
+#[test]
+fn a_change_that_cannot_be_put_back_was_not_made() {
+    for cut in [0, 1] {
+        let directory = tempfile::tempdir().unwrap();
+        let options = options(directory.path());
+        let script = Arc::new(Script::default());
+        let mut one = Registry::open(with(&options, &script)).unwrap();
+        let view = one.snapshot(None, None).unwrap().unwrap();
+        let before = bytes(&options);
+        // The change, its sync, a new file, the cut and the sync of that, and
+        // then half of the change once more, which may stay.
+        script.refuse(IoPoint::JournalWrite, 1, 1);
+        script.refuse(IoPoint::JournalSync, 0, 2);
+        script.refuse(IoPoint::Publish, 1, 1);
+        script.refuse(IoPoint::JournalCut, 1, cut);
+        let error = transact(&mut one, creation("Lost")).unwrap_err();
+        assert_eq!(error.to_string(), "refused JournalSync");
+        assert!(script.is_over());
+        assert_eq!(one.pending(), None);
+        assert_eq!(bytes(&options) == before, cut == 0);
+        let compactions = activity(&one).compactions;
+        let news = one.snapshot(None, Some(view.generation)).unwrap();
+        assert!(news.is_none());
+        assert_eq!(activity(&one).compactions, compactions + 1);
+        assert!(names(&saved(&options).1).is_empty());
+        assert_eq!(known(&one), saved(&options));
+    }
 }
 
 /// C5: two Instances that change the catalog at the same time lose nothing,
@@ -980,6 +1121,53 @@ fn a_full_disk_does_not_stop_a_start() {
     assert_eq!(names(&saved(&options).1), ["Work", "Kept"]);
 }
 
+/// A start does nothing on the strength of a catalog that the disk does not
+/// confirm, neither what the file has nor that it is the one in the folder.
+#[test]
+fn a_start_confirms_what_it_read() {
+    for refused in [IoPoint::JournalSync, IoPoint::DirectorySync] {
+        let directory = tempfile::tempdir().unwrap();
+        let options = options(directory.path());
+        drop(Registry::open(options.clone()).unwrap());
+        let unused = options.object_path(Id(8), Id(9));
+        fs::write(&unused, "text").unwrap();
+        let script = Arc::new(Script::default());
+        script.refuse(refused, 0, 1);
+        script.refuse(IoPoint::Publish, 0, 2);
+        assert!(Registry::open(with(&options, &script)).is_err());
+        assert!(unused.exists(), "{refused:?}");
+        assert!(instances(&options).is_empty());
+        script.end();
+        drop(Registry::open(with(&options, &script)).unwrap());
+        assert!(!unused.exists());
+    }
+}
+
+/// An Instance of an older ede: its folder with a lease that is locked until
+/// it is dropped.
+struct Older {
+    folder: PathBuf,
+    lease: File,
+}
+
+impl Older {
+    const REFUSAL: &str = "Quit the older ede that is using this profile, then start ede again";
+
+    fn start(options: &Options) -> Self {
+        let folder = options.root.join("instances").join(format!("{:032x}", 7));
+        fs::create_dir(&folder).unwrap();
+        let lease = private_open(&folder.join("lease"), true).unwrap();
+        assert!(try_lock(&lease).unwrap());
+        Self { folder, lease }
+    }
+}
+
+impl Drop for Older {
+    fn drop(&mut self) {
+        unlock(&self.lease);
+    }
+}
+
 /// C11: an older ede with the profile open would lose its catalog, so ede
 /// does not start beside it and writes nothing.
 #[test]
@@ -988,28 +1176,111 @@ fn a_start_beside_an_older_ede_is_refused() {
     let options = options(directory.path());
     drop(Registry::open(options.clone()).unwrap());
     let before = bytes(&options);
-    let older = options.root.join("instances").join(format!("{:032x}", 7));
-    fs::create_dir(&older).unwrap();
-    let lease = private_open(&older.join("lease"), true).unwrap();
-    assert!(try_lock(&lease).unwrap());
-    for marker in [None, Some("2\n"), Some("")] {
+    let older = Older::start(&options);
+    let format = older.folder.join("format");
+    for marker in [None, Some("2\n"), Some("0\n"), Some("x\n"), Some("")] {
         if let Some(marker) = marker {
-            fs::write(older.join("format"), marker).unwrap();
+            let _ = fs::remove_file(&format);
+            write!(private_open(&format, true).unwrap(), "{marker}").unwrap();
         }
         let refused = Registry::open(options.clone()).err().expect("refused");
-        assert_eq!(
-            refused.to_string(),
-            "Quit the older ede that is using this profile, then start ede again"
-        );
+        assert_eq!(refused.to_string(), Older::REFUSAL);
         assert!(bytes(&options) == before, "{marker:?}");
         assert_eq!(
             instances(&options),
-            std::slice::from_ref(&older),
+            std::slice::from_ref(&older.folder),
             "{marker:?}"
         );
     }
-    unlock(&lease);
+    // One that reads the catalog of a running ede, this version or a later.
+    for marker in ["3\n", "4\n"] {
+        fs::remove_file(&format).unwrap();
+        write!(private_open(&format, true).unwrap(), "{marker}").unwrap();
+        drop(Registry::open(options.clone()).unwrap());
+        assert_eq!(&bytes(&options)[..8], b"EDECAT03", "one is still running");
+    }
+    fs::remove_file(&format).unwrap();
+    drop(older);
     drop(Registry::open(options.clone()).unwrap());
+    assert_eq!(&bytes(&options)[..8], b"EDECAT02");
+    assert!(instances(&options).is_empty());
+}
+
+/// C11: while the catalog could not be given its other form it is at rest, and
+/// an older ede can start. From then on it stays at rest.
+#[test]
+fn a_catalog_at_rest_beside_an_older_ede_stays_so() {
+    let directory = tempfile::tempdir().unwrap();
+    let options = options(directory.path());
+    drop(Registry::open(options.clone()).unwrap());
+    let script = Arc::new(Script::default());
+    script.refuse(IoPoint::Publish, 0, 1);
+    let mut registry = Registry::open(with(&options, &script)).unwrap();
+    assert!(script.is_over());
+    let older = Older::start(&options);
+    let before = bytes(&options);
+    assert_eq!(&before[..8], b"EDECAT02");
+    let error = transact(&mut registry, creation("Refused")).unwrap_err();
+    assert_eq!(error.to_string(), Older::REFUSAL);
+    assert_eq!(registry.pending(), None);
+    // What the older one saves is read, and not given the other form either.
+    let mut image = Image::read(&catalog(&options)).unwrap();
+    image.compact(&options, Form::AtRest).unwrap();
+    assert_eq!(registry.page(None).unwrap().len(), 1);
+    assert!(bytes(&options) == before);
+    drop(older);
+    transact(&mut registry, creation("Kept")).unwrap();
+    assert_eq!(&bytes(&options)[..8], b"EDECAT03");
+}
+
+/// A catalog at rest that appears while ede runs, from an Instance that took
+/// itself for the last one, gets the form that older versions refuse.
+#[test]
+fn a_catalog_at_rest_is_taken_back_into_use() {
+    let directory = tempfile::tempdir().unwrap();
+    let options = options(directory.path());
+    let mut registry = Registry::open(options.clone()).unwrap();
+    transact(&mut registry, creation("Work")).unwrap();
+    let mut image = Image::read(&catalog(&options)).unwrap();
+    image.compact(&options, Form::AtRest).unwrap();
+    assert_eq!(&bytes(&options)[..8], b"EDECAT02");
+    assert_eq!(names(&known(&registry).1), ["Work"]);
+    assert_eq!(&bytes(&options)[..8], b"EDECAT03");
+}
+
+/// Whether an entry that cannot be checked is an Instance that runs is not
+/// known, so nobody is the last one beside it. It does not stop a start.
+#[test]
+fn an_instance_that_cannot_be_checked_may_be_running() {
+    let directory = tempfile::tempdir().unwrap();
+    let options = options(directory.path());
+    let registry = Registry::open(options.clone()).unwrap();
+    let folder = options.root.join("instances").join(format!("{:032x}", 7));
+    fs::create_dir_all(folder.join("lease")).unwrap();
+    drop(registry);
+    assert_eq!(&bytes(&options)[..8], b"EDECAT03");
+    let registry = Registry::open(options.clone()).unwrap();
+    fs::remove_dir_all(folder).unwrap();
+    drop(registry);
+    assert_eq!(&bytes(&options)[..8], b"EDECAT02");
+}
+
+/// After a panic part way through a change nobody knows what the memory has,
+/// so it is not written over the catalog. The folder goes as always.
+#[test]
+fn a_panic_leaves_the_catalog_as_it_is() {
+    let directory = tempfile::tempdir().unwrap();
+    let options = options(directory.path());
+    let mut registry = Registry::open(options.clone()).unwrap();
+    transact(&mut registry, creation("Work")).unwrap();
+    let before = bytes(&options);
+    let panic = std::panic::AssertUnwindSafe(|| {
+        let _catalog = registry.catalog.observe().unwrap();
+        std::panic::resume_unwind(Box::new(()));
+    });
+    std::panic::catch_unwind(panic).unwrap_err();
+    drop(registry);
+    assert!(bytes(&options) == before);
     assert!(instances(&options).is_empty());
 }
 

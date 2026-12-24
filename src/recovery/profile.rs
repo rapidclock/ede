@@ -195,7 +195,12 @@ pub(crate) fn transact_request(
                 "Awaiting acknowledgement of an earlier session publication",
             ));
         }
-        registry.resolve(pending)?;
+        if let Err(error) = registry.resolve(pending) {
+            return Err(match registry.pending() {
+                Some(_) => error,
+                None => io::Error::other("The disk did not keep an earlier change. Try again."),
+            });
+        }
     }
     match registry.change(request, change)? {
         ChangeStatus::Committed(generation) => Ok(generation),

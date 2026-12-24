@@ -133,13 +133,15 @@ impl Coordinator {
             }
             let mut notified = false;
             loop {
-                let result = if registry.pending() == Some(request) {
-                    registry
-                        .resolve(request)
-                        .and_then(|_| registry.finish_move(request))
-                } else {
-                    registry.finish_move(request)
-                };
+                let mut result = Ok(());
+                if registry.pending() == Some(request) {
+                    result = registry.resolve(request).map(drop);
+                    if result.is_err() && registry.pending().is_none() {
+                        // The disk did not keep it: nothing was moved.
+                        return result.map(|()| (Vec::new(), None));
+                    }
+                }
+                let result = result.and_then(|()| registry.finish_move(request));
                 if result.is_ok() || stop.load(Ordering::Acquire) {
                     return result.map(|rows| (rows, registry.moved_group(request).cloned()));
                 }
@@ -278,6 +280,7 @@ mod tests {
             tests::{contents, coordinator, stream},
         },
         recovery::catalog::registry::{PlaceTo, Registry, Section},
+        test_support::ForgetfulDisk,
         ui::Control,
     };
 
@@ -316,6 +319,58 @@ mod tests {
         local.action(Action::Guard(After::Close(id))).unwrap();
         assert!(matches!(events.try_recv(), Ok(Event::CloseSkipped(_, tab)) if tab == id));
         local.action(Action::RemoveTab(id)).unwrap();
+        local.attach_session(Some(sessions[0].id)).unwrap();
+        assert_eq!(contents(&mut local), "kept");
+    }
+
+    /// A move that the disk did not keep was not made: the tab is where it
+    /// was, with its text, and can be moved again.
+    #[test]
+    fn a_move_that_the_disk_did_not_keep_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let disk = Arc::new(ForgetfulDisk::new(root.path().join("state/catalog")));
+        let options = Options {
+            root: root.path().join("state"),
+            faults: Some(disk.clone()),
+            ..Default::default()
+        };
+        let mut local = coordinator(OpenOptions::default());
+        local.shared = Some(Shared::new(options.clone()).unwrap());
+        local.attach_startup(true, None).unwrap();
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("kept".into())).unwrap();
+        let (sender, events) = std::sync::mpsc::sync_channel(16);
+        local.events = sender;
+        let id = local.tab.screen.tab.unwrap();
+        let peer = Registry::open(options).unwrap();
+        let sessions = peer.page(None).unwrap();
+        let tabs = |session: usize| {
+            let view = peer.snapshot(Some(sessions[session].id), None).unwrap();
+            view.unwrap().tabs.len()
+        };
+        let request = MoveRequest {
+            source: (sessions[1].id, sessions[1].membership),
+            destination: (sessions[0].id, sessions[0].membership),
+            tabs: vec![id],
+            group: None,
+            gate: Arc::default(),
+        };
+        disk.armed.store(true, Ordering::Release);
+        let error = local.move_tabs(&request).unwrap_err();
+        assert!(disk.forgot());
+        assert_eq!(error.to_string(), "The disk did not keep the change");
+        assert!(events.try_iter().any(|event| matches!(event,
+            Event::MoveWaiting(_, note) if note == "Retrying move sync: injected disk failure")));
+        assert_eq!((tabs(0), tabs(1)), (0, 1));
+        assert_eq!(local.session_scope(), Some(sessions[1].id));
+        assert_eq!(local.tab.screen.tab, Some(id));
+        assert_eq!(contents(&mut local), "kept");
+        let again = MoveRequest {
+            gate: Arc::default(),
+            ..request
+        };
+        local.move_tabs(&again).unwrap();
+        assert_eq!((tabs(0), tabs(1)), (1, 0));
         local.attach_session(Some(sessions[0].id)).unwrap();
         assert_eq!(contents(&mut local), "kept");
     }

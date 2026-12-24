@@ -752,7 +752,9 @@ impl Coordinator {
                 } else {
                     Ok(())
                 };
-                if result.is_ok() || stop.load(Ordering::Acquire) {
+                // The disk may not have kept it either, and then it was not made.
+                let open = registry.pending() == Some(request);
+                if !open || stop.load(Ordering::Acquire) {
                     result?;
                     break;
                 }
@@ -960,6 +962,7 @@ impl Coordinator {
 pub(in crate::editor) mod tests {
     use super::*;
     use crate::editor::tests::{contents, coordinator, stream};
+    use crate::test_support::ForgetfulDisk;
     use std::{
         fs,
         sync::mpsc::{Receiver, sync_channel},
@@ -2093,6 +2096,46 @@ pub(in crate::editor) mod tests {
         assert_eq!(early, 0, "the peer switched before the sync was confirmed");
         assert_eq!(switches, 1);
         assert_eq!(message, "Session 1 was closed. Switched to default.");
+    }
+
+    /// Q3. A close that the disk did not keep was not made: the session is
+    /// there with its text, the user is told, and can close it again.
+    #[test]
+    fn a_close_that_the_disk_did_not_keep_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let disk = Arc::new(ForgetfulDisk::new(profile(&root).root.join("catalog")));
+        let options = Options {
+            faults: Some(disk.clone()),
+            ..profile(&root)
+        };
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("kept".into())).unwrap();
+        let close = |local: &mut Coordinator, fails: bool| {
+            let summary = survey(local, &inbox, target);
+            disk.armed.store(fails, Ordering::Release);
+            local.close_command(CloseCommand::Choose(summary.plan, CloseChoice::DiscardAll));
+            let mut waited = false;
+            let result = wait(local, &inbox, |event| match event {
+                Event::CloseWaiting(..) => {
+                    waited = true;
+                    None
+                }
+                Event::Closed(_, result) => Some(result.map_err(|error| error.message)),
+                _ => None,
+            });
+            assert!(disk.forgot());
+            (result, waited)
+        };
+        let lost = Err("The disk did not keep the change".into());
+        assert_eq!(close(&mut local, true), (lost, true));
+        assert_eq!(sessions(&local).len(), 2);
+        assert_eq!(local.session_scope(), Some(target));
+        assert_eq!(contents(&mut local), "kept");
+        let done = Ok("Closed Session 1".into());
+        assert_eq!(close(&mut local, false), (done, false));
+        assert_eq!(sessions(&local).len(), 1);
     }
 
     /// Q3. Peer edits block the close, and a late checkpoint invalidates Discard All.

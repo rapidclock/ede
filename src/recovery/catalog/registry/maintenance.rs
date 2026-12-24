@@ -57,11 +57,12 @@ pub(super) fn write_format(directory: &Path) -> io::Result<()> {
     writeln!(private_open(&directory.join("format"), true)?, "{FORMAT}")
 }
 
-/// Refuse to go on while an older ede runs with this profile. It could not
-/// read the catalog any more, and so not save either.
+/// Refuse to give the catalog the form that it has while this version runs
+/// when an older ede runs with the profile. That one could not read the
+/// catalog any more, and so not save either.
 ///
 /// An entry that cannot be checked is not what an older ede leaves.
-pub(super) fn refuse_older(instances: &Path) -> io::Result<()> {
+pub(in crate::recovery::catalog) fn refuse_older(instances: &Path) -> io::Result<()> {
     for entry in fs::read_dir(instances)? {
         let entry = entry?;
         let Some(instance) = entry.file_name().to_str().and_then(parse_id) else {

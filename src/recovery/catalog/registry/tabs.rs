@@ -202,10 +202,13 @@ impl Registry {
         after: Option<u64>,
     ) -> io::Result<Option<CatalogView>> {
         let mut catalog = self.catalog.observe()?;
-        if after == Some(catalog.generation()) {
+        let news = after != Some(catalog.generation());
+        if news || !catalog.is_confirmed() {
+            catalog.confirm(&self.options)?;
+        }
+        if !news {
             return Ok(None);
         }
-        catalog.confirm(&self.options)?;
         let rows = catalog.records();
         let session = rows
             .sessions()

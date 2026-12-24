@@ -31,6 +31,7 @@ mod closing;
 pub(crate) use closing::{ChooseAgain, CloseBatch, CloseSurvey, KeptElsewhere};
 mod deletion;
 mod maintenance;
+pub(super) use maintenance::refuse_older;
 mod movement;
 pub(crate) use movement::{MoveBatch, MoveItem, MovedGroup, blocked_move};
 mod placement;
@@ -302,12 +303,9 @@ impl Registry {
             self.protected_receipt = None;
             return Ok(ChangeStatus::Committed(receipt.generation));
         }
-        if self.uncertain.is_some() {
-            return Ok(ChangeStatus::Uncertain {
-                request,
-                error: io::Error::other("Session publication receipt is missing"),
-            });
-        }
+        // Otherwise the disk did not keep the first attempt, and nobody has it.
+        self.uncertain = None;
+        self.protected_receipt = None;
         let generation = next_generation(catalog.generation())?;
         let rows = catalog.records();
         let update = match change {
@@ -391,11 +389,16 @@ impl Registry {
     }
 
     /// Recheck the exact receipt without replaying the operation or preparing a new object.
+    ///
+    /// After an error the request is still [`Self::pending`], or it is not and
+    /// the change was not made: the disk did not keep it, and nobody has it.
     pub(crate) fn resolve(&mut self, request: Id) -> io::Result<u64> {
         let catalog = self.catalog.verify()?;
-        let receipt = self
-            .receipt(&catalog, request)
-            .ok_or_else(|| invalid("Session publication receipt is missing"))?;
+        let Some(receipt) = self.receipt(&catalog, request) else {
+            drop(catalog);
+            self.give_up(request);
+            return Err(io::Error::other("The disk did not keep the change"));
+        };
         self.uncertain = None;
         self.protected_receipt = None;
         let objects = std::mem::take(&mut self.obsolete_objects);
@@ -406,12 +409,27 @@ impl Registry {
     /// The generation of this request when the catalog has it and only the
     /// disk has not confirmed it. It is made for every reader then, and must
     /// not be repeated.
-    pub(crate) fn unconfirmed(&self, request: Id) -> Option<u64> {
+    pub(crate) fn unconfirmed(&mut self, request: Id) -> Option<u64> {
         if self.uncertain != Some(request) {
             return None;
         }
         let catalog = self.catalog.observe().ok()?;
-        Some(self.receipt(&catalog, request)?.generation)
+        let receipt = self.receipt(&catalog, request);
+        drop(catalog);
+        if receipt.is_none() {
+            self.give_up(request);
+        }
+        Some(receipt?.generation)
+    }
+
+    /// Forget a change that was open and that the catalog does not have. What
+    /// it would have replaced stays in use.
+    fn give_up(&mut self, request: Id) {
+        if self.uncertain == Some(request) {
+            self.uncertain = None;
+            self.protected_receipt = None;
+            self.obsolete_objects.clear();
+        }
     }
 
     /// Take the exact row built by this publication, even if a peer has already advanced it.
@@ -488,14 +506,17 @@ impl Drop for Registry {
                 }
                 break;
             };
-            let mut catalog = self.catalog.locked(lock);
             let instances = self.options.root.join("instances");
-            if maintenance::is_alone(&instances, self.instance)
-                && catalog.catch_up(&self.options).is_ok()
+            // After a panic part way through a change the Image may be neither
+            // what was before nor after it.
+            if let Ok(image) = self.catalog.image.get_mut()
+                && maintenance::is_alone(&instances, self.instance)
+                && image.catch_up(&self.options).is_ok()
             {
-                let _ = catalog.put_to_rest(&self.options);
+                let _ = image.put_to_rest(&self.options);
             }
             let _ = maintenance::remove_instance(&self.options, self.instance);
+            drop(lock);
             break;
         }
         unlock(&self.lease);
