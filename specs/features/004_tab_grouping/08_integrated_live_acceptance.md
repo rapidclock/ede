@@ -339,7 +339,7 @@ text or of a tab, and:
 | Of several tabs that had no room in a window, only the last was tried again | The window tries again as soon as it has room for the smallest of them | `the_smallest_missing_tab_comes_first` |
 | An overflow scratch was discarded, and the disk refused the list that follows. Only that was said, and as the message of the shown tab | The alert says first that the scratch is discarded | `a_discard_is_told_when_the_list_after_it_fails` |
 | An edit of a scratch was made, but where its caret goes could not be read. The scratch was stored again and again until it was, and Quit did not end, as in `0.3.2` | It is stored once, and Quit ends. In the next window the caret is where it was before the edit | `an_edit_without_its_caret_is_stored` |
-| A terminal test failed on macOS now and then. A frame comes in pieces there, and the test took a part of it for the whole: its next key followed an Escape within 40 ms, which makes it that key with Alt | The tests keep a key apart from an Escape, and eight wait for the last row of what they read. The terminal tests also pass when the screen arrives in random pieces | `move_tabs_private_comparison_rejected` |
+| A terminal test failed on macOS now and then. A frame comes in pieces there, and the test took a part of it for the whole: its next key followed an Escape within 40 ms, which makes it that key with Alt | The tests keep a key apart from an Escape, and read the screen only when a frame is whole. They also pass when the screen arrives in random pieces | `move_tabs_private_comparison_rejected` |
 
 Random keys and clicks ran on the result of all this once more, and found:
 
@@ -380,11 +380,12 @@ Each correction in these tables was switched off once, and its test failed.
 ## Validation record
 
 Status: implemented on `stage/tab_grouping_acceptance` at `0.4.0-dev.8`
-(`ede --version` reports `ede 0.4.0-dev.8`).
+(`ede --version` reports `ede 0.4.0-dev.8`), with corrections at `0.4.0-dev.10`,
+which have [a record of their own](#record-of-the-corrections) below.
 
 The *final build* is the release build of the last change to the code
-(`d49e52d` in pull request 68), with all corrections above. What ran on an older
-one says so. Each scenario is a script that starts `ede` in the terminal, sends
+(`d49e52d` in pull request 68), with all corrections made until then. What ran on
+an older one says so. Each scenario is a script that starts `ede` in the terminal, sends
 the input, reads the screen and checks it; the implementer ran them and looked
 at the pictures. Real keys and mouse buttons were pressed through the window
 system (`xdotool` on X11, Quartz events on macOS). To read the screen, a small
@@ -496,6 +497,33 @@ with the limits that they had. One script changed: that of
 `large_highlighting_and_search_overlap` clicked **Options** in Find and at once
 the scope **[Current tab]**, which comes up in its place. Since that is a
 double-click now, it clicks the other end of the scope.
+
+### Record of the corrections
+
+What changed in `0.4.0-dev.10`, listed under
+[Corrections after the second review of the whole feature](#corrections-after-the-second-review-of-the-whole-feature),
+was checked in the same way: on Linux with the release build of the last change to
+the code (`9a2a906` in pull request 70), on macOS with that of `7e06cbc`, which lacks
+only the last of the tables there. Every scenario gave the result it has above.
+
+| Environment | Scenarios |
+| --- | --- |
+| tmux 3.4, Ubuntu 24.04 container | A1 to A14 and A16, A6 also at 24 rows and at 40×8; N7 of stage 09; closing several tabs of which another window keeps two; the 180 MiB file |
+| Ptyxis 49.1, dark | A2, A3, A5 to A8, A13, A15; the same closing of several tabs; quick clicks |
+| GNOME Terminal 3.52, xfce4-terminal, xterm 390, kitty 0.32.2 | A6, A8, A15; the same closing of several tabs |
+| Terminal.app on macOS 26.7.3 and 15.8.3, iTerm2 on macOS 26.7.3 (GitHub runners), dark | A2 to A9, A13, A15; N7 of stage 09; the same closing of several tabs |
+
+- `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` and all
+  1,636 tests with `ulimit -Sn 256` pass in the Linux container. The results of CI,
+  on Linux and macOS and with the benchmarks under a memory cap, are on pull
+  request 70.
+- The terminal tests pass as well when the screen arrives in random pieces of at most
+  1,024 bytes, and of at most 150, with pauses of up to 3 ms between them.
+- 600 random sequences with two and three windows, on a disk that fails now and then,
+  and 630,000 random keys and clicks in one window end without a failure.
+- The real program took 85,000 random keys, clicks, pastes and window sizes, two windows
+  on one profile and 847 starts. It never crashed, every window took input to the end,
+  and every Quit ended.
 
 ### Requirement trace
 
