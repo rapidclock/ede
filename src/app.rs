@@ -1705,10 +1705,14 @@ impl AppState {
                     }) =>
             {
                 strip.toggled = None;
-                // A tab that was not shown before comes into view. Otherwise the
-                // chip stays there, an expanded one with its first heading.
+                // A tab that was not shown before comes into view, where a pinned
+                // one always is. Otherwise the chip stays there, an expanded one
+                // with its first heading.
+                let mut tabs = self.screen.tabs.iter();
+                let scrolls =
+                    tabs.any(|tab| Some(tab.id) == active && tab.placement != Placement::Pinned);
                 strip.start.reveal = Some(match active {
-                    Some(tab) if strip.from != active => ui::StripAnchor::Tab(tab),
+                    Some(tab) if strip.from != active && scrolls => ui::StripAnchor::Tab(tab),
                     _ => ui::StripAnchor::Group(group),
                 });
                 strip.active = active;

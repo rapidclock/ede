@@ -5573,9 +5573,14 @@ fn a_chip_collapses_its_group_and_a_relaunch_keeps_it() {
     first.expect(" Docs 2 ▾ │c1.txt ×│");
     first.expect_active_tab("c1.txt");
     first.expect_body("body of c1.txt", support::timeout());
-    first.click_label(" Docs 2 ▾ ", 1);
+    // What is typed in the same breath goes on in the tab that stays.
+    let (row, column) = first.label_position(" Docs 2 ▾ ");
+    let click = format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m");
+    first.send(format!("{click}X").as_bytes());
     first.expect(" Docs ▸ │a.txt ×│b.txt ×│");
-    first.expect_body("body of c1.txt", support::timeout());
+    first.expect_body("1 Xbody of c1.txt", support::timeout());
+    first.send(b"\x1a");
+    first.expect_body("1 body of c1.txt", support::timeout());
 
     // One notch hides the chip with its first tab, the next one the other tab.
     for (hidden, shown) in [("‹1│", "│b.txt ×│"), ("‹2│", "│c1.txt ×│")] {

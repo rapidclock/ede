@@ -332,7 +332,9 @@ mod tests {
         let mut local = files(&root, "abcd");
         let docs = new_group(&mut local, "ab", "Docs");
         switch(&mut local, "d");
-        local.action(Action::Insert("new ".into())).unwrap();
+        let lines = "line\n".repeat(80);
+        let insert = Action::Insert(format!("{lines}new "));
+        local.action(insert).unwrap();
         let select = Command::Move(Movement::Left, true);
         local.action(Action::Command(select)).unwrap();
         let sits: [fn(&mut Coordinator); 3] = [
@@ -348,9 +350,11 @@ mod tests {
             collapse(&mut local, docs, true);
             let state = |local: &Coordinator| {
                 let screen = &local.tab.screen;
-                assert!(screen.view.is_some() && !screen.loading);
+                assert!(!screen.loading);
+                let view = screen.view.as_ref().unwrap();
+                assert!(view.top > 0, "scrolled to the caret");
                 let seen = (screen.position, screen.modified, screen.message.clone());
-                (screen.tab, screen.document, seen)
+                (screen.tab, screen.document, view.top, view.left, seen)
             };
             let before = state(&local);
             assert_eq!(active(&local), "d");
@@ -360,7 +364,7 @@ mod tests {
             assert_eq!(state(&local), before);
             assert!(!collapsed(&local).contains(&true));
         }
-        assert_eq!(contents(&mut local), "new d\n");
+        assert_eq!(contents(&mut local), format!("{lines}new d\n"));
     }
 
     /// C8: with no tab shown, expanding a group shows its first tab.

@@ -281,8 +281,8 @@ session name, as before this stage.
 - **The strip's place.** The window holds the strip while the editor collapses
   or expands a group, also when every tab fits before. Once every tab fits
   again it lets go, so a narrower window follows the active tab.
-- **Typing after a chip.** Input waits for the editor only when the chip changes
-  which tab is shown.
+- **Typing after a chip.** Only when the chip changes which tab is shown is input
+  ignored until the editor has answered, as with every switch of tabs.
 
 ### For later stages
 
@@ -313,10 +313,10 @@ is `editor::shared::shown` and `groups` is `app::groups`.
 | C2 | `strip`: `every_strip_follows_the_rules`, `the_active_pin_is_reversed`. |
 | C3 | `strip`: `pinned_headings_shrink_and_keep_their_markers`. |
 | C4 | `strip`: `chips_show_name_count_marks_and_color`, `sections_tell_width_changes_from_others`. |
-| C5 | `strip`: `every_strip_follows_the_rules`, `the_strip_follows_the_active_tab`, `a_chip_keeps_the_strip_in_place`, `a_chip_does_not_bring_an_unchanged_active_tab_into_view`, `a_chip_brings_the_tab_shown_instead_into_view`, `a_group_expands_beside_its_chip`, `an_expanded_group_comes_into_view`, `a_group_that_fits_holds_nothing`. |
+| C5 | `strip`: `every_strip_follows_the_rules`, `the_strip_follows_the_active_tab`, `a_chip_keeps_the_strip_in_place`, `a_chip_does_not_bring_an_unchanged_active_tab_into_view`, `a_chip_brings_the_tab_shown_instead_into_view`, `a_group_expands_beside_its_chip`, `an_expanded_group_comes_into_view`, `a_chip_stays_in_view_beside_a_pinned_tab`, `a_group_that_fits_holds_nothing`. |
 | C6 | `strip`: `every_strip_follows_the_rules`, `the_specified_rows_are_drawn`. |
 | C7 | `shown`: `collapsing_the_active_group_shows_the_nearest_visible_tab`, `a_collapsed_tab_keeps_its_state`. |
-| C8 | `shown`: `expanding_keeps_the_shown_tab`, `expanding_shows_a_tab_when_none_is_shown`, `a_match_stays_while_its_tab_is_shown`; `runtime`: `typing_waits_only_for_a_toggle_that_switches`; `app::tab_menu`: `every_item_runs_on_the_menus_target`. |
+| C8 | `shown`: `expanding_keeps_the_shown_tab`, `expanding_shows_a_tab_when_none_is_shown`, `a_match_stays_while_its_tab_is_shown`; `runtime`: `typing_is_ignored_only_during_a_toggle_that_switches`; `app::tab_menu`: `every_item_runs_on_the_menus_target`. |
 | C9, explicit | `shown`: `switching_and_opening_expand_the_group`, `a_search_result_expands_the_group`, `conflict_routes_expand_the_group`, `save_individually_expands_the_group`, `attaching_shows_the_focus_tab_or_the_first_visible_one`, `grouping_the_active_tab_expands_the_group`. |
 | C9, others | `shown`: `a_close_prompt_expands_nothing`, `previous_and_next_skip_collapsed_groups`, `fallbacks_show_visible_tabs_only`, `a_fallback_follows_the_changes_that_came_with_it`, `the_first_tab_to_become_visible_is_shown`. |
 | C10 | `shown`: `no_tab_is_shown_while_every_group_is_collapsed`, `the_first_tab_to_become_visible_is_shown`, `a_report_goes_to_the_tab_that_is_shown`. |
@@ -343,7 +343,8 @@ Mutation checks, each on an isolated copy. The named test fails:
 | Expanding shows the group's first tab instead of the active one | C8, `expanding_keeps_the_shown_tab` |
 | Expanding shows none when none was shown | C8, `expanding_shows_a_tab_when_none_is_shown` |
 | Any use of a chip ends the current match, or none does | C8, `a_match_stays_while_its_tab_is_shown` |
-| Input waits after every use of a chip, or after none | C8, `typing_waits_only_for_a_toggle_that_switches` |
+| Input is ignored after every use of a chip, or after none | C8, `typing_is_ignored_only_during_a_toggle_that_switches` |
+| A paste on its way goes on after a chip that shows another tab | C8, `typing_is_ignored_only_during_a_toggle_that_switches` |
 | Pinned headings take the whole strip | C2, `every_strip_follows_the_rules` |
 | The active pinned tab is not kept | C2, `every_strip_follows_the_rules` |
 | A hidden collapsed chip counts one tab | C5, `every_strip_follows_the_rules` |
@@ -358,6 +359,7 @@ Mutation checks, each on an isolated copy. The named test fails:
 | The strip is held only while some tab does not fit | C5, `a_group_expands_beside_its_chip` |
 | It lets go before the editor has expanded the group | C5, `a_group_expands_beside_its_chip` |
 | It holds its place although the expanded chip leaves the view | C5, `an_expanded_group_comes_into_view` |
+| It follows a pinned tab that is shown instead, which has no place in it | C5, `a_chip_stays_in_view_beside_a_pinned_tab` |
 | A chip works while a question is open | C13, `a_chip_waits_for_an_open_question` |
 | A chip used from the keyboard loses the focus | C13, `chips_and_the_slot_work_from_the_keyboard` |
 | It loses the focus when no tab was shown before, or keeps it when another tab appears | C13, `a_chip_keeps_the_focus_when_it_shows_a_tab` |

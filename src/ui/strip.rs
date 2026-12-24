@@ -2461,6 +2461,24 @@ mod tests {
         }
     }
 
+    /// C5: when a pinned tab is shown instead of one in the collapsed group, the
+    /// chip stays in view, also in a window that becomes narrower.
+    #[test]
+    fn a_chip_stays_in_view_beside_a_pinned_tab() {
+        let tabs = format!("*pin.rs {}", twelve_groups());
+        let mut app = session("Session 1", &tabs, "t4.rs");
+        collapse(&mut app.screen, 1..=12);
+        let mut groups = app.screen.groups.to_vec();
+        groups[3].collapsed = false;
+        app.screen.groups = groups.into();
+        let chip = Control::TabGroup(group(&app, "Group4").id);
+        assert!(draw(&mut app, 150).0.contains(chip));
+        toggle(&mut app, 150, "Group4", "pin.rs");
+        for width in (60..=150).rev() {
+            assert!(draw(&mut app, width).0.contains(chip), "{width}");
+        }
+    }
+
     /// C5: a position kept for a group that fits is forgotten, so a narrower
     /// window follows the active tab.
     #[test]

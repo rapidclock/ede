@@ -1330,7 +1330,7 @@ mod tests {
     /// After a group is toggled the user can type on, unless that shows
     /// another tab, for which typing has to wait.
     #[test]
-    fn typing_waits_only_for_a_toggle_that_switches() {
+    fn typing_is_ignored_only_during_a_toggle_that_switches() {
         use crate::{
             editor::{GroupSummary, TabId, TabSummary},
             recovery::{Id, catalog::Placement},
@@ -1355,7 +1355,7 @@ mod tests {
                 ..TabSummary::sample(TabId(tab), "t.txt")
             })
             .into();
-        for (shown, collapsed, waits) in [
+        for (shown, collapsed, switches) in [
             (Some(1), true, true),
             (Some(2), true, false),
             (Some(2), false, false),
@@ -1373,7 +1373,7 @@ mod tests {
             assert!(toggle.invalidates_clipboard_target());
             let toggle = Intent::Editor(toggle);
             assert!(!effect(toggle, &mut host, &mut app, Some(&mut editor), None).unwrap());
-            assert_eq!(app.switching.is_some(), waits, "{shown:?} {collapsed}");
+            assert_eq!(app.switching.is_some(), switches, "{shown:?} {collapsed}");
         }
         // While another tab is on its way, the window cannot tell.
         app.screen.tab = Some(TabId(2));
