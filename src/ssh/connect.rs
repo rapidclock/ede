@@ -618,8 +618,13 @@ impl<'a> Attempt<'a> {
             }
             // Asked before reading: what an ended `ssh` wrote is in the pipes.
             let status = self.process.status();
-            let mut went_on = !self.reads_late() && self.read_messages();
-            went_on |= self.read_output(&mut received);
+            let notes = self.notes;
+            if !self.reads_late() {
+                self.read_messages();
+            }
+            self.read_output(&mut received);
+            // Text alone is no progress. A server could write it without end.
+            let mut went_on = self.notes != notes;
             match sftp::start(&received) {
                 sftp::Start::Greeted => {
                     self.logged_in();
@@ -724,8 +729,8 @@ impl<'a> Attempt<'a> {
         pipe::wait(&pipes, limit);
     }
 
-    /// Read what was printed on both streams. True when there was something.
-    fn read_messages(&mut self) -> bool {
+    /// Read what was printed on both streams.
+    fn read_messages(&mut self) {
         let (notes, recent, reason) = (&mut self.notes, &mut self.recent, &mut self.reason);
         let mut each = |line: &str, is_kept: bool| {
             if !is_kept {
@@ -756,27 +761,19 @@ impl<'a> Attempt<'a> {
         }
         if let Some(pipe) = &mut self.other {
             let other = &mut self.other_messages;
-            let is_open = read(pipe, |bytes| {
-                arrived = true;
-                other.take(bytes, &mut each);
-            });
-            if !is_open {
+            if !read(pipe, |bytes| other.take(bytes, &mut each)) {
                 self.other = None;
             }
         }
-        arrived
     }
 
-    /// Read what the server sent. True when there was something.
-    fn read_output(&mut self, received: &mut Vec<u8>) -> bool {
-        let Some(pipe) = &mut self.output else {
-            return false;
-        };
-        let before = received.len();
-        if !read(pipe, |bytes| received.extend_from_slice(bytes)) {
+    /// Read what the server sent.
+    fn read_output(&mut self, received: &mut Vec<u8>) {
+        if let Some(pipe) = &mut self.output
+            && !read(pipe, |bytes| received.extend_from_slice(bytes))
+        {
             self.output = None;
         }
-        received.len() > before
     }
 
     fn logged_in(&mut self) {
@@ -1396,7 +1393,7 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
         let cancelled = Instant::now();
         question.answer(Reply::Cancel);
         assert_eq!(ended(&connection), Outcome::Cancelled);
-        assert!(cancelled.elapsed() < CLOSING);
+        assert!(cancelled.elapsed() < Duration::from_secs(10));
         assert!(!fixture.root().join("ssh.on").exists());
 
         let connection = fixture.ssh().connect(web1()).unwrap();
@@ -1768,6 +1765,26 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
             text,
             "ssh refused the options:\n  ssh: Bad configuration option: nosuchoption"
         );
+        // The server ends the connection after the first wrong key.
+        let options = "Subsystem sftp internal-sftp\nMaxAuthTries 1\n";
+        let strict = Server::start(options).unwrap();
+        strict.make_known(&known, &strict.host());
+        make_key(&strict.path("second"), "");
+        let mut target = strict.target("web1", &known);
+        option(&mut target, "IdentityFile", &other);
+        let second = strict.path("second").display().to_string();
+        target
+            .options
+            .add("IdentityFile", &second, Scope::Target)
+            .unwrap();
+        let connection = ssh.connect(login("web1", config([target]))).unwrap();
+        let text = ended(&connection).lines("web1").join("\n");
+        assert!(
+            text.starts_with("web1 refused the login:\n  Received disconnect from ")
+                && text.ends_with(": Too many authentication failures"),
+            "{text}"
+        );
+
         let mut bad = login("web1", config([server.target("web1", &known)]));
         bad.port = Some(closed);
         bad.user = Some("someone".into());
@@ -1801,6 +1818,39 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
             let connection = fixture.ssh().connect(login("web1", settings)).unwrap();
             assert_eq!(ended(&connection).lines("web1"), [text]);
         }
+    }
+
+    /// A server that lets `ssh` in can write lines of its choice among those of
+    /// `ssh`, and then end the session without a word of `ssh`.
+    #[test]
+    fn a_server_can_not_forge_a_changed_key() {
+        let lines: String = FORGED
+            .lines()
+            .map(|line| format!("own \"{line}\"\n"))
+            .collect();
+        for status in [0, 255] {
+            let fixture = stand_in(&format!(
+                "own 'debug1: Server host key: ssh-ed25519 SHA256:x'\n\
+                 own 'debug1: input_userauth_info_req: kbd int inst: first'\n{lines}\
+                 own 'Authenticated to h ([::1]:22) using \"keyboard-interactive\".'\n\
+                 own 'debug1: Exit status 0'\nexit {status}"
+            ));
+            let connection = fixture.ssh().connect(web1()).unwrap();
+            assert_eq!(ended(&connection), Outcome::NotTrusted(None));
+        }
+    }
+
+    /// Lines without end are no progress.
+    #[test]
+    fn a_server_that_only_writes_is_given_up() {
+        let mut fixture =
+            stand_in("while :; do own 'debug1: Remote: x'; own x; other x; sleep 0.02; done");
+        fixture.patience = Duration::from_millis(500);
+        let connection = fixture.ssh().connect(web1()).unwrap();
+        assert_eq!(
+            ended(&connection).lines("web1"),
+            ["Could not reach web1:", "  No progress in 0 seconds"]
+        );
     }
 
     /// Two servers, the second behind the first.

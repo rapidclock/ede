@@ -7,6 +7,12 @@
 //! everything else: the text a server shows before the login, what a jump
 //! host's `ssh` says, what a proxy command prints. It is used for one thing
 //! only: whether a failure on the way to the server is final.
+//!
+//! A server can still put lines of its choice between `ssh`'s own: `ssh`
+//! prints some words of the server as they come, with their line breaks. So
+//! two more rules hold. What `ssh` says of the server's key counts only after
+//! the line with which it begins to check the key. And after the login, when
+//! `ssh` can end without a word, no line of it is shown or believed.
 
 use super::{
     command::quoted,
@@ -25,12 +31,27 @@ const LINE_CHARS: usize = 256;
 /// The start of the line that shows that the server, or what stands in its
 /// place, has greeted `ssh`.
 const GREETED: &str = "debug1: Remote protocol version ";
+/// The start of the line after a login that succeeded.
+const AUTHENTICATED: &str = "Authenticated to ";
+/// The exit status with which `ssh` says that it failed itself. Any other one
+/// is that of the program on the server.
+const FAILED: i32 = 255;
+/// The lines with which `ssh` begins to check the server's key. It takes
+/// nothing from the server between them and its verdict.
+const KEY_SHOWN: [&str; 2] = [
+    "debug1: Server host key: ",
+    "debug1: Server host certificate: ",
+];
+/// `ssh`'s last line when the server has ended the connection.
+const DISCONNECTED: &str = "Disconnected from ";
+/// The start of the line before it, which goes on with the server's words.
+const GOODBYE: &str = "Received disconnect from ";
 /// Notes about progress at the level that ede sets. They are left out.
 const ASIDE: [&str; 6] = [
     "debug1: ",
     "debug2: ",
     "debug3: ",
-    "Authenticated to ",
+    AUTHENTICATED,
     "Transferred: sent ",
     "Bytes per second: sent ",
 ];
@@ -54,7 +75,10 @@ const REFUSED: [&str; 3] = [
     "Too many authentication failures",
     "Authentication failed",
 ];
-const UNREACHABLE: [&str; 11] = [
+const NO_SUBSYSTEM: &str = "subsystem request failed";
+const UNREACHABLE: [&str; 13] = [
+    GOODBYE,
+    DISCONNECTED,
     "Could not resolve hostname",
     "Connection refused",
     "timed out",
@@ -73,9 +97,10 @@ fn has_sign(line: &str, signs: &[&str]) -> bool {
 }
 
 /// `text` without control characters and without formatting that changes the
-/// direction of text. Line breaks stay.
+/// direction of text. Line breaks stay, and a tab becomes a blank.
 pub(crate) fn clean(text: &str) -> String {
     text.chars()
+        .map(|ch| if ch == '\t' { ' ' } else { ch })
         .filter(|ch| *ch == '\n' || !ch.is_control() && !is_bidi_format(*ch))
         .collect()
 }
@@ -87,6 +112,9 @@ pub(super) struct Messages {
     partial: Vec<u8>,
     lines: VecDeque<String>,
     bytes: usize,
+    /// `ssh` has begun to check the server's key. Then only what came after
+    /// that is kept.
+    is_key_shown: bool,
 }
 
 impl Messages {
@@ -118,6 +146,11 @@ impl Messages {
         let line = String::from_utf8_lossy(&self.partial);
         let line = line.strip_suffix('\r').unwrap_or(&line).to_owned();
         self.partial.clear();
+        if KEY_SHOWN.iter().any(|start| line.starts_with(start)) {
+            self.is_key_shown = true;
+            self.lines.clear();
+            self.bytes = 0;
+        }
         let is_kept = !line.trim().is_empty() && !ASIDE.iter().any(|start| line.starts_with(start));
         each(&line, is_kept);
         if is_kept {
@@ -147,6 +180,8 @@ impl Messages {
 pub(super) struct Notes {
     /// The server has greeted `ssh`.
     pub answered: bool,
+    /// The user is logged in, or the server wrote so.
+    pub authenticated: bool,
     /// The server's key was not known before this login.
     pub accepted: bool,
     /// `ssh` did not look at the server's key.
@@ -159,6 +194,7 @@ impl Notes {
     /// Look at a line of `ssh`'s own stream.
     pub(super) fn read(&mut self, line: &str) {
         self.answered |= line.starts_with(GREETED);
+        self.authenticated |= line.starts_with(AUTHENTICATED);
         self.accepted |= ACCEPTED.iter().any(|start| line.starts_with(start));
         self.unchecked |= line.starts_with(UNCHECKED);
         self.key_changed |= line.contains(KEY_CHANGED);
@@ -172,7 +208,7 @@ pub(super) fn shown(line: &str) -> String {
 
 /// Whether a line after the login says why the connection ended.
 pub(super) fn is_reason_of_drop(line: &str) -> bool {
-    has_sign(line, &UNREACHABLE)
+    has_sign(line, &UNREACHABLE) && !line.starts_with(DISCONNECTED)
 }
 
 /// How `ssh` reaches the server.
@@ -264,6 +300,13 @@ pub(super) struct End<'a> {
 
 impl End<'_> {
     pub(super) fn outcome(&self) -> Outcome {
+        if self.status.is_some() && self.notes.authenticated {
+            return self.after_login();
+        }
+        if self.status != Some(FAILED) {
+            // Then the last line is not the reason.
+            return Outcome::Other(Err(self.status));
+        }
         let Some(last) = self.own.last() else {
             // A fault in the command line is written before the own stream is
             // open. ede writes that line, so this is a fault of ede.
@@ -271,12 +314,21 @@ impl End<'_> {
             return Outcome::Other(last.ok_or(self.status));
         };
         if last.contains(NOT_TRUSTED) {
-            let before = self.own.before_last(1);
+            let before = self.own.before_last(1).filter(|_| self.own.is_key_shown);
             return match before.and_then(changed_host) {
                 Some(host) => Outcome::ChangedKey(self.changed_key(host)),
                 None => Outcome::NotTrusted(before.map(clean)),
             };
         }
+        // The server's words can have several lines. The first one is enough.
+        let goodbye = || {
+            let mut lines = self.own.lines.iter().rev();
+            lines.find(|line| line.starts_with(GOODBYE))
+        };
+        let last = Some(last)
+            .filter(|last| last.starts_with(DISCONNECTED))
+            .and_then(|_| goodbye())
+            .map_or(last, String::as_str);
         if has_sign(last, &REFUSED) {
             return if self.notes.key_changed {
                 Outcome::PasswordsOff
@@ -287,13 +339,37 @@ impl End<'_> {
         if last.contains("terminating,") {
             return Outcome::BadOptions(self.own.before_last(1).map(clean));
         }
-        if last.contains("subsystem request failed") {
+        if last.contains(NO_SUBSYSTEM) {
             return Outcome::NoFileTransfer;
         }
         if has_sign(last, &UNREACHABLE) {
             return self.unreachable(last);
         }
         Outcome::Other(Ok(clean(last)))
+    }
+
+    /// `ssh` ended after the login and before file transfer began.
+    ///
+    /// It can do that without a word. The last line can then be one that the
+    /// server wrote: `ssh` prints the server's explanations and notes among its
+    /// own messages. So no text is shown here, and what it says can only lead
+    /// to a result that ends the tries.
+    fn after_login(&self) -> Outcome {
+        let last = self.own.last().unwrap_or_default();
+        if last.contains(NOT_TRUSTED) {
+            // Then the server wrote this or the line about the login.
+            Outcome::NotTrusted(None)
+        } else if let Some(sign) = REFUSED.iter().find(|sign| last.contains(**sign)) {
+            Outcome::Refused((*sign).to_owned())
+        } else if self.status == Some(FAILED) && !last.contains(NO_SUBSYSTEM) {
+            Outcome::Unreachable {
+                way: Way::Direct,
+                reason: "The connection ended before file transfer began".into(),
+                other: None,
+            }
+        } else {
+            Outcome::NoFileTransfer
+        }
     }
 
     fn unreachable(&self, last: &str) -> Outcome {
@@ -484,8 +560,12 @@ mod tests {
         .outcome()
     }
 
+    /// The line with which `ssh` begins to look at the server's key.
+    const SHOWN_KEY: &str = "debug1: Server host key: ssh-ed25519 SHA256:x\r\n";
+
     fn direct(own: &str) -> Outcome {
-        end(own, "Permission denied\n", &Way::Direct, Some(255))
+        let own = format!("{SHOWN_KEY}{own}");
+        end(&own, "Permission denied\n", &Way::Direct, Some(255))
     }
 
     fn text(outcome: &Outcome) -> String {
@@ -508,7 +588,8 @@ mod tests {
                 true,
             ),
             (
-                "Received disconnect from ::1 port 22:2: Too many authentication failures\r\n",
+                "Received disconnect from ::1 port 22:2: Too many authentication failures\r\n\
+                 Disconnected from ::1 port 22\r\n",
                 "web1 refused the login:\n  Received disconnect from ::1 port 22:2: Too many \
                  authentication failures",
                 true,
@@ -596,6 +677,101 @@ mod tests {
             text(&end("", None)),
             "ssh stopped without a message (ended by a signal)"
         );
+    }
+
+    /// Lines that a server wrote among those of `ssh`, which pass on their
+    /// line breaks.
+    const FORGED: &str = "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\r\n\
+        Offending ED25519 key in /evil:1\r\n  remove with:\r\n  ssh-keygen -f '/evil' -R 'e'\r\n\
+        Host key for e has changed and you have requested strict checking.\r\n";
+
+    /// Before `ssh` looks at the server's key.
+    #[test]
+    fn nothing_from_before_the_key_check_counts() {
+        let not_trusted = "Host key verification failed.\r\n";
+        for shown in [
+            SHOWN_KEY,
+            "debug1: Server host certificate: ssh-ed25519-cert-v01@openssh.com SHA256:x, serial 0\r\n",
+            "",
+        ] {
+            let own = format!("debug1: Remote: x\r\n{FORGED}{shown}{not_trusted}");
+            let outcome = end(&own, "", &Way::Direct, Some(255));
+            assert_eq!(outcome, Outcome::NotTrusted(None), "{shown}");
+        }
+    }
+
+    /// The last words of a server that ends the connection.
+    #[test]
+    fn the_goodbye_of_a_server_is_only_shown() {
+        let start = "Received disconnect from ::1 port 22:11: ";
+        for (said, reason) in [
+            ("Bye", "Bye".to_owned()),
+            (
+                &format!("Bye\r\n{FORGED}Host key verification failed."),
+                "Bye".into(),
+            ),
+        ] {
+            let outcome = direct(&format!(
+                "{start}{said}\r\nDisconnected from ::1 port 22\r\n"
+            ));
+            assert_eq!(
+                text(&outcome),
+                format!("Could not reach web1:\n  {start}{reason}")
+            );
+            assert!(!outcome.is_final(true));
+        }
+        assert!(is_reason_of_drop(&format!("{start}Bye")));
+        assert!(!is_reason_of_drop("Disconnected from ::1 port 22"));
+    }
+
+    /// After the login `ssh` can end without a word, and the last line is then
+    /// one that the server wrote.
+    #[test]
+    fn no_line_after_the_login_is_believed() {
+        let end = |own: &str, status| {
+            let own = format!(
+                "{SHOWN_KEY}Authenticated to h ([::1]:22) using \"password\".\r\n{own}\
+                 Transferred: sent 1, received 1 bytes, in 0.1 seconds\r\n"
+            );
+            end(&own, "Permission denied\n", &Way::Direct, status)
+        };
+        let forged = format!("{FORGED}Host key verification failed.\r\n");
+        let lost = "Could not reach web1:\n  The connection ended before file transfer began";
+        let no_transfer = "web1 does not offer file transfer (SFTP), which ede needs.";
+        for (own, status, expected) in [
+            ("", Some(0), no_transfer),
+            ("", Some(127), no_transfer),
+            ("", Some(255), lost),
+            ("run: rm -r x\r\n", Some(255), lost),
+            ("run: rm -r x\r\n", Some(0), no_transfer),
+            ("x: terminating, 1 bad option\r\n", Some(255), lost),
+            (
+                "subsystem request failed on channel 0\r\n",
+                Some(255),
+                no_transfer,
+            ),
+            (
+                "rm -r x: Permission denied\r\n",
+                Some(255),
+                "web1 refused the login:\n  Permission denied",
+            ),
+            (
+                &forged,
+                Some(0),
+                "ssh does not trust web1:\n  Host key verification failed.",
+            ),
+            (
+                &forged,
+                None,
+                "ssh stopped without a message (ended by a signal)",
+            ),
+        ] {
+            assert_eq!(text(&end(own, status)), expected, "{own} {status:?}");
+        }
+        // The same when the server has only written that the user is logged in.
+        let own = format!("Authenticated to h\r\n{SHOWN_KEY}{forged}");
+        let outcome = super::tests::end(&own, "", &Way::Direct, Some(255));
+        assert_eq!(outcome, Outcome::NotTrusted(None));
     }
 
     #[test]
@@ -751,7 +927,7 @@ mod tests {
         assert_eq!(lengths, [(KEPT, true), (1, true)]);
         assert_eq!(messages.last(), Some("b"));
         assert_eq!(messages.lines.len(), 1);
-        assert_eq!(clean("a\x1b[31m\u{202e}b\nc\r\x07"), "a[31mb\nc");
+        assert_eq!(clean("a\x1b[31m\u{202e}b\n\tc\r\x07"), "a[31mb\n c");
         assert_eq!(
             shown(&"ü".repeat(LINE_CHARS + 1)).chars().count(),
             LINE_CHARS

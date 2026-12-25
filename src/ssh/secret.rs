@@ -120,6 +120,28 @@ pub(crate) fn hide() {
     let _ = nix::sys::resource::setrlimit(nix::sys::resource::Resource::RLIMIT_CORE, 0, 0);
 }
 
+/// Keep the area out of crash dumps, and out of the copy of ede that every
+/// program starts as.
+#[cfg(target_os = "linux")]
+fn keep_to_ede(area: NonNull<c_void>) {
+    use nix::sys::mman::{MmapAdvise, madvise};
+    for advice in [MmapAdvise::MADV_DONTDUMP, MmapAdvise::MADV_DONTFORK] {
+        // SAFETY: the memory was just made and has this size. The advice
+        // changes nothing in it.
+        let _ = unsafe { madvise(area, AREA.get(), advice) };
+    }
+}
+
+/// Keep the area out of the copy of ede that every program starts as. There
+/// are no crash dumps, see [`hide`].
+#[cfg(target_os = "macos")]
+fn keep_to_ede(area: NonNull<c_void>) {
+    use nix::libc::{VM_INHERIT_NONE, minherit};
+    // SAFETY: the memory was just made and has this size. This changes nothing
+    // in it.
+    let _ = unsafe { minherit(area.as_ptr(), AREA.get(), VM_INHERIT_NONE) };
+}
+
 /// Overwrite `bytes` with zeros in a way that the compiler does not leave out.
 pub(crate) fn wipe(bytes: &mut [u8]) {
     for byte in bytes {
@@ -141,11 +163,7 @@ impl Area {
             )
         }
         .ok()?;
-        // SAFETY: the memory was just made. The advice changes nothing in it.
-        #[cfg(target_os = "linux")]
-        let _ = unsafe {
-            nix::sys::mman::madvise(start, AREA.get(), nix::sys::mman::MmapAdvise::MADV_DONTDUMP)
-        };
+        keep_to_ede(start);
         Some(Self {
             start: start.cast(),
             lengths: [None; SLOTS],

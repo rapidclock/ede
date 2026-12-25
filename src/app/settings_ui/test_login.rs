@@ -548,7 +548,8 @@ mod tests {
     #[test]
     fn a_changed_key_is_shown_in_a_dialog() {
         let fixture = stand_in(
-            "own 'Offending ED25519 key in /k:3'\n\
+            "own 'debug1: Server host key: ssh-ed25519 SHA256:x'\n\
+             own 'Offending ED25519 key in /k:3'\n\
              own 'Host key for h has changed and you have requested strict checking.'\n\
              own 'Host key verification failed.'\nexit 255",
         );

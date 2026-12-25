@@ -52,7 +52,7 @@ const PROMPT: &str = "SSH_ASKPASS_PROMPT";
 const TOKEN_DIGITS: usize = 32;
 /// The largest frame.
 const FRAME: usize = 16 * 1024;
-/// How long a helper can take to send its question, or to take an answer.
+/// How long a helper can take to send its question.
 const LIMIT: Duration = Duration::from_secs(5);
 /// How many helpers can be sending at a time. More are turned away.
 const SENDING: usize = 64;
@@ -144,15 +144,17 @@ impl Asked {
         &self.helper
     }
 
-    /// Give this answer.
+    /// Give this answer. This never waits, because the caller holds the vault,
+    /// which the interface needs too. Nothing was sent to the helper before,
+    /// and its socket has room for the longest answer.
     pub(crate) fn answer(self, text: &str) -> io::Result<()> {
         let length = u32::try_from(text.len() + 1).unwrap_or(u32::MAX);
         let mut head = [0; 5];
         head[..4].copy_from_slice(&length.to_be_bytes());
         head[4] = ANSWER;
-        pipe::send(&self.helper, &head, LIMIT)?;
+        pipe::send(&self.helper, &head, Duration::ZERO)?;
         // From where it is kept into the socket, without another copy.
-        pipe::send(&self.helper, text.as_bytes(), LIMIT)
+        pipe::send(&self.helper, text.as_bytes(), Duration::ZERO)
     }
 
     /// Give this answer, which leaves the vault only here.
@@ -162,7 +164,7 @@ impl Asked {
 
     /// Say no. `ssh` can ask again.
     pub(crate) fn refuse(self) {
-        let _ = pipe::send(&self.helper, &[0, 0, 0, 1, REFUSAL], LIMIT);
+        let _ = pipe::send(&self.helper, &[0, 0, 0, 1, REFUSAL], Duration::ZERO);
     }
 }
 

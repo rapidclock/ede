@@ -1,8 +1,10 @@
 //! An `ssh` that runs until ede or the server ends it.
 
+#[cfg(target_os = "linux")]
+use nix::unistd::getppid;
 use nix::{
     sys::signal::{Signal, killpg},
-    unistd::{Pid, setsid},
+    unistd::{Pid, getpid, setsid},
 };
 use std::{
     io,
@@ -19,6 +21,26 @@ const TERMINATING: Duration = Duration::from_secs(1);
 /// How often a waiting thread looks whether it has ended.
 const TICK: Duration = Duration::from_millis(5);
 
+/// Let the system end this process when the thread that started it ends, so
+/// that nothing goes on when ede itself was killed. `ssh` does not look at its
+/// input during a login, and would wait as long as the server lets it.
+#[cfg(target_os = "linux")]
+fn end_with(ede: Pid) -> io::Result<()> {
+    nix::sys::prctl::set_pdeathsig(Signal::SIGKILL)?;
+    if getppid() != ede {
+        // It was killed before the line above.
+        return Err(io::ErrorKind::BrokenPipe.into());
+    }
+    Ok(())
+}
+
+/// macOS has nothing like that. There the server ends such a login, which is
+/// two minutes later with the usual settings of `sshd`.
+#[cfg(not(target_os = "linux"))]
+fn end_with(_: Pid) -> io::Result<()> {
+    Ok(())
+}
+
 /// A running `ssh` in a session of its own. It ends when this is dropped.
 ///
 /// Without ede's terminal it can neither draw on the screen nor read the
@@ -32,13 +54,15 @@ pub(super) struct Process {
 }
 
 impl Process {
+    /// Start it. The thread that calls this has to stay until it has ended.
     pub(super) fn start(command: &mut Command) -> io::Result<Self> {
-        // SAFETY: `setsid` can be called between `fork` and `exec`. It takes
-        // no memory and no lock.
+        let ede = getpid();
+        // SAFETY: these can be called between `fork` and `exec`. They take no
+        // memory and no lock.
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
                 setsid()?;
-                Ok(())
+                end_with(ede)
             });
         }
         Ok(Self {
