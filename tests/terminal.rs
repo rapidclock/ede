@@ -6034,6 +6034,29 @@ fn two_windows_add_tabs_to_a_session_that_has_many() {
     }
 }
 
+/// Stage 04, C11: with 2,000 tabs a name typed into the Tabs pane leaves the
+/// tab that has it, and Enter shows that tab.
+#[test]
+fn a_typed_name_finds_one_of_thousands_of_tabs() {
+    let _turn = large_session_turn();
+    let directory = tempfile::tempdir().unwrap();
+    let paths = numbered_files(directory.path(), "part", 2_000);
+    let mut editor = PtyChild::editor_with_args(Some("xterm-256color"), &paths);
+    editor.expect_body("body part-000", support::timeout());
+    editor.click_label("[Tabs]", 1);
+    editor.expect(" 2,000 tabs");
+    editor.send(b"T-1729.");
+    editor.expect(" 1 of 2,000 tabs");
+    editor.expect("Selected: part-1729.txt");
+    editor.send(b"\r");
+    editor.expect_body("body part-1729", support::timeout());
+    editor.expect_active_tab("part-1729.txt");
+    editor.expect_absent("Selected: ");
+    editor.send(b"\x11");
+    assert!(editor.wait().success());
+    editor.assert_restored();
+}
+
 /// Startup order, keyboard tab switching, and tab-local edit history reach the executable.
 #[test]
 fn startup_tabs_keep_independent_contents_and_history() {
