@@ -619,15 +619,25 @@ mod tests {
             state.socket.as_ref().unwrap().name.path().to_owned()
         }
 
-        /// The helper, started by this test and not by the script.
+        /// The helper, started by this test and not by the script. Nobody must
+        /// hear its question.
+        #[track_caller]
         fn run(&self, token: &str, question: &str) -> Output {
-            Command::new(self.fixture.helper())
+            let mut helper = Command::new(self.fixture.helper())
                 .arg(question)
                 .env(SOCKET, self.socket())
                 .env(TOKEN, token)
                 .stdin(Stdio::null())
-                .output()
-                .unwrap()
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let until = deadline();
+            while helper.try_wait().unwrap().is_none() {
+                assert!(self.questions.try_recv().is_err(), "it was heard");
+                assert!(Instant::now() < until);
+                thread::sleep(Duration::from_millis(1));
+            }
+            helper.wait_with_output().unwrap()
         }
     }
 
@@ -669,11 +679,11 @@ mod tests {
     #[test]
     fn a_helper_that_ends_is_noticed() {
         let asking = Asking::start(
-            "\"$SSH_ASKPASS\" q & echo $! >\"$1/part\"; mv \"$1/part\" \"$1/helper\"; wait",
+            "\"$SSH_ASKPASS\" q & echo $! >\"$1/part\"; mv \"$1/part\" \"$1/started\"; wait",
         );
         let asked = asking.next();
         assert!(!asked.is_gone());
-        let file = asking.fixture.root().join("helper");
+        let file = asking.fixture.root().join("started");
         let until = deadline();
         while !file.exists() {
             assert!(Instant::now() < until);

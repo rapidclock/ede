@@ -109,6 +109,7 @@ impl AsFd for Woken {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::deadline;
     use std::io::Read;
 
     #[test]
@@ -129,7 +130,12 @@ mod tests {
         });
         send(&one, &text, Duration::from_secs(20)).unwrap();
         assert!(reader.join().unwrap() == text);
-        assert!(is_closed(&one));
+        // A program that another test starts right now can hold the other end
+        // for a moment.
+        let until = deadline();
+        while !is_closed(&one) {
+            assert!(Instant::now() < until);
+        }
     }
 
     #[test]
