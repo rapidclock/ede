@@ -1061,7 +1061,7 @@ with the settings as they are on the screen, saved or not, and logs out again. T
 first lines of the page say as whom ede logged in and whether the server allows
 commands, or why the login failed, with the message of `ssh`. Enter or a click on
 them shows the whole text. **[Stop]**, leaving the page, and changing the
-target's settings end a test.
+target's settings end a test. Its lines go away with the page.
 
 **Logging in.** ede starts your `ssh`, so the keys, your ssh-agent and your
 `known_hosts` work as in a terminal, and ede never sees a key. When `ssh` has a
@@ -1077,13 +1077,23 @@ question, ede shows it in a dialog:
 - **Question** is for one-time codes and everything else. ede never remembers
   the answer. Text that the server wrote starts with your user name and the
   server's name in parentheses.
+- Your ssh-agent can ask whether a key may be used, and a security key can ask to
+  be touched. ede shows both.
+
+**Cancel** and Escape end the login. Only where the question is one of yes or no,
+Escape stands for **No**, and `ssh` goes on. An answer has at most 1,024 bytes. A
+pasted answer loses the line breaks at its end, and is not taken when it has
+others, or a tab.
 
 A password is remembered only when the server accepted it. It is not offered to
-be remembered for a jump host, for a target whose `UserKnownHostsFile` is
-`/dev/null`, since `ssh` can not recognize that server, and where the system does
-not let ede lock memory. ede does not give a remembered password to a server
-whose key `ssh` saved during the same login. **[Forget]** on the target's page
-deletes the password, and so does a server that refuses it.
+be remembered for a jump host, where the system does not let ede lock memory, and
+where `ssh` can not recognize the server. That is so when `UserKnownHostsFile` is
+`/dev/null` or `none`, and for a server on this computer when
+`NoHostAuthenticationForLocalhost` is on. ede does not give a remembered password to a
+server whose key `ssh` saved during the same login. It remembers 12 passwords and
+forgets the oldest one for the next. **[Forget]** on the target's page deletes the
+password, and so does a server that refuses it. When you delete or rename a
+target, its password is deleted as you leave Settings.
 
 What **Remember until ede closes** protects: the password is not written to any
 file, is not swapped to disk, and is not in a crash dump. On Linux other programs
@@ -1146,6 +1156,9 @@ Limits:
   win over.
 - With two or more jump hosts in a row, ede can say that the last one refused the
   login. When another one did, the page says that ede could not reach the server.
+- When ede is killed during a login, Linux ends its `ssh` too. On macOS that `ssh`
+  can stay until the server gives up, which is two minutes with the usual settings
+  of `sshd`.
 - The list of hosts leaves out names with `*`, `?` or `!`, names that a target
   could not have, and everything after the first 1,000.
 
