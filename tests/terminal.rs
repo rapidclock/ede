@@ -512,6 +512,9 @@ fn search_window_jumps_to_another_unsaved_tab() {
     process.expect_body("apple left", support::timeout());
     process.click_label("1:1 third.txt", 1);
     process.expect_status("2 lines · 13 B │ CRLF │ Plain Text");
+    // That tab was not loaded before. Its match is selected once it is, and
+    // a click that the list scrolls under is ignored.
+    process.expect("3 of 3 matches");
     process.click_label("2:1 right.txt", 1);
     process.expect_body("apple right", support::timeout());
     process.expect_status("Ln 2, Col 1");
