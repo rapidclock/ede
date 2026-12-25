@@ -9656,6 +9656,7 @@ fn placement_benchmark(
 
 /// Tab grouping stage 08: how fast a session of 150 tabs with eight pinned tabs and
 /// ten groups answers, and how soon a second window shows a change to it.
+/// `EDE_BENCH_TABS` asks for so many tabs instead.
 ///
 /// `EDE_BENCH_PLAIN_TABS` asks for a session of so many tabs instead, none of
 /// them pinned or in a group. Then only the actions are timed that builds
@@ -9664,9 +9665,10 @@ fn placement_benchmark(
 #[ignore = "latency benchmark of a large session with pins and groups; run in release mode"]
 fn full_session_benchmark() {
     const SAMPLES: usize = 40;
-    let (tabs, pins, groups) = match std::env::var("EDE_BENCH_PLAIN_TABS") {
-        Ok(tabs) => (tabs.parse().unwrap(), 0, 0),
-        Err(_) => (MANY_TABS, 8, 10),
+    let count = |name| std::env::var(name).ok().map(|count| count.parse().unwrap());
+    let (tabs, pins, groups) = match count("EDE_BENCH_PLAIN_TABS") {
+        Some(tabs) => (tabs, 0, 0),
+        None => (count("EDE_BENCH_TABS").unwrap_or(MANY_TABS), 8, 10),
     };
     let placed = pins + groups * 10;
     assert!(placed + SAMPLES < tabs, "too few tabs");

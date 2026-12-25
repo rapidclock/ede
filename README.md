@@ -297,13 +297,14 @@ happened, and keeps saying it at least until your next key or click, unless the
 tab has something new to report. Otherwise it shows the state of the tab, such as
 `Ready`.
 
-A session holds up to 150 tabs. ede loads a tab when you first show it, and keeps files
-open, about four each, only for the 12 tabs you used last and for those with something
-under way, such as a followed file or a save. The others sleep until you show them
-again: unsaved edits, undo history, carets, selection, and scrolling stay as they
-were. A file that changed on disk meanwhile is noticed when you show its tab.
-When the system allows no more open files for the tab you show, that tab reports
-`Too many open files` and the others keep working.
+A session can have as many tabs as you like, thousands too. ede loads a tab when you
+first show it, and keeps files open, about four each, only for the 12 tabs you used
+last and for those with something under way, such as a followed file or a save. The
+others sleep on disk until you show them again: unsaved edits, undo history, carets,
+selection, and scrolling stay as they were. A file that changed on disk meanwhile is
+noticed when you show its tab. When the system allows no more open files for the tab
+you show, that tab reports `Too many open files` and the others keep working. In one
+running ede, up to 4,096 tabs can have unsaved changes at the same time.
 
 New and Open add tabs, and switching restores each tab's caret, selection,
 scrolling, and undo history. The Tabs button or **Menu → Tabs → Tabs** opens the
@@ -387,6 +388,14 @@ ungrouped tabs. ` · active` follows the name of the active tab. Move the
 highlight with the arrow keys, Page Up, Page Down, Home and End, or with a
 click. Enter or a double-click on a tab switches to it. Escape or **Back**
 closes the pane.
+
+Type in the pane to filter it. The **Filter** field at the top takes the text, and
+the list keeps the tabs whose name contains it, whatever its case, and all tabs of a
+group whose name does. `12 of 2,000 tabs` beside the field says how many are shown.
+Up and Down move the highlight from the field too, and Enter switches to the
+highlighted tab. Escape clears the filter first, and closes the pane when there is
+none. In Multi Select, tabs you checked stay checked while the filter hides them, and
+**Select All** checks the tabs that are shown.
 
 The bottom border names what the buttons act on, and only the buttons that
 apply are shown:
@@ -539,7 +548,8 @@ Enter the query and press Enter or click **Find** to select the first match and
 focus the results. Expand **Options** with a click, Enter, or Right to change
 **Match case**, **Match Whole Word**, or the search
 scope. **Current tab** searches the active tab. **Current session** searches
-every tab in the session, on its unsaved text. In a folder session it also
+every tab in the session, on its unsaved text, and leaves tabs that sleep or were
+not loaded yet as they are. In a folder session it also
 searches the folder's files that are not open, in tree order after the tabs:
 anything named `.git` (the folder, or the pointer file of a linked worktree or
 submodule), binary files, files over 16 MiB, files that are not UTF-8 text and,
@@ -566,9 +576,11 @@ per-tab and per-file counts, outcomes, and how many files were skipped and why.
 Current session of a folder session it counts first, for example `Replace 42
 matches in 3 tabs and 7 unopened files?`, then opens each affected file as a
 tab with the change unsaved, one Undo step per file. Nothing is written to disk
-until you save. If the files would not fit in the session's 150 tabs, nothing is
-changed. When the search stopped at its 100,000-file limit, the confirmation
-says so: files past the limit are not changed.
+until you save. If more than 4,096 tabs would have unsaved changes then, nothing is
+changed: ede reports `Too many files` with how many more can have some, so save tabs
+or narrow the search first. **Cancel search** or Escape stops between two tabs, and
+those that were already changed stay changed. When the search stopped at its
+100,000-file limit, the confirmation says so: files past the limit are not changed.
 
 Click the blue **`−`** to collapse either window into its title row and return
 to the editor. The editor status bar shows progress or the match count. Click
@@ -816,6 +828,10 @@ while ede 0.4.x or older has the same profile open, and says so. While the new v
 runs, older ones do not open the profile: they report `Unsupported recovery catalog`
 and leave the data in place. They can open it again once every window of the new
 version has quit. After a crash, start the new version and quit it once more first.
+ede 0.4.x accepts at most 150 tabs in a session, not counting followed and web tabs.
+If a session has more, it reports `Session has too many ordinary tabs` and leaves the
+data in place: start the new version again, close tabs or move some to another
+session until no session has more than 150, and quit it.
 
 ede 0.3.x cannot open a profile that has pinned tabs, groups or a session with more
 than 64 tabs: it reports `Unknown session record kind` or `Session has too many
@@ -1397,7 +1413,8 @@ testing larger files within the existing undo budget.
 The full-session benchmark opens 150 tabs, eight of them pinned and a hundred in ten
 groups, and measures how soon the screen answers when you switch tabs, type, scroll
 the strip, open the Tabs pane, check every tab, and pin or ungroup tabs, and how soon a
-second window shows the change. `EDE_BENCH_PLAIN_TABS=64` measures a session of 64
+second window shows the change. `EDE_BENCH_TABS=2000` opens that many instead; CI runs
+both with 256 MiB of memory. `EDE_BENCH_PLAIN_TABS=64` measures a session of 64
 tabs without pins or groups instead, and `EDE_BENCH_EDITOR` names another `ede` binary
 to run, so that you can compare two versions.
 
