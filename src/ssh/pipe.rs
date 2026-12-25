@@ -7,7 +7,7 @@ use nix::{
     poll::{PollFd, PollFlags, PollTimeout, poll},
 };
 use std::{
-    io,
+    io::{self, Read},
     os::{
         fd::{AsFd, BorrowedFd},
         unix::net::UnixStream,
@@ -16,11 +16,37 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The most that a pipe holds: 64 KiB as a rule, and 1 MiB on a Linux with
+/// large pages.
+const HELD: usize = 1024 * 1024;
+
 /// Let reads and writes return at once instead of waiting.
 pub(super) fn never_wait(pipe: impl AsFd) -> io::Result<()> {
     let flags = OFlag::from_bits_retain(fcntl(&pipe, FcntlArg::F_GETFL)?);
     fcntl(&pipe, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
     Ok(())
+}
+
+/// Read what is there, without waiting. False at the end of the pipe.
+///
+/// All that was written before the call is read, and not much more: a program
+/// that never stops writing would keep the caller here for good.
+pub(super) fn read(pipe: &mut impl Read, mut take: impl FnMut(&[u8])) -> io::Result<bool> {
+    let mut buffer = [0; 8192];
+    let mut total = 0;
+    while total < HELD {
+        match pipe.read(&mut buffer) {
+            Ok(0) => return Ok(false),
+            Ok(count) => {
+                take(&buffer[..count]);
+                total += count;
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
 }
 
 /// Put all of `bytes` into a pipe or a socket. It fails when the other side
@@ -110,7 +136,27 @@ impl AsFd for Woken {
 mod tests {
     use super::*;
     use crate::test_support::deadline;
-    use std::io::Read;
+
+    #[test]
+    fn a_read_takes_what_is_there_and_ends() {
+        let (mut from, to) = io::pipe().unwrap();
+        never_wait(&from).unwrap();
+        never_wait(&to).unwrap();
+        let mut held = 0;
+        while let Ok(count) = nix::unistd::write(&to, &[b'x'; 1000]) {
+            held += count;
+        }
+        let mut taken = 0;
+        assert!(read(&mut from, |bytes| taken += bytes.len()).unwrap());
+        assert_eq!(taken, held);
+        drop(to);
+        assert!(!read(&mut from, |_| panic!("nothing is there")).unwrap());
+
+        let mut taken = 0;
+        let mut more = io::repeat(b'x').take(8 * HELD as u64);
+        assert!(read(&mut more, |bytes| taken += bytes.len()).unwrap());
+        assert_eq!(taken, HELD);
+    }
 
     #[test]
     fn a_long_text_is_sent_whole_or_the_limit_passes() {

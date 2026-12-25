@@ -218,19 +218,10 @@ fn after_mark(received: &[u8], mark: &[u8]) -> Option<usize> {
 
 /// Read what is there. False at the end. What is over the limit is dropped.
 fn read(output: &mut impl Read, received: &mut Vec<u8>) -> io::Result<bool> {
-    let mut buffer = [0; 8192];
-    loop {
-        match output.read(&mut buffer) {
-            Ok(0) => return Ok(false),
-            Ok(count) => {
-                let room = OUTPUT.saturating_sub(received.len());
-                received.extend_from_slice(&buffer[..count.min(room)]);
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
+    pipe::read(output, |bytes| {
+        let room = OUTPUT.saturating_sub(received.len());
+        received.extend_from_slice(&bytes[..bytes.len().min(room)]);
+    })
 }
 
 #[cfg(test)]

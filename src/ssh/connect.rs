@@ -963,17 +963,9 @@ impl<'a> Attempt<'a> {
     }
 }
 
-/// Read what is there. False at the end of the pipe.
-fn read(pipe: &mut impl Read, mut take: impl FnMut(&[u8])) -> bool {
-    let mut buffer = [0; 8192];
-    loop {
-        match pipe.read(&mut buffer) {
-            Ok(0) => return false,
-            Ok(count) => take(&buffer[..count]),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return error.kind() == io::ErrorKind::WouldBlock,
-        }
-    }
+/// Read what is there. False when nothing more will come.
+fn read(pipe: &mut impl Read, take: impl FnMut(&[u8])) -> bool {
+    pipe::read(pipe, take).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -1181,6 +1173,14 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
         assert_eq!(connection.commands().are_allowed(), Some(Allowed::No));
     }
 
+    fn fingerprint(key: &Path) -> String {
+        let mut command = Command::new("ssh-keygen");
+        let output = command.arg("-lf").arg(key).output().unwrap();
+        let line = String::from_utf8(output.stdout).unwrap();
+        let word = line.split(' ').find(|word| word.starts_with("SHA256:"));
+        word.unwrap().to_owned()
+    }
+
     #[test]
     fn a_new_server_is_trusted_by_the_user_only() {
         let (Some(fixture), Some(server)) = (Fixture::real(), Server::plain()) else {
@@ -1196,7 +1196,12 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
         assert_eq!(question.class, Class::NewServer);
         assert_eq!(question.name, "web1");
         assert!(question.text.starts_with("The authenticity of host "));
-        assert!(question.text.contains("key fingerprint is SHA256:"));
+        // The words around it are not the same in every version of ssh.
+        assert!(
+            question
+                .text
+                .contains(&fingerprint(&server.path("host.pub")))
+        );
         assert!(question.field.is_none());
         question.answer(Reply::Cancel);
         assert_eq!(ended(&connection), Outcome::Cancelled);
@@ -1999,6 +2004,32 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
             ended(&connection).lines("web1"),
             ["Could not reach web1:", "  No progress in 0 seconds"]
         );
+    }
+
+    /// A program that writes faster than ede reads does not keep ede from
+    /// looking at anything else.
+    #[test]
+    fn output_without_end_holds_nothing_up() {
+        for stream in [2, 3] {
+            let mut fixture = stand_in(&format!("exec yes >&{stream}"));
+            let connection = fixture.ssh().connect(web1()).unwrap();
+            thread::sleep(Duration::from_millis(100));
+            connection.end();
+            assert_eq!(ended(&connection), Outcome::Cancelled);
+
+            fixture.patience = Duration::from_millis(500);
+            let connection = fixture.ssh().connect(web1()).unwrap();
+            assert_eq!(
+                ended(&connection).lines("web1"),
+                ["Could not reach web1:", "  No progress in 0 seconds"]
+            );
+
+            let fixture = stand_in(&format!("greet; exec yes >&{stream}"));
+            let connection = fixture.ssh().connect(web1()).unwrap();
+            assert!(!logged_in(&connection));
+            connection.end();
+            assert_eq!(ended(&connection), Outcome::Cancelled);
+        }
     }
 
     /// Two servers, the second behind the first.
