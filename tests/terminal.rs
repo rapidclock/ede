@@ -6060,6 +6060,57 @@ fn a_typed_name_finds_one_of_thousands_of_tabs() {
     editor.assert_restored();
 }
 
+/// C4: a visit to hundreds of thousands of tabs keeps the edits made on the
+/// way, with no more files open than for a few tabs.
+#[test]
+fn edits_stay_on_a_visit_to_hundreds_of_tabs() {
+    let _turn = large_session_turn();
+    let directory = tempfile::tempdir().unwrap();
+    let paths = numbered_files(directory.path(), "part", 2_000);
+    let mut editor = PtyChild::editor_with_args(Some("xterm-256color"), &paths);
+    editor.expect_body("body part-000", support::timeout());
+    let edited = |index: &usize| index.is_multiple_of(10);
+    for index in 0..200 {
+        if index > 0 {
+            editor.send(b"\x1b[19~"); // Next tab (F8).
+            editor.expect_body(&format!("body part-{index:03}"), support::timeout());
+        }
+        if edited(&index) {
+            editor.expect_status("Ready");
+            editor.send(b"X");
+            editor.expect_body(&format!("Xbody part-{index:03}"), support::timeout());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let open = open_descriptors(&editor);
+            assert!(open < 100, "{open} descriptors are open at tab {index}");
+        }
+    }
+    editor.send(b"\x11");
+    for index in (0..200).filter(edited) {
+        editor.expect("Unsaved changes");
+        editor.expect(">Cancel<");
+        editor.send(b"\t");
+        editor.expect(">Save<");
+        editor.send(b"\r");
+        // After the last one ede ends at once.
+        if index < 190 {
+            editor.expect_status(&format!("part-{index:03}.txt — Saved"));
+        }
+    }
+    assert!(editor.wait().success());
+    editor.assert_restored();
+    for (index, path) in paths.iter().enumerate() {
+        let edit = if index < 200 && edited(&index) {
+            "X"
+        } else {
+            ""
+        };
+        let text = std::fs::read_to_string(path).unwrap();
+        assert_eq!(text, format!("{edit}body part-{index:03}\n"));
+    }
+}
+
 /// Startup order, keyboard tab switching, and tab-local edit history reach the executable.
 #[test]
 fn startup_tabs_keep_independent_contents_and_history() {
