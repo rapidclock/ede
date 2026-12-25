@@ -978,6 +978,69 @@ impl Coordinator {
         }
     }
 
+    /// Where the texts of `tabs`, which are not loaded, would be loaded from. A
+    /// tab that has to be loaded to know has none.
+    pub(super) fn unread_sources(
+        &self,
+        tabs: &[TabId],
+    ) -> Result<Vec<Option<super::search::unread::Source>>, Error> {
+        use super::search::unread::Source;
+        let mut stored = Vec::new();
+        let mut sources = Vec::with_capacity(tabs.len());
+        for id in tabs {
+            let entry = self.tabs.with_id(*id);
+            let row = entry
+                .and_then(|entry| entry.shared.as_ref())
+                .map(|tab| tab.row());
+            sources.push(match row.map(|row| (row, &row.kind)) {
+                Some((_, TabKind::Named { path, .. })) => Some(Source::File(path.clone())),
+                Some((row, TabKind::Scratch { content, .. })) => {
+                    stored.push((sources.len(), TabAuthority::from(row), *content));
+                    None
+                }
+                Some((_, TabKind::Stream { .. })) => None,
+                None => self.state(*id).and_then(|state| match &state.scratch {
+                    Some(scratch) => scratch.restore.as_ref().map(|(_, path)| Source::Stored {
+                        path: path.clone(),
+                        content: None,
+                    }),
+                    None => state.screen.path.clone().map(Source::File),
+                }),
+            });
+        }
+        if let Some(shared) = self.shared.as_ref().filter(|_| !stored.is_empty()) {
+            let wanted: Vec<_> = stored
+                .iter()
+                .map(|(_, at, content)| (*at, *content))
+                .collect();
+            let paths = shared
+                .profile
+                .call(move |registry| registry.scratch_objects(&wanted))?;
+            for ((place, _, content), path) in stored.into_iter().zip(paths) {
+                sources[place] = path.map(|path| Source::Stored {
+                    path,
+                    content: Some(content),
+                });
+            }
+        }
+        Ok(sources)
+    }
+
+    /// How many more tabs can have unsaved changes, where there is a bound.
+    pub(super) fn room_for_unsaved(&self) -> Result<Option<usize>, Error> {
+        let Some(shared) = &self.shared else {
+            return Ok(None);
+        };
+        let left = shared.profile.call(|registry| Ok(registry.claims_left()))?;
+        Ok(Some(left))
+    }
+
+    /// The number of the stored text that tab `id` has been loaded from.
+    pub(super) fn loaded_content(&self, id: TabId) -> Option<u64> {
+        let tab = self.tabs.with_id(id)?.shared.as_ref()?;
+        tab.loaded.and_then(|LoadAuthority(_, content)| content)
+    }
+
     /// The row whose content `entry` still has to load, if any. Polling asks
     /// this of every tab, so it takes the entry instead of looking it up.
     pub(super) fn pending_shared_load(&self, entry: &super::session::Tab) -> Option<LoadAuthority> {

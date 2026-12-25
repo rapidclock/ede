@@ -1294,6 +1294,8 @@ struct Coordinator {
     tabs: Tabs,
     /// The tabs that are awake, the one used last at the end.
     awake: Vec<TabId>,
+    /// Those of them that only a search has woken or loaded.
+    borrowed: session::Borrowed,
     /// How many tabs stay awake while the window is idle.
     awake_limit: usize,
     /// How long showing a tab waits for its file (see `session::LOAD_WAIT`).
@@ -1410,6 +1412,7 @@ impl Coordinator {
             tab: TabState::default(),
             tabs: Tabs::default(),
             awake: Vec::new(),
+            borrowed: session::Borrowed::default(),
             awake_limit,
             load_wait: session::LOAD_WAIT,
             rest_due: None,
@@ -1737,12 +1740,6 @@ impl Coordinator {
         self.service
             .working_directory()
             .ok_or_else(|| std::io::Error::other("No folder for working files"))
-    }
-
-    /// The folder for the result list of a search that keeps one.
-    fn list_folder(&self, kept: bool) -> std::io::Result<Option<PathBuf>> {
-        kept.then(|| self.working_folder().map(Path::to_owned))
-            .transpose()
     }
 
     /// Leave one caret at the character where it was, or at the end of a text

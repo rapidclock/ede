@@ -200,6 +200,11 @@ impl Registry {
         self.claim_work(at, content, Work::Transition(request), Some(destination))
     }
 
+    /// How many more tabs this window can protect.
+    pub(crate) fn claims_left(&self) -> usize {
+        MAX_CLAIMS.saturating_sub(self.state.claims.len())
+    }
+
     fn claim_work(
         &mut self,
         at: TabAuthority,

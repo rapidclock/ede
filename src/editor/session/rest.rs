@@ -12,7 +12,8 @@
 //! [`StorageLimits::awake_tabs`](document::StorageLimits) says, and every
 //! other tab that can sleep does. [`Coordinator::must_stay_awake`] has the
 //! reasons for which one cannot. "Used" means shown, edited, saved, or read by
-//! a command or a search.
+//! a command. A search that needs a tab awake only borrows it
+//! ([`Coordinator::borrow_tab`]).
 
 use super::{view_file::ViewFile, *};
 
@@ -35,6 +36,26 @@ const ASK_AGAIN: Duration = Duration::from_secs(5);
 
 /// How many tabs at most go to sleep in one turn, for the same reason.
 const AT_ONCE: usize = 8;
+
+/// How many tabs may be awake for a search at one time, besides those that are
+/// awake because they were used.
+const BORROWED: usize = 4;
+
+/// How long a search waits for the tabs that it is done with to fall asleep. A
+/// scratch does only once its new text is stored, which can fail again and
+/// again, and that must not hold up the search for good.
+const BORROW_WAIT: Duration = Duration::from_secs(2);
+
+/// The tabs that were woken or loaded for a search.
+#[derive(Debug, Default)]
+pub(in crate::editor) struct Borrowed {
+    /// The one that the search works on, which stays awake.
+    now: Option<TabId>,
+    /// All that are awake, this one too.
+    tabs: Vec<TabId>,
+    /// Since when the search has waited for them to sleep.
+    waiting: Option<Instant>,
+}
 
 /// How long showing a tab waits for its file. Nearly every file has loaded by
 /// then: no empty tab flashes up first, and what is typed right after goes into
@@ -161,8 +182,64 @@ impl Coordinator {
         if self.awake.last() == Some(&id) || !self.state(id).is_some_and(TabState::in_use) {
             return;
         }
+        // What a search has woken is as if nobody had used it for the longest
+        // time, so it is the first to sleep again.
+        if self.borrowed.now == Some(id) && self.tab.screen.tab != Some(id) {
+            if !self.awake.contains(&id) {
+                self.awake.insert(0, id);
+            }
+            return;
+        }
+        self.borrowed.tabs.retain(|tab| *tab != id);
         self.awake.retain(|tab| *tab != id);
         self.awake.push(id);
+    }
+
+    /// The tabs that are awake, in no order that matters.
+    pub(in crate::editor) fn awake_tabs(&self) -> impl Iterator<Item = TabId> {
+        self.awake.iter().copied()
+    }
+
+    pub(in crate::editor) fn is_asleep(&self, id: TabId) -> bool {
+        self.state(id)
+            .is_some_and(|state| state.rest == Rest::Asleep)
+    }
+
+    /// Whether a search can have tab `id` woken or loaded now. Otherwise the
+    /// tabs that it had before have to fall asleep first.
+    pub(in crate::editor) fn may_borrow(&mut self, id: TabId) -> bool {
+        let mut borrowed = std::mem::take(&mut self.borrowed);
+        borrowed.tabs.retain(|id| self.awake.contains(id));
+        let awake = self.state(id).is_none_or(|state| state.rest == Rest::Awake);
+        let room = awake
+            || borrowed.tabs.len() < BORROWED
+            || self.awake.len() < self.awake_limit
+            || borrowed.waiting.get_or_insert_with(Instant::now).elapsed() > BORROW_WAIT;
+        if room {
+            borrowed.waiting = None;
+        }
+        // The one before is done with.
+        borrowed.now = None;
+        self.borrowed = borrowed;
+        room
+    }
+
+    /// Like [`Self::need`], for a search, which has one tab at a time. This is
+    /// no use of the tab: it sleeps again soon after the search asks for the
+    /// next one, or calls [`Self::give_back_tab`].
+    pub(in crate::editor) fn borrow_tab(&mut self, id: TabId) -> Result<(), Error> {
+        self.borrowed.now = Some(id);
+        if self.state(id).is_none_or(|state| state.rest == Rest::Awake) {
+            return Ok(());
+        }
+        self.need(id)?;
+        self.borrowed.tabs.push(id);
+        Ok(())
+    }
+
+    /// The search is done with the tab that it borrowed last.
+    pub(in crate::editor) fn give_back_tab(&mut self) {
+        self.borrowed.now = None;
     }
 
     /// Have the content of tab `id` at hand: wake the tab, or start to load it.
@@ -424,6 +501,7 @@ impl Coordinator {
             || self.opening.as_ref().is_some_and(|job| job.tab == id)
             || state.pending_edit.is_some()
             || state.uncertain.is_some()
+            || self.borrowed.now == Some(id)
             // A comparison is not in the catalog: only this window has it.
             || tab.comparison_of.is_some()
             || self.saving_for(id)

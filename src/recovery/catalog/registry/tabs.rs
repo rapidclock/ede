@@ -293,7 +293,29 @@ impl Registry {
         revision: u64,
     ) -> io::Result<(File, PathBuf)> {
         let catalog = self.catalog.verify()?;
-        let row = require_tab(catalog.records(), at)?;
+        let path = self.scratch_object(catalog.records(), at, revision)?;
+        Ok((private_open(&path, false)?, path))
+    }
+
+    /// Where the stored texts of several scratches are, each at the content
+    /// revision that goes with it, or `None` for one that has changed. The files
+    /// are not pinned: a text that is replaced meanwhile is gone.
+    pub(crate) fn scratch_objects(
+        &self,
+        wanted: &[(TabAuthority, u64)],
+    ) -> io::Result<Vec<Option<PathBuf>>> {
+        let catalog = self.catalog.verify()?;
+        let path = |(at, revision): &_| self.scratch_object(catalog.records(), *at, *revision).ok();
+        Ok(wanted.iter().map(path).collect())
+    }
+
+    fn scratch_object(
+        &self,
+        records: &Records,
+        at: TabAuthority,
+        revision: u64,
+    ) -> io::Result<PathBuf> {
+        let row = require_tab(records, at)?;
         let TabKind::Scratch {
             content,
             creator,
@@ -306,8 +328,7 @@ impl Registry {
         if content != revision {
             return Err(stale_content());
         }
-        let path = self.options.object_path(creator, object);
-        Ok((private_open(&path, false)?, path))
+        Ok(self.options.object_path(creator, object))
     }
 
     /// Page retained overflow from the selected session without loading its objects.

@@ -33,8 +33,8 @@ pub(crate) use live::{Capture, CaptureFactory};
 pub use model::Document;
 pub(crate) use platform::{Version as FileVersion, open_regular};
 pub use prepared_edit::{EditReport, EditTask, PreparedEdit};
-pub(crate) use refresh::observe;
 pub use refresh::{FileObservation, PreparedRefresh, RefreshProgress, RefreshReport, RefreshTask};
+pub(crate) use refresh::{observe, open_observed};
 pub(crate) use resources::Permit;
 pub use save::{SaveOutcome, SaveReport, SaveTarget};
 pub use service::{

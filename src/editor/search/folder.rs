@@ -28,6 +28,7 @@ use crate::{
 use std::{
     collections::HashSet,
     ffi::OsStr,
+    fs::File,
     io::Read,
     ops::Range,
     os::unix::{
@@ -137,7 +138,37 @@ pub(crate) struct Skipped {
     pub(crate) unreadable: u64,
 }
 
+/// Why the text of a file was not searched.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Left {
+    Binary,
+    Large,
+    Encoding,
+    Special,
+    Unreadable,
+}
+
 impl Skipped {
+    /// Count a file that was left out.
+    pub(crate) fn add(&mut self, left: Left) {
+        let count = match left {
+            Left::Binary => &mut self.binary,
+            Left::Large => &mut self.large,
+            Left::Encoding => &mut self.encoding,
+            Left::Special => &mut self.special,
+            Left::Unreadable => &mut self.unreadable,
+        };
+        *count += 1;
+    }
+
+    pub(crate) fn add_all(&mut self, more: &Self) {
+        self.binary += more.binary;
+        self.large += more.large;
+        self.encoding += more.encoding;
+        self.special += more.special;
+        self.unreadable += more.unreadable;
+    }
+
     /// One summary line per reason with a count, for Search Details.
     pub(crate) fn lines(&self) -> Vec<String> {
         [
@@ -327,8 +358,7 @@ type Searched = HashSet<Identity>;
 /// What reading one file found.
 enum Outcome {
     Searched(Option<FileMatches>),
-    /// Not searched; the function picks the reason's counter.
-    Skipped(fn(&mut Skipped) -> &mut u64),
+    Skipped(Left),
     /// Open in a tab, where the tab search covers it, or already searched
     /// at an earlier path. Not counted as examined.
     Covered,
@@ -456,9 +486,9 @@ impl Walk {
                     }
                     let outcome = match (&entry.kind, &entry.link) {
                         (Kind::Special, Some(link)) if link.problem().is_some() => {
-                            Outcome::Skipped(|s| &mut s.unreadable)
+                            Outcome::Skipped(Left::Unreadable)
                         }
-                        (Kind::Special, _) => Outcome::Skipped(|s| &mut s.special),
+                        (Kind::Special, _) => Outcome::Skipped(Left::Special),
                         _ if open_paths.contains(path.as_path()) => Outcome::Covered,
                         _ => self.search(&path, &relative, &open_files, searched),
                     };
@@ -468,7 +498,7 @@ impl Walk {
                         // Counting these would let links to files already
                         // searched use up the file limit.
                         Outcome::Covered => continue,
-                        Outcome::Skipped(reason) => *reason(&mut progress.skipped) += 1,
+                        Outcome::Skipped(left) => progress.skipped.add(left),
                         Outcome::Searched(found) => {
                             if let Some(found) = found {
                                 progress.truncated |= found.count > found.hits.len() as u64;
@@ -494,59 +524,28 @@ impl Walk {
     ) -> Outcome {
         // Non-blocking, so a FIFO that replaced a listed file cannot hang
         // the walk (or shutdown, which waits for it).
-        let Ok(mut file) = std::fs::OpenOptions::new()
+        let Ok(file) = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
             .open(path)
         else {
-            return Outcome::Skipped(|s| &mut s.unreadable);
+            return Outcome::Skipped(Left::Unreadable);
         };
         let Ok(metadata) = file.metadata() else {
-            return Outcome::Skipped(|s| &mut s.unreadable);
+            return Outcome::Skipped(Left::Unreadable);
         };
         if !metadata.is_file() {
-            return Outcome::Skipped(|s| &mut s.special);
+            return Outcome::Skipped(Left::Special);
         }
         let identity = (metadata.dev(), metadata.ino());
         if open.contains(&identity) || !searched.insert(identity) {
             return Outcome::Covered;
         }
-        if metadata.len() > self.limits.size {
-            return Outcome::Skipped(|s| &mut s.large);
-        }
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        if (&mut file)
-            .take(self.limits.size + 1)
-            .read_to_end(&mut bytes)
-            .is_err()
-        {
-            return Outcome::Skipped(|s| &mut s.unreadable);
-        }
-        if bytes.len() as u64 > self.limits.size {
-            return Outcome::Skipped(|s| &mut s.large);
-        }
-        if memchr::memchr(0, &bytes[..bytes.len().min(SNIFF)]).is_some() {
-            return Outcome::Skipped(|s| &mut s.binary);
-        }
-        // The same rules as opening a file: UTF-8 with an optional BOM, no
-        // UTF-16 or UTF-32 marks, and no NUL bytes anywhere.
-        if bytes.starts_with(&[0xff, 0xfe])
-            || bytes.starts_with(&[0xfe, 0xff])
-            || bytes.starts_with(&[0, 0, 0xfe, 0xff])
-        {
-            return Outcome::Skipped(|s| &mut s.encoding);
-        }
-        let skip = if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
-            3
-        } else {
-            0
+        let text = match read_text(&file, self.limits.size) {
+            Ok(text) => text,
+            Err(left) => return Outcome::Skipped(left),
         };
-        if memchr::memchr(0, &bytes[skip..]).is_some() {
-            return Outcome::Skipped(|s| &mut s.binary);
-        }
-        let Ok(text) = std::str::from_utf8(&bytes[skip..]) else {
-            return Outcome::Skipped(|s| &mut s.encoding);
-        };
+        let text = text.as_str();
         let mut hits = Vec::new();
         let mut lines = Lines::default();
         let budget = self.limits.rows - self.rows;
@@ -575,11 +574,44 @@ impl Walk {
     }
 }
 
+/// The text of `file` by the rules of opening a file: UTF-8 with an optional
+/// BOM, which is not part of the text, no UTF-16 or UTF-32 marks, and no NUL
+/// bytes anywhere. A file of more than `limit` bytes is not read.
+pub(super) fn read_text(file: &File, limit: u64) -> Result<String, Left> {
+    let length = file.metadata().map_err(|_| Left::Unreadable)?.len();
+    if length > limit {
+        return Err(Left::Large);
+    }
+    let mut bytes = Vec::with_capacity(length as usize);
+    if file.take(limit + 1).read_to_end(&mut bytes).is_err() {
+        return Err(Left::Unreadable);
+    }
+    if bytes.len() as u64 > limit {
+        return Err(Left::Large);
+    }
+    if memchr::memchr(0, &bytes[..bytes.len().min(SNIFF)]).is_some() {
+        return Err(Left::Binary);
+    }
+    if bytes.starts_with(&[0xff, 0xfe])
+        || bytes.starts_with(&[0xfe, 0xff])
+        || bytes.starts_with(&[0, 0, 0xfe, 0xff])
+    {
+        return Err(Left::Encoding);
+    }
+    if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+        bytes.drain(..3);
+    }
+    if memchr::memchr(0, &bytes).is_some() {
+        return Err(Left::Binary);
+    }
+    String::from_utf8(bytes).map_err(|_| Left::Encoding)
+}
+
 /// Where the last match was, so a file's lines and columns are each
 /// measured once: many matches on one long line (minified code) would
 /// otherwise each rescan it from its start.
 #[derive(Default)]
-struct Lines {
+pub(super) struct Lines {
     /// Byte offset of the last match.
     offset: usize,
     /// Its line, counted from 0.
@@ -596,7 +628,12 @@ struct Lines {
 /// Returns `None` when `cancel` is set while the column is being measured:
 /// the column of a match far along one very long line takes a walk over
 /// every character before it, which Quit and Cancel must not wait for.
-fn hit(text: &str, range: Range<usize>, lines: &mut Lines, cancel: &Cancellation) -> Option<Hit> {
+pub(super) fn hit(
+    text: &str,
+    range: Range<usize>,
+    lines: &mut Lines,
+    cancel: &Cancellation,
+) -> Option<Hit> {
     let between = &text.as_bytes()[lines.offset..range.start];
     let mut from = lines.offset;
     if let Some(last) = memchr::memrchr(b'\n', between) {

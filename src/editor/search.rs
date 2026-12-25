@@ -1,11 +1,25 @@
 //! Session-wide search coordination; all scanning and batch preparation is off-owner.
+//!
+//! A search of the session reads every tab, and a session can have thousands of
+//! them, most of them asleep or not loaded. It leaves those as they are: one
+//! that sleeps is read from its closed files, and one that is not loaded from
+//! its file or its stored text ([`unread`]). A tab is loaded or woken only when
+//! there is something to do in it, a match to go to or text to replace, or when
+//! its file is too large to read like that. This is one tab at a time, it does
+//! not count as a use of the tab, and the tab sleeps again afterwards
+//! ([`Coordinator::borrow_tab`]).
 use super::*;
 use crate::search::{Progress, Query, ScanOptions, validate_field};
-use std::ops::Range;
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+};
 pub(crate) mod folder;
 pub(crate) mod results;
-use folder::{FileMatches, Scan, Scope, grouped, plural};
-use results::{Index, JumpTo, PageRequest, Results, Rows, Writer};
+pub(super) mod unread;
+use folder::{FileMatches, Left, Scan, Scope, grouped, plural};
+use results::{Index, JumpTo, Keep, Matches, Origin, PageRequest, Results, Rows, Writer};
+use unread::{Refusal, Source, Unread};
 
 /// Named search intent, independent of keyboard, mouse, and panel focus.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -64,6 +78,22 @@ pub(crate) struct Outcome {
     pub message: String,
 }
 
+/// What a search says of a tab that has no text to search: it is still
+/// loading, or its file cannot be opened.
+const UNAVAILABLE: &str = "loading, closed or unavailable";
+
+/// Why a Replace All that was confirmed is not done.
+const CHANGED: &str = "Results changed; press Replace All again";
+
+/// What a Replace All says of a tab without a match.
+const UNCHANGED: &str = "Completed without text changes";
+
+/// What a Replace All says of a tab that nobody can edit.
+const READ_ONLY: &str = "Skipped: read-only retained history";
+
+/// What a search says of a tab whose text is not the one that was searched.
+const STALE: &str = "Stale; search again";
+
 /// Independent logical lines for the Search Details dialog.
 #[derive(Clone, Debug)]
 pub(crate) struct Summary {
@@ -107,6 +137,8 @@ pub(crate) struct Status {
     pub counted: Option<(u64, Counts)>,
     /// Extra Search Details lines, such as files that changed since the search.
     pub notices: Vec<String>,
+    /// Files of tabs that are not loaded and could not be read.
+    skipped: folder::Skipped,
 }
 
 /// Progress of the folder scan, for the status line and Search Details.
@@ -185,8 +217,9 @@ impl Status {
         self.outcomes.iter().map(|o| o.count).sum()
     }
     pub(crate) fn summary(&self, tabs: &[TabSummary]) -> Summary {
+        let labels: HashMap<TabId, &TabSummary> = tabs.iter().map(|tab| (tab.id, tab)).collect();
         let label = |id: TabId| {
-            tabs.iter().find(|tab| tab.id == id).map_or_else(
+            labels.get(&id).map_or_else(
                 || format!("Closed tab {}", id.0),
                 |tab| tab.label.to_string(),
             )
@@ -200,6 +233,7 @@ impl Status {
         }
         notices.extend(self.notices.iter().cloned());
         let mut files = Vec::new();
+        let mut skipped = self.skipped;
         if let Some(folder) = &self.folder {
             files.extend(folder.files.iter().map(|(label, count)| {
                 format!("{label} · {count} {}", plural(*count, "match", "matches"))
@@ -222,8 +256,9 @@ impl Status {
                     grouped(folder::Limits::default().rows as u64)
                 ));
             }
-            notices.extend(folder.skipped.lines());
+            skipped.add_all(&folder.skipped);
         }
+        notices.extend(skipped.lines());
         Summary {
             files,
             headline: self.message.clone(),
@@ -284,8 +319,6 @@ pub(super) struct State {
     folder: Option<FolderSearch>,
     /// A result from an unopened file, waiting for its tab to load.
     reveal: Option<Reveal>,
-    /// A confirmed Replace All waiting for its unopened files to load.
-    opening: Option<Opening>,
     /// The tab search's final message, completed once the folder scan ends.
     tab_message: Option<String>,
     /// A Replace All count waiting for both searches to finish.
@@ -296,9 +329,15 @@ pub(super) struct State {
     /// (a stream reached its end and became editable), its matches were
     /// never counted and the request is refused.
     uncounted: Vec<TabId>,
-    /// Unopened files a Replace All opened: path, label and matches found
-    /// by the scan, compared with what was replaced.
-    expect: Vec<(PathBuf, Arc<str>, u64)>,
+    /// Unopened files a Replace All opened: tab, label and matches found by
+    /// the scan, compared with what was replaced.
+    expect: Vec<(Option<TabId>, Arc<str>, u64)>,
+    /// Tabs that were not loaded when they were searched, with the text that
+    /// was. Once such a tab is loaded, its results are of its document.
+    unread: HashMap<TabId, Arc<Unread>>,
+    /// Tabs whose files the last search found that ede cannot open. They are
+    /// not loaded, so nothing else tells.
+    unopenable: HashSet<TabId>,
     /// The selected row of an unopened file's match and the match it
     /// revealed, kept across result pages.
     file_selection: Option<(u64, Option<u64>, Found)>,
@@ -313,6 +352,8 @@ struct FolderSearch {
     query: Query,
     scope: Scope,
     scan: Scan,
+    /// The files that were open when it started, which it left to the tabs.
+    known: HashSet<PathBuf>,
     /// Files taken from the scan's progress so far.
     seen: usize,
     /// When progress was last published without new results.
@@ -322,6 +363,24 @@ struct FolderSearch {
     /// keeps the window busy, so the status never says idle before the
     /// scan's final message and count are in place.
     walking: bool,
+}
+
+/// Files that are open in tabs.
+struct OpenFiles {
+    paths: HashSet<PathBuf>,
+    /// The device and inode of each.
+    identities: HashSet<crate::app::folder::tree::Identity>,
+}
+
+impl OpenFiles {
+    /// Whether `file` is one of them, by its path or, through another path such
+    /// as a link, by its identity.
+    fn has(&self, file: &FileMatches) -> bool {
+        self.paths.contains(&file.path)
+            || file
+                .identity
+                .is_some_and(|identity| self.identities.contains(&identity))
+    }
 }
 
 /// An unopened file's result being opened.
@@ -337,11 +396,6 @@ struct Reveal {
     navigation: u64,
 }
 
-/// A confirmed Replace All whose unopened files are loading as tabs.
-struct Opening {
-    request: SearchRequest,
-    paths: Vec<PathBuf>,
-}
 /// One private reclamation shares the search worker budget and yields to user work.
 struct Maintenance {
     tab: TabId,
@@ -360,7 +414,7 @@ struct Run {
     navigation: u64,
     submission: Option<u64>,
     worker: Option<Worker>,
-    candidates: Vec<(usize, bool, Found)>,
+    candidates: Vec<Candidate>,
     held_stream: Option<TabId>,
     wrap: bool,
     exact: Option<Found>,
@@ -371,6 +425,35 @@ struct Run {
     /// The target that this run had loaded or woken. One that is not at hand
     /// after that is skipped.
     asked: Option<TabId>,
+    /// The target that cannot be read where its text lies.
+    load: Option<TabId>,
+    /// Where the matches of all targets go.
+    keep: Keep,
+    /// A Replace All that has not changed anything yet.
+    plan: Option<Plan>,
+}
+
+/// The first pass of a Replace All: which tabs it is going to change.
+#[derive(Default)]
+struct Plan {
+    /// Tabs that have a match, or that were not looked at because they are at
+    /// hand.
+    tabs: Vec<TabId>,
+    /// Look at every tab: together they may be more than can have unsaved
+    /// changes.
+    count: bool,
+    /// Tabs with a match that have no unsaved changes yet.
+    new: usize,
+}
+
+/// A match to go to, by its rank.
+struct Candidate {
+    rank: usize,
+    wrapped: bool,
+    tab: TabId,
+    of: Origin,
+    range: Range<u64>,
+    extent: u64,
 }
 struct Worker {
     tab: TabId,
@@ -378,6 +461,7 @@ struct Worker {
 }
 enum Finished {
     Scanned(ScanResult),
+    Looked(Vec<Looked>),
     Prepared(Box<document::PreparedEdit>, u64, Receipt),
     Mapped(Box<document::PreparedEdit>, u64, Mapping, Receipt),
 }
@@ -386,12 +470,7 @@ struct ScanResult {
     document: DocumentId,
     revision: document::Revision,
     extent: u64,
-    count: u64,
-    first: Option<Range<u64>>,
-    last: Option<Range<u64>>,
-    penultimate: Option<Range<u64>>,
-    eligible: Option<Range<u64>>,
-    preceding_eligible: Option<Range<u64>>,
+    tally: Tally,
     decorations: Vec<Range<u64>>,
     partial: bool,
     layout: u64,
@@ -399,6 +478,88 @@ struct ScanResult {
     left: u64,
     index: Receipt,
 }
+
+/// What the matches of one tab, in their order, come to.
+#[derive(Default)]
+struct Tally {
+    /// Where Next and Previous go on from, in the tab that they start in.
+    bound: u64,
+    /// Search backwards.
+    backwards: bool,
+    /// The match of a stream that was shown last.
+    resume: Option<Range<u64>>,
+    count: u64,
+    first: Option<Range<u64>>,
+    last: Option<Range<u64>>,
+    penultimate: Option<Range<u64>>,
+    eligible: Option<Range<u64>>,
+    preceding_eligible: Option<Range<u64>>,
+}
+
+impl Tally {
+    fn add(&mut self, range: &Range<u64>) {
+        self.count += 1;
+        if self.first.is_none() {
+            self.first = Some(range.clone());
+        }
+        self.penultimate = self.last.replace(range.clone());
+        let bound = self.bound;
+        if self.backwards {
+            if self.resume.as_ref().map_or(range.end <= bound, |prior| {
+                range.start <= prior.start && range != prior
+            }) {
+                self.preceding_eligible = self.eligible.replace(range.clone());
+            }
+        } else if self.resume.as_ref().map_or(range.start >= bound, |prior| {
+            range.start >= prior.start && range != prior
+        }) && self.eligible.is_none()
+        {
+            self.eligible = Some(range.clone());
+        }
+    }
+}
+
+/// A tab whose text is searched where it lies.
+struct Lying {
+    /// Its place among the targets.
+    place: usize,
+    tab: TabId,
+    text: LyingText,
+}
+enum LyingText {
+    Open(Snapshot),
+    Closed(Box<document::ClosedText>),
+    Unread(Source),
+}
+
+/// What there is in such a tab.
+struct Looked {
+    place: usize,
+    tab: TabId,
+    found: Result<Seen, Unseen>,
+}
+struct Seen {
+    of: Origin,
+    extent: u64,
+    tally: Tally,
+    index: Receipt,
+    /// Whether replacing the matches would change the text.
+    changes: bool,
+}
+enum Unseen {
+    Refused(Refusal),
+    Failed(Error),
+}
+
+/// How many tabs one worker looks at, and for how long, before their results
+/// are shown.
+const LOOK_AT: usize = 64;
+const LOOK_FOR: Duration = Duration::from_millis(50);
+
+/// How many documents that are awake one worker looks at. Each takes three more
+/// open files.
+const AWAKE_AT_ONCE: usize = 4;
+
 #[derive(Clone, Copy, PartialEq)]
 struct ViewState {
     position: Position,
@@ -520,8 +681,19 @@ impl State {
         owner: &mut Coordinator,
         run: &mut Run,
     ) -> Result<Option<(bool, Found)>, Error> {
-        run.candidates.sort_by_key(|(rank, _, _)| *rank);
-        for (_, wrapped, mut found) in run.candidates.drain(..) {
+        run.candidates.sort_by_key(|candidate| candidate.rank);
+        for candidate in run.candidates.drain(..) {
+            let wrapped = candidate.wrapped;
+            let Origin::Document(document, revision) = candidate.of else {
+                continue;
+            };
+            let mut found = Found {
+                tab: candidate.tab,
+                document,
+                revision,
+                range: candidate.range,
+                extent: candidate.extent,
+            };
             let Some(state) = owner.state(found.tab) else {
                 continue;
             };
@@ -593,10 +765,7 @@ impl State {
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.run.is_some()
-            || self.pending.is_some()
-            || self.maintaining.is_some()
-            || self.opening.is_some()
+        self.run.is_some() || self.pending.is_some() || self.maintaining.is_some()
     }
 
     /// Whether the folder scan is still walking.
@@ -622,12 +791,10 @@ impl State {
     }
 
     /// Whether the Find window has work in progress: a tab search or
-    /// replacement, a Replace All opening its files, or the folder scan
-    /// until a poll has seen it end. A highlight pass is not such work.
+    /// replacement, or the folder scan until a poll has seen it end. A
+    /// highlight pass is not such work.
     fn working(&self) -> bool {
-        self.searching_tabs()
-            || self.opening.is_some()
-            || self.folder.as_ref().is_some_and(|search| search.walking)
+        self.searching_tabs() || self.folder.as_ref().is_some_and(|search| search.walking)
     }
 
     /// Publish [`Self::working`] as [`Status::busy`]. Every change to the
@@ -636,19 +803,6 @@ impl State {
     /// Replace All) cannot hide another that is still running.
     fn refresh_busy(&mut self) {
         self.status.busy = self.working();
-    }
-
-    /// Drop a Replace All that is still opening its files. Files that
-    /// already opened stay open, unchanged.
-    fn drop_opening(&mut self) {
-        if self.opening.take().is_some() {
-            self.expect.clear();
-            if !self.searching_tabs() {
-                self.status.replacing = false;
-            }
-            self.refresh_busy();
-            self.status.message = "Replace All cancelled; opened files are unchanged".into();
-        }
     }
 
     /// Forget the folder scan and its results.
@@ -677,7 +831,6 @@ impl State {
         }
         self.decorations_enabled = false;
         self.pending = None;
-        self.drop_opening();
         if let Some(work) = &self.maintaining {
             work.cancel.cancel();
         }
@@ -696,6 +849,8 @@ impl State {
             self.result_scope = None;
             self.results.live.clear();
             self.results.changes.clear();
+            self.unread.clear();
+            self.unopenable.clear();
             self.clear_folder();
             self.reveal = None;
             self.tab_message = None;
@@ -714,21 +869,6 @@ impl State {
     }
     /// Lifecycle decisions wait for every possible publication to be reconciled.
     pub(super) fn defer_lifecycle(&mut self, action: &Action, sequence: u64) -> bool {
-        // A Replace All still opening files has changed nothing yet: drop it
-        // and let the action go ahead now.
-        if self.opening.is_some()
-            && self.run.is_none()
-            && matches!(
-                action,
-                Action::Guard(_)
-                    | Action::GuardInSection(..)
-                    | Action::RemoveTab(_)
-                    | Action::FinishQuit
-            )
-        {
-            self.drop_opening();
-            return false;
-        }
         if self.busy()
             && self.status.replacing
             && matches!(
@@ -780,14 +920,16 @@ impl State {
         if self.metadata.is_none() {
             self.metadata = Some(owner.service.reserve_interaction(256 << 10)?);
         }
-        if (self.run.is_some() || self.opening.is_some()) && self.status.replacing {
+        if self.run.is_some() && self.status.replacing {
             return Err(Error::Busy);
         }
+        let mut request = request;
         if request.operation == Operation::ReplaceAll
             && request.all
             && request.folder.is_some()
-            && self.open_for_replace(owner, &request)?
+            && let Err(refusal) = self.open_for_replace(owner, &mut request)?
         {
+            self.refuse(refusal);
             return Ok(());
         }
         let current = self
@@ -857,7 +999,6 @@ impl State {
             .copied()
             .filter(|id| read_only(*id))
             .collect();
-        let mut request = request;
         if request.operation == Operation::ReplaceNext && exact.is_none() {
             request.operation = Operation::Next;
         }
@@ -913,6 +1054,9 @@ impl State {
             progress: Arc::new(Mutex::new(Progress::default())),
             receipts_started: false,
             asked: None,
+            load: None,
+            keep: Keep::Nothing,
+            plan: None,
         };
         if self.run.is_some() || self.maintaining.is_some() {
             self.cancel(false);
@@ -936,6 +1080,17 @@ impl State {
         };
         self.targets = run.targets.clone();
         self.operation = Some(run.request.operation);
+        if run.request.browse && run.request.operation != Operation::Decorate {
+            let folder = owner.working_folder()?;
+            run.keep = Matches::new(folder).map_or(Keep::Failed, Keep::In);
+        }
+        if run.request.operation == Operation::ReplaceAll && run.request.all {
+            let room = owner.room_for_unsaved()?;
+            run.plan = Some(Plan {
+                count: room.is_some_and(|room| run.targets.len() > room),
+                ..Plan::default()
+            });
+        }
         let replacing = matches!(
             run.request.operation,
             Operation::ReplaceNext | Operation::ReplaceAll
@@ -969,6 +1124,8 @@ impl State {
             self.result_scope = Some(scope);
             if !same_search || !replacing {
                 self.results.live.clear();
+                self.unread.clear();
+                self.unopenable.clear();
             }
             let mut rows = std::mem::take(&mut self.status.rows);
             rows.error = None;
@@ -1008,10 +1165,10 @@ impl State {
         mut run: Run,
         reason: Option<String>,
     ) -> Result<(), Error> {
-        // The folder scan, or a Replace All that cancelled this run to open
-        // its files, may still be in progress.
+        // The folder scan may still be in progress.
         self.refresh_busy();
-        self.status.replacing = self.opening.is_some();
+        self.status.replacing = false;
+        owner.give_back_tab();
         owner
             .view_cancel
             .search_replacing
@@ -1021,21 +1178,8 @@ impl State {
             self.decorations_enabled = false;
         }
         let decorating = run.request.operation == Operation::Decorate;
-        for tab in &run.targets {
-            if !decorating
-                && !self
-                    .status
-                    .outcomes
-                    .iter()
-                    .any(|outcome| outcome.tab == *tab)
-            {
-                self.status.outcomes.push(Outcome {
-                    tab: *tab,
-                    count: 0,
-                    revision: None,
-                    message: "Unprocessed".into(),
-                });
-            }
+        if !decorating {
+            self.complete_outcomes(|_| "Unprocessed".into());
         }
         let replaced = matches!(
             run.request.operation,
@@ -1043,6 +1187,11 @@ impl State {
         );
         let listing = run.request.operation == Operation::List;
         let changed_scope = !run.request.all && self.result_scope.is_none() && self.query.is_some();
+        // The user has gone elsewhere before the tab with the match was loaded.
+        let unreached = run
+            .candidates
+            .iter()
+            .any(|candidate| matches!(candidate.of, Origin::Unread(_)));
         let candidate = if successful && !replaced && !decorating && !listing && !changed_scope {
             self.navigation_candidate(owner, &mut run)?
         } else {
@@ -1094,7 +1243,7 @@ impl State {
                     ""
                 },
             )
-        } else if listing && self.status.total() != 0 {
+        } else if (listing || unreached) && self.status.total() != 0 {
             format!("{} matches", self.status.total())
         } else if run.wrap || listing {
             "No matches".into()
@@ -1145,18 +1294,19 @@ impl State {
             }
         }
         if run.request.operation == Operation::ReplaceAll {
-            for (path, label, expected) in std::mem::take(&mut self.expect) {
-                // A tab left by a failed open was never searched.
-                let replaced = owner
-                    .session_tab_at(&path)
-                    .filter(|tab| owner.state(*tab).is_some_and(|state| !state.open_failed))
-                    .and_then(|tab| {
-                        self.status
-                            .outcomes
-                            .iter()
-                            .find(|outcome| outcome.tab == tab)
-                            .map(|outcome| outcome.count)
-                    });
+            let expect = std::mem::take(&mut self.expect);
+            let outcomes = self.status.outcomes.iter().filter(|_| !expect.is_empty());
+            let counts: HashMap<TabId, u64> = outcomes
+                .map(|outcome| (outcome.tab, outcome.count))
+                .collect();
+            for (tab, label, expected) in expect {
+                // A tab whose file cannot be opened was never searched.
+                let replaced = tab
+                    .filter(|tab| {
+                        owner.state(*tab).is_some_and(|state| !state.open_failed)
+                            && !self.unopenable.contains(tab)
+                    })
+                    .and_then(|tab| counts.get(&tab).copied());
                 match replaced {
                     Some(count) if count == expected => {}
                     // A run that was cancelled or stopped never reached
@@ -1475,11 +1625,10 @@ impl Coordinator {
             state.cancel(false);
             // The folder scan goes on; a cancelled run is still to be reaped.
             state.refresh_busy();
-            if state.opening.is_none() {
-                // No Replace All is left to report on the files it opened.
-                state.expect.clear();
-            }
+            // No Replace All is left to report on the files it opened.
+            state.expect.clear();
             state.status.replacing = false;
+            self.give_back_tab();
             self.view_cancel
                 .search_replacing
                 .store(false, Ordering::Release);
@@ -1488,25 +1637,14 @@ impl Coordinator {
                     "Stopped: {error}; {} processed, {} changed documents",
                     state.status.processed, state.status.changed
                 );
-                for tab in &state.targets {
-                    if !state
-                        .status
-                        .outcomes
-                        .iter()
-                        .any(|outcome| outcome.tab == *tab)
-                    {
-                        state.status.outcomes.push(Outcome {
-                            tab: *tab,
-                            count: 0,
-                            revision: None,
-                            message: if state.active_target == Some(*tab) {
-                                error.to_string()
-                            } else {
-                                "Unprocessed".into()
-                            },
-                        });
+                let active = state.active_target;
+                state.complete_outcomes(|tab| {
+                    if active == Some(tab) {
+                        error.to_string()
+                    } else {
+                        "Unprocessed".into()
                     }
-                }
+                });
                 // Kept for the final message once the folder scan ends, so
                 // the reason is not lost behind the scan's progress.
                 state.tab_message = Some(state.status.message.clone());
@@ -1528,21 +1666,99 @@ impl Coordinator {
 
 impl State {
     fn poll(&mut self, owner: &mut Coordinator) -> Result<bool, Error> {
-        let opened = self.poll_opening(owner)?;
         let revealed = self.poll_reveal(owner)?;
         let run = self.poll_run(owner)?;
         let folder = self.poll_folder(owner);
         if self.status.notices != self.notices {
             self.status.notices = self.notices.clone();
         }
-        Ok(opened | revealed | run | folder)
+        Ok(revealed | run | folder)
+    }
+
+    /// Say of every target without an outcome why it has none, and list the
+    /// outcomes in the order of the tabs.
+    fn complete_outcomes(&mut self, message: impl Fn(TabId) -> String) {
+        let places: HashMap<TabId, usize> = self.targets.iter().copied().zip(0..).collect();
+        let mut missing: HashSet<TabId> = self.targets.iter().copied().collect();
+        for outcome in &self.status.outcomes {
+            missing.remove(&outcome.tab);
+        }
+        self.status
+            .outcomes
+            .extend(missing.into_iter().map(|tab| Outcome {
+                tab,
+                count: 0,
+                revision: None,
+                message: message(tab),
+            }));
+        self.status
+            .outcomes
+            .sort_by_key(|outcome| places.get(&outcome.tab).copied());
+    }
+
+    /// Tabs that were loaded since they were searched: what was found belongs
+    /// to the document now, if that has the text that was searched. Returns
+    /// whether results were lost because it has not.
+    fn settle_unread(&mut self, owner: &Coordinator) -> bool {
+        if self.unread.is_empty() {
+            return false;
+        }
+        let mut lost = false;
+        for id in owner.awake_tabs() {
+            let Some(unread) = self.unread.get(&id) else {
+                continue;
+            };
+            let Some(state) = owner.state(id).filter(|state| !state.screen.loading) else {
+                continue;
+            };
+            let (Some(document), Some(info)) = (state.screen.document, &state.info) else {
+                continue;
+            };
+            let same = info.revision == document::Revision(0)
+                && unread.is_loaded_from(info.file_observation.as_ref(), owner.loaded_content(id));
+            self.unread.remove(&id);
+            if !same {
+                lost = true;
+                self.lose_results(id);
+                continue;
+            }
+            let of = Origin::Document(document, info.revision);
+            for index in self.results.live.iter_mut().filter(|index| index.tab == id) {
+                index.of = of.clone();
+            }
+            let candidates = self.run.iter_mut().flat_map(|run| &mut run.candidates);
+            for candidate in candidates.filter(|candidate| candidate.tab == id) {
+                candidate.of = of.clone();
+            }
+            for outcome in &mut self.status.outcomes {
+                if outcome.tab == id && outcome.message == "Complete" {
+                    outcome.revision = Some(info.revision);
+                }
+            }
+        }
+        lost
+    }
+
+    /// What was found in tab `id` is of a text that is gone.
+    fn lose_results(&mut self, id: TabId) {
+        self.unread.remove(&id);
+        self.results.live.retain(|index| index.tab != id);
+        if let Some(run) = &mut self.run {
+            run.candidates.retain(|candidate| candidate.tab != id);
+        }
+        for outcome in &mut self.status.outcomes {
+            if outcome.tab == id {
+                outcome.message = STALE.into();
+                outcome.count = 0;
+            }
+        }
     }
 
     fn poll_run(&mut self, owner: &mut Coordinator) -> Result<bool, Error> {
         let different_target = self
             .result_scope
             .is_some_and(|(all, tab)| !all && tab != owner.tab.screen.tab);
-        let results_changed = if different_target {
+        let mut results_changed = if different_target {
             self.result_scope = None;
             self.results.live.clear();
             self.results.changes.clear();
@@ -1552,15 +1768,26 @@ impl State {
             self.status.message = "Current tab changed; press Find".into();
             true
         } else {
-            self.results.prune(owner)
+            let lost = self.settle_unread(owner);
+            self.results.prune(owner) | lost
         };
         if results_changed {
             self.results.reset_page(&mut self.status.rows);
         }
-        let (page_changed, jump) =
-            self.results
-                .poll(owner, &mut self.status, self.run.is_none())?;
-        match jump.map(|jump| (jump.to, jump.row, jump.ordinal, jump.navigation)) {
+        let mut page = self
+            .results
+            .poll(owner, &mut self.status, self.run.is_none())?;
+        if let Some(tab) = page.stale {
+            self.lose_results(tab);
+            self.results.reset_page(&mut self.status.rows);
+            results_changed = true;
+        }
+        let page_changed = page.changed;
+        match page
+            .jump
+            .take()
+            .map(|jump| (jump.to, jump.row, jump.ordinal, jump.navigation))
+        {
             Some((JumpTo::Tab { found, caret }, row, ordinal, navigation)) => {
                 if owner.reveal_search_result(
                     &found,
@@ -1574,6 +1801,18 @@ impl State {
                     self.status.rows.ordinal = ordinal;
                     self.file_selection = None;
                 }
+            }
+            Some((JumpTo::Unread { tab, hit }, row, ordinal, navigation)) => {
+                owner.switch_tab(tab)?;
+                self.reveal = Some(Reveal {
+                    tab,
+                    label: owner.label_of(tab),
+                    hit: *hit,
+                    whole_word: self.query.as_ref().is_some_and(|query| query.whole_word),
+                    row,
+                    ordinal,
+                    navigation,
+                });
             }
             Some((JumpTo::File { file, hit }, row, ordinal, navigation)) => {
                 self.open_result(owner, &file, hit, row, ordinal, navigation)?;
@@ -1604,8 +1843,8 @@ impl State {
                     .and_then(|s| s.info.as_ref())
                     .is_none_or(|i| i.revision != revision)
             }) {
-                invalidated |= outcome.message != "Stale; search again";
-                outcome.message = "Stale; search again".into();
+                invalidated |= outcome.message != STALE;
+                outcome.message = STALE.into();
                 outcome.count = 0;
             }
         }
@@ -1630,7 +1869,6 @@ impl State {
                 return Ok(true);
             }
             if self.decorations_enabled
-                && self.opening.is_none()
                 && let (Some(query), Some(tab), Some(info), Some(view)) = (
                     self.query.clone(),
                     owner.tab.screen.tab,
@@ -1708,79 +1946,58 @@ impl State {
                     }
                     self.status.outcomes.push(Outcome {
                         tab,
-                        count: if valid { scan.count } else { 0 },
+                        count: if valid { scan.tally.count } else { 0 },
                         revision: Some(scan.revision),
-                        message: if valid {
-                            "Complete"
-                        } else {
-                            "Stale; search again"
-                        }
-                        .into(),
+                        message: if valid { "Complete" } else { STALE }.into(),
                     });
                     if valid {
-                        let (index, failed) = scan.index;
-                        if self.query.as_ref() == Some(&run.request.query)
-                            && self.result_scope.is_some()
-                        {
-                            if let Some(index) = index {
-                                self.results.live.push(index);
-                                self.results.reset_page(&mut self.status.rows);
-                            }
-                            if failed {
-                                self.status.rows.error = Some("Occurrence index incomplete".into());
-                            }
-                        }
-                        let index = run.next - 1;
-                        let previous = run.request.operation == Operation::Previous;
-                        let n = run.targets.len();
-                        let (rank, wrapped, range) = if index == run.anchor {
-                            if scan.eligible.is_some() {
-                                (0, false, scan.eligible)
-                            } else {
-                                (n, true, if previous { scan.last } else { scan.first })
-                            }
-                        } else if previous {
-                            ((run.anchor + n - index) % n, index > run.anchor, scan.last)
-                        } else {
-                            ((index + n - run.anchor) % n, index < run.anchor, scan.first)
+                        let place = run.next - 1;
+                        let seen = Seen {
+                            of: Origin::Document(scan.document, scan.revision),
+                            extent: scan.extent,
+                            tally: scan.tally,
+                            index: scan.index,
+                            changes: false,
                         };
-                        if let Some(range) = range
-                            && (run.wrap || !wrapped)
-                        {
-                            let fallback = if previous && range.end == scan.extent {
-                                if index == run.anchor && !wrapped {
-                                    scan.preceding_eligible
-                                } else {
-                                    scan.penultimate
-                                }
-                            } else {
-                                None
-                            };
-                            for range in std::iter::once(range).chain(fallback) {
-                                run.candidates.push((
-                                    rank,
-                                    wrapped,
-                                    Found {
-                                        tab,
-                                        document: scan.document,
-                                        revision: scan.revision,
-                                        range,
-                                        extent: scan.extent,
-                                    },
-                                ));
-                            }
-                        }
-                        run.held_stream = run
-                            .candidates
-                            .iter()
-                            .min_by_key(|(rank, _, _)| *rank)
-                            .map(|(_, _, candidate)| candidate.tab)
-                            .filter(|tab| target_is_stream(owner, *tab));
+                        self.take_matches(owner, &mut run, tab, place, seen);
                         if owner.tab.screen.tab == Some(tab) {
                             self.status.decorated =
                                 Some((tab, scan.revision, scan.layout, scan.top, scan.left));
                             self.status.decorations = scan.decorations;
                             self.status.partial_highlighting = scan.partial;
+                        }
+                    }
+                }
+                Ok(Finished::Looked(looked)) => {
+                    if run.cancel.is_cancelled() {
+                        self.finish(owner, run, None)?;
+                        return Ok(true);
+                    }
+                    for looked in looked {
+                        run.next = looked.place + 1;
+                        match looked.found {
+                            Ok(seen) => {
+                                self.take_seen(owner, &mut run, looked.tab, looked.place, seen)
+                            }
+                            Err(Unseen::Refused(Refusal::Left(left))) => {
+                                self.leave_out(looked.tab, left);
+                            }
+                            Err(Unseen::Refused(Refusal::Load)) => {
+                                // The tabs after it are looked at again.
+                                run.next = looked.place;
+                                run.load = Some(looked.tab);
+                                break;
+                            }
+                            Err(Unseen::Failed(error)) => {
+                                self.status.outcomes.push(Outcome {
+                                    tab: looked.tab,
+                                    count: 0,
+                                    revision: None,
+                                    message: error.to_string(),
+                                });
+                                self.finish(owner, run, Some(error.to_string()))?;
+                                return Ok(true);
+                            }
                         }
                     }
                 }
@@ -1919,9 +2136,9 @@ impl State {
                         }
                         self.results.live.retain(|index| index.tab != tab);
                         let (index, failed) = receipt;
-                        if let Some(mut index) = index {
-                            index.revision = report.info.revision;
-                            self.results.changes.push(index);
+                        if let (Some(mut index), Some(replaced)) = (index, report.before) {
+                            index.of = Origin::Document(document, report.info.revision);
+                            self.results.add_change(index, replaced);
                         }
                         self.status.rows.feedback_incomplete |= failed;
                         self.results.reset_page(&mut self.status.rows);
@@ -1933,7 +2150,7 @@ impl State {
                         message: if report.changed {
                             format!("Replaced; {} history entries pruned", report.history_pruned)
                         } else {
-                            "Completed without text changes".into()
+                            UNCHANGED.into()
                         },
                     });
                     if let Some(exact) = &mut run.exact {
@@ -1947,35 +2164,47 @@ impl State {
                 }
             }
         }
-        if run.cancel.is_cancelled() || run.next == run.targets.len() {
+        if run.cancel.is_cancelled() {
+            self.finish(owner, run, None)?;
+            return Ok(true);
+        }
+        if run.plan.is_some() {
+            return self.plan(owner, run);
+        }
+        if run.request.operation == Operation::ReplaceNext {
+            // The other tabs only have the next match.
+            let only = run.exact.as_ref().map(|exact| exact.tab);
+            while run.next < run.targets.len() && Some(run.targets[run.next]) != only {
+                run.next += 1;
+            }
+        }
+        if run.next == run.targets.len() {
+            if !self.reach_candidate(owner, &mut run)? {
+                self.run = Some(run);
+                return Ok(false);
+            }
             self.finish(owner, run, None)?;
             return Ok(true);
         }
         let tab = run.targets[run.next];
-        self.active_target = Some(tab);
-        let label = owner
-            .summaries
-            .iter()
-            .find(|summary| summary.id == tab)
-            .map_or_else(
-                || format!("Tab {}", tab.0),
-                |summary| summary.label.to_string(),
-            );
-        if run.request.operation != Operation::Decorate {
-            self.status.message = format!(
-                "{} {label}",
-                if self.status.replacing {
-                    "Replacing"
-                } else {
-                    "Searching"
-                }
-            );
+        self.announce(owner, &run, tab);
+        let looks = !matches!(
+            run.request.operation,
+            Operation::Decorate | Operation::ReplaceNext | Operation::ReplaceAll
+        );
+        if looks && self.look(owner, &mut run)? {
+            self.run = Some(run);
+            return Ok(true);
         }
         let mut unavailable = None;
         if run.request.operation != Operation::Decorate {
             if run.asked != Some(tab) {
+                if !owner.may_borrow(tab) {
+                    self.run = Some(run);
+                    return Ok(false);
+                }
                 run.asked = Some(tab);
-                unavailable = owner.need(tab).err().map(|error| error.to_string());
+                unavailable = owner.borrow_tab(tab).err().map(|error| error.to_string());
             }
             if owner.loads_file(tab) {
                 self.run = Some(run);
@@ -1994,12 +2223,7 @@ impl State {
                 tab,
                 count: 0,
                 revision: None,
-                message: format!(
-                    "Skipped: {}",
-                    unavailable
-                        .as_deref()
-                        .unwrap_or("loading, closed or unavailable")
-                ),
+                message: format!("Skipped: {}", unavailable.as_deref().unwrap_or(UNAVAILABLE)),
             });
             self.run = Some(run);
             return Ok(true);
@@ -2015,7 +2239,7 @@ impl State {
                 tab,
                 count: 0,
                 revision: None,
-                message: "Skipped: read-only retained history".into(),
+                message: READ_ONLY.into(),
             });
             self.run = Some(run);
             return Ok(true);
@@ -2044,12 +2268,6 @@ impl State {
             request.operation,
             Operation::ReplaceAll | Operation::ReplaceNext
         );
-        if request.operation == Operation::ReplaceNext
-            && run.exact.as_ref().is_none_or(|exact| exact.tab != tab)
-        {
-            self.run = Some(run);
-            return Ok(true);
-        }
         if replacing {
             let task = match owner.call_background(Request::PrepareEdit(document))? {
                 Response::EditTask(task) => task,
@@ -2063,11 +2281,11 @@ impl State {
                 _ => return Err(Error::CorruptStorage),
             };
             let exact = run.exact.clone();
-            let folder = owner.list_folder(request.browse)?;
+            let keep = run.keep.clone();
             let handle = thread::Builder::new()
                 .name("ede-search-plan".into())
                 .spawn(move || {
-                    let mut index = Writer::new(folder.as_deref());
+                    let mut index = Writer::new(&keep);
                     let record_change = |index: &mut Writer, range: TextRange| {
                         if request.browse {
                             match replacement_changes(task.snapshot(), &request, range, &cancel) {
@@ -2115,21 +2333,14 @@ impl State {
                     } else {
                         "Replaced"
                     };
-                    let receipt = if index.has_records() {
-                        match task.snapshot().duplicate_live() {
-                            Ok(snapshot) => {
-                                index.finish(tab, document, revision, Some(snapshot), Some(change))
-                            }
-                            Err(_) => {
-                                index.failed = true;
-                                None
-                            }
-                        }
-                    } else {
-                        None
-                    };
+                    let of = Origin::Document(document, revision);
+                    let receipt = index.finish(tab, of, Some(change));
+                    let mut prepared = task.run(transaction, &cancel)?;
+                    if receipt.is_some() {
+                        prepared.keep_before();
+                    }
                     Ok(Finished::Prepared(
-                        Box::new(task.run(transaction, &cancel)?),
+                        Box::new(prepared),
                         count,
                         (receipt, index.failed),
                     ))
@@ -2137,7 +2348,7 @@ impl State {
             run.worker = Some(Worker { tab, handle });
         } else {
             let change_start = self.results.single_change_start(tab);
-            let snapshot = owner.background_snapshot(tab, document)?;
+            let snapshot = owner.snapshot_for_search(tab, document)?;
             let resume = run
                 .stream_resume
                 .as_ref()
@@ -2150,23 +2361,22 @@ impl State {
                     snapshot.len()
                 );
             }
-            let folder =
-                owner.list_folder(request.browse && request.operation != Operation::Decorate)?;
+            let keep = run.keep.clone();
             let handle = thread::Builder::new()
                 .name("ede-search-scan".into())
                 .spawn(move || {
-                    let mut index = Writer::new(folder.as_deref());
+                    let mut index = Writer::new(&keep);
                     let mut before_change = 0;
                     let mut result = ScanResult {
                         document,
                         revision,
                         extent: snapshot.len(),
-                        count: 0,
-                        first: None,
-                        last: None,
-                        penultimate: None,
-                        eligible: None,
-                        preceding_eligible: None,
+                        tally: Tally {
+                            bound,
+                            backwards: request.operation == Operation::Previous,
+                            resume,
+                            ..Tally::default()
+                        },
                         decorations: Vec::with_capacity(256),
                         partial: false,
                         layout,
@@ -2191,23 +2401,7 @@ impl State {
                                     before_change += 1;
                                 }
                                 index.push(&range);
-                                if result.first.is_none() {
-                                    result.first = Some(range.clone());
-                                }
-                                result.penultimate = result.last.replace(range.clone());
-                                if request.operation == Operation::Previous {
-                                    if resume.as_ref().map_or(range.end <= bound, |prior| {
-                                        range.start <= prior.start && range != *prior
-                                    }) {
-                                        result.preceding_eligible =
-                                            result.eligible.replace(range.clone());
-                                    }
-                                } else if resume.as_ref().map_or(range.start >= bound, |prior| {
-                                    range.start >= prior.start && range != *prior
-                                }) && result.eligible.is_none()
-                                {
-                                    result.eligible = Some(range.clone());
-                                }
+                                result.tally.add(&range);
                                 if range.start < visible.end && range.end > visible.start {
                                     if result.decorations.len() < 256 {
                                         result.decorations.push(range);
@@ -2223,14 +2417,12 @@ impl State {
                                 }
                             },
                         )
-                        .map(|p| result.count = p.matches)?;
-                    let finished =
+                        .map(|p| result.tally.count = p.matches)?;
+                    let of = Origin::Document(document, revision);
+                    let finished = index.finish(tab, of, None).map(|mut index| {
+                        index.before_change = change_start.map(|_| before_change);
                         index
-                            .finish(tab, document, revision, None, None)
-                            .map(|mut index| {
-                                index.before_change = change_start.map(|_| before_change);
-                                index
-                            });
+                    });
                     result.index = (finished, index.failed);
                     Ok(Finished::Scanned(result))
                 })?;
@@ -2239,6 +2431,503 @@ impl State {
         self.run = Some(run);
         Ok(true)
     }
+}
+
+/// Tabs that are searched where their texts lie, and what comes of a search.
+impl State {
+    fn announce(&mut self, owner: &Coordinator, run: &Run, tab: TabId) {
+        self.active_target = Some(tab);
+        if run.request.operation == Operation::Decorate {
+            return;
+        }
+        let doing = if self.status.replacing {
+            "Replacing"
+        } else {
+            "Searching"
+        };
+        self.status.message = format!("{doing} {}", owner.label_of(tab));
+    }
+
+    /// Say why nothing was done, and leave everything as it is.
+    fn refuse(&mut self, message: String) {
+        // What an earlier Replace All expected of the files that it opened
+        // must not be reported by a later one.
+        self.expect.clear();
+        self.refresh_busy();
+        self.status.replacing = false;
+        self.status.rows.error = Some(message.clone());
+        self.status.message = message;
+    }
+
+    /// Have a worker look at the next targets where their texts lie, as far as
+    /// they need not be loaded or woken for it. Returns whether there are any.
+    fn look(&mut self, owner: &mut Coordinator, run: &mut Run) -> Result<bool, Error> {
+        let mut texts = Vec::new();
+        let mut unread = Vec::new();
+        let mut open = 0;
+        let ahead = run.targets.iter().copied().zip(0..);
+        for (tab, place) in ahead.skip(run.next).take(LOOK_AT) {
+            let Some(state) = owner.state(tab) else {
+                break;
+            };
+            if run.plan.is_some() && !run.is_editable(tab, state) {
+                break;
+            }
+            let document = state.screen.document;
+            let text = match state.rest {
+                super::session::Rest::Awake => {
+                    let counts = run.plan.as_ref().is_some_and(|plan| plan.count);
+                    let (Some(document), true) = (document, counts && open < AWAKE_AT_ONCE) else {
+                        break;
+                    };
+                    if !state.is_searchable() {
+                        break;
+                    }
+                    open += 1;
+                    Some(LyingText::Open(owner.snapshot_for_search(tab, document)?))
+                }
+                _ if run.load == Some(tab) => break,
+                super::session::Rest::Asleep => {
+                    let document = document.ok_or(Error::Closed)?;
+                    Some(LyingText::Closed(owner.closed_text(document)?))
+                }
+                super::session::Rest::NotLoaded => {
+                    unread.push(tab);
+                    None
+                }
+            };
+            texts.push((place, tab, text));
+        }
+        let mut sources = owner.unread_sources(&unread)?.into_iter();
+        let mut lying = Vec::with_capacity(texts.len());
+        for (place, tab, text) in texts {
+            let text = match text {
+                Some(text) => text,
+                None => match sources.next().flatten() {
+                    Some(source) => LyingText::Unread(source),
+                    None => {
+                        run.load.get_or_insert(tab);
+                        break;
+                    }
+                },
+            };
+            lying.push(Lying { place, tab, text });
+        }
+        let Some(first) = lying.first() else {
+            return Ok(false);
+        };
+        run.load = None;
+        let tab = first.tab;
+        let looker = Looker {
+            request: run.request.clone(),
+            bound: run.bound,
+            resume: run.stream_resume.as_ref().map(|found| found.range.clone()),
+            keep: if run.plan.is_some() {
+                Keep::Nothing
+            } else {
+                run.keep.clone()
+            },
+            limit: self.limits().size,
+            cancel: run.cancel.clone(),
+            progress: run.progress.clone(),
+        };
+        let handle = thread::Builder::new()
+            .name("ede-search-look".into())
+            .spawn(move || looker.look(lying))?;
+        run.worker = Some(Worker { tab, handle });
+        Ok(true)
+    }
+
+    /// The first pass of a Replace All, which finds out what tabs have a match
+    /// and changes nothing. Tabs without one stay as they are, asleep or not
+    /// loaded.
+    fn plan(&mut self, owner: &mut Coordinator, mut run: Run) -> Result<bool, Error> {
+        loop {
+            let Some(tab) = run.targets.get(run.next).copied() else {
+                return self.finish_plan(owner, run);
+            };
+            let state = owner.state(tab);
+            let editable = state.is_some_and(|state| run.is_editable(tab, state));
+            let Some(plan) = &mut run.plan else {
+                return Err(Error::CorruptStorage);
+            };
+            if state.is_none_or(|state| state.rest == super::session::Rest::Awake) {
+                if plan.count && editable {
+                    if owner.loads_file(tab) {
+                        self.run = Some(run);
+                        return Ok(false);
+                    }
+                    if state.is_some_and(TabState::is_searchable) {
+                        self.announce(owner, &run, tab);
+                        self.look(owner, &mut run)?;
+                        self.run = Some(run);
+                        return Ok(true);
+                    }
+                }
+                // It is at hand, and says for itself what there is to change.
+                plan.tabs.push(tab);
+                run.next += 1;
+                continue;
+            }
+            if !editable {
+                self.status.outcomes.push(Outcome {
+                    tab,
+                    count: 0,
+                    revision: None,
+                    message: READ_ONLY.into(),
+                });
+                run.next += 1;
+                continue;
+            }
+            if run.load != Some(tab) {
+                self.announce(owner, &run, tab);
+                if self.look(owner, &mut run)? {
+                    self.run = Some(run);
+                    return Ok(true);
+                }
+                run.load = Some(tab);
+                continue;
+            }
+            if !plan.count {
+                plan.tabs.push(tab);
+                run.next += 1;
+                continue;
+            }
+            if owner.may_borrow(tab)
+                && let Err(error) = owner.borrow_tab(tab)
+            {
+                self.status.outcomes.push(Outcome {
+                    tab,
+                    count: 0,
+                    revision: None,
+                    message: format!("Skipped: {error}"),
+                });
+                run.next += 1;
+                continue;
+            }
+            self.run = Some(run);
+            return Ok(false);
+        }
+    }
+
+    /// Go on to change the tabs that have a match, unless they are more than
+    /// can have unsaved changes.
+    fn finish_plan(&mut self, owner: &mut Coordinator, mut run: Run) -> Result<bool, Error> {
+        let plan = run.plan.take().unwrap_or_default();
+        if plan.count
+            && let Some(room) = owner.room_for_unsaved()?
+            && plan.new > room
+        {
+            let refusal = too_many(plan.new, room);
+            self.finish(owner, run, Some(refusal.clone()))?;
+            self.tab_message = None;
+            self.refuse(refusal);
+            return Ok(true);
+        }
+        run.targets = plan.tabs;
+        run.next = 0;
+        run.load = None;
+        self.run = Some(run);
+        Ok(true)
+    }
+
+    /// Take what a worker has found in a tab that it looked at.
+    fn take_seen(
+        &mut self,
+        owner: &Coordinator,
+        run: &mut Run,
+        tab: TabId,
+        place: usize,
+        seen: Seen,
+    ) {
+        let revision = match &seen.of {
+            Origin::Document(_, revision) => Some(*revision),
+            Origin::Unread(unread) => {
+                self.unread.insert(tab, unread.clone());
+                None
+            }
+        };
+        if let Some(plan) = &mut run.plan
+            && seen.tally.count != 0
+        {
+            if self.unopenable.remove(&tab) {
+                // Nobody was told of its matches.
+                self.status.outcomes.push(Outcome {
+                    tab,
+                    count: 0,
+                    revision: None,
+                    message: "Skipped: changed since the search".into(),
+                });
+                return;
+            }
+            plan.tabs.push(tab);
+            plan.new += usize::from(seen.changes && !owner.may_have_unsaved(tab));
+            return;
+        }
+        let valid = owner.state(tab).is_some_and(|state| {
+            let now = state.info.as_ref().map(|info| info.revision);
+            revision.is_none() || revision == now
+        });
+        self.status.outcomes.push(Outcome {
+            tab,
+            count: if valid { seen.tally.count } else { 0 },
+            revision,
+            message: match (valid, &run.plan) {
+                (true, None) => "Complete",
+                (true, Some(_)) => UNCHANGED,
+                (false, _) => STALE,
+            }
+            .into(),
+        });
+        if valid && run.plan.is_none() {
+            self.take_matches(owner, run, tab, place, seen);
+        }
+    }
+
+    /// List the matches of the target at `place`, and consider them to go to.
+    fn take_matches(
+        &mut self,
+        owner: &Coordinator,
+        run: &mut Run,
+        tab: TabId,
+        place: usize,
+        seen: Seen,
+    ) {
+        let (index, failed) = seen.index;
+        if self.query.as_ref() == Some(&run.request.query) && self.result_scope.is_some() {
+            if let Some(index) = index {
+                self.results.live.push(index);
+                self.results.reset_page(&mut self.status.rows);
+            }
+            if failed {
+                self.status.rows.error = Some("Occurrence index incomplete".into());
+            }
+        }
+        let tally = seen.tally;
+        let previous = run.request.operation == Operation::Previous;
+        let n = run.targets.len();
+        let (rank, wrapped, range) = if place == run.anchor {
+            if tally.eligible.is_some() {
+                (0, false, tally.eligible)
+            } else {
+                (n, true, if previous { tally.last } else { tally.first })
+            }
+        } else if previous {
+            ((run.anchor + n - place) % n, place > run.anchor, tally.last)
+        } else {
+            (
+                (place + n - run.anchor) % n,
+                place < run.anchor,
+                tally.first,
+            )
+        };
+        if let Some(range) = range
+            && (run.wrap || !wrapped)
+        {
+            let fallback = if previous && range.end == seen.extent {
+                if place == run.anchor && !wrapped {
+                    tally.preceding_eligible
+                } else {
+                    tally.penultimate
+                }
+            } else {
+                None
+            };
+            for range in std::iter::once(range).chain(fallback) {
+                run.candidates.push(Candidate {
+                    rank,
+                    wrapped,
+                    tab,
+                    of: seen.of.clone(),
+                    range,
+                    extent: seen.extent,
+                });
+            }
+        }
+        run.held_stream = run
+            .candidates
+            .iter()
+            .min_by_key(|candidate| candidate.rank)
+            .map(|candidate| candidate.tab)
+            .filter(|tab| target_is_stream(owner, *tab));
+    }
+
+    /// Pass by a tab that has no text to search. It is not loaded for that: ede
+    /// cannot open its file either.
+    fn leave_out(&mut self, tab: TabId, left: Left) {
+        if matches!(left, Left::Special | Left::Unreadable) {
+            self.status.skipped.add(left);
+        }
+        self.unopenable.insert(tab);
+        self.status.outcomes.push(Outcome {
+            tab,
+            count: 0,
+            revision: None,
+            message: format!("Skipped: {UNAVAILABLE}"),
+        });
+    }
+
+    /// Have the tab loaded that has the match to go to. Returns whether that is
+    /// done, or there is nothing to load.
+    fn reach_candidate(&mut self, owner: &mut Coordinator, run: &mut Run) -> Result<bool, Error> {
+        loop {
+            let best = run.candidates.iter().min_by_key(|candidate| candidate.rank);
+            let Some(best) = best.filter(|best| matches!(best.of, Origin::Unread(_))) else {
+                return Ok(true);
+            };
+            let tab = best.tab;
+            if run.navigation != owner.view_cancel.search_navigation.load(Ordering::Acquire) {
+                return Ok(true);
+            }
+            if run.asked != Some(tab) {
+                run.asked = Some(tab);
+                if owner.need(tab).is_ok() {
+                    return Ok(false);
+                }
+            }
+            let has_document = |state: &TabState| state.screen.document.is_some();
+            if owner.loads_file(tab) || owner.state(tab).is_some_and(has_document) {
+                // The next poll sees that it is loaded.
+                return Ok(false);
+            }
+            run.candidates.retain(|candidate| candidate.tab != tab);
+        }
+    }
+}
+
+impl Run {
+    /// Whether a replacement can change `tab`, which is in `state`.
+    fn is_editable(&self, tab: TabId, state: &TabState) -> bool {
+        !self.read_only.contains(&tab) && state.capability != crate::search::Capability::ReadOnly
+    }
+}
+
+impl TabState {
+    /// Whether the text of a tab that is awake is there to be searched.
+    fn is_searchable(&self) -> bool {
+        self.rest == super::session::Rest::Awake
+            && self.info.is_some()
+            && !self.screen.loading
+            && self.pending_edit.is_none()
+    }
+}
+
+/// What a worker needs to look at tabs where their texts lie.
+struct Looker {
+    request: SearchRequest,
+    bound: u64,
+    resume: Option<Range<u64>>,
+    keep: Keep,
+    limit: u64,
+    cancel: Cancellation,
+    progress: Arc<Mutex<Progress>>,
+}
+
+impl Looker {
+    /// Look at `lying`, one after another. Those that there was no time for
+    /// are not in the answer.
+    fn look(self, lying: Vec<Lying>) -> Result<Finished, Error> {
+        let literal = self.request.query.compile()?;
+        let began = std::time::Instant::now();
+        let mut looked = Vec::with_capacity(lying.len());
+        for Lying { place, tab, text } in lying {
+            if !looked.is_empty() && began.elapsed() >= LOOK_FOR {
+                break;
+            }
+            self.cancel.check()?;
+            let found = self.look_at(tab, text, &literal);
+            let goes_on = matches!(found, Ok(_) | Err(Unseen::Refused(Refusal::Left(_))));
+            looked.push(Looked { place, tab, found });
+            if !goes_on {
+                break;
+            }
+        }
+        Ok(Finished::Looked(looked))
+    }
+
+    fn look_at(
+        &self,
+        tab: TabId,
+        text: LyingText,
+        literal: &crate::search::Literal,
+    ) -> Result<Seen, Unseen> {
+        let mut index = Writer::new(&self.keep);
+        let mut tally = Tally {
+            bound: self.bound,
+            backwards: self.request.operation == Operation::Previous,
+            resume: self.resume.clone(),
+            ..Tally::default()
+        };
+        let mut changes = false;
+        let snapshot = match text {
+            LyingText::Unread(source) => {
+                let (unread, text) = Unread::read(source, self.limit).map_err(Unseen::Refused)?;
+                literal
+                    .find_in(&text, &self.cancel, |range| {
+                        changes = changes || text[range.clone()] != self.request.replacement;
+                        let range = range.start as u64..range.end as u64;
+                        index.push(&range);
+                        tally.add(&range);
+                        true
+                    })
+                    .map_err(Unseen::Failed)?;
+                let of = Origin::Unread(Arc::new(unread));
+                return Ok(Seen {
+                    index: (index.finish(tab, of.clone(), None), index.failed),
+                    of,
+                    extent: text.len() as u64,
+                    tally,
+                    changes,
+                });
+            }
+            LyingText::Open(snapshot) => snapshot,
+            // The document has woken and gone to other files since. A wake
+            // reports it when they are lost.
+            LyingText::Closed(text) => text.open().map_err(|error| match error {
+                Error::WorkingCopyLost => Unseen::Refused(Refusal::Load),
+                error => Unseen::Failed(error),
+            })?,
+        };
+        let of = Origin::Document(snapshot.document(), snapshot.revision());
+        literal
+            .scan_admitted(
+                &snapshot,
+                &self.cancel,
+                ScanOptions::default(),
+                |range| {
+                    changes = changes
+                        || replacement_changes(&snapshot, &self.request, range, &self.cancel)?;
+                    let range = range.start().0..range.end().0;
+                    index.push(&range);
+                    tally.add(&range);
+                    Ok(true)
+                },
+                |progress| {
+                    if let Ok(mut slot) = self.progress.lock() {
+                        *slot = progress;
+                    }
+                },
+            )
+            .map_err(Unseen::Failed)?;
+        Ok(Seen {
+            index: (index.finish(tab, of.clone(), None), index.failed),
+            of,
+            extent: snapshot.len(),
+            tally,
+            changes,
+        })
+    }
+}
+
+/// Why a Replace All changes nothing: it would change `new` tabs or files that
+/// have no unsaved changes yet, and only `room` more can have some.
+fn too_many(new: usize, room: usize) -> String {
+    format!(
+        "Too many files: {} would be changed, {} more can hold unsaved changes. \
+         Save tabs or narrow the search.",
+        grouped(new as u64),
+        grouped(room as u64)
+    )
 }
 
 /// Case-folded matches may use the same bytes as the replacement.
@@ -2318,16 +3007,15 @@ impl State {
                 query: request.query.clone(),
                 scope,
                 scan,
+                known: owner.session_paths().into_iter().collect(),
                 seen: 0,
                 published: None,
                 examined: 0,
                 walking: true,
             });
-        } else if same {
-            let open = owner.session_identities();
-            self.results
-                .files
-                .retain(|file| !owner.session_has_file(file, &open));
+        } else if let Some(search) = self.folder.as_ref().filter(|_| same) {
+            let opened = owner.opened_since(&search.known);
+            self.results.files.retain(|file| !opened.has(file));
         } else {
             self.clear_folder();
         }
@@ -2374,22 +3062,15 @@ impl State {
         let finished = search.walking && done;
         search.walking = !done;
         let mut changed = false;
-        let open = if new.is_empty() {
-            std::collections::HashSet::new()
-        } else {
-            owner.session_identities()
-        };
-        let rows: u64 = new
-            .iter()
-            .filter(|file| !owner.session_has_file(file, &open))
-            .map(|file| file.hits.len() as u64)
-            .sum();
-        let added = new
-            .into_iter()
-            .filter(|file| !owner.session_has_file(file, &open));
         let before = self.results.files.len();
-        self.results.files.extend(added);
+        if !new.is_empty() {
+            let opened = owner.opened_since(&search.known);
+            let added = new.into_iter().filter(|file| !opened.has(file));
+            self.results.files.extend(added);
+        }
         if self.results.files.len() != before {
+            let added = self.results.files[before..].iter();
+            let rows: u64 = added.map(|file| file.hits.len() as u64).sum();
             // Unopened files are listed after every tab, so earlier rows keep
             // their places and the page generation stays valid.
             self.status.rows.count += rows;
@@ -2409,7 +3090,7 @@ impl State {
         changed |= self.status.folder.is_none() || finished;
         let shown = search.examined.max(if done { examined } else { 0 });
         // A highlight pass does not hold the status line or the count.
-        let idle = !self.searching_tabs() && self.opening.is_none();
+        let idle = !self.searching_tabs();
         // The tab search finished: show the scan's progress, or complete the
         // message and count if the scan finished first.
         let searching = (idle && !done).then(|| progress_message(shown));
@@ -2490,7 +3171,7 @@ impl State {
     ///
     /// The count is complete when the folder scan was (`complete`) and every
     /// tab Replace All can change was searched to its end. Replace All
-    /// skips a tab whose load failed (`!`), a read-only tab (a stream, a web
+    /// skips a tab whose file cannot be opened (`!`), a read-only tab (a stream, a web
     /// page, a saved-version comparison) and a tab closed since, so their
     /// outcomes do not make the count incomplete: a failed tab, or a log
     /// that keeps growing, would otherwise block every Replace All of the
@@ -2508,7 +3189,9 @@ impl State {
             file_matches: self.results.files.iter().map(|file| file.count).sum(),
             complete: complete
                 && self.status.outcomes.iter().all(|outcome| {
-                    outcome.message == "Complete" || !owner.replaceable(outcome.tab)
+                    outcome.message == "Complete"
+                        || !owner.replaceable(outcome.tab)
+                        || self.unopenable.contains(&outcome.tab)
                 }),
             limited: self
                 .status
@@ -2518,9 +3201,9 @@ impl State {
         }
     }
 
-    /// Open the unopened files a confirmed Replace All will change. Returns
-    /// whether the request was taken (opening, or refused); false means no
-    /// unopened files are involved and the replacement runs on tabs now.
+    /// Add a tab for each unopened file that a confirmed Replace All will
+    /// change, and to the tabs that `request` is for. The answer is an error
+    /// when it cannot be done, and then nothing has changed.
     ///
     /// The request must match the folder search whose count was confirmed:
     /// when that search is gone (invalidated since) or is for another query
@@ -2530,124 +3213,57 @@ impl State {
     fn open_for_replace(
         &mut self,
         owner: &mut Coordinator,
-        request: &SearchRequest,
-    ) -> Result<bool, Error> {
-        let refuse = |state: &mut Self, message: String| {
-            // A refusal after the files opened ends that Replace All: what
-            // it expected of them must not be reported by a later one.
-            state.expect.clear();
-            state.refresh_busy();
-            state.status.replacing = false;
-            state.status.rows.error = Some(message.clone());
-            state.status.message = message;
-            Ok(true)
+        request: &mut SearchRequest,
+    ) -> Result<Result<(), String>, Error> {
+        // Without them only the tabs would be replaced: the counted results
+        // were invalidated after the confirmation was shown.
+        let Some(search) = self.folder.as_ref().filter(|search| {
+            search.query == request.query && Some(&search.scope) == request.folder.as_ref()
+        }) else {
+            return Ok(Err(CHANGED.into()));
         };
-        let Some(search) = &self.folder else {
-            // The counted results were invalidated after the confirmation
-            // was shown; only the tabs would be replaced.
-            return refuse(self, "Results changed; press Replace All again".into());
-        };
-        if search.query != request.query || Some(&search.scope) != request.folder.as_ref() {
-            return refuse(self, "Results changed; press Replace All again".into());
-        }
         if !search.scan.read(|progress| progress.done) {
-            return refuse(self, "Wait for the search to finish".into());
+            return Ok(Err("Wait for the search to finish".into()));
         }
         if self.uncounted.iter().any(|tab| owner.replaceable(*tab)) {
-            return refuse(self, "Results changed; press Replace All again".into());
+            return Ok(Err(CHANGED.into()));
         }
         // A file open in a tab, under any path, is replaced there.
-        let open = owner.session_identities();
-        let files: Vec<Arc<FileMatches>> = self
-            .results
-            .files
-            .iter()
-            .filter(|file| !owner.session_has_file(file, &open))
-            .cloned()
-            .collect();
-        if files.is_empty() {
-            return Ok(false);
+        let opened = owner.opened_since(&search.known);
+        self.results.files.retain(|file| !opened.has(file));
+        if self.results.files.is_empty() {
+            return Ok(Ok(()));
         }
-        if self.run.is_some() {
-            self.cancel(false);
-        }
-        self.expect = files
-            .iter()
-            .map(|file| (file.path.clone(), file.label.clone(), file.count))
-            .collect();
-        for file in &files {
-            // A failure is reported by the open itself and in the Summary
-            // once the replacement finishes.
-            let opened = owner.add_named(&file.path, false).and_then(|()| {
-                match owner.session_tab_at(&file.path) {
-                    Some(tab) => owner.need(tab),
-                    None => Ok(()),
-                }
+        if let Some(room) = owner.room_for_unsaved()? {
+            let counted = self.status.outcomes.iter().filter(|outcome| {
+                outcome.count != 0
+                    && owner.replaceable(outcome.tab)
+                    && !owner.may_have_unsaved(outcome.tab)
             });
-            if let Err(error) = opened {
-                owner.open_error(&file.path, &error);
+            let new = self.results.files.len() + counted.count();
+            if new > room {
+                return Ok(Err(too_many(new, room)));
             }
         }
-        self.opening = Some(Opening {
-            request: request.clone(),
-            paths: files.iter().map(|file| file.path.clone()).collect(),
+        // They are searched as tabs now. A file that has no tab after this was
+        // refused, which the open itself reports, and so does the Summary once
+        // the replacement finishes.
+        let files = std::mem::take(&mut self.results.files);
+        owner.add_files(files.iter().map(|file| file.path.clone()).collect());
+        let tabs = owner.session_files();
+        let expected = files.iter().map(|file| {
+            let tab = tabs.get(file.path.as_path()).copied();
+            (tab, file.label.clone(), file.count)
         });
-        self.refresh_busy();
-        self.status.replacing = true;
-        self.status.message = format!(
-            "Opening {} {} for Replace All",
-            grouped(files.len() as u64),
-            plural(files.len() as u64, "file", "files")
-        );
-        Ok(true)
-    }
-
-    /// Start the confirmed Replace All once every file it opened has loaded
-    /// (or failed to open).
-    fn poll_opening(&mut self, owner: &mut Coordinator) -> Result<bool, Error> {
-        let Some(opening) = &self.opening else {
-            return Ok(false);
-        };
-        // A run cancelled to make way is reaped by `poll_run` first.
-        if self.run.is_some() {
-            return Ok(false);
-        }
-        // A tab whose load failed is done too: it is reported in Summary.
-        let loading = opening.paths.iter().any(|path| {
-            owner.session_tab_at(path).is_some_and(|tab| {
-                owner.state(tab).is_none_or(|state| {
-                    state.screen.loading
-                        || (state.rest == super::session::Rest::Awake
-                            && state.info.is_none()
-                            && !state.open_failed)
-                })
-            })
-        });
-        if loading {
-            return Ok(false);
-        }
-        let opening = self.opening.take().ok_or(Error::CorruptStorage)?;
-        // Opened files are searched as tabs now; files that failed to open
-        // are not tried again.
-        self.results
-            .files
-            .retain(|file| !opening.paths.contains(&file.path));
-        let mut request = opening.request;
-        // A request bound to the tabs that existed at dispatch also covers
-        // the tabs this Replace All just opened.
+        self.expect = expected.collect();
+        // A request bound to the tabs that existed at dispatch covers these too.
         if let Some(scope) = &mut request.replacement_scope {
-            for tab in opening
-                .paths
-                .iter()
-                .filter_map(|path| owner.session_tab_at(path))
-            {
-                if !scope.tabs.iter().any(|(id, _)| *id == tab) {
-                    scope.tabs.push((tab, false));
-                }
-            }
+            let bound: HashSet<TabId> = scope.tabs.iter().map(|(tab, _)| *tab).collect();
+            let added = self.expect.iter().filter_map(|(tab, ..)| *tab);
+            let added = added.filter(|tab| !bound.contains(tab));
+            scope.tabs.extend(added.map(|tab| (tab, false)));
         }
-        self.start(owner, request, true)?;
-        Ok(true)
+        Ok(Ok(()))
     }
 
     /// Open the file of an unopened file's result in this session and
@@ -2766,6 +3382,42 @@ impl State {
 }
 
 impl Coordinator {
+    /// A snapshot for a search, of a document that is awake. Unlike
+    /// [`Self::background_snapshot`], this is no use of the tab.
+    fn snapshot_for_search(&mut self, id: TabId, document: DocumentId) -> Result<Snapshot, Error> {
+        let live = self.state(id).and_then(|state| state.live.as_ref());
+        if let Some(snapshot) = live.and_then(|live| live.snapshot.as_ref()) {
+            return snapshot.duplicate_live();
+        }
+        match self.call_background(Request::BackgroundSnapshot(document))? {
+            Response::Snapshot(snapshot) => Ok(snapshot),
+            _ => Err(Error::CorruptStorage),
+        }
+    }
+
+    /// Where a document that sleeps has its text.
+    fn closed_text(&mut self, document: DocumentId) -> Result<Box<document::ClosedText>, Error> {
+        match self.call_background(Request::ClosedText(document))? {
+            Response::ClosedText(text) => Ok(text),
+            _ => Err(Error::CorruptStorage),
+        }
+    }
+
+    /// Whether `tab` is among those that count as having unsaved changes.
+    fn may_have_unsaved(&self, tab: TabId) -> bool {
+        let entry = self.tabs.with_id(tab);
+        entry.is_some_and(|tab| tab.shared.as_ref().is_some_and(|shared| shared.claim))
+    }
+
+    /// What the tab strip calls `tab`.
+    fn label_of(&self, tab: TabId) -> Arc<str> {
+        let summary = self.summaries.iter().find(|summary| summary.id == tab);
+        summary.map_or_else(
+            || format!("Tab {}", tab.0).into(),
+            |summary| summary.label.to_string().into(),
+        )
+    }
+
     /// Whether Replace All can change `tab`: it is open and editable and
     /// its load did not fail. A tab that is still loading counts, since it
     /// will be editable once loaded.
@@ -2789,28 +3441,19 @@ impl Coordinator {
             .map(|tab| tab.id)
     }
 
-    /// The device and inode of each file open in this session's tabs.
-    fn session_identities(&self) -> std::collections::HashSet<crate::app::folder::tree::Identity> {
+    /// The files of this session's tabs, except those whose paths are `known`:
+    /// opened since a folder scan that left the known ones out.
+    fn opened_since(&self, known: &HashSet<PathBuf>) -> OpenFiles {
         use std::os::unix::fs::MetadataExt;
-        self.session_paths()
-            .iter()
-            .filter_map(|path| std::fs::metadata(path).ok())
-            .map(|metadata| (metadata.dev(), metadata.ino()))
-            .collect()
-    }
-
-    /// Whether an unopened file's result is now open in this session, by
-    /// its path or, through another path such as a link, by its identity
-    /// (`open`, from [`Self::session_identities`]).
-    fn session_has_file(
-        &self,
-        file: &FileMatches,
-        open: &std::collections::HashSet<crate::app::folder::tree::Identity>,
-    ) -> bool {
-        self.session_tab_at(&file.path).is_some()
-            || file
-                .identity
-                .is_some_and(|identity| open.contains(&identity))
+        let mut paths: HashSet<PathBuf> = self.session_paths().into_iter().collect();
+        paths.retain(|path| !known.contains(path));
+        let found = paths.iter().filter_map(|path| std::fs::metadata(path).ok());
+        OpenFiles {
+            identities: found
+                .map(|metadata| (metadata.dev(), metadata.ino()))
+                .collect(),
+            paths,
+        }
     }
 
     /// Paths of this session's tabs, which the folder scan leaves to the tab search.
@@ -3620,9 +4263,9 @@ mod tests {
         assert!(worker.search.status.folder.is_none());
     }
 
-    /// Count, then confirm a folder Replace All without polling, so the
-    /// files it opens are still loading.
-    fn start_opening(root: &Path) -> (Coordinator, TabId) {
+    /// Count, then confirm a folder Replace All without polling, so none of
+    /// the files that it has added as tabs is loaded or changed yet.
+    fn start_replacing(root: &Path) -> (Coordinator, TabId) {
         let mut worker = coordinator(OpenOptions::default());
         worker.add_new().unwrap();
         let other = worker.tab.screen.tab.unwrap();
@@ -3635,39 +4278,35 @@ mod tests {
         worker
             .action(Action::Search(find(root, Operation::ReplaceAll)))
             .unwrap();
-        assert!(worker.search.opening.is_some() && worker.search.status.busy);
+        assert!(worker.search.run.is_some() && worker.search.status.replacing);
+        assert!(worker.search.status.busy);
         (worker, other)
     }
 
-    /// Cancel during the opening phase: nothing is replaced, the window is
-    /// idle again, and a later Replace All reports nothing stale.
+    /// Cancel before the first change: nothing is replaced, the window is idle
+    /// again, and a later Replace All reports nothing stale.
     #[test]
-    fn cancelling_replace_all_while_files_open_changes_nothing() {
+    fn cancelling_replace_all_before_its_first_change_changes_nothing() {
         let dir = sample();
         let root = dir.path();
-        let (mut worker, _) = start_opening(root);
+        let (mut worker, _) = start_replacing(root);
         worker.action(Action::CancelSearch).unwrap();
+        settle(&mut worker);
         assert!(!worker.search.status.busy && !worker.search.status.replacing);
         assert_eq!(
-            worker.search.status.message,
-            "Replace All cancelled; opened files are unchanged"
+            worker.search.tab_message.as_deref(),
+            None,
+            "the last message is out"
         );
-        settle(&mut worker);
-        // The opened files finish loading through the normal polling. A
-        // load that completes inside a foreground call below is only applied
-        // by that polling, which `open_and_switch` does not run.
-        let deadline = crate::test_support::deadline();
-        while worker.opening.is_some()
-            || worker.tabs.iter().any(|tab| {
-                worker
-                    .state(tab.id)
-                    .is_some_and(|state| state.screen.loading)
-            })
-        {
-            assert!(Instant::now() < deadline, "opened files did not load");
-            worker.poll_background();
-            thread::yield_now();
-        }
+        assert!(
+            worker
+                .search
+                .status
+                .message
+                .starts_with("Cancelled; 0 processed; 0 changed documents"),
+            "{}",
+            worker.search.status.message
+        );
         assert_eq!(contents(&mut worker), "one");
         for (name, text) in [("sub/b.txt", "x one one\n"), ("a.txt", "one\n")] {
             worker.open_and_switch(&root.join(name)).unwrap();
@@ -3684,16 +4323,16 @@ mod tests {
         );
     }
 
-    /// Closing a tab during the opening phase happens at once and drops the
-    /// Replace All, rather than waiting for a later search.
+    /// Closing a tab ends a Replace All, which has not changed anything yet, and
+    /// happens as soon as its worker is done.
     #[test]
-    fn closing_a_tab_while_files_open_is_not_deferred() {
+    fn closing_a_tab_ends_a_replace_all_that_has_just_begun() {
         let dir = sample();
-        let (mut worker, other) = start_opening(dir.path());
+        let (mut worker, other) = start_replacing(dir.path());
         worker.action(Action::RemoveTab(other)).unwrap();
-        assert!(!worker.tabs.with_id(other).is_some());
-        assert!(worker.search.opening.is_none() && !worker.search.status.busy);
         settle(&mut worker);
+        assert!(worker.tabs.with_id(other).is_none());
+        assert!(worker.search.run.is_none() && !worker.search.status.busy);
         assert_eq!(contents(&mut worker), "one");
     }
 
@@ -4067,17 +4706,7 @@ mod tests {
     fn a_cancelled_replace_all_does_not_say_its_files_changed() {
         let dir = sample();
         let root = dir.path();
-        let (mut worker, _) = start_opening(root);
-        let deadline = crate::test_support::deadline();
-        while worker.search.opening.is_some() {
-            assert!(Instant::now() < deadline, "files did not open");
-            worker.poll_background();
-            thread::yield_now();
-        }
-        assert!(
-            worker.search.run.is_some() && worker.search.status.replacing,
-            "fixture: the replacement run is in flight"
-        );
+        let (mut worker, _) = start_replacing(root);
         worker.action(Action::CancelSearch).unwrap();
         settle(&mut worker);
         assert_eq!(

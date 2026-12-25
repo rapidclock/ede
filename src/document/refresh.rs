@@ -33,6 +33,11 @@ impl FileObservation {
     pub(super) fn new(resolved: PathBuf, version: Version) -> Self {
         Self { resolved, version }
     }
+    /// Whether `file`, which this was observed of, has not been written to since.
+    pub(crate) fn is_still(&self, file: &std::fs::File) -> bool {
+        file.metadata()
+            .is_ok_and(|metadata| Version::of(&metadata) == self.version)
+    }
     /// Persist only the identity and version needed to bind initial view coordinates.
     pub(crate) fn session_version(&self) -> crate::recovery::catalog::NamedVersion {
         let version = &self.version;
@@ -50,6 +55,13 @@ impl FileObservation {
 pub(crate) fn observe(path: &Path) -> Result<FileObservation, Error> {
     let (_, resolved, version) = platform::open(path)?;
     Ok(FileObservation { resolved, version })
+}
+
+/// Open a file to read it, with the observation that a document loaded from it
+/// now would have (see [`DocumentInfo::file_observation`]).
+pub(crate) fn open_observed(path: &Path) -> Result<(std::fs::File, FileObservation), Error> {
+    let (file, resolved, version) = platform::open(path)?;
+    Ok((file, FileObservation { resolved, version }))
 }
 
 /// Immutable input captured by the owner; expensive preparation is independent of it.

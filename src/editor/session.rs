@@ -10,7 +10,7 @@ mod tabs;
 mod undo_views;
 mod view_file;
 use conflicts::Reopen;
-pub(super) use rest::{LOAD_WAIT, Rest};
+pub(super) use rest::{Borrowed, LOAD_WAIT, Rest};
 pub(super) use tabs::Tabs;
 use undo_views::UndoViews;
 
@@ -838,13 +838,22 @@ impl Coordinator {
         state.screen.path.as_deref().filter(|_| opens)
     }
 
-    /// Open the files named on the command line without showing them. Their
-    /// rows are published together, however many there are.
-    fn add_files(&mut self, paths: Vec<PathBuf>) {
+    /// The files that this session has open, each with its tab.
+    pub(super) fn session_files(&self) -> HashMap<&Path, TabId> {
         let scope = self.session_scope();
         let tabs = self.tabs.iter().filter(|tab| tab.scope == scope);
-        let open = tabs.filter_map(|tab| Some((self.file_of(tab)?.as_os_str().to_owned(), tab.id)));
-        let mut open: HashMap<OsString, TabId> = open.collect();
+        tabs.filter_map(|tab| Some((self.file_of(tab)?, tab.id)))
+            .collect()
+    }
+
+    /// Open `paths` without showing or loading them. Their rows are published
+    /// together, however many there are.
+    pub(super) fn add_files(&mut self, paths: Vec<PathBuf>) {
+        let scope = self.session_scope();
+        let open = self.session_files().into_iter();
+        let mut open: HashMap<OsString, TabId> = open
+            .map(|(path, id)| (path.as_os_str().to_owned(), id))
+            .collect();
         let mut added = Vec::new();
         for path in paths {
             let path = absolute(&self.launch_directory, &path);
