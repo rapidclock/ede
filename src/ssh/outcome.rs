@@ -426,7 +426,7 @@ impl End<'_> {
             let other = self.other.last().filter(|_| !self.own.is_used);
             return Outcome::Other(other.map(clean).ok_or(self.status));
         };
-        if last.contains("terminating,") && !self.notes.answered {
+        if last.contains("terminating,") {
             return Outcome::BadOptions(self.own.before_last(1).map(clean));
         }
         // The server's words can have several lines. The first one is enough.

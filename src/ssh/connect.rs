@@ -1971,6 +1971,23 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
         assert_eq!(asked(&connection).before, ["Then this."]);
     }
 
+    /// The last line that says why counts, in ede's words.
+    #[test]
+    fn a_lost_connection_has_a_reason() {
+        let fixture = stand_in(
+            "greet; while [ ! -e \"$0.go\" ]; do sleep 0.02; done\n\
+             own 'Connection closed'; own 'Timeout, server h not responding.'\n\
+             own 'run: rm -r x'; exit 255",
+        );
+        let connection = fixture.ssh().connect(web1()).unwrap();
+        assert!(!logged_in(&connection));
+        fs::write(fixture.root().join("ssh.go"), "").unwrap();
+        match next(&connection) {
+            Event::Dropped(reason) => assert_eq!(reason, "the server stopped answering"),
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// Lines without end are no progress.
     #[test]
     fn a_server_that_only_writes_is_given_up() {
