@@ -100,6 +100,14 @@ Times are measured from the drop.
   | Refused on the way, Not trusted on the way | `ssh could not log in on the way`, `ssh did not trust a host on the way` |
   | The Session's ede target is gone (stage 07) | `buildbox is no longer a target in Settings > SSH` |
 
+- A server can write lines among `ssh`'s own, and `ssh` can end
+  without a word after the login. Stage 06 has the rules for that
+  ([How a login attempt ends](06_logging_in.md#how-a-login-attempt-ends)).
+  For a try they mean: an `ssh` that ends after the login and before
+  file transfer gives Unreachable with `The connection ended before
+  file transfer began`, and the schedule goes on. When its last line
+  speaks of a refusal or of a key that is not trusted, the result is
+  Refused or Not trusted, without a line of `ssh`, and final.
 - The same holds through a jump host: a jump host that refuses the login
   or whose key changed ends the schedule and is not tried for an hour
   ([stage 06](06_logging_in.md#results-on-the-way)). With two or more
@@ -145,7 +153,7 @@ Status line, once per change of state, whichever Session is on screen:
 
 | Moment | Text |
 | --- | --- |
-| Drop | `Connection to web1 lost: REASON. Reconnecting…` with `ssh`'s last line as the reason, or `no answer for 45 s` |
+| Drop | `Connection to web1 lost: REASON. Reconnecting…` with [stage 06's reason of a drop](06_logging_in.md#results-on-the-way), or `no answer for 45 s` |
 | Success | `Reconnected to web1 after 42 s` |
 | Paused | `No connection to web1 for 1 hour. ede stopped trying; use Reconnect.` |
 | Needs you | `web1 needs you: REASON. Use Reconnect.` |

@@ -66,6 +66,14 @@ ssh -F GENERATED -E LOG
     waiting for a writer (`O_NONBLOCK`), before it starts `ssh`. With `-E`, `ssh` writes its own messages there and not
     to its standard error. ede removes the name when the first line has
     arrived or `ssh` has ended; nothing of it is ever stored.
+  - **A server's words among them.** `ssh` prints some words of the
+    server on its own stream, with their line breaks: the instruction
+    that comes with a server's question, a debug message, the text with
+    which a server ends the connection, the ID in a certificate. Tried
+    with a PAM server: the lines of such an instruction arrive there
+    with nothing in front. So a line on this stream is not always
+    `ssh`'s. The rules for that are under
+    [How a login attempt ends](#how-a-login-attempt-ends).
   - **Other lines.** The standard error pipe carries everything else: the
     text a server sends before the login is finished (its banner), the
     messages of a jump host's `ssh` (which `ssh` starts itself, and which
@@ -76,16 +84,17 @@ ssh -F GENERATED -E LOG
     answered. Lines of that level start with `debug1: `. ede sets them
     aside, with three progress notes that the level adds without that
     start (`Authenticated to `, `Transferred: sent `, `Bytes per second:
-    sent `): they are never shown and never decide. Lines that start
-    with `debug2: ` or `debug3: ` are set aside in the same way: a jump
+    sent `): they are never shown and are never the line that decides.
+    ede notes some of them when they arrive. Lines that start with
+    `debug2: ` or `debug3: ` are set aside in the same way: a jump
     host's `ssh` can print them on the other stream.
   - ede reads both pipes all the time, so that `ssh` never waits for it.
   - One kind of message of `ssh`'s own still goes to standard error: a
     fault in its command line, which it finds before it opens `LOG`. ede
     writes that command line itself, so this shows a fault in ede or an
-    `ssh` that lacks an option. When `ssh` ends with nothing on its own
-    stream, the result is Other and the last line of the other stream is
-    shown.
+    `ssh` that lacks an option. When `ssh` ends with status 255 and
+    nothing on its own stream, the result is Other and the last line of
+    the other stream is shown.
   - Tested with OpenSSH 9.6 in fourteen cases, directly and through a
     jump host: a banner and the jump host's messages arrived only on the
     second stream, `ssh`'s own messages (the changed-key warning, a
@@ -97,6 +106,12 @@ ssh -F GENERATED -E LOG
   while no question is open. The result is Unreachable with the reason
   `No progress in 120 seconds`. `ConnectTimeout 15` from stage 05 limits
   the time to reach the server.
+  - Progress is: the first time one of these is noted (the server
+    answered, the user is logged in, a key was newly accepted, the key
+    is not checked, the key has changed), a question that arrives, an
+    answer, and a question that closes.
+  - Lines and bytes alone are no progress. A server could write them
+    without end.
 - **Ending after the login.** ede first ends the commands in flight
   (below), then closes the pipe to `ssh`; `ssh` exits by itself. ede
   waits 2 seconds, sends `SIGTERM`, waits 1 second, sends `SIGKILL`.
@@ -107,11 +122,19 @@ ssh -F GENERATED -E LOG
   it started: a proxy command and a jump host's `ssh`.
 - When ede quits, it ends every Connection and waits up to 8 seconds for
   that.
-- **When ede dies** (crash or `kill -9`), every pipe closes with it. `ssh`
-  exits by itself, and so do the commands, because of the form below.
-  Measured with a command in flight: the command on the server was gone
-  within 0.5 seconds and both `ssh` processes within 1.5. No login
-  outlives ede.
+- **When ede dies** (crash or `kill -9`), every pipe closes with it.
+  After the login `ssh` exits by itself, and so do the commands, because
+  of the form below. Measured with a command in flight: the command on
+  the server was gone within 0.5 seconds and both `ssh` processes within
+  1.5.
+  - During a login `ssh` does not look at its input, so a closed pipe
+    does not end it.
+  - On Linux the system ends every `ssh` that ede started with `SIGKILL`
+    when ede dies (`PR_SET_PDEATHSIG`). The signal is tied to the thread
+    that started the `ssh`. That thread stays until the `ssh` has ended.
+  - macOS has nothing like it. There an `ssh` that has not logged in
+    yet stays until the server ends the login, which is 2 minutes later
+    with the usual `LoginGraceTime` of `sshd`.
 
 ### Commands on the server
 
@@ -225,7 +248,9 @@ argument does nothing but this, before any other start-up work:
 Frames on the socket: `u32` length (big-endian, at most 16 KiB) then the
 bytes. Request: token, prompt kind (one byte: `0` empty, `1` confirm, `2`
 none), question. Reply: one byte (`0` answer, `1` no), then the answer.
-A helper has 5 seconds to send its request.
+A helper has 5 seconds to send its request. ede writes a reply without
+waiting, because the memory area is locked meanwhile and the interface
+needs it. The socket's buffer has room for the longest answer.
 
 The Instance answers a connection only when all of these hold; otherwise
 it closes it without a reply:
@@ -306,9 +331,11 @@ terminal, and text wraps. What arrived since the previous question (for
 example `Permission denied, please try again.`) is shown above the
 question, at most 4 lines of either stream, in the order they arrived,
 each indented by two blanks, at most 256 characters long and without
-control characters. ede does not say who wrote them, because it can not
-always tell: a server's heading for its own question arrives among
-`ssh`'s lines, and a banner or a jump host's `ssh` on the other stream.
+control characters; a tab is shown as a blank. ede does not say who
+wrote them, because it can not always tell: a server's heading for its
+own question arrives among `ssh`'s lines, and a banner or a jump host's
+`ssh` on the other stream. A question's text is made safe in the same
+way when it arrives, before it is broken into lines.
 
 - **A layer of its own.** The dialog opens over everything, also over
   Settings and over another dialog of ede. What is under it keeps its
@@ -320,6 +347,10 @@ always tell: a server's heading for its own question arrives among
   move between the buttons. Space or Enter presses the button with the
   focus. Escape is Cancel, No in the dialog with `[Yes] [No]`, and OK in
   the changed key dialog.
+- **A key that is held.** Where the terminal tells that a key repeats,
+  the repeats never answer a question: Enter, Escape, and Space on a
+  button or box do nothing. The key that started the login can still be
+  down when a question comes. A held key still types into the field.
 - **The mouse.** A click acts when the button is released on the part
   where it was pressed.
 - **Long text.** The field, the box and the buttons are always on
@@ -329,7 +360,8 @@ always tell: a server's heading for its own question arrives among
   only one line fits.
 - **Small terminals.** When the dialog does not fit, the blank lines go
   first, then the notes below the box. In a terminal smaller than 40
-  columns by 8 lines only Escape works.
+  columns by 8 lines only Escape works. Nothing is typed, pasted or
+  removed from the field there, and Space presses nothing.
 
 ### Password
 
@@ -485,6 +517,10 @@ field does.
 - **Wiped** when ede quits, when the user disconnects the target (stages
   08 and 11), when the server refuses it, and with **Forget** below. Wiping
   overwrites the bytes with zeros in a way the compiler can not remove.
+- **A target that is gone.** A target of ede that was renamed or deleted
+  has no page with Forget any more. Its password is wiped when Settings
+  is closed and the saved settings have no target of that name. A
+  change that is not saved wipes nothing.
 - **Forget.** While a password is remembered for a target, its Settings
   page shows `Remembered until ede closes: password  [Forget]` above the
   Server heading. An ssh config host's page shows it too.
@@ -496,6 +532,9 @@ field does.
   the login to succeed. An answer is kept for remembering only while two
   places stay free, for the next question and a paste into it.
   - It is kept out of swap (`mlock`).
+  - It is not copied into the programs that ede starts, not even
+    between `fork` and `exec` (`MADV_DONTFORK` on Linux, `minherit` with
+    `VM_INHERIT_NONE` on macOS).
   - On Linux it is left out of crash dumps (`MADV_DONTDUMP`), and when the
     first answer is remembered ede marks its process as not dumpable
     (`PR_SET_DUMPABLE` 0), which also stops other programs of the same user
@@ -517,22 +556,61 @@ as lines; a line ends with a line feed, and a carriage return before it is
 dropped. Set-aside lines are not kept and do not count toward the 8 KiB.
 A line longer than 8 KiB is cut there. What ede shows of a line has no
 control characters and no characters that change the direction of text.
+A tab becomes a blank.
+
 What ede needs to know of a whole attempt it notes **when the line
 arrives**, so that no amount of later text can push it out: that the
-server answered, that a key was newly accepted, and that `ssh` warned of
-a changed key. `ssh`'s reason is
-shown with ede's own sentence; ede never hides it.
+server answered, that `ssh` began to check the server's key, that the
+user is logged in, that a key was newly accepted, that `ssh` did not
+check the key, and that `ssh` warned of a changed key. `ssh`'s reason
+is shown with ede's own sentence. ede hides it only where the rules
+below say that the line may be a server's.
 
 - A sign fits a line when the line **contains** it (`ssh` puts the host or
   its own name in front of most messages).
-- **Only `ssh`'s own lines decide.** The result is taken from the
-  **last** of them that is not empty and not set aside, after `ssh` has
+- **Only `ssh`'s own stream decides.** The result is taken from its
+  **last** line that is not empty and not set aside, after `ssh` has
   ended. A banner can hold any text, and it never arrives on this stream.
-  The one text of a server that does is the heading of a question it asks
-  after its key was checked; it comes before `ssh`'s reason, which is why
-  the last line decides and no earlier one. The two exceptions are in the
-  table: Changed key also needs the kept line right before the last, and
-  Bad options shows that line.
+  Two exceptions are in the table: Changed key also needs the kept line
+  right before the last, and Bad options shows that line.
+- **A server can write on that stream too**
+  ([above](#how-ede-connects)), and `ssh` can end without a word of its
+  own. The next four rules are for that.
+- **The key check.** `ssh` begins to check the server's key with a line
+  that starts with `debug1: Server host key: ` or `debug1: Server host
+  certificate: `. It takes nothing from the server between that line and
+  its verdict on the key. When such a line arrives, ede drops every line
+  of this stream that it kept before. Changed key is given only when
+  such a line was seen. Without one, `Host key verification failed.`
+  gives Not trusted with that line alone.
+- **After the login.** ede notes a line that starts with `Authenticated
+  to ` when it arrives. Tried: after it, `ssh` can end with status 0 or
+  255 and no word of its own, and the last line is then one that the
+  server wrote. So when `ssh` ends with an exit status after that line,
+  no line of the stream is shown, and the result is never Changed key
+  and never holds a command. The first of these that fits decides:
+  1. The last line contains `Host key verification failed.`: Not
+     trusted, shown with that line alone.
+  2. The last line contains a sign of the Refused row: Refused, shown
+     with the sign alone, for example `Permission denied`.
+  3. The status is 255 and the last line does not contain `subsystem
+     request failed`: Unreachable, with the reason `The connection ended
+     before file transfer began`.
+  4. Anything else: No file transfer.
+- **The exit status.** `ssh` ends with status 255 when it failed itself.
+  The rows of the table from Changed key on are for that status. With
+  any other status before the login, the last line is not the reason:
+  the result is Other with `ssh stopped without a message (status N)`.
+  An `ssh` that a signal ended gives `ssh stopped without a message
+  (ended by a signal)`, before and after the login.
+- **A server that ends the connection.** `ssh` writes `Received
+  disconnect from ADDR port N:CODE: TEXT` and then, as its last line,
+  `Disconnected from ADDR port N`. When the last line starts with
+  `Disconnected from `, the last kept line that starts with `Received
+  disconnect from ` counts in its place. With a sign of the Refused row
+  it gives Refused (seen: `Too many authentication failures`), else
+  Unreachable. Only that one line is shown, also when the server's text
+  goes on over more lines.
 - **The server answered** when a line arrived on `ssh`'s own stream that
   starts with `debug1: Remote protocol version `: `ssh` has then
   exchanged greetings with the server, or with whatever stands in its
@@ -568,13 +646,13 @@ shown with ede's own sentence; ede never hides it.
 | ede can not start the login: no usable `ssh`, no answer of `ssh -G` in 5 seconds, no place for the ssh files, ede's own program file not found, no memory for a typed answer | Unavailable | The reason, for example `ssh did not answer in 5 seconds`, `ede could not find its own program, which ssh starts` or `ede has no memory left for a typed answer` |
 | The first bytes from the server are not an SFTP answer (a length over 256 KiB, or another type than `SSH_FXP_VERSION`) | Garbled start | `NAME prints text when a program logs in, which breaks file transfer. Look for a line that prints in a start-up file on the server, such as .bashrc. It began with: TEXT` (the first 60 bytes, without control characters) |
 | Last line `Host key verification failed.`, and the kept line right before it starts with `Host key for ` and ends with ` has changed and you have requested strict checking.` | Changed key | The [dialog below](#a-changed-server-key) |
-| `Host key verification failed.` otherwise | Not trusted | `ssh does not trust NAME:` and the kept line before it (for example `No ED25519 host key is known for web1 and you have requested strict checking.`), or the last line itself when there is none |
+| `Host key verification failed.` otherwise | Not trusted | `ssh does not trust NAME:` and the kept line before it (for example `No ED25519 host key is known for web1 and you have requested strict checking.`), or the last line itself when there is none or no key check was seen |
 | `Permission denied`, `Too many authentication failures`, `Authentication failed` | Refused | `NAME refused the login:` and its line |
 | `terminating,` | Bad options | `ssh refused the options:` and the kept line before the last, which names the option |
 | `subsystem request failed` | No file transfer | `NAME does not offer file transfer (SFTP), which ede needs.` |
-| `Could not resolve hostname`, `Connection refused`, `timed out`, `No route to host`, `Network is unreachable`, `Connection reset`, `Connection closed`, `kex_exchange_identification`, `Timeout, server`, `Broken pipe`, `stdio forwarding failed` | Unreachable | `Could not reach NAME:` and its line |
+| `Received disconnect from `, `Disconnected from `, `Could not resolve hostname`, `Connection refused`, `timed out`, `No route to host`, `Network is unreachable`, `Connection reset`, `Connection closed`, `kex_exchange_identification`, `Timeout, server`, `Broken pipe`, `stdio forwarding failed` | Unreachable | `Could not reach NAME:` and its line |
 | The 120 second limit | Unreachable | `Could not reach NAME:` and `No progress in 120 seconds` |
-| Anything else | Other | `ssh stopped:` and its last line, or `ssh stopped without a message (status N)`, or `ssh stopped without a message (ended by a signal)` |
+| Anything else | Other | `ssh stopped:` and its last line. With another status than 255, or without any line: `ssh stopped without a message (status N)`. After a signal: `ssh stopped without a message (ended by a signal)` |
 
 Where the text has two lines or more, the words of `ssh` and of others
 are on lines of their own, indented by two blanks.
@@ -614,8 +692,10 @@ ProxyCommand:`.
 After the login, a Connection that ends is a drop whatever was printed
 (stage 08). Its reason, for the status line, is the last line of either
 stream that arrived after the login and fits a sign of the Unreachable
-row, else `the connection ended`. A Connection that ede or the user ends
-is not a drop: its end is Cancelled.
+row, else `the connection ended`. A line that starts with `Disconnected
+from ` is not taken: the `Received disconnect from ` line before it
+says more. A Connection that ede or the user ends is not a drop: its
+end is Cancelled.
 
 ### A changed server key
 
@@ -646,9 +726,11 @@ options say otherwise, stops.
   fixed run of lines: `Offending KIND key in FILE:LINE`, on some builds
   two more (`remove with:` and an `ssh-keygen -f … -R …` line, each after
   blanks), then `Host key for HOST has changed and you have requested
-  strict checking.` and `Host key verification failed.` Text that a
-  server managed to put on this stream comes before that run and can not
-  stand inside it.
+  strict checking.` and `Host key verification failed.` A server can
+  put lines on this stream, but not between the line with which `ssh`
+  begins to check the key and its verdict. ede drops what it kept
+  before that line, and gives no Changed key without that line or after
+  the login ([How a login attempt ends](#how-a-login-attempt-ends)).
 - **Whose key.** `HOST` is taken from the `Host key for` line: the server
   as `ssh` names it, which is its `HostKeyAlias` when it has one and
   `[host]:port` for another port than 22. The sentence reads `The key
@@ -708,6 +790,9 @@ host has it too.
 2. The first content line of the page reads `Testing NAME…` and the button
    reads `[Stop]` while the test runs. Questions appear as dialogs. The
    second click of a double click on `[Test]` does not press `[Stop]`.
+   A key that is held on `[Test]` or `[Stop]` neither starts nor stops
+   a test. Enter or a click on the line `Testing NAME…` opens nothing
+   while the test runs.
 3. On success ede runs the `echo` probe and shows two lines, then ends the
    Connection:
    - `Logged in to NAME as USER.`
@@ -785,7 +870,8 @@ In the "SSH" section: how ede logs in (your `ssh`, your ssh-agent, your
 remembered and ssh-agent is the way; the changed-key behaviour with the
 three option combinations; Test; that the user's login shell on the server
 is not used for ede's commands and that text printed by start-up files
-breaks file transfer.
+breaks file transfer; what happens to a login when ede is killed, on
+Linux and on macOS.
 
 What "Remember until ede closes" protects, said plainly: the password is
 not written to any file, is not swapped to disk, and is not in a crash
@@ -817,17 +903,17 @@ the account; macOS gets it in stage 12.
 | C2 | **New server.** With an empty known-hosts file the New server dialog shows `ssh`'s text. Accept logs in and the key is in the file; a second Test asks nothing. Cancel ends as Cancelled, the file stays empty. With `UserKnownHostsFile=/dev/null` the dialog comes at every Test. |
 | C3 | **Passphrase.** A key with a passphrase: the dialog appears without a box; a wrong passphrase brings the dialog again with ede's line `that passphrase did not open the key`; the right one logs in; a second Test asks again. Through a jump host that uses the same key, the question comes twice (once from each `ssh`) and the line is not shown. With the key in an ssh-agent started by the test, nothing is asked. |
 | C4 | **Password** (stand-in, and `ssh_password_login` with a real server): the dialog, the box ticked; wrong then right; Cancel. |
-| C5 | **Remembering.** After a login with the box ticked, a second attempt asks nothing. A remembered answer is given once per attempt: when the stand-in asks the same question twice, the second is not answered from memory and the answer is wiped. It is not given for another target (also not for a second target with the same host, user and port), another user, another port or another question text. It is not given in an attempt in which the stand-in first printed `Warning: Permanently added 'h' (ED25519) to the list of known hosts.`, or the `Failed to add the host` line, also when the stand-in asks in the same instant as it prints (a test hook holds the reading thread back until the question has arrived). **Jump host:** a password question asked by a helper two levels below the attempt's `ssh` has no box, is not remembered and is never answered from memory, also when its text is the same as a remembered one. Forget wipes; quitting wipes (the area is all zeros before exit, checked through a test hook). With `UserKnownHostsFile` set to `/dev/null`, to `/dev/null /dev/null` or to `none` the box is not offered; with `/dev/null /k` it is. In an attempt in which the stand-in printed `debug1: Forcing accepting of host key for loopback/localhost.` the box is not offered and nothing is remembered. With locking refused (the test puts a function that fails in the place of the system's call) the second line is shown and nothing is remembered; another test locks the area with the real call. |
+| C5 | **Remembering.** After a login with the box ticked, a second attempt asks nothing. A remembered answer is given once per attempt: when the stand-in asks the same question twice, the second is not answered from memory and the answer is wiped. It is not given for another target (also not for a second target with the same host, user and port), another user, another port or another question text. It is not given in an attempt in which the stand-in first printed `Warning: Permanently added 'h' (ED25519) to the list of known hosts.`, or the `Failed to add the host` line, also when the stand-in asks in the same instant as it prints (a test hook holds the reading thread back until the question has arrived). **Jump host:** a password question asked by a helper two levels below the attempt's `ssh` has no box, is not remembered and is never answered from memory, also when its text is the same as a remembered one. Forget wipes; quitting wipes (the area is all zeros before exit, checked through a test hook). With `UserKnownHostsFile` set to `/dev/null`, to `/dev/null /dev/null` or to `none` the box is not offered; with `/dev/null /k` it is. In an attempt in which the stand-in printed `debug1: Forcing accepting of host key for loopback/localhost.` the box is not offered and nothing is remembered. With locking refused (the test puts a function that fails in the place of the system's call) the second line is shown and nothing is remembered; another test locks the area with the real call. **A target that is gone:** after a target with a remembered password is renamed, the password stays while the change is not saved, and is wiped when Settings is closed and the saved settings have the new name. |
 | C6 | **The password is nowhere else.** A terminal test with the whole program and a stand-in `ssh`. The password is a unique string of 24 bytes, of which one half is typed and the other half pasted. After it was remembered and given from memory in a second Test, the test looks for both halves in every file under the profile, the config folder, ede's ssh folder and the test's temporary folder, in the command line of ede, in the arguments of all processes and the environment that the stand-in `ssh` saw of itself, and in everything ede wrote to the terminal: no match. On Linux, a second process of the same user then fails to open `/proc/PID/mem` and `/proc/PID/environ` of ede (skipped with a printed reason when the test runs as root, who may always open them). `/proc/PID/status` has no line about "dumpable", so it is not looked at; a unit test asks the system (`PR_GET_DUMPABLE`) after the protection was set in a process of its own. A core file is not used as evidence: where one is written depends on the machine. On macOS the core limit has no test of its own. |
-| C7 | **Changed key.** After the server's host key is replaced: default options give the dialog with the `ssh-keygen -R` line and the result is final. With `HostKeyAlias myalias` the dialog names `myalias` and its command removes `myalias`; a name of the form `[h]:2222` is a case of the table test. With a stand-in `ssh` that writes the warning without the `remove with:` lines (as stock OpenSSH does), the command is built from the `Offending` and `Host key for` lines, with a `'` in the file's path quoted. **Earlier text is not trusted:** a stand-in that writes a complete warning with a command of its own, then `No ED25519 host key is known for h and you have requested strict checking.` and `Host key verification failed.`, gives Not trusted and no command; one that writes a forged warning, then 16 KiB of other lines, then the genuine run of lines, gives the dialog with the genuine host and command. With the jump host's key replaced, the result is "Not trusted on the way" with the hint to test the jump host, no dialog, and Test on the jump host itself gives the dialog with the jump host's name. With `StrictHostKeyChecking=no` and a key, the login succeeds with the warning. With `StrictHostKeyChecking=no` and a password only (stand-in), the result is Refused with the "turned password login off" text. With `/dev/null` as well, the login succeeds with no warning. |
-| C8 | **Results.** For each row of the result table, a real cause where one exists (closed port, unknown host name, a key the server does not know, a bad option, a server without the SFTP subsystem, a server that accepts the connection and stays silent past a shortened limit, an account whose start-up file prints a line before a non-internal file transfer program) and a stand-in otherwise, gives the result and the text of the table. **Set-aside lines:** a stand-in that writes `subsystem request failed on channel 0`, then `debug1: Exit status -1` and `Transferred: sent 1, received 1 bytes`, gives No file transfer; a bad option in the generated file, with `debug1:` lines between its two lines, shows the line that names the option. Lines that end with a carriage return and a line feed are recognized. **Jump host:** with a second fixture server as the jump, a jump that refuses the key gives "Refused on the way" and one whose host key was replaced gives "Not trusted on the way", both final and with the jump host's name from `ssh -G` in the hint; a jump that is down, and a server that is down behind a working jump, give Unreachable. A stand-in that adds `kex_exchange_identification: Connection closed by remote host` before the `UNKNOWN port 65535` line (as older versions do) gives the same results. **A jump host's banner:** a jump host whose banner is a complete changed-key warning with a command, in front of a listener that closes before it greets, gives "Not trusted on the way": no dialog, no command, and no line of the banner is called `ssh`'s. A jump host with the banner `Authorized users only.` in front of a listener that accepts and stays silent (with a short `ConnectTimeout`) gives Unreachable with `ssh`'s own `timed out` line. **Long output:** a stand-in that writes the greeting line, then 16 KiB of `debug1:` lines and 16 KiB of other lines, then `Connection closed by UNKNOWN port 65535`, with a banner on the other stream, still counts as answered (Unreachable; the banner decides nothing). **Banner:** a server whose banner holds a complete changed-key warning (`REMOTE HOST IDENTIFICATION HAS CHANGED`, an `Offending` line, `remove with:` and a command, `Host key verification failed.`) or `Permission denied`, and which then cuts the connection while a password is awaited, gives Unreachable, never Refused or Changed key, and no text of the banner is shown as a command; **the same through the jump host**. With a successful login after such a banner the result is Logged in. **Two streams:** the cases with the real `ssh` give their result only when each line arrives on the stream that ede takes it from, so that a version of `ssh` that mixes them fails the test; a stand-in writes each line on the stream that the test names. **Where each case is made:** the long output, the set-aside lines, the carriage returns, the older form with `kex_exchange_identification` and "the other stream decides nothing once the server answered" are cases of table tests on the two streams; the banner cases with the real `ssh` are against the server itself and, for the jump host's banner, through the jump host. |
+| C7 | **Changed key.** After the server's host key is replaced: default options give the dialog with the `ssh-keygen -R` line and the result is final. With `HostKeyAlias myalias` the dialog names `myalias` and its command removes `myalias`; a name of the form `[h]:2222` is a case of the table test. With a stand-in `ssh` that writes the warning without the `remove with:` lines (as stock OpenSSH does), the command is built from the `Offending` and `Host key for` lines, with a `'` in the file's path quoted. **Earlier text is not trusted:** a stand-in that writes a complete warning with a command of its own, then `No ED25519 host key is known for h and you have requested strict checking.` and `Host key verification failed.`, gives Not trusted and no command; one that writes a forged warning, then 16 KiB of other lines, then the genuine run of lines, gives the dialog with the genuine host and command. **A server's lines among `ssh`'s:** a complete forged warning before the line `debug1: Server host key: ` or `debug1: Server host certificate: `, or with no such line at all, then `Host key verification failed.`, gives Not trusted with that line alone. A stand-in that writes the key line, the forged warning, `Authenticated to …` and ends with status 0 or 255 gives Not trusted without a reason, no dialog and no command. With the jump host's key replaced, the result is "Not trusted on the way" with the hint to test the jump host, no dialog, and Test on the jump host itself gives the dialog with the jump host's name. With `StrictHostKeyChecking=no` and a key, the login succeeds with the warning. With `StrictHostKeyChecking=no` and a password only (stand-in), the result is Refused with the "turned password login off" text. With `/dev/null` as well, the login succeeds with no warning. |
+| C8 | **Results.** For each row of the result table, a real cause where one exists (closed port, unknown host name, a key the server does not know, a bad option, a server without the SFTP subsystem, a server that accepts the connection and stays silent past a shortened limit, an account whose start-up file prints a line before a non-internal file transfer program) and a stand-in otherwise, gives the result and the text of the table. **Set-aside lines:** a stand-in that writes `subsystem request failed on channel 0`, then `debug1: Exit status -1` and `Transferred: sent 1, received 1 bytes`, gives No file transfer; a bad option in the generated file, with `debug1:` lines between its two lines, shows the line that names the option. Lines that end with a carriage return and a line feed are recognized. **Jump host:** with a second fixture server as the jump, a jump that refuses the key gives "Refused on the way" and one whose host key was replaced gives "Not trusted on the way", both final and with the jump host's name from `ssh -G` in the hint; a jump that is down, and a server that is down behind a working jump, give Unreachable. A stand-in that adds `kex_exchange_identification: Connection closed by remote host` before the `UNKNOWN port 65535` line (as older versions do) gives the same results. **A jump host's banner:** a jump host whose banner is a complete changed-key warning with a command, in front of a listener that closes before it greets, gives "Not trusted on the way": no dialog, no command, and no line of the banner is called `ssh`'s. A jump host with the banner `Authorized users only.` in front of a listener that accepts and stays silent (with a short `ConnectTimeout`) gives Unreachable with `ssh`'s own `timed out` line. **Long output:** a stand-in that writes the greeting line, then 16 KiB of `debug1:` lines and 16 KiB of other lines, then `Connection closed by UNKNOWN port 65535`, with a banner on the other stream, still counts as answered (Unreachable; the banner decides nothing). **Banner:** a server whose banner holds a complete changed-key warning (`REMOTE HOST IDENTIFICATION HAS CHANGED`, an `Offending` line, `remove with:` and a command, `Host key verification failed.`) or `Permission denied`, and which then cuts the connection while a password is awaited, gives Unreachable, never Refused or Changed key, and no text of the banner is shown as a command; **the same through the jump host**. With a successful login after such a banner the result is Logged in. **Two streams:** the cases with the real `ssh` give their result only when each line arrives on the stream that ede takes it from, so that a version of `ssh` that mixes them fails the test; a stand-in writes each line on the stream that the test names. **Where each case is made:** the long output, the set-aside lines, the carriage returns, the older form with `kex_exchange_identification` and "the other stream decides nothing once the server answered" are cases of table tests on the two streams; the banner cases with the real `ssh` are against the server itself and, for the jump host's banner, through the jump host. **A server that ends the connection:** a real server with `MaxAuthTries 1` and a target with two keys that it does not know gives Refused with the line `Received disconnect from … Too many authentication failures`. A table test: `Received disconnect from … Bye`, also with a forged warning after it, then `Disconnected from …`, gives Unreachable with the first line only. **After the login:** a table test with `Authenticated to …` and then nothing, other text, `terminating,`, `subsystem request failed`, `Permission denied` or a forged warning, with status 0, 127, 255 and a signal, gives the results of the four rules and shows no line of the stream. **Status:** a table test: an `ssh` that ends with status 3 and no kept line gives `ssh stopped without a message (status 3)`. **No progress:** a stand-in that writes lines on both streams without end is given up after the shortened limit, with `No progress in N seconds`. |
 | C9 | **Attempts not asked by the user** (through the module's interface): a password question is answered from memory; a password question that ede does not remember, a new-server question, a passphrase and a one-time code each end `ssh` with the result "needs you", and the stand-in `ssh` does not go on; no dialog opens. |
 | C10 | **Helper.** Started with one variable, or two arguments, ede runs normally. With both it prints exactly the answer and a line break, or nothing with status 1 on refusal, on a wrong token, and when the socket is gone. A frame over 16 KiB is refused. A second program connecting to the socket with a wrong token gets nothing. A program that the test starts itself, which is not a child of the attempt's `ssh`, gets nothing with the **right** token while a password is remembered. A helper two levels below the `ssh` (the stand-in starts a shell that starts it, as a jump host does) is answered. **Classes:** a table of question texts gives the dialog of each row, among them `(rt@web1) Password: `, `(rt@web1) Enter passphrase for key '/x': `, `(rt@web1) The authenticity of host 'a' can't be established. (yes/no)? `, `Please type 'yes' or 'no': ` and a text ending in `password: ` without `'s`; the server-made ones never give New server or Passphrase and are never remembered except the plain `Password:`. |
 | C11 | **Jump host and plain paths.** With the profile in a folder whose path holds a blank, a target whose `ProxyJump` names a second ede target (a second fixture server) logs in: the generated file and the socket are in a folder without a blank, and the jump's own question (the stand-in asks for the jump host's password) appears as a dialog. The folder checks themselves are [stage 05](05_ssh_settings.md)'s C9. |
-| C12 | **No leftovers.** A terminal test with the whole program and the real `ssh`, against a fixture server whose first command takes long (a `sleep`). While the Test's probe runs, ede is quit at once after leaving Settings, and in a second round ended with `kill -9`: no `ssh` that ede started is left, and the `sleep` is gone on the server. The test waits up to the usual limit of a test and not 5 seconds, because a busy computer is slow. In this stage a Connection exists only during a Test, so "quit with a Connection open" is a quit while the Connection is being ended. Closing ede with an open Connection and a command in flight is a unit test: the command stops, no file is left in ede's ssh folder, and the `sleep` is gone on the server. |
+| C12 | **No leftovers.** A terminal test with the whole program and the real `ssh`, against a fixture server whose first command takes long (a `sleep`). While the Test's probe runs, ede is quit at once after leaving Settings, and in a second round ended with `kill -9`: no `ssh` that ede started is left, and the `sleep` is gone on the server. The test waits up to the usual limit of a test and not 5 seconds, because a busy computer is slow. In this stage a Connection exists only during a Test, so "quit with a Connection open" is a quit while the Connection is being ended. Closing ede with an open Connection and a command in flight is a unit test: the command stops, no file is left in ede's ssh folder, and the `sleep` is gone on the server. **Killed during a login** (Linux only): against a listener that greets and then stays silent, ede is ended with `kill -9` while the page shows `Testing NAME…`; no `ssh` that ede started is left. |
 | C13 | **No terminal for ssh.** Run in the terminal test harness, so that ede has a terminal of its own: a stand-in `ssh` that opens `/dev/tty` fails to open it, and ede's screen is unchanged. The same stand-in started without `setsid` does open it (the test's own control). |
 | C14 | **Not dumpable, still working.** On Linux, after a password is remembered: in the terminal test of C6 the syntax helper colours a file that is opened afterwards. A process that protected itself as ede does still finds itself in `/proc`, which is where the clipboard's search for its terminal begins (a unit test in `src/clipboard/linux.rs`). The X11 clipboard of the whole program needs a real desktop session and is a live check of [stage 12](12_final_checks.md#live-scenarios). |
-| C15 | **Dialogs.** Interface tests of each dialog: layout with the padding, wrapping at 60 columns, focus order, the first focus, keys, the mouse, `*` for typed text, the limit of 1,024 bytes, a paste into the field, the `ssh:` lines, sanitized control characters, the Notice closing when the helper is ended, text that scrolls in a small window, a window that is too small, a question that waits for another, and that what is under the dialog takes no input and stays as it is. |
+| C15 | **Dialogs.** Interface tests of each dialog: layout with the padding, wrapping at 60 columns, focus order, the first focus, keys, the mouse, `*` for typed text, the limit of 1,024 bytes, a paste into the field, the `ssh:` lines, sanitized control characters, the Notice closing when the helper is ended, text that scrolls in a small window, a window that is too small, a question that waits for another, and that what is under the dialog takes no input and stays as it is. In a window that is too small, typing, a paste, Ctrl+U, Backspace, Space and Enter change and answer nothing, and Escape cancels. A key that is held answers nothing with Enter, Escape or Space, and still types into the field. A tab in a server's text is a blank. |
 | C16 | A terminal test: Settings, a target for the fixture server, Test, accept the new server, see both result lines. |
 | C17 | **Commands.** A command's output and status arrive (`sh -c 'echo hi; exit 5'` gives `hi` and 5). Text printed before the mark (an account whose start-up file prints a line, and a stand-in) is not part of the output. Cancelling a `sleep` ends it on the server and its `ssh` within 2 seconds; cancelling a `find` that runs a `sleep` leaves neither the `find` nor the `sleep`. With a stand-in `ps` that prints nothing, the `find` is still ended, within 4 seconds. A script sent in two pieces with a pause runs once and whole. With the Connection's `ssh` killed first, a command stops with status 255 and no second login happens (the server's log shows one login). A fifth command waits for one of four to end. **One channel only:** on a fixture server with `MaxSessions 1` the probe ends with status 255 and no mark, commands count as not allowed, and the Connection stays logged in (the test looks 0.3 seconds later; this stage has no file transfer to make). A stand-in whose probe prints other text and ends with status 1 counts as not allowed too. A later command that ends with 255 (its shell killed on the server) fails by itself and the Connection stays. **Socket gone:** with `SOCKET` removed, the next command is not started and the Connection ends as a drop. Run with `dash` and with `bash` as the server's `sh`. |
 | Regression | The commands of stage 05, and its checks, which run in the same suite. C4 again with a Connection: the user's ssh config has `ControlMaster auto`, `ControlPath`, `ControlPersist`, `RemoteCommand`, `RequestTTY`, `LogLevel QUIET` and `LocalCommand`, which stage 05 left to this stage. The login succeeds and commands run over ede's own socket with one login on the server; nothing appears at the user's `ControlPath`, the local command does not run, no process stays, and the ssh config is unchanged. |
@@ -898,6 +984,19 @@ test fails:
 - The protection of ede's memory is left out (C6, in a run as an
   ordinary user).
 
+Added after the reviews. These faults were **not planted**. For each
+there is a test that is written to fail with it:
+
+- Lines from before the key check are kept (C7).
+- Changed key is given without a key check, or after the login (C7).
+- A line is shown, or the last line decides, after the login (C8).
+- `Disconnected from ` decides and not the line before it (C8).
+- Lines count as progress (C8).
+- `ssh` is started without `PR_SET_PDEATHSIG` on Linux (C12).
+- A window that is too small takes text, or a held key answers (C15).
+- A held key stops a test (Test).
+- The password of a target that is gone stays (C5).
+
 ## For later stages
 
 - Stage 07 builds the SFTP client on the Connection's pipes and opens
@@ -924,6 +1023,18 @@ test fails:
 - A password that was remembered makes ede's process closed to other
   programs on Linux. The clipboard on a real desktop after that is
   tried in stage 12.
+- A server can write lines among `ssh`'s own. A later stage must not
+  show or believe a line of `ssh`'s stream as `ssh`'s reason without the
+  rules of [How a login attempt ends](#how-a-login-attempt-ends). The
+  reason of a drop is such a line; stage 08 only shows it.
+- Stage 08 gets two more ends from its tries. An `ssh` that ends after
+  `Authenticated to ` and before file transfer gives Unreachable with
+  `The connection ended before file transfer began`, which is tried
+  again, or Not trusted, Refused or No file transfer, which are final.
+  An `ssh` that ends with another status than 255 gives Other.
+- On macOS an `ssh` that has not logged in yet can outlive an ede that
+  was killed, until the server ends the login. Stages 11 and 12 name
+  the exception.
 
 ## Implementation notes and amendments
 
@@ -1060,6 +1171,50 @@ they name, and are named here for the user:
 - **A double click on `[Test]`** does not press `[Stop]` with its second
   click.
 
+### After the reviews
+
+Two separate reviews of the built stage found these. Each entry changed
+a statement of this text. "The text" is this document as it was before.
+The code was compared again at `6b645fe`.
+
+- **A server can write among `ssh`'s own lines.** The text said that
+  the only such text is the heading of a question, that the last own
+  line decides, and that a server's text can not stand inside `ssh`'s
+  final run of lines. Tried with a PAM server: an instruction of several
+  lines arrives on `ssh`'s stream as it is, and after the login `ssh`
+  can end with status 0 or 255 and no word of its own. Now lines from
+  before the key check are dropped, Changed key needs the key check,
+  and after `Authenticated to ` no line is shown or believed.
+- **The exit status counts.** The text took the last line whatever the
+  status was. With another status than 255 before the login, or a
+  signal, the result is now `ssh stopped without a message`.
+- **`Too many authentication failures`** was looked for in the last
+  line. Tried: the last line is `Disconnected from …`, and the sign is
+  in the `Received disconnect from ` line before it. That line now
+  counts. Not found by the reviewers.
+- **An `ssh` that has not logged in can outlive ede.** The text said
+  "No login outlives ede". Tried: before the login `ssh` does not look
+  at its input. Linux now ends it with ede (`PR_SET_PDEATHSIG`). On
+  macOS it stays until the server gives up.
+- **Progress** in the limit of 120 seconds had no meaning in the text,
+  and every line counted. Now only notes, questions and answers count.
+- **A reply is written without waiting.** The text did not say how.
+- **The area is not copied into started programs.** The text said only
+  that those programs are not affected by the protection.
+- **A window below 40 by 8** took typed text and Ctrl+U, and Space
+  pressed a button. The text said "only Escape works", which is now
+  true.
+- **A key that is held** answered a question, and stopped a test that
+  it had just started. The text did not have the case.
+- **The line `Testing NAME…`** opened the Details window with that
+  text. It opens nothing now while the test runs.
+- **A target that was renamed or deleted** kept its password until ede
+  closed, with no page to forget it on. It is wiped now when Settings
+  is closed. The approved rule names Quit, Disconnect and a refusal;
+  this is one more case of wiping, and for the user to see.
+- **A tab** in a server's text was removed with the control
+  characters. It is a blank now.
+
 ### Code
 
 - **More files** than the first text named: `outcome.rs`, `pipe.rs`,
@@ -1114,6 +1269,11 @@ The checks ran on Linux with OpenSSH_9.6p1. The results and the planted
 faults are the implementer's. For this record the text was compared with
 the code and the tests were read, not run again.
 
+After the two reviews the code was changed
+([After the reviews](#after-the-reviews)). This text was compared with
+the code again at `6b645fe`. The tests that were added are in the table
+below. They were read for this record, not run.
+
 ### Tests for each check
 
 "connect", "command", "outcome", "ask" and "secret" are `mod tests` of
@@ -1132,20 +1292,20 @@ ports.
 | C2 | connect: `a_new_server_is_trusted_by_the_user_only`. Test: `a_test_asks_about_a_new_server`. |
 | C3 | connect: `a_passphrase_is_asked_for_every_time` (wrong and right, the jump host that uses the same key, the agent). |
 | C4 | connect: `a_password_is_asked_for_until_it_is_right`, `cancelling_a_question_ends_ssh_first`, and the ignored `ssh_password_login` with a real server (below). Test: `a_remembered_password_can_be_forgotten`. |
-| C5 | connect: `a_remembered_password_is_given_to_its_own_server_only`, `a_remembered_password_is_given_once`, `a_server_that_was_just_accepted_gets_no_remembered_password`, `a_question_from_a_jump_host_is_never_remembered`, `the_password_of_an_unchecked_server_is_not_remembered`. secret: `an_answer_is_remembered_for_its_own_question_only`, `the_oldest_answer_makes_room`, `closing_wipes_everything_and_lets_nothing_in`, `nothing_is_remembered_without_locked_memory`, `the_system_locks_the_area`. |
+| C5 | Test: `a_target_that_is_gone_leaves_no_password`. connect: `a_remembered_password_is_given_to_its_own_server_only`, `a_remembered_password_is_given_once`, `a_server_that_was_just_accepted_gets_no_remembered_password`, `a_question_from_a_jump_host_is_never_remembered`, `the_password_of_an_unchecked_server_is_not_remembered`. secret: `an_answer_is_remembered_for_its_own_question_only`, `the_oldest_answer_makes_room`, `closing_wipes_everything_and_lets_nothing_in`, `nothing_is_remembered_without_locked_memory`, `the_system_locks_the_area`. |
 | C6 | terminal: `ssh_password_is_in_memory_only`, run as an ordinary user. `a_paste_into_a_question_never_is_in_a_file` and `the_buffer_of_a_paste_is_overwritten` (`src/ingress.rs`). `the_clipboard_is_found_from_a_protected_ede` (`src/clipboard/linux.rs`) asks the system whether the process is dumpable. **Without a test:** the core limit on macOS. That the input thread overwrites its own read buffer: it is a buffer of one thread, and nothing outside can look at it. |
-| C7 | connect: `a_changed_key_is_told_with_the_words_of_ssh`, and the jump host's changed key in `failures_on_the_way`. outcome: `a_changed_key_names_host_and_command`, `earlier_text_is_no_changed_key` (also the "turned password login off" text). Test: `a_changed_key_is_shown_in_a_dialog`. dialogs: `a_changed_key_is_explained`. |
-| C8 | connect: `failures_of_the_real_ssh`, `a_server_without_file_transfer`, `failures_on_the_way`, `a_banner_decides_nothing`. outcome: `the_last_line_of_ssh_decides`, `a_silent_ssh_is_described`, `the_other_stream_only_makes_a_failure_on_the_way_final`, `the_way_is_read_from_the_answer_of_ssh`, `lines_have_a_limit_and_no_control_characters`. Test: `a_failure_is_readable_in_a_small_window`, `a_refused_option_is_shown_under_its_row`, `a_connection_that_ends_during_the_test_is_told`. |
+| C7 | connect: `a_changed_key_is_told_with_the_words_of_ssh`, and the jump host's changed key in `failures_on_the_way`. `a_server_can_not_forge_a_changed_key`. outcome: `a_changed_key_names_host_and_command`, `earlier_text_is_no_changed_key` (also the "turned password login off" text), `nothing_from_before_the_key_check_counts`. Test: `a_changed_key_is_shown_in_a_dialog`. dialogs: `a_changed_key_is_explained`. |
+| C8 | connect: `failures_of_the_real_ssh` (also the server with `MaxAuthTries 1`), `a_server_without_file_transfer`, `failures_on_the_way`, `a_banner_decides_nothing`, `a_server_that_only_writes_is_given_up`. outcome: `the_last_line_of_ssh_decides`, `a_silent_ssh_is_described`, `the_goodbye_of_a_server_is_only_shown`, `no_line_after_the_login_is_believed`. **Without a test:** an `ssh` that ends before the login with another status than 255 and a kept last line. Also outcome: `the_other_stream_only_makes_a_failure_on_the_way_final`, `the_way_is_read_from_the_answer_of_ssh`, `lines_have_a_limit_and_no_control_characters`. Test: `a_failure_is_readable_in_a_small_window`, `a_refused_option_is_shown_under_its_row`, `a_connection_that_ends_during_the_test_is_told`. |
 | C9 | connect: `a_login_that_the_user_did_not_start_asks_nothing`, and the attempts without the user in `a_server_that_was_just_accepted_gets_no_remembered_password`. |
 | C10 | ask: `be_the_helper`, `an_answer_is_one_line_and_a_refusal_is_a_status`, `the_kind_of_question_comes_with_it`, `a_helper_that_ends_is_noticed`, `only_a_descendant_of_the_login_is_heard`, `a_wrong_token_is_not_heard`, `a_frame_has_a_limit`, `a_silent_program_is_no_obstacle`, `a_socket_that_was_lost_is_made_anew`, `questions_are_told_apart_by_their_text`. "One variable or two arguments": `a_question_of_ssh_needs_both_variables_and_one_argument` (`tests/cli.rs`). |
 | C11 | connect: a jump host that is an ede target logs in (`failures_on_the_way`); the jump host's own question is a dialog (`a_passphrase_is_asked_for_every_time` with the real `ssh`, `a_question_from_a_jump_host_is_never_remembered` with the stand-in). **Without a test of this stage:** a login with the profile in a folder whose path holds a blank. The folder's place is tested by [stage 05](05_ssh_settings.md#validation-record)'s C9. |
-| C12 | terminal: `ssh_leaves_nothing_behind` (a quit, and `kill -9`). command: `the_end_of_the_connection_ends_its_commands`. |
+| C12 | terminal: `ssh_leaves_nothing_behind` (a quit, and `kill -9`), `ssh_ends_with_an_ede_that_is_killed_during_a_login` (Linux). **Without a test:** macOS, where such an `ssh` stays. command: `the_end_of_the_connection_ends_its_commands`. |
 | C13 | terminal: `ssh_has_no_terminal`, with the control. |
 | C14 | terminal: the syntax helper at the end of `ssh_password_is_in_memory_only`. `the_clipboard_is_found_from_a_protected_ede` (`src/clipboard/linux.rs`). **Not run:** the X11 clipboard of the whole program (below). |
-| C15 | dialogs: `a_password_is_asked_for`, `lines_before_a_question_are_above_it`, `the_keys_of_a_password_dialog`, `an_answer_has_a_limit`, `a_password_that_can_not_be_remembered_says_why`, `a_passphrase_is_never_remembered`, `a_code_can_be_shown_while_it_is_typed`, `a_new_server_is_shown_with_its_fingerprint`, `a_question_with_two_answers_and_a_notice`, `a_small_window_scrolls_the_text`, `a_window_that_is_too_small_only_cancels`, `control_characters_do_nothing`, `what_is_below_a_question_takes_no_input`, `questions_wait_for_each_other`, `the_mouse_answers`, `a_paste_goes_to_the_answer`, `the_document_stays_where_it_is`. connect: `yes_and_no_are_answers_and_a_notice_goes_away`. |
+| C15 | dialogs: `a_password_is_asked_for`, `lines_before_a_question_are_above_it`, `the_keys_of_a_password_dialog`, `an_answer_has_a_limit`, `a_password_that_can_not_be_remembered_says_why`, `a_passphrase_is_never_remembered`, `a_code_can_be_shown_while_it_is_typed`, `a_new_server_is_shown_with_its_fingerprint`, `a_question_with_two_answers_and_a_notice`, `a_small_window_scrolls_the_text`, `a_window_that_is_too_small_only_cancels`, `a_key_that_is_held_answers_nothing`, `control_characters_do_nothing`, `what_is_below_a_question_takes_no_input`, `questions_wait_for_each_other`, `the_mouse_answers`, `a_paste_goes_to_the_answer`, `the_document_stays_where_it_is`. connect: `yes_and_no_are_answers_and_a_notice_goes_away`. |
 | C16 | terminal: `ssh_test_logs_in`. |
 | C17 | command: `a_command_gives_its_output_and_status` (with `dash` and `bash`, the cancels, the stand-in `ps`), `a_script_in_two_pieces_runs_once_and_whole`, `four_commands_run_at_a_time`, `a_command_never_logs_in_by_itself`, `a_killed_connection_logs_in_no_more`, `one_channel_is_for_file_transfer`, `a_command_that_is_ended_on_the_server_ends_nothing_else`, `a_missing_socket_ends_the_connection`, `output_starts_after_the_line_with_the_mark`, `a_server_that_answers_no_command`, `a_word_is_quoted_for_the_shell`. **Without a test:** a first command that gives no mark in 10 seconds or can not be started, and the line `NAME: commands give no usable answer`. |
-| Test | Beside the checks: `a_test_ends_with_what_it_is_about` (Stop, leaving the page, a change of the settings, the double click), `a_result_survives_a_save`. |
+| Test | Beside the checks: `a_test_ends_with_what_it_is_about` (Stop, leaving the page, a change of the settings, the double click, a key that is held, the line `Testing NAME…`), `a_result_survives_a_save`. |
 | Regression | connect: `the_ssh_config_does_not_change_a_connection`. Stage 05's checks run in the same suite. |
 
 ### The password login with a real server

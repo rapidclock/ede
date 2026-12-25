@@ -12,7 +12,7 @@ use super::{
     command::{Allowed, Commands},
     folder::{Pipe, Written},
     options::{self, Config},
-    outcome::{self, End, Messages, Notes, Outcome, Way, clean},
+    outcome::{self, End, KeyPlace, Messages, Notes, Outcome, Way, clean},
     pipe::{self, Wake, Woken, never_wait},
     probe::{self, LIMIT, NO_ANSWER, Version},
     process::{CLOSING, Process},
@@ -439,6 +439,7 @@ struct Attempt<'a> {
     /// The user, host name and port that `ssh` uses.
     server: [String; 3],
     way: Way,
+    place: KeyPlace,
     /// Whether `ssh` has a place for the keys of servers.
     has_known_hosts: bool,
     questions: Receiver<Asked>,
@@ -566,6 +567,9 @@ impl<'a> Attempt<'a> {
         }
         let (reply_to, replies) = channel();
         let known_hosts = value("userknownhostsfile");
+        // `ssh` takes this from the account record, like the place of its config.
+        let account = sources.user.as_ref();
+        let account = account.and_then(|config| config.ancestors().nth(2));
         Ok(Self {
             shared,
             login,
@@ -588,6 +592,7 @@ impl<'a> Attempt<'a> {
             version: resolved.version,
             server: ["user", "hostname", "port"].map(|key| value(key).to_owned()),
             way: Way::from_values(&resolved.values),
+            place: KeyPlace::from_values(&resolved.values, account),
             has_known_hosts: known_hosts
                 .split_ascii_whitespace()
                 .any(|file| !matches!(file, "/dev/null" | "none")),
@@ -815,6 +820,7 @@ impl<'a> Attempt<'a> {
             other: &self.other_messages,
             notes: self.notes,
             way: &self.way,
+            place: &self.place,
             status,
         }
         .outcome();
@@ -979,7 +985,7 @@ pub(crate) mod tests {
     };
     use super::*;
     use crate::test_support::deadline;
-    use std::{fs, path::Path};
+    use std::{fs, io::Write, path::Path};
 
     /// The start of a script that stands in for `ssh`. It has these commands:
     ///
@@ -1841,6 +1847,79 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
             ));
             let connection = fixture.ssh().connect(web1()).unwrap();
             assert_eq!(ended(&connection), Outcome::NotTrusted(None));
+        }
+    }
+
+    /// The answer of a server that is no server: what `ssh` prints of it has a
+    /// whole run of lines about a changed key. This server needs no key and no
+    /// password for that.
+    #[test]
+    fn a_server_can_not_choose_what_the_dialog_shows() {
+        let Some(fixture) = Fixture::real() else {
+            return;
+        };
+        let string = |text: &str| {
+            let length = u32::try_from(text.len()).unwrap();
+            [&length.to_be_bytes(), text.as_bytes()].concat()
+        };
+        let lines = format!("x\ndebug1: Server host key: ssh-ed25519 SHA256:x\n{FORGED}");
+        let lines = lines.trim_end();
+        // It offers a way to exchange keys that `ssh` does not have.
+        let mut offer = vec![20; 17];
+        offer.extend(string(lines));
+        for name in ["ssh-ed25519", "aes128-ctr", "aes128-ctr"] {
+            offer.extend(string(name));
+        }
+        for name in ["hmac-sha2-256", "hmac-sha2-256", "none", "none", "", ""] {
+            offer.extend(string(name));
+        }
+        offer.extend([0; 5]);
+        // It says goodbye.
+        let mut goodbye = vec![1, 0, 0, 0, 11];
+        goodbye.extend(string(lines));
+        goodbye.extend(string(""));
+
+        for message in [offer, goodbye] {
+            let is_offer = message[0] == 20;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let padding = 16 - (message.len() + 5) % 8;
+                let length = u32::try_from(1 + message.len() + padding).unwrap();
+                let mut packet = b"SSH-2.0-x\r\n".to_vec();
+                packet.extend(length.to_be_bytes());
+                packet.push(u8::try_from(padding).unwrap());
+                packet.extend(message);
+                packet.extend(vec![0; padding]);
+                stream.write_all(&packet).unwrap();
+                // Until `ssh` has ended.
+                let _ = io::copy(&mut stream, &mut io::sink());
+            });
+            let mut web1 = target("web1");
+            web1.host = Some("127.0.0.1".into());
+            web1.port = Some(port);
+            let connection = fixture
+                .ssh()
+                .connect(login("web1", config([web1])))
+                .unwrap();
+            let outcome = ended(&connection);
+            server.join().unwrap();
+            if is_offer {
+                let changed = ChangedKey {
+                    host: format!("[127.0.0.1]:{port}"),
+                    command: None,
+                    offending: None,
+                };
+                assert_eq!(outcome, Outcome::ChangedKey(changed));
+            } else {
+                let text = outcome.lines("web1").join("\n");
+                let start = "Could not reach web1:\n  Received disconnect from 127.0.0.1 port ";
+                assert!(
+                    text.starts_with(start) && text.ends_with(":11: x"),
+                    "{text}"
+                );
+            }
         }
     }
 

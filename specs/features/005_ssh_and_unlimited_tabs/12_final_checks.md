@@ -205,6 +205,10 @@ evidence, of these claims:
   without a command in flight. Stated exception: a shared connection that
   the user's own ssh config keeps open for a jump host
   (`ControlPersist`), which is `ssh`'s doing and the user's setting.
+  Second exception, from
+  [stage 06](06_logging_in.md#how-ede-connects): on macOS, when ede is
+  killed during a login, that `ssh` stays until the server ends the
+  login, which is 2 minutes later with the usual settings of `sshd`.
 - A command on the server can only use the Connection; it can not log in
   by itself.
 - Working copies, kept edits and ede's ssh folder are readable by the

@@ -10,16 +10,19 @@
 //!
 //! A server can still put lines of its choice between `ssh`'s own: `ssh`
 //! prints some words of the server as they come, with their line breaks. So
-//! two more rules hold. What `ssh` says of the server's key counts only after
-//! the line with which it begins to check the key. And after the login, when
-//! `ssh` can end without a word, no line of it is shown or believed.
+//! three more rules hold. What `ssh` says of the server's key counts only after
+//! the line with which it begins to check the key. After the login, when `ssh`
+//! can end without a word, no line of it is shown or believed. And a server can
+//! still write a whole run of lines at the end of `ssh`'s last message, where
+//! `ssh` names what the server offers. So of a changed key nothing is shown
+//! that ede did not know before, see [`KeyPlace`].
 
 use super::{
     command::quoted,
     probe::{self, Refusal},
 };
 use crate::text::is_bidi_format;
-use std::collections::VecDeque;
+use std::{collections::VecDeque, path::Path};
 
 /// How much is kept of each stream. It is also the longest line.
 const KEPT: usize = 8 * 1024;
@@ -237,6 +240,42 @@ impl Way {
     }
 }
 
+/// Where `ssh` keeps the key of a server, known before the login.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct KeyPlace {
+    /// The name that the key has there.
+    host: String,
+    /// The files, with a blank before and after each. A path can have blanks
+    /// too, and `ssh` does not mark those.
+    files: String,
+}
+
+impl KeyPlace {
+    /// Read it from the values that `ssh -G` printed.
+    /// `home` is what `~` stands for: some versions of `ssh` print a path as the
+    /// user wrote it.
+    pub(super) fn from_values(values: &[(String, String)], home: Option<&Path>) -> Self {
+        let value = |key: &str| probe::value(values, key);
+        let home = home.map(|home| format!(" {}/", home.display()));
+        let host = value("hostname").unwrap_or_default();
+        let host = match (value("hostkeyalias"), value("port").unwrap_or("22")) {
+            (Some(alias), _) => alias.to_owned(),
+            (None, "22") => host.to_owned(),
+            (None, port) => format!("[{host}]:{port}"),
+        };
+        let files = ["userknownhostsfile", "globalknownhostsfile"];
+        let files = files.map(|key| value(key).unwrap_or_default()).join(" ");
+        Self {
+            host,
+            files: format!(" {files} ").replace(" ~/", home.as_deref().unwrap_or(" ~/")),
+        }
+    }
+
+    fn has(&self, file: &str) -> bool {
+        file.starts_with('/') && self.files.contains(&format!(" {file} "))
+    }
+}
+
 /// `ssh` stopped, because the server has another key than the one it saved.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ChangedKey {
@@ -295,6 +334,7 @@ pub(super) struct End<'a> {
     pub other: &'a Messages,
     pub notes: Notes,
     pub way: &'a Way,
+    pub place: &'a KeyPlace,
     pub status: Option<i32>,
 }
 
@@ -401,30 +441,37 @@ impl End<'_> {
         }
     }
 
-    /// Read the fixed run of lines that `ssh` ends with. Text of a server can
-    /// come before them and never between them.
+    /// Read the fixed run of lines that `ssh` ends with. `host` is the server
+    /// that they name. The command is ede's own, and only for a server and a
+    /// file that ede knew before: a user who runs it removes a key that `ssh`
+    /// has saved for this server, whoever wrote the lines.
     fn changed_key(&self, host: &str) -> ChangedKey {
         let line = |count: usize| self.own.before_last(count).unwrap_or_default().trim();
-        let (offending, command) = if line(2).starts_with(OFFENDING) {
-            let file = line(2)
-                .split_once(" key in ")
-                .and_then(|(_, place)| place.rsplit_once(':'))
-                .filter(|(_, number)| number.bytes().all(|byte| byte.is_ascii_digit()));
-            let command =
-                file.map(|(file, _)| format!("ssh-keygen -f {} -R {}", quoted(file), quoted(host)));
-            (Some(line(2)), command)
-        } else if line(4).starts_with(OFFENDING)
-            && line(3) == "remove with:"
-            && line(2).starts_with("ssh-keygen -f ")
-        {
-            (Some(line(4)), Some(line(2).to_owned()))
-        } else {
-            (None, None)
-        };
+        // Some builds of `ssh` write a command of their own in between.
+        let is_longer = line(3) == "remove with:" && line(2).starts_with("ssh-keygen -f ");
+        let place = line(if is_longer { 4 } else { 2 })
+            .strip_prefix(OFFENDING)
+            .and_then(|rest| rest.split_once(" key in "))
+            .and_then(|(kind, place)| Some((kind, place, place.rsplit_once(':')?)))
+            .filter(|(kind, _, (file, number))| {
+                let is_kind = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-';
+                kind.bytes().all(is_kind)
+                    && number.bytes().all(|byte| byte.is_ascii_digit())
+                    && self.place.has(file)
+                    && self.place.host.eq_ignore_ascii_case(host)
+            });
+        let host = &self.place.host;
         ChangedKey {
             host: clean(host),
-            command: command.as_deref().map(clean),
-            offending: offending.map(clean),
+            command: place.map(|(_, _, (file, _))| {
+                clean(&format!(
+                    "ssh-keygen -f {} -R {}",
+                    quoted(file),
+                    quoted(host)
+                ))
+            }),
+            offending: place
+                .map(|(kind, place, _)| clean(&format!("{OFFENDING}{kind} key in {place}"))),
         }
     }
 }
@@ -538,8 +585,29 @@ mod tests {
 
     const STRICT: &str = "Host key for h has changed and you have requested strict checking.\r\n";
 
+    /// Where the key of the server `h` is, with other values.
+    fn place(others: &[(&str, &str)]) -> KeyPlace {
+        let usual = [
+            ("hostname", "h"),
+            (
+                "userknownhostsfile",
+                "~/.ssh/known_hosts /home/o'x: 1/known",
+            ),
+            ("globalknownhostsfile", "/k"),
+        ];
+        let values = others.iter().chain(&usual);
+        let values: Vec<_> = values
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        KeyPlace::from_values(&values, Some(Path::new("/home/rt")))
+    }
+
     /// Feed both streams in small pieces and tell how the login ended.
     fn end(own: &str, other: &str, way: &Way, status: Option<i32>) -> Outcome {
+        end_at(own, other, way, &place(&[]), status)
+    }
+
+    fn end_at(own: &str, other: &str, way: &Way, place: &KeyPlace, status: Option<i32>) -> Outcome {
         let mut notes = Notes::default();
         let (mut mine, mut theirs) = (Messages::default(), Messages::default());
         for part in own.as_bytes().chunks(7) {
@@ -555,6 +623,7 @@ mod tests {
             other: &theirs,
             notes,
             way,
+            place,
             status,
         }
         .outcome()
@@ -790,19 +859,69 @@ mod tests {
                 offending: Some("Offending ED25519 key in /home/rt/.ssh/known_hosts:12".into()),
             }
         );
-        // As stock OpenSSH writes it, with a file whose name has a quote.
-        let own = format!(
-            "Offending ED25519 key in /home/o'x: 1/known:7\r\n{}Host key verification failed.\r\n",
-            STRICT.replace(" h ", " [h]:2222 ")
-        );
-        assert_eq!(
-            changed(direct(&own)).command.as_deref(),
-            Some(r"ssh-keygen -f '/home/o'\''x: 1/known' -R '[h]:2222'")
-        );
-        for before in ["", "Offending key\r\n", "Offending ED25519 key in /k:x\r\n"] {
-            let own = format!("{before}{STRICT}Host key verification failed.\r\n");
-            assert_eq!(changed(direct(&own)).command, None, "{before}");
+        // As stock OpenSSH writes it, with a file whose name has a quote. The
+        // name is that of the key: with a port, or another one that was chosen.
+        for (values, host) in [
+            (&[("port", "2222")][..], "[h]:2222"),
+            (&[("port", "2222"), ("hostkeyalias", "web1")][..], "web1"),
+            (&[("port", "22"), ("hostname", "Web1")][..], "Web1"),
+        ] {
+            let own = format!(
+                "{SHOWN_KEY}Offending ED25519 key in /home/o'x: 1/known:7\r\n{}\
+                 Host key verification failed.\r\n",
+                STRICT.replace(" h ", &format!(" {} ", host.to_lowercase()))
+            );
+            let outcome = end_at(&own, "", &Way::Direct, &place(values), Some(255));
+            let changed = changed(outcome);
+            assert_eq!(changed.host, host);
+            assert_eq!(
+                changed.command,
+                Some(format!(
+                    r"ssh-keygen -f '/home/o'\''x: 1/known' -R '{host}'"
+                ))
+            );
         }
+    }
+
+    /// Whoever wrote the lines, the dialog shows only what ede knew before: the
+    /// name of this server's key, and a file in which `ssh` looks for it.
+    #[test]
+    fn a_changed_key_shows_nothing_that_is_new_to_ede() {
+        let unknown = ChangedKey {
+            host: "h".into(),
+            command: None,
+            offending: None,
+        };
+        let shown = |before: &str, strict: &str| {
+            changed(direct(&format!(
+                "{before}\r\n{strict}Host key verification failed.\r\n"
+            )))
+        };
+        for before in [
+            "",
+            "Offending key",
+            "Offending ED25519 key in /k:x",
+            "Offending ED25519 key in /k",
+            "Offending ED25519 key in /evil:1",
+            "Offending ED25519 key in known_hosts:1",
+            "Offending ED25519 key in 1/known:1",
+            "Offending ED25519 key in /k /home:1",
+            "Offending rm -r x; a key in /k:1",
+            "Offending ED25519 key in /evil:1\r\n  remove with:\r\n  ssh-keygen -f '/k' -R 'h'",
+        ] {
+            assert_eq!(shown(before, STRICT), unknown, "{before}");
+        }
+        let other = STRICT.replace(" h ", " evil ");
+        assert_eq!(shown("Offending ED25519 key in /k:1", &other), unknown);
+        let known = shown(
+            "Offending ED25519-SK key in /k:1\r\n  remove with:\r\n  ssh-keygen -f '/evil' -R 'e'",
+            STRICT,
+        );
+        assert_eq!(known.command.as_deref(), Some("ssh-keygen -f '/k' -R 'h'"));
+        assert_eq!(
+            known.offending.as_deref(),
+            Some("Offending ED25519-SK key in /k:1")
+        );
     }
 
     /// A server can put text on the stream of `ssh`, with the heading of a
