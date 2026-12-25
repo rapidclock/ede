@@ -2527,8 +2527,6 @@ impl State {
     /// or folder, the request is refused rather than run on the open tabs
     /// alone. It is also refused when a tab the count left out as
     /// unchangeable can be changed now, since its matches were not counted.
-    /// The new tabs must fit in the session's free tabs, or nothing is
-    /// opened or changed.
     fn open_for_replace(
         &mut self,
         owner: &mut Coordinator,
@@ -2569,17 +2567,6 @@ impl State {
             .collect();
         if files.is_empty() {
             return Ok(false);
-        }
-        let free = crate::TAB_LIMIT.saturating_sub(owner.tab_slots_used());
-        if files.len() > free {
-            return refuse(
-                self,
-                format!(
-                    "Too many files: {} need tabs, {} free. Close tabs or narrow the search.",
-                    grouped(files.len() as u64),
-                    grouped(free as u64)
-                ),
-            );
         }
         if self.run.is_some() {
             self.cancel(false);
@@ -3309,47 +3296,14 @@ mod tests {
         );
     }
 
-    /// S5: when the files would not fit in the free tabs, nothing is opened
-    /// or changed.
+    /// Replace All opens every file it changes, however many tabs there are,
+    /// and writes nothing.
     #[test]
-    fn replace_all_refuses_past_the_tab_limit() {
+    fn replace_all_opens_files_beside_many_tabs() {
         let dir = sample();
         let root = dir.path();
         let mut worker = coordinator(OpenOptions::default());
-        worker.add_new().unwrap();
-        worker.action(Action::Insert("one".into())).unwrap();
-        let first = worker.tab.screen.tab.unwrap();
-        while worker.tab_slots_used() < crate::TAB_LIMIT - 1 {
-            worker.add_new().unwrap();
-        }
-        let mut count = find(root, Operation::List);
-        count.count = Some(1);
-        worker.action(Action::Search(count)).unwrap();
-        settle(&mut worker);
-        let tabs = worker.tabs.len();
-        worker
-            .action(Action::Search(find(root, Operation::ReplaceAll)))
-            .unwrap();
-        settle(&mut worker);
-        assert_eq!(worker.tabs.len(), tabs, "no file was opened");
-        assert_eq!(
-            worker.search.status.rows.error.as_deref(),
-            Some("Too many files: 2 need tabs, 1 free. Close tabs or narrow the search.")
-        );
-        worker.switch_tab(first).unwrap();
-        assert_eq!(contents(&mut worker), "one", "open tabs are unchanged too");
-        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "one\n");
-    }
-
-    /// F5: Replace All that needs exactly the free tabs opens both files
-    /// and replaces in them, writing nothing.
-    #[test]
-    fn replace_all_fits_exactly_the_free_tabs() {
-        let dir = sample();
-        let root = dir.path();
-        let mut worker = coordinator(OpenOptions::default());
-        worker.add_new().unwrap();
-        while worker.tab_slots_used() < crate::TAB_LIMIT - 2 {
+        for _ in 0..160 {
             worker.add_new().unwrap();
         }
         let mut count = find(root, Operation::List);
@@ -3363,7 +3317,6 @@ mod tests {
         settle(&mut worker);
         assert_eq!(worker.search.status.rows.error, None);
         assert_eq!(worker.tabs.len(), tabs + 2, "both files opened");
-        assert_eq!(worker.tab_slots_used(), crate::TAB_LIMIT);
         for (name, after) in [("sub/b.txt", "x 1 1\n"), ("a.txt", "1\n")] {
             let path = root.join(name);
             worker.open_and_switch(&path).unwrap();
@@ -3438,18 +3391,17 @@ mod tests {
         }
     }
 
-    /// F12: choosing an unopened file's result with no tab free reports why
-    /// under the list and leaves the active tab; a result whose tab is
-    /// closed before it loads is dropped quietly.
+    /// F12: choosing an unopened file's result with no memory for a tab
+    /// reports why under the list and leaves the active tab; a result whose
+    /// tab is closed before it loads is dropped quietly.
     #[test]
-    fn opening_a_result_without_a_free_tab_or_after_its_tab_closed() {
+    fn opening_a_result_without_memory_or_after_its_tab_closed() {
         let dir = sample();
         let root = dir.path();
         let mut worker = coordinator(OpenOptions::default());
         worker.add_new().unwrap();
-        while worker.tab_slots_used() < crate::TAB_LIMIT {
-            worker.add_new().unwrap();
-        }
+        let (_, free) = worker.service.headroom();
+        let held = worker.service.reserve_tab(free).unwrap();
         let active = worker.tab.screen.tab;
         worker
             .action(Action::Search(find(root, Operation::First)))
@@ -3461,9 +3413,8 @@ mod tests {
         assert_eq!(worker.tab.screen.tab, active, "the active tab stays");
         assert_eq!(worker.search.status.rows.current, None);
 
-        // With a tab free, close the result's tab before it is revealed.
-        let last = worker.tabs.last().unwrap().id;
-        worker.action(Action::RemoveTab(last)).unwrap();
+        // With memory for it, close the result's tab before it is revealed.
+        drop(held);
         worker
             .action(Action::Search(find(root, Operation::First)))
             .unwrap();

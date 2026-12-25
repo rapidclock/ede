@@ -170,13 +170,14 @@ fn interrupted_upgrade_restores_exactly_once() {
     );
 }
 
-/// Imported pages preserve view metadata, ordinary capacity, and failed-object references.
+/// Imported pages preserve view metadata and failed-object references. All
+/// entries become ordinary tabs, however many there are.
 #[test]
-fn migration_keeps_overflow_and_missing_objects_in_the_owning_session() {
+fn migration_keeps_every_tab_and_missing_objects_in_the_owning_session() {
     let fixture = tempfile::tempdir().unwrap();
     let options = options(fixture.path());
     let mut old = Store::open(options.clone()).unwrap();
-    let count = crate::TAB_LIMIT + 5;
+    let count = 160;
     let document = Document::new(OpenOptions::default()).unwrap();
     let cancel = Cancellation::default();
     let mut ids = Vec::new();
@@ -225,7 +226,7 @@ fn migration_keeps_overflow_and_missing_objects_in_the_owning_session() {
         else {
             panic!("legacy tab was converted");
         };
-        assert_eq!(recovery, order == 0 || order > crate::TAB_LIMIT);
+        assert_eq!(recovery, order == 0);
         assert_eq!(diagnostic.is_empty(), order != 0);
     }
     assert!(rows.next().is_none());
@@ -281,10 +282,10 @@ fn catalog_round_trips_native_path_and_view_binding() {
     assert_eq!(Reader::open(&path).unwrap().nth(1).unwrap().unwrap(), named);
 }
 
-/// C5: the audit accepts a session with exactly the tab limit, however many
-/// more scratches Recovery retains, and never publishes one tab more.
+/// The audit accepts a session with any number of tabs, and of scratches that
+/// Recovery retains.
 #[test]
-fn audit_accepts_a_full_session_and_rejects_one_tab_more() {
+fn audit_accepts_a_session_with_thousands_of_tabs() {
     let fixture = tempfile::tempdir().unwrap();
     let options = options(fixture.path());
     upgrade(&options).unwrap();
@@ -322,15 +323,10 @@ fn audit_accepts_a_full_session_and_rejects_one_tab_more() {
         let records = std::iter::once(Record::Session(default.clone())).chain(tabs);
         publish(&options, generation, records.map(Ok))
     };
-    publish_tabs(2, crate::TAB_LIMIT)
-        .unwrap()
-        .confirmed()
-        .unwrap();
-    assert_eq!(audit::validate(&path).unwrap(), 2);
-    let full = fs::read(&path).unwrap();
-    let error = publish_tabs(3, crate::TAB_LIMIT + 1).err().unwrap();
-    assert_eq!(error.to_string(), "Session has too many ordinary tabs");
-    assert_eq!(fs::read(&path).unwrap(), full);
+    for (generation, tabs) in [(2, 150), (3, 2_000)] {
+        publish_tabs(generation, tabs).unwrap().confirmed().unwrap();
+        assert_eq!(audit::validate(&path).unwrap(), generation);
+    }
 }
 
 #[test]

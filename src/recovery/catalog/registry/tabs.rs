@@ -23,7 +23,7 @@ use std::{
 };
 
 /// Tab identity and the specific membership revision admitted by the editor.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct TabAuthority {
     pub(crate) id: Id,
     pub(crate) session: Id,
@@ -333,7 +333,7 @@ impl Registry {
     }
 
     /// Save the views of a session's tabs and its focus in one publication, so
-    /// leaving a full session costs one catalog write instead of one per tab.
+    /// leaving a session with many tabs costs one catalog write instead of one per tab.
     ///
     /// The focus and views are hints: a row that has moved, closed or changed
     /// content since the window saw it keeps what the catalog has.
@@ -574,7 +574,6 @@ impl Registry {
             TabChange::RestoreRetained(at) => {
                 let mut tab = require_tab(rows, at)?.clone();
                 self.check_peer_work(at.id, true)?;
-                check_capacity(rows, at.session)?;
                 let TabKind::Scratch { recovery, .. } = &mut tab.kind else {
                     return Err(stale_tab());
                 };
@@ -691,7 +690,6 @@ fn new_order(rows: &Records, session: Id, id: Id, kind: &NewTab) -> io::Result<u
         return Err(invalid("Tab identity already exists"));
     }
     let order = next_order(rows, session)?;
-    check_capacity(rows, session)?;
     if let NewTab::Named(destination) = kind {
         check_path_duplicate(rows, session, id, destination)?;
     }
@@ -711,14 +709,6 @@ fn next_order(rows: &Records, session: Id) -> io::Result<u64> {
     let tabs = rows.tabs().filter(|tab| tab.session == session);
     let last = tabs.map(|tab| tab.order).max();
     last.map_or(Ok(0), order_after)
-}
-
-fn check_capacity(rows: &Records, session: Id) -> io::Result<()> {
-    if rows.ordinary(session) >= crate::TAB_LIMIT {
-        Err(io::Error::other(crate::OPEN_TAB_LIMIT.as_str()))
-    } else {
-        Ok(())
-    }
 }
 
 pub(super) fn check_path_duplicate(

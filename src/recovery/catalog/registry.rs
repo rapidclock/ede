@@ -41,7 +41,8 @@ pub(crate) use retarget::{Renamed, rebase};
 mod tabs;
 mod work;
 pub(crate) use tabs::{
-    CatalogView, NewTab, ObjectWriter, ScratchCheckpoint, TabAuthority, TabChange, ViewBatch,
+    CatalogView, DeadStream, NewTab, ObjectWriter, ScratchCheckpoint, TabAuthority, TabChange,
+    ViewBatch,
 };
 pub(crate) use work::Work;
 

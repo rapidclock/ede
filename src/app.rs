@@ -51,6 +51,10 @@ pub(crate) mod tabs;
 /// replaced the one it was aimed at.
 pub(crate) const INPUT_WHILE_LOADING: &str = "Input ignored until Ready";
 
+/// How many failures to open a Tab wait to be shown, one at a time. Those of a
+/// launch with thousands of missing files are not all worth a key press.
+const OPEN_ERROR_LIMIT: usize = 150;
+
 /// Scroll a text view one line, or to its top for Home and document start.
 fn scroll_text(scroll: u16, movement: Movement) -> u16 {
     match movement {
@@ -1343,13 +1347,13 @@ impl AppState {
                 }
             }
             Event::OpenFailed(message) => {
-                if self.open_errors.len() < crate::TAB_LIMIT {
+                if self.open_errors.len() < OPEN_ERROR_LIMIT {
                     self.open_errors.push_back((message, None));
                 }
                 self.show_open_error();
             }
             Event::TabOpenFailed(tab, message) => {
-                if self.open_errors.len() < crate::TAB_LIMIT {
+                if self.open_errors.len() < OPEN_ERROR_LIMIT {
                     self.open_errors.push_back((message, Some(tab)));
                 }
                 self.show_open_error();
@@ -1931,7 +1935,7 @@ impl AppState {
                 }
                 Err(error) => {
                     let message = format!("{}: {error}", crate::text::safe(text));
-                    if self.open_errors.len() < crate::TAB_LIMIT {
+                    if self.open_errors.len() < OPEN_ERROR_LIMIT {
                         self.open_errors.push_back((message, None));
                     }
                 }
@@ -6438,11 +6442,11 @@ mod coverage_tests {
         assert!(app.guard_return.is_none());
     }
 
-    /// Open failures show one at a time and queue at most a tab limit's worth.
+    /// Open failures show one at a time, and only so many wait.
     #[test]
-    fn open_errors_are_capped_at_the_tab_limit() {
+    fn open_errors_are_capped() {
         let mut app = two_tabs();
-        for index in 0..crate::TAB_LIMIT + 5 {
+        for index in 0..OPEN_ERROR_LIMIT + 5 {
             if index % 2 == 0 {
                 app.event(Event::OpenFailed(index.to_string()));
             } else {
@@ -6450,12 +6454,12 @@ mod coverage_tests {
             }
         }
         assert!(matches!(&app.modal, Some(Modal::Details(first, None)) if first == "0"));
-        assert_eq!(app.open_errors.len(), crate::TAB_LIMIT);
+        assert_eq!(app.open_errors.len(), OPEN_ERROR_LIMIT);
         assert_eq!(app.open_errors.front().unwrap().0, "1");
         assert_eq!(app.open_errors.front().unwrap().1, Some(TabId(1)));
         assert_eq!(
             app.open_errors.back().unwrap().0,
-            crate::TAB_LIMIT.to_string()
+            OPEN_ERROR_LIMIT.to_string()
         );
     }
 

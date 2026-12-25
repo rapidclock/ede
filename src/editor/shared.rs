@@ -584,7 +584,6 @@ impl Coordinator {
             // Preserve the old viewport and its work until capacity and authority both hold.
             if previous != Some(id) {
                 self.reconcile_departures(&view)?;
-                self.make_room_for_shared(&view)?;
                 for row in &view.tabs {
                     if self
                         .tabs
@@ -1369,29 +1368,6 @@ impl Coordinator {
         Ok(())
     }
 
-    /// Private comparisons use local memory, but never exclude a shared member.
-    fn make_room_for_shared(&mut self, view: &CatalogView) -> Result<(), Error> {
-        let room = crate::TAB_LIMIT.saturating_sub(view.tabs.len());
-        let mut comparisons: Vec<_> = self
-            .tabs
-            .iter()
-            .filter(|t| t.scope == Some(view.session.id) && t.comparison_of.is_some())
-            .map(|t| t.id)
-            .collect();
-        // They follow the tabs around them, so their positions say nothing
-        // about their age; IDs are handed out in sequence.
-        comparisons.sort_unstable_by_key(|id| id.0);
-        for id in comparisons
-            .iter()
-            .take(comparisons.len().saturating_sub(room))
-        {
-            self.remove_tab(*id)?;
-            self.tab.screen.message =
-                "Closed the oldest saved-version comparison to open a shared tab".into();
-        }
-        Ok(())
-    }
-
     /// Follow the catalog's rows, groups and display order. `staged` are the
     /// tabs an attach has just admitted for rows of this view.
     ///
@@ -1409,7 +1385,6 @@ impl Coordinator {
         }
         let session = view.session.id;
         self.reconcile_departures(&view)?;
-        self.make_room_for_shared(&view)?;
         let mut refused = Vec::new();
         let standing = self.standing(session, staged);
         for row in view.tabs {
@@ -1465,9 +1440,7 @@ impl Coordinator {
         };
         if let Some(path) = &shared.crowded
             && shared.generation.is_some()
-            && self
-                .reserve_room(path.as_deref(), self.session_scope())
-                .is_ok()
+            && self.reserve_room(path.as_deref()).is_ok()
             && let Some(shared) = &mut self.shared
         {
             shared.refresh_after_publication();
@@ -2741,14 +2714,14 @@ pub(in crate::editor) mod tests {
 
 #[cfg(test)]
 mod capacity_tests {
-    //! Tests for a window that visits several sessions holding the most tabs.
+    //! Tests for a window that visits several sessions with many tabs.
 
     use super::*;
-    use crate::{
-        TAB_LIMIT,
-        recovery::catalog::registry::{NewTab, Registry},
-    };
+    use crate::recovery::catalog::registry::{NewTab, Registry};
     use std::thread;
+
+    /// How many tabs each session has.
+    const TABS: usize = 150;
 
     /// Load every tab of the session of `local`, one after the other.
     fn load(local: &mut Coordinator) {
@@ -2765,14 +2738,14 @@ mod capacity_tests {
         }
     }
 
-    /// C9, C11: a window visits three full sessions and returns to the first.
+    /// C9, C11: a window visits three sessions and returns to the first.
     /// Every attach succeeds, the tabs of each session load and edit, and only
     /// those used last keep files open and memory reserved, so document work
     /// always has at least 24 MiB of the default buffer pool. A session that
     /// does not fit the tab allowance is refused whole, with the current session
     /// intact.
     #[test]
-    fn a_window_visits_three_full_sessions_and_refuses_a_fourth() {
+    fn a_window_visits_three_sessions_and_refuses_a_fourth() {
         use super::closing::tests::profile;
         use crate::editor::tests::coordinator;
         let root = tempfile::tempdir().unwrap();
@@ -2789,7 +2762,7 @@ mod capacity_tests {
             )
             .unwrap();
             let session = peer.created_at(generation).unwrap();
-            for n in 0..TAB_LIMIT {
+            for n in 0..TABS {
                 let path = root.path().join(format!("{name}-{n}"));
                 std::fs::write(&path, name).unwrap();
                 let id = Id::fresh().unwrap();
@@ -2811,7 +2784,7 @@ mod capacity_tests {
             let awake = local.awake.len();
             assert!(awake <= local.awake_limit + 1, "{awake} to begin with");
             load(&mut local);
-            assert_eq!(local.tabs.len(), (index + 1) * TAB_LIMIT);
+            assert_eq!(local.tabs.len(), (index + 1) * TABS);
             local.action(Action::Insert("edited ".into())).unwrap();
             let text = crate::editor::tests::contents(&mut local);
             assert_eq!(text, format!("edited {}", ["One", "Two", "Three"][index]));
@@ -2821,7 +2794,7 @@ mod capacity_tests {
         }
         // Now there is room for almost all of the fourth.
         let idle = Coordinator::idle_charge(Some(&root.path().join("Four-0")));
-        let _held = super::tests::take_places(&local, (TAB_LIMIT - 1) * idle);
+        let _held = super::tests::take_places(&local, (TABS - 1) * idle);
         let shown = local.tab.screen.tab;
         let before = local.service.headroom();
         let error = local.attach_session(Some(sessions[3])).unwrap_err();
@@ -2831,10 +2804,10 @@ mod capacity_tests {
         );
         assert_eq!(local.session_scope(), Some(sessions[2]));
         assert_eq!(local.tab.screen.tab, shown);
-        assert_eq!(local.tabs.len(), 3 * TAB_LIMIT);
+        assert_eq!(local.tabs.len(), 3 * TABS);
         assert_eq!(local.service.headroom(), before);
         local.attach_session(Some(sessions[0])).unwrap();
         assert_eq!(crate::editor::tests::contents(&mut local), "edited One");
-        assert_eq!(local.tabs.len(), 3 * TAB_LIMIT);
+        assert_eq!(local.tabs.len(), 3 * TABS);
     }
 }

@@ -3,9 +3,10 @@
 use super::catalog::{Tab, registry::TabChange};
 use super::{
     Id, Options,
-    catalog::registry::{Change, ChangeStatus, ObjectWriter, Registry},
+    catalog::registry::{Change, ChangeStatus, DeadStream, ObjectWriter, Registry},
 };
 use std::{
+    collections::HashSet,
     io,
     path::PathBuf,
     sync::mpsc::{self, Receiver, SyncSender},
@@ -163,20 +164,36 @@ pub(crate) fn transact_protected_tab(
 /// publication authority. A remote row with a cached body is adopted by this
 /// window instead, which then restores it from the cache.
 pub(crate) fn reap_streams(registry: &mut Registry, session: Id) -> io::Result<()> {
-    for _ in 0..crate::TAB_LIMIT {
-        let Some(dead) = registry.dead_stream(session)? else {
+    reap_each(
+        registry,
+        |registry| registry.dead_stream(session),
+        |registry, change| transact_made(registry, Id::fresh()?, Change::Tab(change)).map(drop),
+    )
+}
+
+/// Retire what `next` finds until it finds none.
+///
+/// A row that another window has just changed answers `NotFound`, and may be
+/// named again with its new authority. One that is named again with the same
+/// authority is left as it is, or this would never end.
+fn reap_each<T>(
+    of: &mut T,
+    next: impl Fn(&T) -> io::Result<Option<DeadStream>>,
+    retire: impl Fn(&mut T, TabChange) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut tried = HashSet::new();
+    while let Some(dead) = next(of)? {
+        if !tried.insert(dead.at) {
             break;
-        };
+        }
         let change = if dead.restorable {
             TabChange::Adopt(dead.at, dead.owner)
         } else {
             TabChange::Reap(dead.at, dead.owner)
         };
-        match transact_made(registry, Id::fresh()?, Change::Tab(change)) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            result => {
-                result?;
-            }
+        match retire(of, change) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            result => result?,
         }
     }
     Ok(())

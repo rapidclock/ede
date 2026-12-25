@@ -380,7 +380,7 @@ impl Default for StorageLimits {
             text_cache_bytes: 64 << 20,
             node_cache_bytes: 32 << 20,
             buffer_bytes: 32 << 20,
-            tab_bytes: 48 << 20,
+            tab_bytes: 96 << 20,
             text_page_bytes: 64 << 10,
             node_page_bytes: 16 << 10,
             undo_transactions: 1000,

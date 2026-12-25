@@ -50,9 +50,8 @@ struct Uses {
     /// Tabs by their session and order.
     orders: HashMap<(Id, u64), usize>,
     group_names: HashMap<(Id, UniCase<String>), usize>,
-    /// Tabs of a session: all, and those that count as open.
+    /// Tabs of a session.
     tabs: HashMap<Id, usize>,
-    ordinary: HashMap<Id, usize>,
     /// Tabs in a group, by their session and the group.
     members: HashMap<(Id, Id), usize>,
 }
@@ -82,9 +81,6 @@ impl Uses {
             Record::Tab(tab) => {
                 count(&mut self.orders, (tab.session, tab.order), add);
                 count(&mut self.tabs, tab.session, add);
-                if !tab.kind.is_retained() {
-                    count(&mut self.ordinary, tab.session, add);
-                }
                 if let Placement::Group(group) = tab.placement {
                     count(&mut self.members, (tab.session, group), add);
                 }
@@ -164,11 +160,6 @@ impl Records {
     /// Whether a session, tab or group has this ID.
     pub(super) fn is_taken(&self, id: Id) -> bool {
         self.places.contains_key(&id)
-    }
-
-    /// How many tabs `session` has open, those that Recovery retains left out.
-    pub(super) fn ordinary(&self, session: Id) -> usize {
-        self.uses.ordinary.get(&session).copied().unwrap_or(0)
     }
 
     /// How many tabs of `session` are in its group `group`.
@@ -326,12 +317,7 @@ impl Records {
                         .as_ref()
                         .is_none_or(|name| uses.names[&UniCase::new(name.clone())] == 1)
             }
-            Record::Tab(tab) => {
-                if self.ordinary(tab.session) > crate::TAB_LIMIT {
-                    return Err(invalid("Session has too many ordinary tabs"));
-                }
-                uses.orders[&(tab.session, tab.order)] == 1
-            }
+            Record::Tab(tab) => uses.orders[&(tab.session, tab.order)] == 1,
             Record::Group(group) => {
                 uses.group_names[&(group.session, UniCase::new(group.name.clone()))] == 1
             }

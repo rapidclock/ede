@@ -1410,12 +1410,10 @@ fn changes_cost_the_same_with_many_tabs() {
         times.sort_unstable();
         times[times.len() / 2]
     };
-    for tabs in [150, 2_000, 10_000] {
+    for (sessions, tabs) in [(1, 150), (1, 2_000), (5, 10_000)] {
         let lab = Lab::new();
         let options = &lab.options;
-        // As many as fit in each session.
         let (generation, mut rows) = saved(options);
-        let sessions = tabs / crate::TAB_LIMIT + 1;
         for session in 0..sessions as u64 {
             let row = Session {
                 id: Id::fresh().unwrap(),

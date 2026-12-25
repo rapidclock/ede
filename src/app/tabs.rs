@@ -943,11 +943,11 @@ pub(crate) mod tests {
         page(up, "Pinned");
     }
 
-    /// Stage 08: with a group for every tab of a full session, the pane lists
+    /// Stage 08: with a group for each of 150 tabs, the pane lists
     /// each heading and each tab, and the keys reach the last one.
     #[test]
     fn a_group_for_every_tab_is_listed() {
-        let count = crate::TAB_LIMIT;
+        let count = 150;
         let tabs: String = (1..=count).map(|n| format!("g{n}:t{n} ")).collect();
         let mut app = session(&tabs, "t1");
         app.open_tabs();

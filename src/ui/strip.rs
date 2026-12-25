@@ -28,7 +28,10 @@ use ratatui::{
     text::{Line, Span},
     widgets::Paragraph,
 };
-use std::{cell::RefCell, sync::Arc};
+use std::{
+    cell::{OnceCell, RefCell},
+    sync::Arc,
+};
 use unicode_width::UnicodeWidthStr;
 
 /// Widest tab heading label, including its markers and trailing space.
@@ -43,10 +46,10 @@ const MIN_PIN_LABEL: u16 = 4;
 /// Marks a pinned heading and the slot for the pinned tabs that do not fit.
 const PIN: &str = "▪";
 /// Cells reserved before the scrolling area while tabs are hidden: `‹`, three
-/// digits (see [`crate::TAB_LIMIT`]) and the first item's left divider. With
-/// at most 100 tabs the narrowest strips drop the cell for the third digit.
+/// digits and the first item's left divider. The slot is wider when the count
+/// can have more digits. With at most 100 tabs the narrowest strips drop the
+/// cell for the third digit.
 const LEFT_ARROW_SLOT: u16 = 5;
-const _: () = assert!(crate::TAB_LIMIT <= 1000, "arrow counts have three digits");
 /// Fewest heading cells (label and `×`) worth keeping arrows for.
 const MIN_ARROWED_HEADING: u16 = 3;
 /// Fewest cells of a chip beside its first heading: ` … ▸ ` and a divider.
@@ -226,6 +229,9 @@ struct Unit {
 /// Everything in the scrolling area, in display order.
 struct Scrolling<'a> {
     items: Vec<Item<'a>>,
+    /// The size of each item, worked out when it is first asked for: only
+    /// those of the items near the ones shown are needed.
+    sizes: Vec<OnceCell<Size>>,
     units: Vec<Unit>,
 }
 
@@ -269,7 +275,15 @@ impl<'a> Scrolling<'a> {
                 before += 1;
             }
         }
-        Self { items, units }
+        Self {
+            sizes: vec![OnceCell::new(); items.len()],
+            items,
+            units,
+        }
+    }
+
+    fn size(&self, item: usize) -> Size {
+        *self.sizes[item].get_or_init(|| self.items[item].size())
     }
 
     /// Make each expanded chip a unit of its own, for a strip that is too
@@ -540,7 +554,7 @@ enum Arrows {
     /// hidden sides, no slot.
     Plain,
     /// Tabs are hidden and the arrows fit at any count: a fixed left slot of
-    /// this many cells, normally [`LEFT_ARROW_SLOT`].
+    /// this many cells, normally [`LEFT_ARROW_SLOT`] up to three digits.
     Slot(u16),
     /// Tabs are hidden but the strip is too narrow for arrows.
     None,
@@ -551,7 +565,7 @@ fn arrow_width(hidden: usize) -> u16 {
     if hidden == 0 {
         0
     } else {
-        hidden.to_string().len() as u16 + 1
+        hidden.ilog10() as u16 + 2
     }
 }
 
@@ -565,8 +579,7 @@ fn arrow_width(hidden: usize) -> u16 {
 /// divider. The right arrow sits directly before the header divider.
 struct Fitting<'a> {
     width: u16,
-    sizes: &'a [Size],
-    units: &'a [Unit],
+    strip: &'a Scrolling<'a>,
     arrows: Arrows,
     /// Cells of the left divider when there is no slot.
     edge: u16,
@@ -589,20 +602,19 @@ struct Shown {
 }
 
 impl<'a> Fitting<'a> {
-    /// Measure `units`, with arrows if they overflow and there is room for a
+    /// Measure the units, with arrows if they overflow and there is room for a
     /// short heading beside two arrows of `widest` cells.
-    fn new(width: u16, sizes: &'a [Size], units: &'a [Unit], edge: u16, widest: u16) -> Self {
+    fn new(width: u16, strip: &'a Scrolling<'a>, edge: u16, widest: u16) -> Self {
         let mut fitting = Self {
             width,
-            sizes,
-            units,
+            strip,
             arrows: Arrows::Plain,
             edge,
         };
-        if fitting.end(0) < units.len() {
+        if fitting.end(0) < strip.units.len() {
             let room = width.saturating_sub(1 + widest + MIN_ARROWED_HEADING);
             fitting.arrows = if room > widest {
-                Arrows::Slot(room.min(LEFT_ARROW_SLOT))
+                Arrows::Slot(room.min(LEFT_ARROW_SLOT.max(widest + 1)))
             } else {
                 Arrows::None
             };
@@ -615,7 +627,7 @@ impl<'a> Fitting<'a> {
         let (prev, next) = if self.arrows == Arrows::None {
             (0, 0)
         } else {
-            let (before, after) = hidden(self.units, start, end);
+            let (before, after) = hidden(&self.strip.units, start, end);
             // A chip on its own hides no tab, but the arrow still leads to it.
             let least = u16::from(start > 0);
             (arrow_width(before).max(least), arrow_width(after))
@@ -635,12 +647,11 @@ impl<'a> Fitting<'a> {
     fn end(&self, start: usize) -> usize {
         let mut end = start + 1;
         let mut cells = 0u16;
-        for next in start + 1..=self.units.len() {
-            let unit = self.units[next - 1];
-            let items = &self.sizes[unit.first..unit.end];
+        for next in start + 1..=self.strip.units.len() {
+            let unit = self.strip.units[next - 1];
             // With each item's right divider.
-            cells += items
-                .iter()
+            cells += (unit.first..unit.end)
+                .map(|item| self.strip.size(item))
                 .map(|size| size.least + size.close + 1)
                 .sum::<u16>();
             let (left, _, arrow) = self.around(start, next);
@@ -655,6 +666,16 @@ impl<'a> Fitting<'a> {
             end = next;
         }
         end
+    }
+
+    /// The first start in `from..=unit` whose window reaches `unit`, or `unit`.
+    /// Every unit takes a cell at least, so one that is further away than the
+    /// strip is wide does not need to be tried.
+    fn first_showing(&self, from: usize, unit: usize) -> usize {
+        let nearest = unit.saturating_sub(usize::from(self.width) + 1);
+        (from.max(nearest)..=unit)
+            .find(|&start| self.end(start) > unit)
+            .unwrap_or(unit)
     }
 
     /// Whether a chip has room beside its first heading, and beside the arrows
@@ -672,13 +693,14 @@ impl<'a> Fitting<'a> {
     /// Lay out the units from `start` to `end`.
     fn show(&self, start: usize, end: usize) -> Shown {
         let (left, prev, next) = self.around(start, end);
-        let items = self.units[start].first..self.units[end - 1].end;
-        let sizes = &self.sizes[items.clone()];
+        let units = &self.strip.units;
+        let items = units[start].first..units[end - 1].end;
+        let sizes: Vec<Size> = items.clone().map(|item| self.strip.size(item)).collect();
         let close: u16 = sizes.iter().map(|size| size.close).sum();
         let dividers = sizes.len() as u16 - u16::from(next == 0);
         let mut free = self.width.saturating_sub(left + next + close + dividers);
         let mut labels = Vec::with_capacity(sizes.len());
-        for size in sizes {
+        for size in &sizes {
             let label = size.floor.min(free);
             free -= label;
             labels.push(label);
@@ -686,8 +708,9 @@ impl<'a> Fitting<'a> {
         // Headings shrink before chips do, so chips get their cells back first.
         free = grow(&mut labels, |index| sizes[index].least, free);
         let of = |chip: bool| {
+            let sizes = &sizes;
             move |index: usize| {
-                let size: Size = sizes[index];
+                let size = sizes[index];
                 if size.chip == chip { size.natural } else { 0 }
             }
         };
@@ -791,7 +814,6 @@ impl LayoutSnapshot {
     fn add_scrolling(&mut self, app: &AppState, area: Rect, pinned: bool) -> TabScroll {
         let screen = &app.screen;
         let mut strip = Scrolling::new(screen);
-        let sizes: Vec<Size> = strip.items.iter().map(Item::size).collect();
         let Some(last) = strip.units.last() else {
             return TabScroll {
                 area,
@@ -808,34 +830,27 @@ impl LayoutSnapshot {
         // as a count gains a digit.
         let widest = arrow_width(last.before + last.tabs - 1).max(3);
         let edge = u16::from(!pinned);
-        let mut fitting = Fitting::new(area.width, &sizes, &strip.units, edge, widest);
+        let mut fitting = Fitting::new(area.width, &strip, edge, widest);
         let split = !fitting.chip_fits(widest);
         if split {
             strip.split();
-            fitting = Fitting::new(area.width, &sizes, &strip.units, edge, widest);
+            fitting = Fitting::new(area.width, &strip, edge, widest);
         }
         let total = strip.units.len();
-        let last_start = (0..total)
-            .find(|&start| fitting.end(start) == total)
-            .unwrap_or(0);
+        let last_start = fitting.first_showing(0, total - 1);
         // Pinned or absent, the active tab needs nothing from this area.
         let active = screen
             .tab
             .and_then(|id| strip.unit_of(StripAnchor::Tab(id), screen));
-        let showing = |from: usize, unit: usize| {
-            (from..=unit)
-                .find(|&start| fitting.end(start) > unit)
-                .unwrap_or(unit)
-        };
         let position = app.strip_first().and_then(|position| {
             let first = strip.unit_of(position.first, screen)?.min(last_start);
             let reveal = position.reveal;
             Some((first, reveal.and_then(|it| strip.unit_of(it, screen))))
         });
         let start = match (position, active) {
-            (Some((first, Some(unit))), _) => showing(first.min(unit), unit),
+            (Some((first, Some(unit))), _) => fitting.first_showing(first.min(unit), unit),
             (Some((first, None)), _) => first,
-            (None, Some(active)) => showing(0, active),
+            (None, Some(active)) => fitting.first_showing(0, active),
             (None, None) => 0,
         };
         let end = fitting.end(start);
@@ -1194,9 +1209,9 @@ mod tests {
             .collect()
     }
 
-    /// As many tabs as a session holds: 10 pinned, 50 in five groups.
+    /// 150 tabs: 10 pinned, 50 in five groups.
     fn full_session() -> String {
-        (1..=crate::TAB_LIMIT)
+        (1..=150)
             .map(|n| match n {
                 1..=10 => format!("*pin{n}.rs "),
                 11..=60 => format!("G{}:file{n}.rs ", (n - 1) / 10),
@@ -1634,7 +1649,7 @@ mod tests {
     }
 
     /// Stage 08: the number of groups has no limit of its own. The strip's
-    /// rules hold for a full session with a group for every tab, from one end
+    /// rules hold for 150 tabs with a group for each of them, from one end
     /// to the other.
     #[test]
     fn a_group_for_every_tab_follows_the_rules() {
@@ -1642,7 +1657,7 @@ mod tests {
             75 => format!("Group{n}:t{n}.rs "),
             _ => format!("Group{n}-:t{n}.rs "),
         };
-        let tabs: String = (1..=crate::TAB_LIMIT).map(tabs).collect();
+        let tabs: String = (1..=150).map(tabs).collect();
         for width in [40, 160] {
             let mut app = session("Session 1", &tabs, "t75.rs");
             let (layout, buffer) = draw(&mut app, width);
@@ -1708,13 +1723,17 @@ mod tests {
                         before: units.last().map_or(0, |unit| unit.before + unit.tabs),
                     });
                 }
+                let strip = Scrolling {
+                    items: Vec::new(),
+                    sizes: sizes.iter().map(|size| OnceCell::from(*size)).collect(),
+                    units: units.clone(),
+                };
                 for width in (10..=200).step_by(9) {
                     for arrows in [Arrows::Plain, Arrows::Slot(5), Arrows::None] {
                         for edge in [0, 1] {
                             let fitting = Fitting {
                                 width,
-                                sizes: &sizes,
-                                units: &units,
+                                strip: &strip,
                                 arrows,
                                 edge,
                             };

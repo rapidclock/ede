@@ -66,10 +66,7 @@ impl Registry {
             })
             .transpose()?;
         let from = batch.group.map_or(Placement::Ungrouped, Placement::Group);
-        if source.id == destination.id
-            || batch.items.is_empty()
-            || batch.items.len() > crate::TAB_LIMIT
-        {
+        if source.id == destination.id || batch.items.is_empty() {
             return Err(invalid("Choose tabs and another session"));
         }
         if source.membership != batch.source.1 || destination.membership != batch.destination.1 {
@@ -104,12 +101,6 @@ impl Registry {
         }
         if placed > 0 {
             return Err(io::Error::other(blocked_move(placed)));
-        }
-        if present.len() + batch.items.len() > crate::TAB_LIMIT {
-            return Err(io::Error::other(format!(
-                "Destination exceeds {}",
-                *crate::OPEN_TAB_LIMIT
-            )));
         }
         let display = DisplayOrder::new(&groups);
         let first = |tabs: &[(Id, Placement, u64)]| {
@@ -542,13 +533,9 @@ mod tests {
             let group = work.grouped("ab", "Docs");
             (work, to, group)
         };
+        // The number of tabs in the destination does not.
         let (mut work, to, group) = start();
-        fill(&work, to, crate::TAB_LIMIT - 1);
-        let change = moving_group(&work, "ab", to, group);
-        refused(&mut work, change, "Destination exceeds 150 open tabs");
-        // Room for exactly the group.
-        let (mut work, to, group) = start();
-        fill(&work, to, crate::TAB_LIMIT - 2);
+        fill(&work, to, 160);
         move_group(&mut work, "ab", to, group);
 
         let (mut work, to, group) = start();

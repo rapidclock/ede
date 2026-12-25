@@ -261,16 +261,15 @@ impl Coordinator {
         }))
     }
 
-    /// Admit restored tabs after explicit CLI files, leaving overflow in the catalog.
+    /// Admit restored tabs after explicit CLI files.
     pub(super) fn restore_startup(&mut self) -> Result<(), Error> {
         let had_cli = !self.tabs.is_empty();
         let mut active = None;
         let mut first = None;
-        while self.tab_slots_used() < crate::TAB_LIMIT
-            && self
-                .retention
-                .as_ref()
-                .is_some_and(|retention| !retention.startup.is_empty())
+        while self
+            .retention
+            .as_ref()
+            .is_some_and(|retention| !retention.startup.is_empty())
         {
             let id = self.admit_tab(None)?;
             let (entry, path) = self.retention.as_mut().unwrap().startup.remove(0);
@@ -346,7 +345,7 @@ impl Coordinator {
             retiring: false,
             warning: None,
         });
-        // The catalog page and startup overflow can refer to the same entry.
+        // The catalog page can list an entry that startup had no memory for.
         // Once admitted here, only this tab may publish its persistent identity.
         self.retention
             .as_mut()
@@ -889,7 +888,8 @@ impl Coordinator {
 pub(super) mod tests {
     //! Synchronized lifecycle checks exercise the same coordinator and storage workers as the TUI.
 
-    /// A manually recovered overflow entry and automatic refill must have one owner.
+    /// A scratch that found no memory at startup has one owner, whether the user
+    /// restores it or room for it is made.
     #[test]
     fn manual_recovery_and_startup_refill_keep_one_scratch_owner() {
         let root = tempfile::tempdir().unwrap();
@@ -904,14 +904,16 @@ pub(super) mod tests {
         let retained = first.tab.scratch.as_ref().unwrap().id;
         shutdown(first);
 
-        let paths = (0..crate::TAB_LIMIT)
+        let paths = (0..3)
             .map(|index| {
                 let path = root.path().join(format!("valid-{index}"));
                 std::fs::write(&path, "file").unwrap();
                 path
             })
             .collect();
-        let (mut worker, _events) = coordinator_with_paths(root.path(), None, None, paths);
+        // Enough for two tabs in use and one that is not, but not for another.
+        let (mut worker, _events) = coordinator_with_room(root.path(), None, paths, 200 << 10);
+        assert_eq!(worker.retention.as_ref().unwrap().startup.len(), 1);
         let deadline = crate::test_support::deadline();
         while worker.opening.is_some() {
             worker.receive().unwrap();
@@ -1040,6 +1042,31 @@ pub(super) mod tests {
         storage_faults: Option<Arc<dyn FaultInjector>>,
         paths: Vec<PathBuf>,
     ) -> (Coordinator, Receiver<Event>) {
+        let limits = StorageLimits::default();
+        coordinator_with_limits(root, faults, storage_faults, paths, limits)
+    }
+
+    /// A coordinator that has `tab_bytes` of memory for tabs.
+    fn coordinator_with_room(
+        root: &Path,
+        storage_faults: Option<Arc<dyn FaultInjector>>,
+        paths: Vec<PathBuf>,
+        tab_bytes: usize,
+    ) -> (Coordinator, Receiver<Event>) {
+        let limits = StorageLimits {
+            tab_bytes,
+            ..StorageLimits::default()
+        };
+        coordinator_with_limits(root, None, storage_faults, paths, limits)
+    }
+
+    fn coordinator_with_limits(
+        root: &Path,
+        faults: Option<Arc<dyn FaultInjector>>,
+        storage_faults: Option<Arc<dyn FaultInjector>>,
+        paths: Vec<PathBuf>,
+        limits: StorageLimits,
+    ) -> (Coordinator, Receiver<Event>) {
         let (_sender, inbox) = mpsc::sync_channel(256);
         let (events, receiver) = mpsc::sync_channel(256);
         let service = StorageService::new(OpenOptions {
@@ -1047,7 +1074,7 @@ pub(super) mod tests {
             limits: StorageLimits {
                 undo_bytes: 64 << 10,
                 undo_transactions: 1,
-                ..StorageLimits::default()
+                ..limits
             },
             working_directory: Some(root.to_owned()),
             ..OpenOptions::default()
@@ -1692,9 +1719,10 @@ pub(super) mod tests {
         }
     }
 
-    /// Failed CLI opens release their reserved capacity for startup recovery.
+    /// Startup recovery restores a scratch beside any number of files, and also
+    /// when all of them are missing.
     #[test]
-    fn failed_cli_opens_release_capacity_for_recovery() {
+    fn a_scratch_comes_back_beside_missing_files() {
         let root = tempfile::tempdir().unwrap();
         let (mut first, _events) = coordinator(root.path(), None);
         first.action(Action::Insert("recover me".into())).unwrap();
@@ -1704,7 +1732,7 @@ pub(super) mod tests {
         });
         let retained = first.tab.scratch.as_ref().unwrap().id;
         shutdown(first);
-        let paths = (0..crate::TAB_LIMIT)
+        let paths = (0..200)
             .map(|i| root.path().join(format!("missing-{i}")))
             .collect();
         let (mut worker, _events) = coordinator_with_paths(root.path(), None, None, paths);
@@ -1734,9 +1762,9 @@ pub(super) mod tests {
         shutdown(worker);
     }
 
-    /// An in-flight cancellation keeps its charge, then hands that slot to retained work.
+    /// An in-flight cancellation keeps its charge, then hands that memory to retained work.
     #[test]
-    fn cancelled_startup_open_releases_slot_for_recovery_after_settlement() {
+    fn cancelled_startup_open_releases_memory_for_recovery_after_settlement() {
         let root = tempfile::tempdir().unwrap();
         let (mut first, _events) = coordinator(root.path(), None);
         first
@@ -1749,13 +1777,8 @@ pub(super) mod tests {
         let retained = first.tab.scratch.as_ref().unwrap().id;
         shutdown(first);
 
-        let paths: Vec<_> = (0..crate::TAB_LIMIT)
-            .map(|index| {
-                let path = root.path().join(format!("input-{index}"));
-                std::fs::write(&path, "candidate").unwrap();
-                path
-            })
-            .collect();
+        let path = root.path().join("input");
+        std::fs::write(&path, "candidate").unwrap();
         let (entered, reached) = mpsc::sync_channel(1);
         let (release, held) = mpsc::sync_channel(1);
         let gate = Arc::new(Gate {
@@ -1764,13 +1787,15 @@ pub(super) mod tests {
             armed: AtomicBool::new(true),
             point: IoPoint::Read,
         });
-        let (mut worker, _events) = coordinator_with_paths(root.path(), None, Some(gate), paths);
+        // Enough for one tab in use.
+        let (mut worker, _events) =
+            coordinator_with_room(root.path(), Some(gate), vec![path], 128 << 10);
         let tab = worker.tab.screen.tab.unwrap();
         reached
             .recv_timeout(crate::test_support::timeout())
             .unwrap();
         worker.cancel_open(tab).unwrap();
-        assert_eq!(worker.tab_slots_used(), crate::TAB_LIMIT);
+        worker.restore_startup().unwrap_err();
         assert_eq!(worker.retention.as_ref().unwrap().startup.len(), 1);
         release.send(()).unwrap();
         let deadline = crate::test_support::deadline();
@@ -1795,7 +1820,7 @@ pub(super) mod tests {
             );
             thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(worker.tabs.len(), crate::TAB_LIMIT);
+        assert_eq!(worker.tabs.len(), 1);
         shutdown(worker);
     }
 

@@ -433,13 +433,12 @@ mod tests {
         local.move_tabs(&request).unwrap();
     }
 
-    /// A peer replaces one of 149 cached tabs before our move. Only live slots count.
+    /// A peer adds a tab to a parked session with many before our move: the
+    /// move is planned again, and then the parked session has all of them.
     #[test]
-    fn move_tabs_rechecks_capacity_and_reconciles_parked_destination() {
-        use crate::recovery::{
-            catalog::registry::NewTab,
-            profile::{transact, transact_tab},
-        };
+    fn move_tabs_reconciles_a_parked_destination_that_changed() {
+        const TABS: usize = 160;
+        use crate::recovery::{catalog::registry::NewTab, profile::transact_tab};
         let root = tempfile::tempdir().unwrap();
         let options = Options {
             root: root.path().join("state"),
@@ -461,8 +460,7 @@ mod tests {
             )
             .unwrap()
         };
-        let first = add(&mut peer, 0);
-        for i in 1..crate::TAB_LIMIT - 1 {
+        for i in 0..TABS - 1 {
             add(&mut peer, i);
         }
         local
@@ -483,7 +481,7 @@ mod tests {
             }
         };
         let old = plan(&peer);
-        let last = add(&mut peer, crate::TAB_LIMIT - 1);
+        let last = add(&mut peer, TABS - 1);
         assert!(
             local
                 .move_tabs(&old)
@@ -491,22 +489,7 @@ mod tests {
                 .to_string()
                 .contains("changed")
         );
-        assert!(
-            local
-                .move_tabs(&plan(&peer))
-                .unwrap_err()
-                .to_string()
-                .contains("Destination exceeds 150 open tabs")
-        );
         assert_eq!(contents(&mut local), "mine");
-        transact(
-            &mut peer,
-            Change::Tab(TabChange::Remove {
-                at: TabAuthority::from(&first),
-                content: None,
-            }),
-        )
-        .unwrap();
         let canceled = plan(&peer);
         assert!(canceled.gate.dismiss());
         assert!(local.move_tabs(&canceled).is_err());
@@ -519,8 +502,8 @@ mod tests {
             .filter(|t| t.scope == Some(dest))
             .map(|t| t.shared.as_ref().unwrap().row.id)
             .collect();
-        assert_eq!(ids.len(), crate::TAB_LIMIT);
-        assert_eq!(ids[crate::TAB_LIMIT - 2], last.id);
+        assert_eq!(ids.len(), TABS + 1);
+        assert_eq!(ids[TABS - 1], last.id);
         local.switch_tab(tab).unwrap();
         assert_eq!(contents(&mut local), "mine");
     }

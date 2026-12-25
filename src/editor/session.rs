@@ -634,19 +634,6 @@ impl Coordinator {
         self.tab.screen.acknowledged = self.acknowledged;
     }
 
-    /// A cancelled preparation retains its tab charge until completion settles.
-    pub(super) fn tab_slots_used(&self) -> usize {
-        self.tab_slots_in_scope(self.session_scope())
-    }
-
-    fn tab_slots_in_scope(&self, scope: Option<crate::recovery::Id>) -> usize {
-        let cancelling = self
-            .opening
-            .as_ref()
-            .is_some_and(|job| job.released.as_ref().is_some_and(|tab| tab.scope == scope));
-        self.tabs.iter().filter(|tab| tab.scope == scope).count() + usize::from(cancelling)
-    }
-
     /// Add a tab that is used at once: what it needs for that is reserved up
     /// front.
     pub(super) fn admit_tab(&mut self, path: Option<PathBuf>) -> Result<TabId, Error> {
@@ -675,7 +662,7 @@ impl Coordinator {
         if scope.is_none() && self.stranded() {
             return Err(Error::Busy);
         }
-        let charge = self.reserve_room(path.as_deref(), scope)?;
+        let charge = self.reserve_room(path.as_deref())?;
         self.next_tab += 1;
         let id = TabId(self.next_tab);
         let label = path.as_ref().map_or_else(
@@ -765,16 +752,8 @@ impl Coordinator {
         Ok(())
     }
 
-    /// Memory for one more tab in `scope` that is not loaded yet, or why there
-    /// is no room for it.
-    pub(super) fn reserve_room(
-        &self,
-        path: Option<&Path>,
-        scope: Option<crate::recovery::Id>,
-    ) -> Result<document::Permit, Error> {
-        if self.tab_slots_in_scope(scope) >= crate::TAB_LIMIT {
-            return Err(Error::ResourceLimit(crate::OPEN_TAB_LIMIT.as_str()));
-        }
+    /// Memory for one more tab that is not loaded yet, or why there is none.
+    pub(super) fn reserve_room(&self, path: Option<&Path>) -> Result<document::Permit, Error> {
         self.service.reserve_tab(Self::idle_charge(path))
     }
 
@@ -2557,9 +2536,10 @@ mod tests {
         assert_eq!(worker.tab.screen.tab, Some(b));
     }
 
-    /// Tab admission remains bounded, reusable, and compares raw path spelling.
+    /// A path that is open is not opened again, and raw path spelling decides.
+    /// No number of tabs is too many.
     #[test]
-    fn capacity_reuse_and_exact_native_spelling() {
+    fn any_number_of_tabs_and_exact_native_spelling() {
         let (mut worker, _, _) = gated(document::IoPoint::Publish);
         worker.load_wait = Duration::ZERO;
         let temp = tempfile::tempdir().unwrap();
@@ -2570,16 +2550,15 @@ mod tests {
         assert_eq!(worker.tab.screen.tab, Some(first));
         worker.add_named(Path::new("./file"), true).unwrap();
         assert_ne!(worker.tab.screen.tab, Some(first));
-        for n in 2..crate::TAB_LIMIT {
+        for n in 2..400 {
             worker
                 .add_named(Path::new(&format!("file-{n}")), false)
                 .unwrap();
         }
-        assert!(worker.add_new().is_err());
-        assert!(worker.add_named(Path::new("overflow"), true).is_err());
+        worker.add_named(Path::new("one-more"), true).unwrap();
         worker.cancel_open(first).unwrap();
         worker.add_new().unwrap();
-        assert_eq!(worker.tabs.len(), crate::TAB_LIMIT);
+        assert_eq!(worker.tabs.len(), 401);
         assert!(worker.tab.screen.document.is_some());
     }
 

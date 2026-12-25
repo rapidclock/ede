@@ -612,7 +612,8 @@ fn a_tab_that_is_read_or_edited_stays_awake() {
     // Input that waits is no reason: it wakes its tab when its turn comes. In
     // a busy window something always waits, and most of it is for every tab.
     let queued = Action::CycleTab(false);
-    let epochs = worker.view_cancel.admit(&queued);
+    let epochs = worker.view_cancel.epochs(&queued);
+    epochs.iter().for_each(|epoch| epoch.admit());
     can_sleep(&mut worker, tab, "queueing an action");
     for epoch in epochs {
         epoch.pending.fetch_sub(1, Ordering::AcqRel);

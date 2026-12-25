@@ -59,6 +59,13 @@ struct InputEpoch {
     pending: AtomicUsize,
     read_only: AtomicBool,
 }
+impl InputEpoch {
+    /// Input for the tab enters the queue.
+    fn admit(&self) {
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        self.value.fetch_add(2, Ordering::AcqRel);
+    }
+}
 /// Shared tab admission state is small and never holds a lock during filesystem I/O.
 #[derive(Default)]
 struct ViewControl {
@@ -133,7 +140,8 @@ impl ViewControl {
         }
     }
 
-    fn admit(&self, action: &Action) -> Vec<Arc<InputEpoch>> {
+    /// The epochs of the Tabs that `action` is input for.
+    fn epochs(&self, action: &Action) -> Vec<Arc<InputEpoch>> {
         let current = *self
             .current
             .lock()
@@ -174,17 +182,13 @@ impl ViewControl {
             .targets
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let epochs: Vec<_> = targets
+        targets
             .iter()
             .filter(|(tab, _)| all || Some(*tab) == target)
             .map(|(_, epoch)| epoch.clone())
-            .collect();
-        for epoch in &epochs {
-            epoch.pending.fetch_add(1, Ordering::AcqRel);
-            epoch.value.fetch_add(2, Ordering::AcqRel);
-        }
-        epochs
+            .collect()
     }
+
     fn set_receiving(&self, tab: Option<TabId>) {
         let mut receiving = self
             .receiving
@@ -473,7 +477,8 @@ impl Action {
         }
     }
 
-    /// Resident payload accounting; disk-backed paste bytes are excluded.
+    /// Resident payload accounting; disk-backed paste bytes are excluded, and
+    /// so are the epochs that a queued action carries, which depend on the Tabs.
     fn bytes(&self) -> usize {
         (match self {
             Self::Search(request) => {
@@ -499,7 +504,6 @@ impl Action {
             Self::ForTab(_, action) => action.bytes(),
             _ => 0,
         }) + 128
-            + crate::TAB_LIMIT * std::mem::size_of::<Arc<InputEpoch>>()
     }
 }
 /// Whether queued `next` can replace the adjacent, not yet run `current`.
@@ -1032,7 +1036,8 @@ impl Editor {
 
     /// Admit an ordered operation or visibly reject it without changing the document.
     pub fn submit(&mut self, mut action: Action) -> bool {
-        let charge = action.bytes();
+        let epochs = self.view_cancel.epochs(&action);
+        let charge = action.bytes() + size_of_val(epochs.as_slice());
         if self
             .used
             .entries
@@ -1144,7 +1149,9 @@ impl Editor {
         };
         let reject_read_only =
             matches!(inner, Action::Save(_) | Action::SaveGuard(..)) || search::mutates(inner);
-        let epochs = self.view_cancel.admit(&action);
+        for epoch in &epochs {
+            epoch.admit();
+        }
         let reject_read_only = reject_read_only
             && epochs
                 .iter()
@@ -6574,11 +6581,12 @@ mod search_tests {
         }
     }
 
-    /// Maximum session membership retains bounded reports and survives repeated cancellation.
+    /// A search over many tabs has bounded reports and survives repeated cancellation.
     #[test]
-    fn a_full_session_and_repeated_cancellation_stay_within_shared_budget() {
+    fn many_tabs_and_repeated_cancellation_stay_within_shared_budget() {
+        const TABS: usize = 150;
         let mut worker = super::tests::coordinator(OpenOptions::default());
-        for index in 0..crate::TAB_LIMIT {
+        for index in 0..TABS {
             if index != 0 {
                 worker.add_new().unwrap();
             }
@@ -6589,10 +6597,10 @@ mod search_tests {
         request.browse = true;
         worker.action(Action::Search(request.clone())).unwrap();
         settle(&mut worker);
-        assert_eq!(worker.search.status.processed, crate::TAB_LIMIT as u64);
-        assert_eq!(worker.search.status.changed, crate::TAB_LIMIT);
-        assert_eq!(worker.search.status.outcomes.len(), crate::TAB_LIMIT);
-        assert_eq!(worker.search.status.rows.count, crate::TAB_LIMIT as u64);
+        assert_eq!(worker.search.status.processed, TABS as u64);
+        assert_eq!(worker.search.status.changed, TABS);
+        assert_eq!(worker.search.status.outcomes.len(), TABS);
+        assert_eq!(worker.search.status.rows.count, TABS as u64);
         assert!(!worker.search.status.rows.feedback_incomplete);
         worker.summarize();
         let active = worker.tab.screen.tab.unwrap();
@@ -6610,12 +6618,12 @@ mod search_tests {
             worker.action(Action::CancelSearch).unwrap();
             settle(&mut worker);
             assert!(!worker.search.status.busy);
-            assert!(worker.search.status.outcomes.len() <= crate::TAB_LIMIT);
+            assert!(worker.search.status.outcomes.len() <= TABS);
         }
         worker.action(Action::Search(request)).unwrap();
         settle(&mut worker);
-        assert_eq!(worker.search.status.total(), crate::TAB_LIMIT as u64);
-        assert_eq!(worker.search.status.rows.live, crate::TAB_LIMIT as u64);
+        assert_eq!(worker.search.status.total(), TABS as u64);
+        assert_eq!(worker.search.status.rows.live, TABS as u64);
         let document = worker.document().unwrap();
         let Response::Stats { usage, .. } = worker.call(Request::Stats(document)).unwrap() else {
             panic!("expected storage usage");

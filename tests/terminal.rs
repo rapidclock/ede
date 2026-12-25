@@ -33,6 +33,10 @@ const ALL_COLUMNS: u16 = u16::MAX;
 /// saved to a file named in the message; see [`PtyChild::transcript`].
 const TRANSCRIPT_TAIL: usize = 4096;
 
+/// How many tabs a session has in the tests of large sessions, unless they need
+/// thousands.
+const MANY_TABS: usize = 150;
+
 /// Minimize and restore either search mode through real keyboard and mouse input.
 #[test]
 fn search_minimize_restores_results_and_keeps_editor_focus() {
@@ -5993,10 +5997,10 @@ fn refresh_recovers_after_missing_invalid_and_retargeted_sources() {
     process.assert_restored();
 }
 
-/// Two windows share the 150 ordinary slots and can reuse a slot after its peer closes a tab.
+/// Two windows add tabs to a session of 160, and each shows the other's.
 #[test]
-fn shared_session_capacity_is_reused_after_a_peer_closes_a_tab() {
-    let _turn = full_session_turn();
+fn two_windows_add_tabs_to_a_session_that_has_many() {
+    let _turn = large_session_turn();
     let directory = tempfile::tempdir().unwrap();
     let profile = directory.path().join("state");
     let launch = || {
@@ -6008,27 +6012,19 @@ fn shared_session_capacity_is_reused_after_a_peer_closes_a_tab() {
     };
     let mut first = launch();
     first.new_scratch();
-    first.send(&[0x0e; ede::TAB_LIMIT - 1]);
-    first.expect_with_timeout("Untitled 150", Duration::from_secs(60));
+    first.send(&[0x0e; 159]);
+    first.expect_with_timeout("Untitled 160", Duration::from_secs(60));
     let mut peer = launch();
     peer.expect_status("Ready");
     peer.send(b"\x0e");
-    peer.expect("150 open tabs");
-    peer.send(b"\x1b");
-    peer.expect_absent("Details");
-    peer.send(b"\x1b[18~");
-    peer.expect_active_tab("Untitled 150");
-    // The last tab can still be queued behind 149 recovery reads on a busy runner.
-    peer.expect_with_timeout("Ready", Duration::from_secs(60));
+    peer.expect_active_tab("Untitled 161");
     peer.expect_status("Ready");
-    first.send(b"\x17");
-    first.expect("Unsaved changes");
-    first.send(b"\t\t\r");
-    first.expect_active_tab("Untitled 149");
-    peer.expect_active_tab("Untitled 149");
-    peer.send(b"\x0e");
-    peer.expect_status("Ready");
-    peer.expect_active_tab("Untitled 151");
+    first.send(b"\x1b[19~"); // Next tab (F8).
+    first.expect_active_tab("Untitled 161");
+    first.send(b"\x0e");
+    first.expect_active_tab("Untitled 162");
+    peer.send(b"\x1b[19~");
+    peer.expect_active_tab("Untitled 162");
     for editor in [&mut first, &mut peer] {
         editor.send(b"\x11");
         assert!(editor.wait().success());
@@ -9280,15 +9276,15 @@ fn highlighting_line_fallback_preserves_editor_and_recovers_on_refresh() {
 }
 /// H05: parking highlighted tabs releases their projection charges.
 #[test]
-fn a_full_session_of_highlighted_tabs_keeps_foreground_budget() {
-    full_session_keeps_budget(0, 0);
+fn a_large_session_of_highlighted_tabs_keeps_foreground_budget() {
+    large_session_keeps_budget(0, 0);
 }
 
 /// Tab grouping stages 04 and 08: the same with eight pinned tabs and ten
 /// groups of ten tabs in the strip.
 #[test]
-fn a_full_session_with_pins_and_groups_keeps_foreground_budget() {
-    full_session_keeps_budget(8, 10);
+fn a_large_session_with_pins_and_groups_keeps_foreground_budget() {
+    large_session_keeps_budget(8, 10);
 }
 
 /// Write `count` small Markdown files named after their index, each with a
@@ -9384,14 +9380,14 @@ fn expect_highlighted_heading(process: &mut PtyChild, index: usize) -> bool {
     }
 }
 
-/// Open a full session of Markdown files, pin the first `pins` tabs, put ten
+/// Open a large session of Markdown files, pin the first `pins` tabs, put ten
 /// tabs in each of `groups` groups, and walk over every tab: each must show
 /// and highlight in time. A few may take a second try.
-fn full_session_keeps_budget(pins: usize, groups: usize) {
-    let _turn = full_session_turn();
+fn large_session_keeps_budget(pins: usize, groups: usize) {
+    let _turn = large_session_turn();
     let directory = tempfile::tempdir().unwrap();
     let config = placement_config("");
-    let paths = headed_files(directory.path(), ede::TAB_LIMIT);
+    let paths = headed_files(directory.path(), MANY_TABS);
     let mut process = PtyChild::editor_with_options(
         Some("xterm-256color"),
         &paths,
@@ -9402,21 +9398,21 @@ fn full_session_keeps_budget(pins: usize, groups: usize) {
     place_tabs(&mut process, pins, groups);
     let placed = pins + groups * 10;
     if placed > 0 {
-        for index in placed..ede::TAB_LIMIT {
+        for index in placed..MANY_TABS {
             process.expect_body(&format!("# Heading {index:03}"), support::timeout());
             process.send(b"\x1b[19~");
         }
     }
     let mut late = 0;
-    for index in 0..ede::TAB_LIMIT {
+    for index in 0..MANY_TABS {
         process.expect_body(&format!("# Heading {index:03}"), support::timeout());
         late += usize::from(expect_highlighted_heading(&mut process, index));
         assert!(
-            late <= ede::TAB_LIMIT / 10,
+            late <= MANY_TABS / 10,
             "{late} of {} tabs were highlighted too late",
             index + 1
         );
-        if index < ede::TAB_LIMIT - 1 {
+        if index < MANY_TABS - 1 {
             process.send(b"\x1b[19~");
         }
     }
@@ -9633,23 +9629,23 @@ fn placement_benchmark(
     medians
 }
 
-/// Tab grouping stage 08: how fast a full session with eight pinned tabs and
+/// Tab grouping stage 08: how fast a session of 150 tabs with eight pinned tabs and
 /// ten groups answers, and how soon a second window shows a change to it.
 ///
 /// `EDE_BENCH_PLAIN_TABS` asks for a session of so many tabs instead, none of
 /// them pinned or in a group. Then only the actions are timed that builds
 /// before pins and groups have too, so that `EDE_BENCH_EDITOR` can name one.
 #[test]
-#[ignore = "latency benchmark of a full session with pins and groups; run in release mode"]
+#[ignore = "latency benchmark of a large session with pins and groups; run in release mode"]
 fn full_session_benchmark() {
     const SAMPLES: usize = 40;
     let (tabs, pins, groups) = match std::env::var("EDE_BENCH_PLAIN_TABS") {
         Ok(tabs) => (tabs.parse().unwrap(), 0, 0),
-        Err(_) => (ede::TAB_LIMIT, 8, 10),
+        Err(_) => (MANY_TABS, 8, 10),
     };
     let placed = pins + groups * 10;
     assert!(placed + SAMPLES < tabs, "too few tabs");
-    let _turn = full_session_turn();
+    let _turn = large_session_turn();
     let root = tempfile::tempdir().unwrap();
     let state = root.path().join("state");
     let config = (placed > 0).then(|| placement_config(""));
@@ -9798,7 +9794,7 @@ fn limit_descriptors(process: &PtyChild, soft: u64) {
 /// Hold the returned guard for a test that opens about a hundred tabs or more.
 /// Such tests run one at a time, so that together they do not take every core
 /// from the timing of the tests beside them.
-fn full_session_turn() -> std::sync::MutexGuard<'static, ()> {
+fn large_session_turn() -> std::sync::MutexGuard<'static, ()> {
     static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
     TURN.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -9824,11 +9820,11 @@ fn numbered_files(
 /// C5: a session of 150 tabs comes back after Quit in the same order, with
 /// its carets and scratches.
 #[test]
-fn a_full_session_survives_quit_and_relaunch() {
-    let _turn = full_session_turn();
+fn a_large_session_survives_quit_and_relaunch() {
+    let _turn = large_session_turn();
     let directory = tempfile::tempdir().unwrap();
     let profile = directory.path().join("state");
-    let paths = numbered_files(directory.path(), "f", ede::TAB_LIMIT - 2);
+    let paths = numbered_files(directory.path(), "f", MANY_TABS - 2);
     let mut first = PtyChild::editor_with_state(Some("xterm-256color"), &paths, Some(&profile));
     first.expect_body("body f-000", support::timeout());
     first.expect_status("Ready");
@@ -9845,10 +9841,6 @@ fn a_full_session_survives_quit_and_relaunch() {
         first.send(text.as_bytes());
         first.expect_body(text, support::timeout());
     }
-    first.send(b"\x0e");
-    first.expect("150 open tabs");
-    first.send(b"\x1b");
-    first.expect_absent("150 open tabs");
     first.send(b"\x11");
     assert!(first.wait().success());
     first.assert_restored();
@@ -9874,7 +9866,7 @@ fn a_full_session_survives_quit_and_relaunch() {
         }
     }
     // The tabs used last keep their files open, and the others sleep.
-    assert_eq!(document_folders(&profile).len(), ede::TAB_LIMIT);
+    assert_eq!(document_folders(&profile).len(), MANY_TABS);
     #[cfg(target_os = "linux")]
     expect_descriptors_below(&mut second, 80);
     let awake = |folder: &std::path::PathBuf| !folder.join("view").exists();
@@ -9892,10 +9884,10 @@ fn a_full_session_survives_quit_and_relaunch() {
 /// C9: a large file opens, edits and saves as the last tab of a full
 /// session under the default storage limits.
 #[test]
-fn a_large_file_edits_beside_a_full_session() {
-    let _turn = full_session_turn();
+fn a_large_file_edits_beside_many_tabs() {
+    let _turn = large_session_turn();
     let directory = tempfile::tempdir().unwrap();
-    let mut paths = numbered_files(directory.path(), "f", ede::TAB_LIMIT - 1);
+    let mut paths = numbered_files(directory.path(), "f", MANY_TABS - 1);
     let large = directory.path().join("large.txt");
     let line = "a line of ordinary text in a large file\n";
     let body = format!("large start\n{}", line.repeat((32 << 20) / line.len()));
@@ -9922,7 +9914,7 @@ fn a_large_file_edits_beside_a_full_session() {
 /// save, because those that are not in use have no file open.
 #[test]
 fn a_low_descriptor_limit_does_not_limit_the_tabs() {
-    let _turn = full_session_turn();
+    let _turn = large_session_turn();
     let directory = tempfile::tempdir().unwrap();
     let paths = numbered_files(directory.path(), "f", 100);
     let mut process = PtyChild::editor_with_options(
@@ -10009,17 +10001,17 @@ fn running_out_of_descriptors_fails_only_the_tab_being_shown() {
     process.assert_restored();
 }
 
-/// C11: one window attaches three full sessions in turn and returns to the
+/// C11: one window attaches three large sessions in turn and returns to the
 /// first. Tabs in each open and edit, and only those that were used have files
 /// open.
 #[test]
-fn a_window_visits_three_full_sessions() {
-    let _turn = full_session_turn();
+fn a_window_visits_three_large_sessions() {
+    let _turn = large_session_turn();
     let directory = tempfile::tempdir().unwrap();
     let profile = directory.path().join("state");
     let names = ["one", "two", "three"];
     for name in names {
-        let paths = numbered_files(directory.path(), name, ede::TAB_LIMIT);
+        let paths = numbered_files(directory.path(), name, MANY_TABS);
         let mut editor =
             PtyChild::editor_with_state(Some("xterm-256color"), &paths, Some(&profile));
         editor.expect_body(&format!("body {name}-000"), support::timeout());
@@ -11687,8 +11679,7 @@ exit "$result"
 /// F15: the library's public entry points run a whole session on the
 /// caller's terminal and give it back as they found it: `run` starts with
 /// no tabs, `run_with_status` shows the caller's messages, `run_with_path`
-/// and `run_with_paths` open their files in order, and more than 150 paths
-/// are refused with exit status 2 before the terminal is touched.
+/// and `run_with_paths` open their files in order, any number of them.
 #[test]
 fn library_entry_points_run_a_session() {
     let directory = tempfile::tempdir().unwrap();
@@ -11729,17 +11720,14 @@ fn library_entry_points_run_a_session() {
     assert!(process.wait().success());
     process.assert_restored();
 
-    let mut process = library_child("too-many", &[]);
-    process.expect_raw("Expected at most 150 startup paths");
-    assert_eq!(process.wait().code(), Some(2));
-    assert_eq!(process.restored.clone().unwrap(), process.original);
-    assert!(
-        !process
-            .output
-            .windows(8)
-            .any(|window| window == b"\x1b[?1049h"),
-        "the refused session entered the alternate screen"
-    );
+    let mut process = library_child("many", &[&first]);
+    process.expect_body("first text", support::timeout());
+    process.expect_ready();
+    process.send(b"\x1b[18~"); // Previous tab (F7).
+    process.expect_active_tab("missing-200.txt");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
 }
 
 /// The child half of `library_entry_points_run_a_session`: runs one entry
@@ -11777,7 +11765,12 @@ fn library_entry_point_child() {
         }
         "path" => ede::run_with_path(paths.into_iter().next()),
         "paths" => ede::run_with_paths(paths),
-        "too-many" => ede::run_with_paths(vec!["file".into(); ede::TAB_LIMIT + 1]),
+        "many" => {
+            // The files need not exist: a tab is loaded when it is shown.
+            let folder = paths[0].parent().unwrap();
+            let missing = (1..=200).map(|n| folder.join(format!("missing-{n}.txt")));
+            ede::run_with_paths([paths[0].clone()].into_iter().chain(missing).collect())
+        }
         other => panic!("unknown mode {other}"),
     };
     let code = match result {

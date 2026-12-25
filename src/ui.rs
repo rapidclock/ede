@@ -5103,12 +5103,12 @@ mod tests {
     /// headings keep their column. Arrows need a strip of 11 cells with up to
     /// 100 tabs and 13 beyond; a narrower one has none.
     #[test]
-    fn tab_strip_shows_three_digit_counts_at_the_tab_limit() {
-        let labels: Vec<String> = (1..=crate::TAB_LIMIT)
+    fn tab_strip_shows_three_digit_counts() {
+        let labels: Vec<String> = (1..=150)
             .map(|n| format!("quarterly-release-planning-{n}.txt"))
             .collect();
         let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
-        let last = TabId(crate::TAB_LIMIT as u64);
+        let last = TabId(150);
         // Strips of 13 cells, the narrowest with arrows at this many tabs.
         let narrow = Rect::new(0, 0, 42, 8);
         let mut app = workspace("Work", &labels);

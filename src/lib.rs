@@ -45,24 +45,16 @@ use std::{
     io::IsTerminal,
     os::fd::AsFd,
     path::{Path, PathBuf},
-    sync::LazyLock,
 };
 
 use status::StatusInbox;
 use terminal::{Signals, TerminalDriver, TerminalSession, UnixTerminal};
 
-/// Maximum number of tabs and startup file arguments per session.
-pub const TAB_LIMIT: usize = 150;
-
-/// How a refusal names a session that has no room for another tab.
-pub(crate) static OPEN_TAB_LIMIT: LazyLock<String> =
-    LazyLock::new(|| format!("{TAB_LIMIT} open tabs"));
-
 /// The soft descriptor limit asked for at startup, when the hard limit allows.
 ///
-/// Every open tab holds four files, and a window keeps the tabs of each
-/// session it has visited. Three full sessions take 1,800, which leaves over
-/// 2,000 for snapshots, I/O, workers and further sessions.
+/// The few Tabs in use hold four files each, and Tabs at rest hold none, so a
+/// window needs far less than this. It leaves room for snapshots, I/O and
+/// workers when many Tabs have to stay awake at once.
 const DESCRIPTOR_TARGET: nix::libc::rlim_t = 4096;
 
 /// Outcome of an interactive session, including externally requested termination.
@@ -156,15 +148,9 @@ pub fn run_launch_with_config(
     use nix::sys::stat::{SFlag, fstat};
     let stdin = io::stdin();
     let terminal_input = stdin.is_terminal();
-    if paths.len() > TAB_LIMIT - usize::from(!terminal_input)
-        || (follow.is_some() && (!terminal_input || !paths.is_empty()))
-    {
+    if follow.is_some() && (!terminal_input || !paths.is_empty()) {
         return Err(Failure {
-            message: if follow.is_some() {
-                "--follow requires terminal stdin and exactly one file".into()
-            } else {
-                format!("Maximum {TAB_LIMIT} startup tabs, including Stdin")
-            },
+            message: "--follow requires terminal stdin and exactly one file".into(),
             code: 2,
         });
     }
@@ -303,12 +289,6 @@ fn run_session(
     paths: Vec<PathBuf>,
     executable: Option<PathBuf>,
 ) -> Result<Exit, Failure> {
-    if paths.len() > TAB_LIMIT {
-        return Err(Failure {
-            message: format!("Expected at most {TAB_LIMIT} startup paths"),
-            code: 2,
-        });
-    }
     terminal::validate()?;
     run_validated(
         inbox,

@@ -353,14 +353,6 @@ impl Coordinator {
             return Err("Invalid name.".into());
         }
         let path = folder.join(name);
-        // New File promises a tab: refuse before creating the file when the
-        // session has none free, so the name is not taken for nothing.
-        if !directory && self.tab_slots_used() >= crate::TAB_LIMIT {
-            return Err(format!(
-                "Close a tab first: {} tabs are open.",
-                crate::TAB_LIMIT
-            ));
-        }
         // The new file's (device, inode), so a cleanup removes only it.
         let created = if directory {
             fs::create_dir(&path).map(|()| None)
@@ -981,36 +973,17 @@ pub(in crate::editor::shared) mod tests {
         assert!(folder.is_dir());
     }
 
-    /// F15: with no free tab, New File refuses before creating anything, so
-    /// the name stays free for a retry once a tab is closed.
+    /// New File works however many tabs the session has.
     #[test]
-    fn create_refuses_a_file_without_a_free_tab() {
+    fn create_opens_a_file_beside_many_tabs() {
         let root = tempfile::tempdir().unwrap();
         let options = options(root.path());
         let mut local = window(&options);
-        while local.tab_slots_used() < crate::TAB_LIMIT {
+        for _ in 0..160 {
             local.add_new().unwrap();
         }
-        let file = root.path().join("extra.txt");
         let tabs = local.tabs.len();
-        let refused = local.create_entry(root.path(), OsStr::new("extra.txt"), false);
-        assert_eq!(
-            refused,
-            Err(format!(
-                "Close a tab first: {} tabs are open.",
-                crate::TAB_LIMIT
-            ))
-        );
-        assert!(!file.exists(), "nothing was created");
-        assert_eq!(local.tabs.len(), tabs);
-        // A folder needs no tab.
-        assert!(
-            local
-                .create_entry(root.path(), OsStr::new("dir"), true)
-                .is_ok()
-        );
-        let last = local.tabs.last().unwrap().id;
-        local.action(Action::RemoveTab(last)).unwrap();
+        let file = root.path().join("extra.txt");
         assert_eq!(
             local.create_entry(root.path(), OsStr::new("extra.txt"), false),
             Ok(file.clone())
@@ -1018,6 +991,7 @@ pub(in crate::editor::shared) mod tests {
         settle(&mut local, |local| {
             local.tab.screen.path.as_deref() == Some(file.as_path()) && !local.tab.screen.loading
         });
+        assert_eq!(local.tabs.len(), tabs + 1);
     }
 
     /// A tab with a save in progress blocks the rename.

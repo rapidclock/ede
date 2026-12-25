@@ -771,10 +771,11 @@ mod tests {
         let document = worker.document().unwrap();
         worker.action(Action::New).unwrap();
         let other = worker.tab.screen.tab.unwrap();
-        let held = worker.view_cancel.admit(&Action::ForTab(
+        let held = worker.view_cancel.epochs(&Action::ForTab(
             other,
             Box::new(Action::Insert("queued".into())),
         ));
+        held.iter().for_each(|epoch| epoch.admit());
         std::fs::write(&path, "new").unwrap();
         let prepared = prepared(&mut worker, document);
         worker.install_refresh(tab, document, prepared).unwrap();
