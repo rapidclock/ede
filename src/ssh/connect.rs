@@ -1914,10 +1914,9 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
                 assert_eq!(outcome, Outcome::ChangedKey(changed));
             } else {
                 let text = outcome.lines("web1").join("\n");
-                let start = "Could not reach web1:\n  Received disconnect from 127.0.0.1 port ";
-                assert!(
-                    text.starts_with(start) && text.ends_with(":11: x"),
-                    "{text}"
+                assert_eq!(
+                    text,
+                    format!("Could not reach web1:\n  Disconnected from 127.0.0.1 port {port}")
                 );
             }
         }
