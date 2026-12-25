@@ -1129,6 +1129,37 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
         assert_eq!(server.logins(), 1);
     }
 
+    /// Stage 05's check C4 with a connection: what ede needs of `ssh` wins over
+    /// the ssh config, also where that asks for a shared connection.
+    #[test]
+    fn the_ssh_config_does_not_change_a_connection() {
+        let (Some(fixture), Some(server)) = (Fixture::real(), Server::plain()) else {
+            return;
+        };
+        let known = fixture.home.join("known");
+        server.make_known(&known, &server.host());
+        let shared = fixture.home.join("shared");
+        let text = format!(
+            "ControlMaster auto\nControlPath {}\nControlPersist yes\nRemoteCommand false\n\
+             RequestTTY force\nLogLevel QUIET\nPermitLocalCommand yes\nLocalCommand touch {}\n",
+            shared.display(),
+            fixture.home.join("ran").display(),
+        );
+        fixture.user(&text);
+        let settings = config([server.target("web1", &known)]);
+        let connection = fixture.ssh().connect(login("web1", settings)).unwrap();
+        assert!(!logged_in(&connection));
+        assert_eq!(connection.commands().are_allowed(), Some(Allowed::Yes));
+        assert_eq!(server.logins(), 1);
+        assert!(!shared.exists());
+        assert!(!fixture.home.join("ran").exists());
+        connection.end();
+        assert_eq!(ended(&connection), Outcome::Cancelled);
+        server.wait_until_idle();
+        let user = fixture.home.join(".ssh/config");
+        assert_eq!(fs::read_to_string(user).unwrap(), text);
+    }
+
     #[test]
     fn a_login_for_file_transfer_only_allows_no_commands() {
         let options = "Subsystem sftp internal-sftp\nForceCommand internal-sftp\n";
