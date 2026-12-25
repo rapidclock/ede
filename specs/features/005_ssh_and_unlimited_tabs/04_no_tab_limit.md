@@ -285,7 +285,8 @@ most 2 s, and then goes on with one Tab more. A scratch sleeps only once
 its text is stored. So a search that begins to wait has the changed
 scratches stored at once, and not when their checkpoint is due. It asks
 once in each wait, so that a disk that fails is not asked without a
-pause.
+pause. After a store that failed it does not ask at all: the next store
+waits for its time, the checkpoint interval.
 
 **Where stage 03 leaves this.** A search across the Session and Replace
 All load or wake every Tab they reach, once each, wait for its file, and
@@ -356,13 +357,17 @@ snapshot is held can not sleep (stage 03). From this stage:
   changed since the search`. The confirmation, the per-file outcomes and
   the Summary are otherwise unchanged.
 - Nothing shows that the file of a Tab at rest has changed. So Replace All
-  compares. For a Tab that is asleep or not loaded when Replace All
-  starts, and that the search before it (same query and scope) searched
-  whole, it knows the M matches which that search found. The Tab is
-  replaced like the others: unsaved, one undo step. When N matches were
-  replaced and N is not M, the Summary says `NAME changed since the
-  search: replaced N of M matches`. A file that is not open has this
-  notice since `0.4.0`.
+  compares. When a Find ends, the M matches that it found are kept for
+  each Tab that is asleep or not loaded then and that it searched whole.
+  When a Replace All of the same search (same query and scope) starts,
+  the counts of the Tabs that went to sleep since the Find are added. A
+  Tab's count is kept until the Tab is replaced or a new search starts
+  (a Find, or another query or scope). Drawing the Tab's rows does not
+  end it, and neither does a Replace All that is canceled or refused.
+  The Tab is replaced like the others: unsaved, one undo step. When N
+  matches were replaced and N is not M, the Summary says `NAME changed
+  since the search: replaced N of M matches`. A file that is not open
+  has this notice since `0.4.0`.
 - In the refusal for too many unsaved Tabs ([above](#the-limit-goes)), N
   counts only the Tabs and files that would be changed and have no unsaved
   changes yet.
@@ -439,9 +444,10 @@ has not seen them.**
 One approved rule of the [overview](overview.md#approved-rules) reads
 differently from what is built, and is left as it stands for the user to
 decide: "Find and Replace across a Session wake Tabs a few at a time." A
-Find wakes no sleeping Tab; it reads the closed files. Replace All wakes
-or loads one Tab at a time. What the rule is for holds: few files are open
-however many Tabs are searched. No other approved rule is touched.
+Find reads the closed files of a sleeping Tab and wakes it only when its
+closed text is not given. Replace All wakes or loads one Tab at a time.
+What the rule is for holds: few files are open however many Tabs are
+searched. No other approved rule is touched.
 
 ### The limit and the launch
 
@@ -531,12 +537,22 @@ however many Tabs are searched. No other approved rule is touched.
   All over sleeping scratches was slow for that reason and went past the
   12 and 4 awake Tabs. The 2 s stay: a disk that fails would else stop
   the search. The descriptor headroom of stage 03 is the last bound.
+  A store that failed is not asked for again by a search; it waits for
+  its time, the checkpoint interval. In the corrected build a waiting
+  search could have it tried again at once, once for each Tab. The
+  second look found it.
 - **A Tab whose file changed since the search is named.** The first text
   had no notice for a Tab. The build that was reviewed replaced in a not
   loaded Tab whose file had changed since the Find and did not say so.
   The review found it. Such a Tab is still replaced, and the Summary says
   `NAME changed since the search: replaced N of M matches`, as for a file
-  that is not open.
+  that is not open. The corrected build took the counts of the Tabs at
+  rest when the Replace All started. Then the notice was missing when
+  the rows of the changed file had been drawn before, and after a
+  Replace All that was canceled or refused. The second look found it.
+  The counts are now taken when the Find ends, with more added when a
+  Replace All starts, and kept until the Tab is replaced or a new search
+  starts.
 - **A sleeping Tab whose closed text is not given** is woken instead, and
   skipped with the reason when that fails. In the build that was reviewed
   it ended the search. The review found it.
@@ -570,8 +586,8 @@ however many Tabs are searched. No other approved rule is touched.
 
 Status: implemented on `stage/no_tab_limit` at `0.5.0-dev.4`, based on
 `e51d822` of `feat/ssh-and-unlimited-tabs`. This text was compared with
-the code at `b3b4a07`, and what the review changed with the code at
-`caa62fb`.
+the code at `b3b4a07`, what the review changed with the code at
+`caa62fb`, and what the second look changed with the code at `71e7732`.
 
 A separate review read the stage at `b3b4a07`. It found no way to lose
 unsaved text, and:
@@ -599,7 +615,33 @@ check every 250 ms. Nothing was changed for it.
 The four new tests stand for five fixes and guards. Each of the five was
 taken out in turn, and each time its test failed.
 
-Second look at the corrections: pending.
+A second look, by a reviewer new to the stage, read the corrections at
+`caa62fb`. It found no way to lose unsaved text or to put it into a
+wrong Tab. It tried that with probes: another Instance stores a newer
+text of a scratch during a Replace All (in four orders), types in the
+scratch without storing, or moves or closes Tabs of the Session during
+it (72 runs at different times). Each time either the other Instance
+wins and its Tabs stay as they are, or it is refused with `Another
+window has work in this tab`. It did not look at a store whose outcome
+is unknown, or at macOS. Its remarks:
+
+- the notice `NAME changed since the search` was missing when the rows
+  of the changed file had been drawn, because its outcome was stale by
+  then, and after a Replace All that was canceled or refused;
+- after a failed store of a scratch, a waiting search could have it
+  tried again at once, once for each Tab;
+- when another Instance closes or moves a Tab of the Session during a
+  Replace All, the run ends with the message `Enter search text or
+  press Find` and without a Summary of what was replaced.
+
+The first two are corrected (`71e7732`). The counts of the Tabs at rest
+are kept from the end of the Find until the Tab is replaced or a new
+search starts, and a store that failed waits for its time. The tests
+are `a_changed_file_is_named_after_a_look_or_a_cancel` and the end of
+`a_failing_checkpoint_lets_the_others_go_on`. The third is not changed:
+it was so in `0.4.0` and in stage 03, and it is left for a later stage.
+The README now says that Close Tabs to the Left and to the Right are
+not in a Tab's menu while a filter is set.
 
 The checks ran on Linux with 4 cores, files on `/dev/shm` and `ulimit -Sn
 256`, with a release build of `0.5.0-dev.4`. `0.4.0` was measured the same
@@ -663,7 +705,7 @@ is [`src/ui/tabs.rs`](../../../src/ui/tabs.rs), "shared" is
 | C10 | Pane: `the_filter_finds_names_and_groups`, `the_highlight_stays_on_a_row_that_is_shown`, `typing_in_the_list_starts_the_filter` (also empty on reopen), `keys_in_the_filter`, `the_filter_has_a_longest_text`, `escape_empties_the_filter_first`, `tabs_are_checked_with_several_filters`, `a_heading_acts_on_its_whole_section`, `no_match_has_no_actions`, `the_list_is_kept_until_something_changes`. `a_filtered_list_has_no_tabs_beside_one` (`src/app/tab_menu.rs`): a Tab's menu in a filtered list offers neither Close Tabs to the Left nor to the Right. Drawn: `the_filter_looks_as_specified` (the picture, section rows, counts, no match), `a_filter_hides_rows_and_keeps_the_size`, `the_filter_takes_the_room_beside_the_buttons`, `buttons_have_role_colors_and_a_focus_order`. |
 | C11 | `a_typed_name_finds_one_of_thousands_of_tabs` (terminal). The times are measured, above. |
 | C12 | `a_search_goes_through_thousands_of_tabs` (search): 2,000 Tabs, 12 awake, 50 asleep with unsaved edits, 30 with matches, the 17 MiB file, `.env`, `.git/config`, a file with a NUL byte and one that is not UTF-8; one working folder more, for the large file; every page of the list read; under 100 open files. `a_search_reads_tabs_that_rest_as_they_are` (search): 300 Tabs against the same 300 awake, and the working folders counted. `rows_of_a_file_that_changed_are_dropped` (search): the rows of a not loaded Tab whose file has another text go, when they are drawn from the file and when the Tab is loaded. |
-| C13 | All search. `replace_all_changes_only_tabs_with_a_match`: 30 Tabs, one undo step each, no other Tab loaded, at most 12 awake with the list open, under 100 open files. `a_canceled_replace_all_leaves_the_other_tabs` (600 Tabs). `replace_all_opens_hundreds_of_files`: 400 unopened files beside 100 Tabs. `replace_all_counts_the_tabs_that_it_changes`. `replace_all_names_the_tabs_whose_files_changed` (300 Tabs): the notice for not loaded Tabs whose files got more matches after the Find, none where the number is the same, and `Skipped: changed since the search` for a file that could not be opened at the Find. `replace_all_goes_through_many_scratches`: 60 sleeping scratches with a checkpoint interval of an hour, all changed, at most 16 Tabs awake. The replaced text: `a_replaced_text_is_kept_closed`, `a_replaced_text_closes_when_nobody_reads_it`, `a_replaced_text_without_names_stays_open`, `a_closed_text_that_has_moved_is_reported` (`src/document/closed.rs`). |
+| C13 | All search. `replace_all_changes_only_tabs_with_a_match`: 30 Tabs, one undo step each, no other Tab loaded, at most 12 awake with the list open, under 100 open files. `a_canceled_replace_all_leaves_the_other_tabs` (600 Tabs). `replace_all_opens_hundreds_of_files`: 400 unopened files beside 100 Tabs. `replace_all_counts_the_tabs_that_it_changes`. `replace_all_names_the_tabs_whose_files_changed` (300 Tabs): the notice for not loaded Tabs whose files got more matches after the Find, none where the number is the same, and `Skipped: changed since the search` for a file that could not be opened at the Find. `a_changed_file_is_named_after_a_look_or_a_cancel` (300 Tabs): the notice also when the rows of the changed file were drawn before the Replace All, and after a Replace All that was canceled before or after its first changes. `replace_all_goes_through_many_scratches`: 60 sleeping scratches with a checkpoint interval of an hour, all changed, at most 16 Tabs awake. The end of `a_failing_checkpoint_lets_the_others_go_on` (`src/editor/shared/checkpoint.rs`): after a store that failed, a waiting search does not bring the next one forward. The replaced text: `a_replaced_text_is_kept_closed`, `a_replaced_text_closes_when_nobody_reads_it`, `a_replaced_text_without_names_stays_open`, `a_closed_text_that_has_moved_is_reported` (`src/document/closed.rs`). |
 | C14 | `migration_keeps_every_tab_and_missing_objects_in_the_owning_session` (`src/recovery/catalog/tests.rs`, 160 entries). |
 | C15 | The table and `changes_cost_the_same_with_many_tabs` (`src/recovery/catalog/registry/store_tests.rs`; ignored in ordinary runs, a measurement for a release build), above. The time of a switch is the benchmark's. |
 
@@ -715,8 +757,8 @@ ignored) and 215 terminal tests (18 more are ignored; of those the 7 tmux
 tests were run too). So do the 6 X11 tests of `desktop_clipboard` and all
 other test programs. Clippy passes, also for `aarch64-apple-darwin`, where
 it only checks types. These counts are of `b3b4a07`. The corrections
-after the review add four unit tests; no count of a run with them is
-recorded here.
+after the review add four unit tests and those after the second look
+one more; no count of a run with them is recorded here.
 
 ### Not run
 
