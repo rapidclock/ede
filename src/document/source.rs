@@ -11,7 +11,7 @@ use super::{
 };
 use std::{
     fs::{File, OpenOptions as FsOpenOptions},
-    os::unix::fs::{FileExt, OpenOptionsExt},
+    os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt},
     path::Path,
     sync::Arc,
 };
@@ -412,9 +412,15 @@ impl Store {
         resources: Arc<Resources>,
         original: Option<&File>,
     ) -> Result<(Self, bool), Error> {
+        // Private from the start: a folder that is made private a moment later
+        // can be opened by others in between.
+        let mut folder = tempfile::Builder::new();
+        folder
+            .prefix("ede-")
+            .permissions(PermissionsExt::from_mode(0o700));
         let directory = match &options.working_directory {
-            Some(parent) => tempfile::Builder::new().prefix("ede-").tempdir_in(parent)?,
-            None => tempfile::Builder::new().prefix("ede-").tempdir()?,
+            Some(parent) => folder.tempdir_in(parent)?,
+            None => folder.tempdir()?,
         };
         platform::secure_directory(directory.path())?;
         let path = directory.path().join(TEXT);

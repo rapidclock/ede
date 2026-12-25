@@ -172,9 +172,11 @@ ssh -F GENERATED
   p=$!
   exec 3<&0
   ( cat <&3 >/dev/null 2>&1
+    kill -s STOP "$p" 2>/dev/null
     c=$(ps -A -o pid= -o ppid= 2>/dev/null |
         awk -v p="$p" '$2 == p { print $1 }')
-    kill "$p" $c 2>/dev/null ) &
+    kill "$p" $c 2>/dev/null
+    kill -s CONT "$p" 2>/dev/null ) &
   w=$!
   wait "$p"; s=$?
   kill "$w" 2>/dev/null
@@ -191,9 +193,12 @@ ssh -F GENERATED
   - `cat` waits for the input to end. That happens when ede closes it,
     when ede dies and when the connection is lost. The command is then
     ended with `SIGTERM`, and with it the programs it started itself (a
-    `grep` under a `find`), which `ps` names. On a server whose `ps` does
-    not answer in this form, only the command is ended, and a program it
-    started finishes what it was doing.
+    `grep` under a `find`), which `ps` names. The command is stopped
+    with `SIGSTOP` first, so that it can not start another program
+    after `ps` has made its list. `SIGCONT` lets it go on after that,
+    because a stopped process does not act on `SIGTERM`. On a server
+    whose `ps` does not answer in this form, only the command is ended,
+    and a program it started finishes what it was doing.
   - A `COMMAND` of several steps is written as `( STEPS; exec LAST )`, so
     that the process ede ends is the last program and not a shell around
     it.
@@ -212,11 +217,11 @@ ssh -F GENERATED
   commands give no usable answer`. So does a mark with another status
   than 0: a shell that fails at `echo` is of no use. When the Connection
   ends during that first command, nothing is decided and whoever asked
-  gets no answer. A later command that gives no mark in 10 seconds is ended and has
-  failed, by itself: it changes nothing about the Connection, and
-  whoever asked for it treats it as no answer. The same holds for a
-  later command that ends with status 255 (the server had no free
-  channel, or the command's shell was ended).
+  gets no answer. A later command that gives no mark in 10 seconds is
+  ended and has failed, by itself: it changes nothing about the
+  Connection, and whoever asked for it treats it as no answer. The same
+  holds for a later command that ends with status 255 (the server had no
+  free channel, or the command's shell was ended).
 - At most 1 MiB of a command's output is kept, and it is handed over
   when the command has ended. What the command writes to its standard
   error is not read.
@@ -1398,10 +1403,26 @@ last fixes at `c559fb5`.
   twice and is ended with `SIGABRT`. `are_allowed` did not show it. Its
   command `echo` crashed too, but the mark was printed before, so the
   answer was `Yes`; such an answer is `NoAnswer` now. The command now
-  starts first and never has descriptor 3. Found by GitHub's Mac job, the first run of this stage
-  on a Mac, where five tests of `ssh::command` failed. Seen again on
-  Linux with bash 3.2.57 built from the source: the same five tests
-  failed before the change and pass now. The user has not seen it.
+  starts first and never has descriptor 3. Found by GitHub's Mac job,
+  the first run of this stage on a Mac, where five tests of
+  `ssh::command` failed. Seen again on Linux with bash 3.2.57 built from
+  the source: the same five tests failed before the change and pass now.
+  The user has not seen it.
+- **A cancelled command is stopped before its programs are listed.**
+  The text had the script without the lines with `STOP` and `CONT`. A
+  cancel that came while a `find` was just starting its `sleep` could
+  leave the `sleep` behind: `ps` listed no program, the `find` then
+  started the `sleep`, the `find` was ended, and the `sleep` ran on.
+  It also held the output open, so the cancel took 2 seconds. Now the
+  command gets `SIGSTOP` before `ps` is asked, then `SIGTERM` goes to
+  it and to the programs that `ps` named, then `SIGCONT` to the
+  command. Found by running the tests on a busy machine, where the
+  cancel of a `find` failed about 1 time in 6. The new test
+  `a_cancelled_command_starts_nothing_more` has a stand-in `ps` that
+  makes its list, lets the command go on, and answers half a second
+  later. It fails without the `STOP`. Left as it is: on a server whose
+  `ps` never comes to an end, a cancelled command stays stopped. The
+  user has not seen it.
 
 ### Code
 
@@ -1418,6 +1439,10 @@ last fixes at `c559fb5`.
   in `src/ssh/command.rs`, and stage 07 uses it from there.
 - **1 MiB of output** for a command, and nothing of its standard error.
   The first text gave no bound.
+- **The folder of a document's working files** is private from the
+  start (`src/document/source.rs`). It was made private a moment after
+  it was made, empty and inside a private folder. A test of
+  [stage 01](01_working_files.md) saw that moment once.
 
 ### Checks
 
@@ -1493,7 +1518,7 @@ ports.
 | C14 | terminal: the syntax helper at the end of `ssh_password_is_in_memory_only`. `the_clipboard_is_found_from_a_protected_ede` (`src/clipboard/linux.rs`). **Not run:** the X11 clipboard of the whole program (below). |
 | C15 | dialogs: `a_password_is_asked_for`, `lines_before_a_question_are_above_it`, `the_keys_of_a_password_dialog`, `an_answer_has_a_limit`, `a_password_that_can_not_be_remembered_says_why`, `a_passphrase_is_never_remembered`, `a_code_can_be_shown_while_it_is_typed`, `a_new_server_is_shown_with_its_fingerprint`, `a_question_with_two_answers_and_a_notice`, `a_small_window_scrolls_the_text`, `a_window_that_is_too_small_only_cancels`, `a_key_that_is_held_answers_nothing`, `control_characters_do_nothing`, `what_is_below_a_question_takes_no_input`, `questions_wait_for_each_other`, `the_mouse_answers`, `a_paste_goes_to_the_answer`, `the_document_stays_where_it_is`. connect: `yes_and_no_are_answers_and_a_notice_goes_away`. |
 | C16 | terminal: `ssh_test_logs_in`. |
-| C17 | command: `a_command_gives_its_output_and_status` (with `dash` and `bash`, the cancels, also of `yes`, the stand-in `ps`), `a_script_in_two_pieces_runs_once_and_whole`, `four_commands_run_at_a_time`, `a_command_never_logs_in_by_itself`, `a_killed_connection_logs_in_no_more`, `one_channel_is_for_file_transfer`, `a_command_that_is_ended_on_the_server_ends_nothing_else`, `a_missing_socket_ends_the_connection`, `output_starts_after_the_line_with_the_mark`, `a_server_that_answers_no_command`, `a_shell_that_fails_is_of_no_use`, `a_word_is_quoted_for_the_shell`. **Without a test:** a first command that gives no mark in 10 seconds or can not be started, and the line `NAME: commands give no usable answer`. |
+| C17 | command: `a_command_gives_its_output_and_status` (with `dash` and `bash`, the cancels, also of `yes`, the stand-in `ps`), `a_script_in_two_pieces_runs_once_and_whole`, `four_commands_run_at_a_time`, `a_command_never_logs_in_by_itself`, `a_killed_connection_logs_in_no_more`, `one_channel_is_for_file_transfer`, `a_command_that_is_ended_on_the_server_ends_nothing_else`, `a_cancelled_command_starts_nothing_more`, `a_missing_socket_ends_the_connection`, `output_starts_after_the_line_with_the_mark`, `a_server_that_answers_no_command`, `a_shell_that_fails_is_of_no_use`, `a_word_is_quoted_for_the_shell`. **Without a test:** a first command that gives no mark in 10 seconds or can not be started, and the line `NAME: commands give no usable answer`. |
 | Test | Beside the checks: `a_test_ends_with_what_it_is_about` (Stop, leaving the page, a change of the settings, the double click, a key that is held, the line `Testing NAME…`), `a_result_survives_a_save`. |
 | Regression | connect: `the_ssh_config_does_not_change_a_connection`. Stage 05's checks run in the same suite. |
 
@@ -1544,11 +1569,11 @@ Run by the implementer on this Linux machine with the final code.
 OpenSSH was built from the signed source packages and put in the place
 of the system's `ssh`, `sshd` and `ssh-keygen`.
 
-- **10.2p1.** The 258 unit tests for ssh, questions, clipboard and
+- **10.2p1.** The 259 unit tests for ssh, questions, clipboard and
   ingress pass, as root and as an ordinary user. So do the ssh terminal
   tests, and `ssh_password_login` with a real account.
 - **8.5p1**, the oldest version that ede accepts. It was built without
-  OpenSSL, so it has fewer ciphers. 256 of the same 258 tests pass, as
+  OpenSSL, so it has fewer ciphers. 257 of the same 259 tests pass, as
   root and as an ordinary user. So do the ssh terminal tests, and
   `ssh_password_login`. Two tests fail:
   - `the_first_place_that_sets_a_value_wins` uses a cipher
@@ -1565,11 +1590,11 @@ of the system's `ssh`, `sshd` and `ssh-keygen`.
 Run by the implementer on this Linux machine, as root.
 
 - **bash 3.2.57** as the server's `sh`, built from the signed source.
-  It is the `sh` of macOS. All 13 tests of `ssh::command` pass.
+  It is the `sh` of macOS. All 14 tests of `ssh::command` pass.
 
 ### Regression
 
-On Linux all 2,009 tests pass, in a run as root and, for the ssh unit
+On Linux all 2,010 tests pass, in a run as root and, for the ssh unit
 tests and the ssh terminal tests, in a run as an ordinary user. Clippy is
 clean for Linux and for `aarch64-apple-darwin`, where it only checks
 types.
