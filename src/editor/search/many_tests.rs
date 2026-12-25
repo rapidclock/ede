@@ -300,7 +300,10 @@ fn a_search_reads_tabs_that_rest_as_they_are() {
     all.search(Operation::First);
     let mut many = Many::new(300, 12);
     many.until("they did not sleep", |worker| worker.awake.len() <= 12);
+    let folders = many.working_folders();
     many.search(Operation::First);
+    // Only the large file was loaded for it.
+    assert_eq!(many.working_folders(), folders + 1);
     assert_eq!(many.rows(), all.rows());
     let counts = |many: &Many| -> Vec<u64> {
         let outcomes = many.outcomes();
