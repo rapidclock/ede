@@ -1003,9 +1003,8 @@ exec 3>>"$4"
 own() { printf '%s\r\n' "$1" >&3; }
 other() { printf '%s\r\n' "$1" >&2; }
 ask() { "$SSH_ASKPASS" "$1" >"$0.$$"; asked=$?; answer=$(cat "$0.$$"); rm "$0.$$"; return $asked; }
-ask_below() {
-    sh -c '"$0" "$1"; exit $?' "$SSH_ASKPASS" "$1" >"$0.$$"; answer=$(cat "$0.$$"); rm "$0.$$"
-}
+below() { sh -c '"$0" "$1"; exit $?' "$SSH_ASKPASS" "$1"; }
+ask_below() { below "$1" >"$0.$$"; answer=$(cat "$0.$$"); rm "$0.$$"; }
 serve() { cat >/dev/null; }
 greet() { printf '\0\0\0\5\2\0\0\0\3'; }
 refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
