@@ -370,3 +370,6 @@ struct Generated {
     file: folder::Written,
     origins: Vec<Option<Origin>>,
 }
+
+#[cfg(test)]
+pub(crate) mod tests;

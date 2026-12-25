@@ -1981,6 +1981,46 @@ fn an_ending_instance_removes_its_work_without_the_registry() {
     drop(started);
 }
 
+/// The ssh folder of an Instance goes with it, in the profile and outside it:
+/// when it ends, and at the next start when it was killed, whether or not it
+/// left working files as well.
+#[test]
+fn an_ssh_folder_goes_with_its_instance() {
+    use crate::{ssh::folder::Folder, working_folder::WorkingFolder};
+    let fixture = tempfile::Builder::new()
+        .prefix("e")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let outside = fixture.path().join("out");
+    fs::create_dir(&outside).unwrap();
+    // In this profile the ssh folder has a short path, in the next a long one.
+    for (profile, inside) in [("p", true), ("a-profile-with-a-long-path", false)] {
+        let options = options(&fixture.path().join(profile));
+        let used = |work: PathBuf| {
+            let folder = Folder::within(WorkingFolder::at(work), None, &outside);
+            fs::write(folder.ready().unwrap().join("socket"), "").unwrap();
+            assert_eq!(fs::read_dir(&outside).unwrap().count() == 0, inside);
+        };
+        let registry = Registry::open(options.clone()).unwrap();
+        used(registry.work());
+        drop(registry);
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+
+        let dead = dead_instance(&options);
+        used(dead.join("work"));
+        let _next = Registry::open(options.clone()).unwrap();
+        expect_removed(&dead);
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+
+        let dead = dead_instance(&options);
+        used(dead.join("work"));
+        fs::remove_dir_all(dead.join("work")).unwrap();
+        let _next = Registry::open(options).unwrap();
+        assert!(!dead.exists());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    }
+}
+
 /// ede 0.4 removes `state` and `lease` of a dead Instance and then the folder
 /// if it is empty, which it no longer is. The next start removes the rest.
 #[test]

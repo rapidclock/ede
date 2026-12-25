@@ -264,6 +264,8 @@ impl<P: Read + AsFd> Stream<P> {
 pub(super) fn reads_twice(messages: &[u8]) -> bool {
     messages
         .split(|byte| *byte == b'\n')
+        // A line of a message ends with a carriage return as well.
+        .map(<[u8]>::trim_ascii_end)
         .any(|line| line.starts_with(b"debug1: ") && line.ends_with(b"re-parsing configuration"))
 }
 
@@ -328,5 +330,265 @@ pub(super) fn refusal(messages: &[u8], file: &Path, origins: &[Option<Origin>]) 
     Refusal {
         origin: None,
         text: format!("ssh: {text}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::options::{Part, Slot};
+    use super::*;
+    use std::ffi::OsStr;
+
+    fn shell(script: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    fn soon() -> Instant {
+        Instant::now() + crate::test_support::timeout()
+    }
+
+    /// C7: `ssh -V` as different systems print it.
+    #[test]
+    fn versions_are_read_and_compared() {
+        for (line, expected) in [
+            (
+                "OpenSSH_9.6p1 Ubuntu-3ubuntu13.5, OpenSSL 3.0.13",
+                Some((9, 6)),
+            ),
+            ("OpenSSH_10.2p1, LibreSSL 3.3.6", Some((10, 2))),
+            ("OpenSSH_8.5", Some((8, 5))),
+            ("OpenSSH_for_Windows_9.5p1, LibreSSL 3.8.2", None),
+            ("Dropbear v2022.83", None),
+            ("OpenSSH_9", None),
+            ("", None),
+        ] {
+            let expected = expected.map(|(major, minor)| Version::new(major, minor));
+            assert_eq!(Version::parse(line), expected, "{line}");
+        }
+        assert!(Version::new(8, 10) > Version::new(8, 9));
+        assert!(Version::new(10, 0) > Version::new(9, 9));
+    }
+
+    /// C7: which `ssh` ede can use, and what it says about any other.
+    #[test]
+    fn an_unusable_ssh_is_named() {
+        let ask = |script: &str| Found::from_run(run(shell(script), soon(), &|| false));
+        assert_eq!(
+            ask("echo OpenSSH_8.5p1, x >&2"),
+            Found::Usable(Version::new(8, 5))
+        );
+        // A warning of another program comes before.
+        assert_eq!(
+            ask("echo warning >&2; echo OpenSSH_9.9 >&2"),
+            Found::Usable(Version::new(9, 9))
+        );
+        for (script, line) in [
+            ("echo OpenSSH_8.4p1, x >&2", "OpenSSH_8.4p1, x"),
+            ("echo; echo ' BusyBox '; exit 1", "BusyBox"),
+            ("exit 1", "nothing"),
+        ] {
+            let found = ask(script);
+            assert_eq!(found, Found::Unusable(line.into()));
+            assert_eq!(
+                found.advice(),
+                Some(format!("OpenSSH 8.5 or newer is needed. Found: {line}"))
+            );
+            assert_eq!(found.problem(), found.advice());
+        }
+        let missing = Command::new("/nonexistent/ssh");
+        let found = Found::from_run(run(missing, soon(), &|| false));
+        assert_eq!(found.problem().unwrap(), "ssh was not found");
+        assert_eq!(
+            found.advice().unwrap(),
+            "ssh was not found on this computer. Install OpenSSH to connect to servers."
+        );
+    }
+
+    /// Both streams are read while the program runs, however much comes, and
+    /// only the start of each is kept.
+    #[test]
+    fn long_output_does_not_hold_the_program_up() {
+        let script = "head -c 3000000 /dev/zero; head -c 3000000 /dev/zero >&2; echo end >&2";
+        let Ended::Exited {
+            success,
+            output,
+            messages,
+        } = run(shell(script), soon(), &|| false).unwrap()
+        else {
+            panic!("stopped");
+        };
+        assert!(success);
+        assert_eq!((output.len(), messages.len()), (OUTPUT, OUTPUT));
+    }
+
+    /// C7: when the time is up, or ede ends, the program goes with everything
+    /// that it started.
+    #[test]
+    fn a_program_that_takes_too_long_is_ended() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("numbers");
+        // The inner `sleep` stands for a program of a `Match exec` line. It
+        // ignores what a closed terminal or a polite request would do.
+        let script = format!(
+            "trap '' TERM HUP INT; (trap '' TERM HUP INT; sleep 60) & echo $$ $! > {0}.new; \
+             mv {0}.new {0}; wait",
+            file.display()
+        );
+        for by_time in [true, false] {
+            let _ = std::fs::remove_file(&file);
+            let started = Instant::now();
+            let until = match by_time {
+                true => started + Duration::from_millis(500),
+                false => soon(),
+            };
+            let stop = || !by_time && file.exists();
+            assert_eq!(run(shell(&script), until, &stop).unwrap(), Ended::Stopped);
+            let text = std::fs::read_to_string(&file).unwrap();
+            let deadline = crate::test_support::deadline();
+            for number in text.split_whitespace() {
+                let pid = Pid::from_raw(number.parse().unwrap());
+                while nix::sys::signal::kill(pid, None).is_ok() && !is_zombie(pid) {
+                    assert!(Instant::now() < deadline, "{number} runs on");
+                    thread::sleep(TICK);
+                }
+            }
+        }
+    }
+
+    /// A program that ended but was not collected yet by its new parent, which
+    /// in a container can be never.
+    fn is_zombie(pid: Pid) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|text| text.rsplit_once(") ").is_some_and(|x| x.1.starts_with('Z')))
+    }
+
+    /// A program left running in the background does not hold up the answer,
+    /// although it has the pipes open.
+    #[test]
+    fn a_program_left_behind_is_not_waited_for() {
+        let started = Instant::now();
+        let ended = run(shell("sleep 20 & echo yes"), soon(), &|| false).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let Ended::Exited { output, .. } = ended else {
+            panic!("stopped");
+        };
+        assert_eq!(output, b"yes\n");
+    }
+
+    fn origin(target: Option<&str>, part: Part) -> Option<Origin> {
+        Some(Origin {
+            target: target.map(Into::into),
+            part,
+        })
+    }
+
+    /// C6: the two forms in which `ssh` names a line, and messages about other
+    /// files.
+    #[test]
+    fn a_message_is_traced_to_its_row() {
+        let slot = Part::Option(Slot {
+            setting: 0,
+            value: 0,
+        });
+        let origins = [
+            origin(Some("a"), Part::Whole),
+            origin(Some("a"), slot.clone()),
+            None,
+            origin(None, slot.clone()),
+        ];
+        let file = Path::new("/p/c0");
+        let read = |text: &str| refusal(text.as_bytes(), file, &origins);
+        for (text, expected, words) in [
+            (
+                "/p/c0: line 2: Bad configuration option: foo\r\n\
+                 /p/c0: terminating, 1 bad configuration options\r\n",
+                origins[1].clone(),
+                "ssh: Bad configuration option: foo",
+            ),
+            (
+                "OpenSSH_9.6p1, x\ndebug1: Reading configuration data /p/c0\n\
+                 /p/c0 line 4: Bad SSH2 cipher spec 'x'.",
+                origins[3].clone(),
+                "ssh: Bad SSH2 cipher spec 'x'.",
+            ),
+            (
+                "/p/c0 line 4: Bad yes/no argument.\n/p/c0 line 2: second",
+                origins[3].clone(),
+                "ssh: Bad yes/no argument.",
+            ),
+            // The user's own config, and a line that is not from a row.
+            (
+                "a word of a program\n/home/rt/.ssh/config: line 2: Bad configuration option: x",
+                None,
+                "ssh: /home/rt/.ssh/config: line 2: Bad configuration option: x",
+            ),
+            ("/p/c0 line 3: Bad include", None, "ssh: Bad include"),
+            (
+                "Bad owner or permissions on /etc/ssh/ssh_config\n",
+                None,
+                "ssh: Bad owner or permissions on /etc/ssh/ssh_config",
+            ),
+            // Lines that only look like one of the file.
+            ("/p/c0 line 9: x", None, "ssh: /p/c0 line 9: x"),
+            ("/p/c0 line 0: x", None, "ssh: /p/c0 line 0: x"),
+            ("/p/c01 line 2: x", None, "ssh: /p/c01 line 2: x"),
+            (
+                "debug1: only this",
+                None,
+                "ssh: refused the configuration without saying why",
+            ),
+        ] {
+            assert_eq!(
+                read(text),
+                Refusal {
+                    origin: expected,
+                    text: words.into()
+                },
+                "{text}"
+            );
+        }
+        // Bytes that are no text are shown as far as possible.
+        let odd = Path::new(OsStr::from_bytes(b"/p/\xff"));
+        let read = refusal(b"/p/\xff line 2: bad \xfe", odd, &origins);
+        assert_eq!(read.text, "ssh: /p/\u{fffd} line 2: bad \u{fffd}");
+    }
+
+    #[test]
+    fn a_second_reading_is_announced_by_ssh_itself() {
+        assert!(reads_twice(
+            b"OpenSSH_9.6\r\ndebug1: re-parsing configuration\r\ndebug1: x"
+        ));
+        assert!(reads_twice(
+            b"debug1: hostname canonicalisation enabled, will re-parse configuration\n\
+              debug1: configuration requests final Match pass\n\
+              debug1: re-parsing configuration"
+        ));
+        for other in [
+            &b""[..],
+            b"debug1: Reading configuration data /etc/ssh/ssh_config",
+            b"re-parsing configuration",
+            b"debug1: re-parsing configuration of something",
+        ] {
+            assert!(!reads_twice(other));
+        }
+    }
+
+    #[test]
+    fn answers_are_keys_and_values() {
+        let read =
+            values(b"host web1\nport 22\nsetenv A=1 B=2\nproxycommand\n\nidentityfile ~/a b");
+        let read: Vec<_> = read.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(
+            read,
+            [
+                ("host", "web1"),
+                ("port", "22"),
+                ("setenv", "A=1 B=2"),
+                ("proxycommand", ""),
+                ("identityfile", "~/a b"),
+            ]
+        );
     }
 }

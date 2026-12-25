@@ -180,7 +180,8 @@ impl Folder {
 /// Create a folder for the Instance whose own folder is `instance`.
 fn create(instance: &Path, places: &Places) -> io::Result<PathBuf> {
     let inside = instance.join(INSIDE);
-    if fits(&inside) && make(&inside).is_ok() {
+    // Only the user can enter the profile, so one that is there is ede's own.
+    if fits(&inside) && (is_ours(&inside) || make(&inside).is_ok()) {
         let _ = fs::remove_file(instance.join(NOTE));
         return Ok(inside);
     }
@@ -327,4 +328,291 @@ fn private() -> OpenOptions {
 /// A number for a file name. Two that are the same are noticed and tried again.
 fn random() -> u32 {
     RandomState::new().hash_one(std::process::id()) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+
+    /// A folder with a short path, for profiles whose paths have a chosen
+    /// length.
+    struct Fixture {
+        root: tempfile::TempDir,
+        runtime: PathBuf,
+        shared: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = tempfile::Builder::new()
+                .prefix("e")
+                .rand_bytes(4)
+                .tempdir_in("/tmp")
+                .unwrap();
+            let (runtime, shared) = (root.path().join("run"), root.path().join("tmp"));
+            fs::create_dir(&runtime).unwrap();
+            fs::create_dir(&shared).unwrap();
+            Self {
+                root,
+                runtime,
+                shared,
+            }
+        }
+
+        /// The own folder of an Instance in a profile whose path has this many
+        /// bytes.
+        fn instance(&self, bytes: usize) -> PathBuf {
+            let mut profile = self.root.path().as_os_str().as_bytes().to_vec();
+            while profile.len() < bytes {
+                // No single name can be longer than 255 bytes.
+                let slash = profile.len().is_multiple_of(100) || profile.ends_with(b"/");
+                let first = profile.len() == self.root.path().as_os_str().len();
+                profile.push(match first || (slash && !profile.ends_with(b"/")) {
+                    true => b'/',
+                    false => b'p',
+                });
+            }
+            self.profile(Path::new(std::ffi::OsStr::from_bytes(&profile)))
+        }
+
+        fn profile(&self, profile: &Path) -> PathBuf {
+            let instance = profile.join("instances").join(ID);
+            fs::create_dir_all(instance.join("work")).unwrap();
+            instance
+        }
+
+        fn folder(&self, instance: &Path) -> Folder {
+            Folder::within(
+                WorkingFolder::at(instance.join("work")),
+                Some(&self.runtime),
+                &self.shared,
+            )
+        }
+
+        /// The name of a folder in the place for all users.
+        fn shared_name(&self, digits: usize) -> PathBuf {
+            self.shared
+                .join(format!("ede-{}-{}", geteuid(), &ID[..digits]))
+        }
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().mode() & 0o7777
+    }
+
+    /// C9: the first place that is short and plain is taken, and the others
+    /// stay empty.
+    #[test]
+    fn the_folder_is_the_first_with_a_short_plain_path() {
+        for (bytes, inside) in [
+            (26, true),
+            (27, false),
+            (40, false),
+            (90, false),
+            (200, false),
+        ] {
+            let fixture = Fixture::new();
+            let instance = fixture.instance(bytes);
+            let path = fixture.folder(&instance).ready().unwrap();
+            assert_eq!(mode(&path), 0o700);
+            if inside {
+                assert_eq!(path, instance.join("s"));
+                assert_eq!(path.as_os_str().len(), PATH_BYTES);
+                assert!(!instance.join(NOTE).exists());
+            } else {
+                assert_eq!(path, fixture.runtime.join("ede-01234567"), "{bytes}");
+                assert_eq!(
+                    fs::read(instance.join(NOTE)).unwrap(),
+                    path.as_os_str().as_bytes()
+                );
+                assert_eq!(mode(&instance.join(NOTE)), 0o600);
+            }
+            remove(&instance).unwrap();
+            assert!(!path.exists() && !instance.join(NOTE).exists());
+            assert!(instance.join("work").exists());
+        }
+    }
+
+    /// C9: `ssh` puts the path into a command line without quotes, so a blank
+    /// or anything else with a meaning there rules a place out.
+    #[test]
+    fn a_path_that_is_not_plain_is_passed_over() {
+        for name in ["a b", "a'b", "a$b", "a(b", "ä", "a~", "a\nb"] {
+            let mut fixture = Fixture::new();
+            let instance = fixture.profile(&fixture.root.path().join(name));
+            assert!(instance.join("s").as_os_str().len() <= PATH_BYTES);
+            let path = fixture.folder(&instance).ready().unwrap();
+            assert_eq!(path, fixture.runtime.join("ede-01234567"), "{name:?}");
+            remove(&instance).unwrap();
+
+            fixture.runtime = fixture.root.path().join(name);
+            let path = fixture.folder(&instance).ready().unwrap();
+            assert_eq!(path, fixture.shared_name(8), "{name:?}");
+            remove(&instance).unwrap();
+            assert!(!path.exists());
+
+            fixture.shared = fixture.root.path().join(name);
+            let error = fixture.folder(&instance).ready().unwrap_err();
+            assert_eq!(error.to_string(), NO_PLACE);
+        }
+    }
+
+    /// C9: whatever has the name already is not used, and one more digit
+    /// makes another name.
+    #[test]
+    fn only_a_new_folder_is_used_outside_the_profile() {
+        let mut fixture = Fixture::new();
+        fixture.runtime = fixture.root.path().join("missing");
+        let instance = fixture.instance(90);
+        fs::create_dir(fixture.shared_name(8)).unwrap();
+        fs::set_permissions(fixture.shared_name(8), PermissionsExt::from_mode(0o700)).unwrap();
+        symlink(fixture.root.path(), fixture.shared_name(9)).unwrap();
+        fs::write(fixture.shared_name(10), "").unwrap();
+        let folder = fixture.folder(&instance);
+        assert_eq!(folder.ready().unwrap(), fixture.shared_name(11));
+        // The same one is used on.
+        assert_eq!(folder.ready().unwrap(), fixture.shared_name(11));
+        remove(&instance).unwrap();
+        for digits in 8..=10 {
+            assert!(fixture.shared_name(digits).symlink_metadata().is_ok());
+        }
+
+        for digits in 11..=15 {
+            fs::create_dir(fixture.shared_name(digits)).unwrap();
+        }
+        let error = folder.ready().unwrap_err().to_string();
+        assert!(
+            error.starts_with("No place for ede's ssh files: "),
+            "{error}"
+        );
+        assert!(!instance.join(NOTE).exists());
+    }
+
+    /// C9: a folder that went away, or that others can enter, is replaced by a
+    /// new one while ede runs.
+    #[test]
+    fn a_folder_that_was_lost_is_made_anew() {
+        for bytes in [26, 90] {
+            let fixture = Fixture::new();
+            let instance = fixture.instance(bytes);
+            let folder = fixture.folder(&instance);
+            let first = folder.write(b"Host a\n").unwrap();
+            let path = first.path().parent().unwrap().to_owned();
+            assert_eq!(fs::read(first.path()).unwrap(), b"Host a\n");
+            assert_eq!(mode(first.path()), 0o600);
+            let name = first.path().file_name().unwrap().to_str().unwrap();
+            assert!(
+                name.len() == 9
+                    && name.starts_with('c')
+                    && name[1..].bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "{name}"
+            );
+            fs::remove_dir_all(&path).unwrap();
+            let second = folder.write(b"Host b\n").unwrap();
+            assert_eq!(second.path().parent().unwrap(), path);
+            // The first file is gone; dropping it is no error and touches no
+            // other file.
+            drop(first);
+            assert!(second.path().exists());
+            let gone = second.path().to_owned();
+            drop(second);
+            assert!(!gone.exists());
+        }
+
+        let fixture = Fixture::new();
+        let instance = fixture.instance(90);
+        let folder = fixture.folder(&instance);
+        let first = folder.ready().unwrap();
+        for open in [0o755, 0o710, 0o701] {
+            fs::set_permissions(&first, PermissionsExt::from_mode(open)).unwrap();
+            let next = folder.ready().unwrap();
+            assert_ne!(next, first, "{open:o}");
+            assert_eq!(mode(&next), 0o700);
+            remove(&instance).unwrap();
+            assert!(!next.exists());
+        }
+        fs::remove_dir(&first).unwrap();
+        // A link to a folder of the user is no folder of ede's.
+        let elsewhere = fixture.root.path().join("elsewhere");
+        let next = folder.ready().unwrap();
+        fs::rename(&next, &elsewhere).unwrap();
+        symlink(&elsewhere, &next).unwrap();
+        assert_ne!(folder.ready().unwrap(), next);
+    }
+
+    /// C9: only a folder with the name of this Instance's is removed.
+    #[test]
+    fn nothing_else_is_removed() {
+        let fixture = Fixture::new();
+        let instance = fixture.instance(90);
+        let user = geteuid();
+        for name in [
+            "ede-0123456",
+            "ede-0123456789abcdef",
+            "ede-01234568",
+            "ede-0123456/",
+            "ede-",
+            "ede-01234567x",
+            "other-01234567",
+            &format!("ede-{}-01234567", user.as_raw() + 1),
+            &format!("ede-{user}-0123456"),
+            &format!("ede-{user}-{user}-01234567"),
+        ] {
+            let path = fixture.shared.join(name);
+            fs::create_dir_all(&path).unwrap();
+            fs::set_permissions(&path, PermissionsExt::from_mode(0o700)).unwrap();
+            fs::write(instance.join(NOTE), path.as_os_str().as_bytes()).unwrap();
+            remove(&instance).unwrap();
+            assert!(path.exists(), "{name}");
+            assert!(!instance.join(NOTE).exists());
+        }
+        // The right name, but not a private folder of the user.
+        let path = fixture.shared_name(8);
+        let note = || fs::write(instance.join(NOTE), path.as_os_str().as_bytes()).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+        note();
+        remove(&instance).unwrap();
+        assert!(path.exists());
+        fs::remove_dir(&path).unwrap();
+        let precious = fixture.root.path().join("precious");
+        fs::create_dir(&precious).unwrap();
+        fs::set_permissions(&precious, PermissionsExt::from_mode(0o700)).unwrap();
+        symlink(&precious, &path).unwrap();
+        note();
+        remove(&instance).unwrap();
+        assert!(path.symlink_metadata().is_ok() && precious.exists());
+        if user.is_root() {
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+            fs::set_permissions(&path, PermissionsExt::from_mode(0o700)).unwrap();
+            std::os::unix::fs::chown(&path, Some(12345), None).unwrap();
+            note();
+            remove(&instance).unwrap();
+            assert!(path.exists() && !is_ours(&path));
+        }
+        // A relative path in the note leads nowhere.
+        fs::write(instance.join(NOTE), "ede-01234567").unwrap();
+        remove(&instance).unwrap();
+    }
+
+    /// Nothing is left behind once ede ends, also by a thread that is about to
+    /// ask `ssh`.
+    #[test]
+    fn a_closed_folder_is_not_created() {
+        let fixture = Fixture::new();
+        let instance = fixture.instance(26);
+        let folder = fixture.folder(&instance);
+        let other = folder.clone();
+        other.close();
+        assert!(folder.write(b"").is_err());
+        assert!(!instance.join("s").exists());
+        // Without a profile there is no folder either, and nobody waits.
+        let unknown = Folder::new(WorkingFolder::default());
+        unknown.close();
+        assert!(unknown.ready().is_err());
+    }
 }
