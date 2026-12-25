@@ -96,6 +96,10 @@ server and the result.
   after Disconnect and after quitting; asked again at the first login
   after the server's key was newly accepted. Search the profile, the
   settings folder and ede's ssh folder for it. On macOS and on Linux.
+  The password is typed once and pasted once. On a Linux desktop, after
+  a password was remembered: copy in ede and paste in another program,
+  and the reverse, with the system clipboard of an X11 desktop. Stage
+  06's check C14 could not try this on a test machine.
 - L10. Replace the server's host key: the default refusal with its
   dialog; `StrictHostKeyChecking=no` with a key (warning shown) and with a
   password (refused with the text); `/dev/null` as well.
@@ -259,6 +263,12 @@ specifications. Every link resolves.
   is under a millisecond, and what still grows is a look through records
   in memory, so the bound is an absolute one: at most 1 ms at 5 × 2,000
   Tabs.
+- **The clipboard after a password was remembered** (after stage 06).
+  On Linux, ede closes its process to other programs when it first
+  remembers a password. Stage 06 tested that such a process still finds
+  itself in `/proc`, where the clipboard's search for its terminal
+  begins, and that the syntax helper still works. The X11 clipboard of
+  the whole program needs a real desktop session, so L9 tries it.
 
 ## Validation record
 

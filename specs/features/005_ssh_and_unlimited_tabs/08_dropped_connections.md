@@ -50,7 +50,10 @@ share its state.
 - The `ssh` process of the Connection ends, or its pipes close, for any
   reason. `ssh` itself ends a silent connection after the time set in
   Settings > SSH ([stage 05](05_ssh_settings.md#connection)), and at once
-  when the network reports the connection gone.
+  when the network reports the connection gone. Stage 06 tells this as
+  the last event of the Connection, `Dropped`, with the reason. An end
+  that ede or the user asked for is `Ended` with Cancelled and is no
+  drop.
 - A request is in flight and no byte arrives from the server for 60
   seconds (stage 07).
 - The Connection's socket is gone when ede is about to run a command
@@ -79,7 +82,12 @@ Times are measured from the drop.
 
 - A try is a login attempt of stage 06 that is **not** asked by the user:
   no dialog opens. A password question is answered from what ede
-  remembers, under the rules of stage 06; every other question is refused.
+  remembers, under the rules of stage 06. Any other question ends the
+  try: ede ends `ssh` and refuses nothing, because `ssh` goes on with an
+  empty password after a refusal
+  ([stage 06](06_logging_in.md#sshs-questions)). Stage 06's result
+  "needs you" does not say which kind of question it was; this stage
+  adds the kind, for the reasons in the table below.
 - Only the result Unreachable (and Other) leads to the next try. Every
   final result of stage 06 ends the schedule with the state Needs you:
 

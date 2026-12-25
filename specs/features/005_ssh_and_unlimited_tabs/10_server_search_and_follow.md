@@ -47,7 +47,9 @@ them:
 2. **The command.** It runs in the form of [stage
    06](06_logging_in.md#commands-on-the-server), which is what lets
    Cancel end it. The folder and the query are written into it inside
-   single quotes by the one function of stage 07. `COMMAND` is:
+   single quotes by the one quoting function (`quoted` in
+   `src/ssh/command.rs`, there since stage 06 and used by stage 07).
+   `COMMAND` is:
 
    ```sh
    ( LC_ALL=C; export LC_ALL
@@ -74,7 +76,10 @@ them:
      `grep`: ede [reads the files](#reading-the-files).
 4. **The list.** ede takes at most 100,000 names or 8 MiB of output and
    then ends the command; the Summary says `Stopped after 100,000 files
-   with a possible match`. Names of files that are open as Tabs are
+   with a possible match`. As stage 06 built them, commands keep 1 MiB
+   of output and hand it over when the command has ended; this stage
+   lets this command hand its output over while it runs, up to the 8
+   MiB. Names of files that are open as Tabs are
    dropped. A file reached twice through a link is kept once (by the path
    the server reports for it). Hidden names are judged by the names on
    the way from the opened folder, as `find` does and as the local walk
