@@ -43,6 +43,8 @@ const TICK: Duration = Duration::from_millis(50);
 const GARBLED: Duration = Duration::from_millis(100);
 /// How much of that text is shown.
 const GARBLED_CHARS: usize = 60;
+/// Why a connection was lost, when `ssh` does not say it.
+const ENDED: &str = "the connection ended";
 /// How many lines are shown above a question.
 const LINES_BEFORE: usize = 4;
 /// How long [`Ssh::close`] waits for the connections. This is more than
@@ -82,7 +84,7 @@ pub(crate) enum Event {
     Ended(Outcome),
     /// The connection was lost after the login, for this reason. This is the
     /// last event.
-    Dropped(String),
+    Dropped(&'static str),
 }
 
 /// A connection to a server, from the start of the login on. Dropping it ends
@@ -430,9 +432,9 @@ struct Attempt<'a> {
     notes: Notes,
     /// What was printed since the last question.
     recent: VecDeque<String>,
-    /// The last line since the login that can be the reason of a drop.
-    /// `None` before the login.
-    reason: Option<String>,
+    /// What was the reason, should the connection be lost now. `None` before
+    /// the login.
+    reason: Option<&'static str>,
     /// The program and its version.
     program: OsString,
     version: Version,
@@ -680,8 +682,7 @@ impl<'a> Attempt<'a> {
             // Nothing asks for file transfer yet, so nothing of it arrives.
             self.read_output(&mut Vec::new());
             if has_ended || self.shared.lost.load(Ordering::Acquire) {
-                let reason = self.reason.take().filter(|reason| !reason.is_empty());
-                return Event::Dropped(reason.unwrap_or("the connection ended".into()));
+                return Event::Dropped(self.reason.unwrap_or(ENDED));
             }
             // `ssh` closes its output when it ends.
             let limit = self.output.is_none().then_some(TICK);
@@ -745,10 +746,8 @@ impl<'a> Attempt<'a> {
                 recent.pop_front();
             }
             recent.push_back(outcome::shown(line));
-            if let Some(reason) = reason
-                && outcome::is_reason_of_drop(line)
-            {
-                *reason = clean(line);
+            if let Some(reason) = reason {
+                *reason = outcome::reason_of_drop(line).unwrap_or(reason);
             }
         };
         let mut arrived = false;
@@ -788,7 +787,7 @@ impl<'a> Attempt<'a> {
         if let Some((key, secret)) = self.candidate.take() {
             self.vault.remember(key, secret);
         }
-        self.reason = Some(String::new());
+        self.reason = Some(ENDED);
         *lock(&self.shared.line) = Some(Line {
             program: self.program.clone(),
             version: self.version,

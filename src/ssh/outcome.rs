@@ -131,6 +131,8 @@ pub(super) struct Messages {
     /// `ssh` has begun to check the server's key. Then only what came after
     /// that is kept.
     is_key_shown: bool,
+    /// There was a line, kept or not.
+    is_used: bool,
 }
 
 impl Messages {
@@ -162,6 +164,7 @@ impl Messages {
         let line = String::from_utf8_lossy(&self.partial);
         let line = line.strip_suffix('\r').unwrap_or(&line).to_owned();
         self.partial.clear();
+        self.is_used = true;
         if KEY_SHOWN.iter().any(|start| line.starts_with(start)) {
             self.is_key_shown = true;
             self.lines.clear();
@@ -234,7 +237,8 @@ fn has_odd_list(line: &str) -> bool {
     } else {
         return false;
     };
-    let is_name = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.@+,".contains(&byte);
+    // The names of GSSAPI have a part in Base64.
+    let is_name = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.@+/=,".contains(&byte);
     !list.is_some_and(|list| list.bytes().all(is_name))
 }
 
@@ -243,9 +247,20 @@ pub(super) fn shown(line: &str) -> String {
     clean(line).chars().take(LINE_CHARS).collect()
 }
 
-/// Whether a line after the login says why the connection ended.
-pub(super) fn is_reason_of_drop(line: &str) -> bool {
-    has_sign(line, &UNREACHABLE) && !line.starts_with(DISCONNECTED)
+/// Why the connection ended after the login, when this line says it. The words
+/// are ede's own, because a server can write such a line too.
+pub(super) fn reason_of_drop(line: &str) -> Option<&'static str> {
+    let reasons = [
+        ("Timeout, server", "the server stopped answering"),
+        ("timed out", "the server stopped answering"),
+        ("Connection reset", "the connection was reset"),
+        ("Broken pipe", "the connection was cut off"),
+        ("Connection closed", "the server closed the connection"),
+        ("closed by remote host", "the server closed the connection"),
+        (GOODBYE, "the server ended the connection"),
+    ];
+    let mut reasons = reasons.into_iter();
+    reasons.find_map(|(sign, reason)| line.contains(sign).then_some(reason))
 }
 
 /// How `ssh` reaches the server.
@@ -391,24 +406,28 @@ impl End<'_> {
             // Then the last line is not the reason.
             return Outcome::Other(Err(self.status));
         }
-        let Some(last) = last else {
-            // A fault in the command line is written before the own stream is
-            // open. ede writes that line, so this is a fault of ede.
-            let last = self.other.last().map(clean);
-            return Outcome::Other(last.ok_or(self.status));
-        };
-        let has_text = self.notes.odd_list || self.notes.no_match && !last.starts_with(NO_MATCH);
+        let is_no_match = last.is_some_and(|last| last.starts_with(NO_MATCH));
+        let has_text = self.notes.odd_list || self.notes.no_match && !is_no_match;
         if is_not_trusted {
             // Without a reason of `ssh`, a certificate can stand before it.
             let is_own = |line: &&str| !has_text && !line.contains(CERTIFICATE);
             return Outcome::NotTrusted(reason.filter(is_own).map(clean));
         }
         if has_text {
-            return if self.notes.no_match {
+            return if self.notes.no_match && !self.notes.key_changed {
                 Outcome::Other(Ok(NOT_SHOWN.to_owned()))
             } else {
-                Outcome::Refused(REFUSED[0].to_owned())
+                self.refused(REFUSED[0])
             };
+        }
+        let Some(last) = last else {
+            // A fault in the command line is written before the own stream is
+            // open. ede writes that line, so this is a fault of ede.
+            let other = self.other.last().filter(|_| !self.own.is_used);
+            return Outcome::Other(other.map(clean).ok_or(self.status));
+        };
+        if last.contains("terminating,") && !self.notes.answered {
+            return Outcome::BadOptions(self.own.before_last(1).map(clean));
         }
         // The server's words can have several lines. The first one is enough.
         let goodbye = || {
@@ -420,14 +439,7 @@ impl End<'_> {
             .and_then(|_| goodbye())
             .map_or(last, String::as_str);
         if has_sign(last, &REFUSED) {
-            return if self.notes.key_changed {
-                Outcome::PasswordsOff
-            } else {
-                Outcome::Refused(clean(last))
-            };
-        }
-        if last.contains("terminating,") {
-            return Outcome::BadOptions(self.own.before_last(1).map(clean));
+            return self.refused(last);
         }
         if last.contains(NO_SUBSYSTEM) {
             return Outcome::NoFileTransfer;
@@ -436,6 +448,14 @@ impl End<'_> {
             return self.unreachable(last);
         }
         Outcome::Other(Ok(clean(last)))
+    }
+
+    fn refused(&self, line: &str) -> Outcome {
+        if self.notes.key_changed {
+            Outcome::PasswordsOff
+        } else {
+            Outcome::Refused(clean(line))
+        }
     }
 
     /// `ssh` ended after the login and before file transfer began.
@@ -450,7 +470,7 @@ impl End<'_> {
             // The server wrote either this or the line about the login.
             Outcome::NotTrusted(None)
         } else if let Some(sign) = REFUSED.iter().find(|sign| last.contains(**sign)) {
-            Outcome::Refused((*sign).to_owned())
+            self.refused(sign)
         } else if self.status == Some(FAILED) && !last.contains(NO_SUBSYSTEM) {
             Outcome::Unreachable {
                 way: Way::Direct,
@@ -782,7 +802,7 @@ mod tests {
     /// A fault in the command line comes before `ssh` opens its own stream.
     #[test]
     fn a_silent_ssh_is_described() {
-        let end = |other, status| end("debug1: x\r\n", other, &Way::Direct, status);
+        let end = |other, status| end("", other, &Way::Direct, status);
         assert_eq!(
             text(&end("unknown option -- E\r\n\r\n", Some(255))),
             "ssh stopped:\n  unknown option -- E"
@@ -795,6 +815,48 @@ mod tests {
             text(&end("", None)),
             "ssh stopped without a message (ended by a signal)"
         );
+        // Afterwards the other stream has the words of a server.
+        let end = |own, status| super::tests::end(own, "run: rm -r x\r\n", &Way::Direct, status);
+        assert_eq!(
+            end("debug1: x\r\n", Some(255)),
+            Outcome::Other(Err(Some(255)))
+        );
+        assert_eq!(end("something\r\n", Some(3)), Outcome::Other(Err(Some(3))));
+    }
+
+    #[test]
+    fn the_reason_of_a_drop_has_no_words_of_a_server() {
+        for (line, reason) in [
+            (
+                "Timeout, server h not responding.",
+                "the server stopped answering",
+            ),
+            (
+                "client_loop: send disconnect: Broken pipe",
+                "the connection was cut off",
+            ),
+            (
+                "Read from remote host h: Connection reset by peer",
+                "the connection was reset",
+            ),
+            (
+                "Connection to h closed by remote host.",
+                "the server closed the connection",
+            ),
+            (
+                "Received disconnect from ::1 port 22:11: run: rm -r x",
+                "the server ended the connection",
+            ),
+            (
+                "run: rm -r x (Connection closed)",
+                "the server closed the connection",
+            ),
+        ] {
+            assert_eq!(reason_of_drop(line), Some(reason), "{line}");
+        }
+        for line in ["Disconnected from ::1 port 22", "run: rm -r x"] {
+            assert_eq!(reason_of_drop(line), None, "{line}");
+        }
     }
 
     /// Lines that a server wrote among those of `ssh`, which pass on their
@@ -828,6 +890,10 @@ mod tests {
                 &format!("Bye\r\n{FORGED}Host key verification failed."),
                 "Bye".into(),
             ),
+            (
+                "terminating, 1 bad\r\nrun: rm -r x",
+                "terminating, 1 bad".into(),
+            ),
         ] {
             let outcome = direct(&format!(
                 "{start}{said}\r\nDisconnected from ::1 port 22\r\n"
@@ -838,8 +904,6 @@ mod tests {
             );
             assert!(!outcome.is_final(true));
         }
-        assert!(is_reason_of_drop(&format!("{start}Bye")));
-        assert!(!is_reason_of_drop("Disconnected from ::1 port 22"));
     }
 
     /// After the login `ssh` can end without a word, and the last line is then
@@ -911,6 +975,14 @@ mod tests {
             let outcome = end(&format!("{before}{run}"), "", &Way::Direct, Some(255));
             let command = changed(outcome).command;
             assert_eq!(command.as_deref(), Some("ssh-keygen -f '/k' -R 'h'"));
+            // Where the user's options allow it, and `ssh` goes on without
+            // passwords.
+            let own = format!(
+                "{before}{SHOWN_KEY}@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\r\n\
+                 rt@h: Permission denied (publickey).\r\n"
+            );
+            let outcome = end(&own, "", &Way::Direct, Some(255));
+            assert_eq!(outcome, Outcome::PasswordsOff, "{before}");
         }
     }
 
@@ -923,7 +995,8 @@ mod tests {
         let denied = "rt@h: Permission denied (";
         for own in [
             &format!("{offers}ssh-rsa,sk-ecdsa-sha2-nistp256@openssh.com")[..],
-            &format!("{offers}"),
+            &format!("{offers}gss-group14-sha256-toWM5Slw5Ew8Mqkay+al2g=="),
+            offers,
         ] {
             assert_eq!(direct(own), Outcome::Other(Ok(own.into())));
         }
@@ -940,6 +1013,7 @@ mod tests {
             "x\r\nrun: rm -r x\r\nterminating, 1 bad",
             "x\r\ndebug1: Server host key: x\r\nrun: rm -r x",
             "x\r\nTimeout, server: rm -r x",
+            "x\r\ndebug1: Server host key: y",
         ] {
             assert_eq!(direct(&format!("{offers}{text}")), not_shown, "{text}");
             assert_eq!(direct(&format!("{denied}{text}).")), refused, "{text}");

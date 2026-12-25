@@ -153,19 +153,19 @@ impl Test {
                         break Some(Next::Report(Report::of(&outcome, name)));
                     }
                     Some(Event::Dropped(reason)) => {
-                        break Some(Next::Report(dropped(name, None, &reason)));
+                        break Some(Next::Report(dropped(name, None, reason)));
                     }
                 }
             },
             Stage::Asking(connection, answer, login) => {
                 let reason = match connection.event() {
                     Some(Event::Dropped(reason)) => Some(reason),
-                    Some(Event::Ended(_)) => Some("the connection ended".into()),
+                    Some(Event::Ended(_)) => Some("the connection ended"),
                     _ => None,
                 };
                 match (reason, answer.try_recv()) {
                     (Some(reason), _) => {
-                        Some(Next::Report(dropped(name, Some(login.clone()), &reason)))
+                        Some(Next::Report(dropped(name, Some(login.clone()), reason)))
                     }
                     (None, Ok(allowed)) => {
                         Some(Next::Report(finished(name, login.clone(), allowed)))
