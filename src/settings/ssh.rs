@@ -190,7 +190,7 @@ fn parse_target(list: &str, index: usize, value: Value) -> io::Result<Target> {
                     .and_then(|port| u16::try_from(port).ok())
                     .filter(|port| *port != 0)
                     .ok_or_else(|| {
-                        invalid(format!("{field}: expected an integer from 1 to 65535"))
+                        invalid(format!("{field}: expected an integer from 1 to 65,535"))
                     })?;
                 target.port = Some(port);
             }
@@ -756,11 +756,11 @@ find_match_rows = 4 # rows
             ),
             (
                 "[[ssh.targets]]\nname = \"a\"\nport = 0",
-                "ssh.targets.a.port: expected an integer from 1 to 65535",
+                "ssh.targets.a.port: expected an integer from 1 to 65,535",
             ),
             (
                 "[[ssh.targets]]\nname = \"a\"\nport = 65536",
-                "ssh.targets.a.port: expected an integer from 1 to 65535",
+                "ssh.targets.a.port: expected an integer from 1 to 65,535",
             ),
             (
                 "[[ssh.targets]]\nname = \"a\"\nhost = 1",

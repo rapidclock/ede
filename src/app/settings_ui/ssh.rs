@@ -617,7 +617,7 @@ impl Effect {
         let shown = summary(&values);
         let mut all = values;
         // The values of one key keep the order that `ssh` uses them in.
-        all.sort_by(|left, right| left.0.cmp(&right.0));
+        all.sort_by_key(|(key, _)| key.to_ascii_lowercase());
         Self::Values { shown, all }
     }
 }
@@ -1576,3 +1576,6 @@ impl AppState {
         true
     }
 }
+
+#[cfg(test)]
+mod tests;

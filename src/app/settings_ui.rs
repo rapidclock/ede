@@ -3198,9 +3198,12 @@ mod tests {
             .unwrap();
         let first = layout.target_area(protocols).unwrap();
         let second = layout.target_area(http).unwrap();
+        let ssh = layout
+            .target_area(Control::SettingsSection(Section::Ssh))
+            .unwrap();
         assert_eq!(
-            (first.y, second.y, keys.y),
-            (remote.y + 1, remote.y + 2, remote.y + 3)
+            (first.y, second.y, ssh.y, keys.y),
+            (remote.y + 1, remote.y + 2, remote.y + 3, remote.y + 4)
         );
         assert!(first.x > remote.x, "pages are indented under Remote");
 
@@ -3215,7 +3218,7 @@ mod tests {
         assert_eq!(draft.selected, General::RemoteEnabled.index());
         assert_eq!(
             draft.page_rows(),
-            General::RemoteEnabled.index()..GENERAL_ROWS
+            General::RemoteEnabled.index()..General::SshTargets.index()
         );
 
         // Left from a row reaches the page; Up walks pages, then the section.
@@ -3287,10 +3290,7 @@ mod tests {
         app.focus = Some(http);
         app.settings_group(Group::Remote(RemotePage::Http));
         command(&mut app, area, Command::Move(Movement::Down, false));
-        assert_eq!(
-            app.settings_ui.as_ref().unwrap().section(),
-            Section::Keyboard
-        );
+        assert_eq!(app.settings_ui.as_ref().unwrap().section(), Section::Ssh);
 
         let layout = LayoutSnapshot::for_app(area, &app, 1);
         app.settings_section(Section::Remote, &layout);
@@ -3358,10 +3358,7 @@ mod tests {
         app.settings_section(Section::Remote, &layout);
         app.focus = Some(Control::SettingsSection(Section::Remote));
         command(&mut app, area, Command::Move(Movement::Down, false));
-        assert_eq!(
-            app.settings_ui.as_ref().unwrap().section(),
-            Section::Keyboard
-        );
+        assert_eq!(app.settings_ui.as_ref().unwrap().section(), Section::Ssh);
     }
 
     /// A page step that goes nowhere keeps a domain list open, while
@@ -3434,17 +3431,17 @@ mod tests {
             ),
             (
                 64,
-                9,
-                [Command::Move(Movement::Right, false), Command::Activate],
-            ),
-            (
-                76,
                 10,
                 [Command::Move(Movement::Right, false), Command::Activate],
             ),
             (
                 76,
                 11,
+                [Command::Move(Movement::Right, false), Command::Activate],
+            ),
+            (
+                76,
+                12,
                 [Command::Move(Movement::Right, false), Command::Activate],
             ),
             (
@@ -3666,11 +3663,11 @@ mod tests {
         assert_eq!(draft.selected, General::RemoteEnabled.index());
         // A short but wide pane also moves the pages into the body.
         assert!(crate::ui::settings_groups_inline(
-            Rect::new(0, 0, 76, 10),
+            Rect::new(0, 0, 76, 11),
             Section::Remote
         ));
         assert!(!crate::ui::settings_groups_inline(
-            Rect::new(0, 0, 76, 11),
+            Rect::new(0, 0, 76, 12),
             Section::Remote
         ));
     }
@@ -3844,7 +3841,17 @@ mod tests {
                 .iter()
                 .all(|row| (row.section() == Section::Remote) == row.remote_page().is_some())
         );
-        let numeric: Vec<_> = General::ALL.iter().filter_map(|row| row.scalar()).collect();
+        let pages: Vec<_> = General::ALL.iter().map(|row| row.ssh_page()).collect();
+        let ssh = pages.iter().flatten().copied();
+        assert!(ssh.eq(SshPage::ALL), "each SSH page has one row: {pages:?}");
+        assert!(
+            General::ALL
+                .iter()
+                .all(|row| (row.section() == Section::Ssh) == row.ssh_page().is_some())
+        );
+        let mut numeric: Vec<_> = General::ALL.iter().filter_map(|row| row.scalar()).collect();
+        // On the Connection page of SSH, which has rows of its own.
+        numeric.push(Scalar::DropSilent);
         assert_eq!(numeric.len(), Scalar::ALL.len());
         assert!(Scalar::ALL.iter().all(|scalar| numeric.contains(scalar)));
     }

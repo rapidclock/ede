@@ -213,7 +213,7 @@ pub(crate) fn parse_port(text: &str) -> Result<u16, String> {
     text.parse()
         .ok()
         .filter(|port| *port != 0 && text.bytes().all(|byte| byte.is_ascii_digit()))
-        .ok_or_else(|| "Enter a whole number from 1 to 65535".into())
+        .ok_or_else(|| "Enter a whole number from 1 to 65,535".into())
 }
 
 /// One option and its values. Only an option that adds up has several.

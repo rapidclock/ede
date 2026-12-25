@@ -1795,7 +1795,7 @@ impl LayoutSnapshot {
 
     /// Lay out the one-row section header of a narrow or short Settings pane.
     ///
-    /// Labels never change with width. When all six fit, they show with
+    /// Labels never change with width. When all of them fit, they show with
     /// one-cell gaps (or none, when only that fits). Otherwise `‹` and `›`
     /// arrows frame a window of sections that always includes the active one.
     fn add_settings_header(&mut self, overlay: Rect, active: settings_ui::Section) {
@@ -6822,7 +6822,7 @@ mod tests {
         let config = tempfile::tempdir().unwrap();
         let mut app = AppState::new();
         app.config_location = crate::settings::Location::isolated(config.path().to_owned());
-        for (width, height) in [(40, 8), (64, 8), (80, 8), (64, 9), (80, 24)] {
+        for (width, height) in [(40, 8), (64, 8), (80, 9), (64, 10), (80, 24)] {
             let area = Rect::new(0, 0, width, height);
             if app.modal.is_none() {
                 let workspace = LayoutSnapshot::for_app(area, &app, 1);
@@ -6865,7 +6865,7 @@ mod tests {
             // The sidebar needs one row per section; shorter panes use the header.
             assert_eq!(
                 settings_compact(overlay),
-                width < SETTINGS_SPLIT_WIDTH || height < 9,
+                width < SETTINGS_SPLIT_WIDTH || height < 10,
                 "{width}x{height}"
             );
             if settings_compact(overlay) {
@@ -6908,7 +6908,9 @@ mod tests {
             (true, Section::Clipboard),
             (true, Section::Recovery),
             (true, Section::Remote),
+            (true, Section::Ssh),
             (true, Section::Keyboard),
+            (false, Section::Ssh),
             (false, Section::Remote),
         ] {
             let layout = LayoutSnapshot::for_app(area, &app, 1);
@@ -6943,11 +6945,11 @@ mod tests {
         let (_, buffer) = draw(&mut app, area);
         assert!(line(&buffer, 1).contains("Remote<"), "{}", line(&buffer, 1));
         assert!(!line(&buffer, 1).contains("Web"));
-        for width in [44, 48, 80] {
+        for width in [48, 54, 80] {
             let overlay = Rect::new(0, 0, width, 8);
             let (shown, gap, arrows) = settings_header(overlay, Section::Editor);
-            assert_eq!((shown, arrows), (0..6, false), "{width}");
-            assert_eq!(gap, u16::from(width >= 48), "{width}");
+            assert_eq!((shown, arrows), (0..7, false), "{width}");
+            assert_eq!(gap, u16::from(width >= 54), "{width}");
         }
     }
 
@@ -7056,7 +7058,11 @@ mod tests {
             "{text}"
         );
         assert!(
-            screen[usize::from(remote.y + 3)].contains("[Keyboard Shortcuts]"),
+            screen[usize::from(remote.y + 3)].contains("[SSH]"),
+            "{text}"
+        );
+        assert!(
+            screen[usize::from(remote.y + 4)].contains("[Keyboard Shortcuts]"),
             "{text}"
         );
         assert!(text.contains("Settings · Remote › HTTP ·"), "{text}");

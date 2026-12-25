@@ -580,6 +580,45 @@ mod tests {
     /// A write worker that panics after taking the publication grant leaves
     /// the file state unknown: the base is revoked. One that panics before
     /// the grant published nothing, so the base stays.
+    /// C7: a save that waits for `ssh` can be cancelled. Nothing is written,
+    /// and the `ssh` that did not answer is ended.
+    #[test]
+    fn a_save_is_cancelled_while_ssh_is_asked() {
+        let (root, location) = fixture();
+        let slow = crate::ssh::tests::Fixture::script(
+            "OpenSSH_9.6p1",
+            "echo $$ > \"$0.pid\"; exec sleep 60\n",
+        );
+        let mut service = Service::default();
+        service.base = Some(Base::Missing);
+        let mut draft = Revision::default();
+        draft.values.set(Scalar::DropSilent, Some(20));
+        service
+            .save(&location, Base::Missing, draft, Some(&slow.ssh()))
+            .unwrap();
+        let started = slow.home.with_file_name("ssh.pid");
+        let deadline = crate::test_support::deadline();
+        let pid = loop {
+            if let Ok(pid) = fs::read_to_string(&started)
+                && let Ok(pid) = pid.trim().parse()
+            {
+                break nix::unistd::Pid::from_raw(pid);
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert_eq!(service.save_state(), Some(SaveState::Staging));
+        assert!(service.cancel_save());
+        // Well before the 5 seconds that `ssh` is given.
+        let cancelled = Instant::now();
+        wait_finished(&service);
+        assert!(cancelled.elapsed() < std::time::Duration::from_secs(4));
+        assert_eq!(service.poll(&location), Some(Update::Cancelled));
+        assert!(!root.path().join("config.toml").exists());
+        assert!(nix::sys::signal::kill(pid, None).is_err());
+        assert_eq!(service.applied.values.get(Scalar::DropSilent), 45);
+    }
+
     #[test]
     fn a_writer_panic_is_uncertain_only_after_the_grant() {
         for granted in [false, true] {

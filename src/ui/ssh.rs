@@ -51,7 +51,7 @@ fn columns(line: Rect, spot: Spot, label: &str, draft: &Draft) -> (Rect, Rect) {
     };
     let room = line.width.saturating_sub(left);
     if room < WIDE - DOMAIN_INDENT {
-        column = column.min(room / 2);
+        column = column.min(room * 3 / 5);
     }
     // A name of its own length is not cut before the value is.
     let label = label.width() as u16 + 2;
@@ -215,7 +215,8 @@ fn draw_spot(
     layout: &LayoutSnapshot,
 ) {
     let cells = draft.ssh_cells(spot);
-    if let RowState::Field(edit, _) = draft.ssh_row_state(spot) {
+    let state = draft.ssh_row_state(spot);
+    if let RowState::Field(edit, _) = state {
         let cell = edit.cell();
         if cell.is_none() && spot != Spot::AddTarget {
             let (label, _) = columns(line, spot, &cells.label, draft);
@@ -286,7 +287,7 @@ fn draw_spot(
     }
     let (label, value) = columns(line, spot, &cells.label, draft);
     // The sign of a row that leads to a page of its own.
-    let opens = spot.opens();
+    let opens = spot.opens() && state == RowState::Idle;
     let room = area
         .right()
         .saturating_sub(value.x + if opens { 2 } else { 0 });
