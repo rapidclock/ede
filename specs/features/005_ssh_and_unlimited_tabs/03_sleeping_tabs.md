@@ -294,7 +294,10 @@ a document that is awake answers `Error::Busy`.
   the Tab shows "loading" as today.
 - **Canceling a load.** Canceling the load of a Tab that the Session had
   before returns it to not loaded, with the status `Loading canceled`. A
-  Tab that this very action opened is closed, as today.
+  Tab that this very action opened is closed, as today. While a Save of the
+  Tab waits for its text, the load goes on, as today for a Tab just
+  opened: without the text the Save, and every later one, would wait for
+  ever.
 - **Files named on the command line.** Each becomes a Tab as today. Before
   the first is shown, each gets one cheap check: a file that does not
   exist, is not a regular file or cannot be opened for reading is reported
@@ -592,7 +595,8 @@ why.
   was lost.
 - **Canceling a load** returns a Tab that the Session had before to not
   loaded. New: before this stage every Tab was loaded, so the case did not
-  exist.
+  exist. The first build also canceled a load that a queued Save waited
+  for, and that Save then held up all others.
 - **The Tab on screen is tried again every second** when it could not be
   woken for lack of room or descriptors. The first text said only "the
   next use tries again".
@@ -720,7 +724,7 @@ unless a file is named. "shared" is
 | C17 | `a_tab_that_cannot_be_loaded_says_so_when_it_is_shown`: two restored Tabs, with Retry. `startup_reports_each_failure_and_falls_back` (terminal): a file named on the command line that is not UTF-8 stays as a failed Tab with Close Tab. |
 | Idle charge | `an_idle_tab_costs_what_it_reserves`: what a resting Tab keeps in memory is within what it reserves, with a short path and with one of 3,500 bytes. |
 | Searches | `a_count_waits_for_a_tab_that_has_not_loaded` (`src/editor/search.rs`). `replace_all_skips_a_tab_that_cannot_be_woken`: the Tab is skipped with the reason and stays as it is. |
-| Canceling a load | `a_canceled_load_leaves_the_tab_not_loaded`: canceled before and after the file was read. |
+| Canceling a load | `a_canceled_load_leaves_the_tab_not_loaded`: canceled before and after the file was read, with a report of its progress still to be taken. `a_load_that_a_save_waits_for_is_not_canceled`; and when the load fails instead, `a_save_of_a_tab_that_cannot_be_loaded_ends`. |
 
 ### Measured
 
@@ -820,6 +824,11 @@ the status line can show the old reason for up to a second; and while Tabs
 are held, the editor looks through all Tabs once for each of them every
 100 ms, which stage 04 must not leave so for 2,000 Tabs.
 
+An automated review of the pull request then found the canceled load that a
+queued Save waits for. While that was corrected, a test that fails only
+sometimes showed that a canceled load could still put its progress over
+`Loading canceled`. Both are corrected, with the tests named above.
+
 ### Limits
 
 - A Tab whose `view` is lost keeps its text, undo steps, caret and scroll
@@ -841,7 +850,7 @@ are held, the editor looks through all Tabs once for each of them every
 
 With `ulimit -Sn 256`, on Linux: `cargo fmt --all -- --check` and `cargo
 clippy --workspace --all-targets --locked -- -D warnings` are clean. The
-tests pass: 1,443 unit tests, 213 terminal tests and 97 in the other test
+tests pass: 1,445 unit tests, 213 terminal tests and 97 in the other test
 files. So do the 7 tmux and 6 X11 clipboard tests, which ordinary runs
 ignore. Each terminal test that this stage added or changed passed 20 of
 20 runs beside four busy loops.

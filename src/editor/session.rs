@@ -1077,6 +1077,11 @@ impl Coordinator {
     }
 
     pub(super) fn cancel_open(&mut self, id: TabId) -> Result<(), Error> {
+        // A save that waits for the content keeps the load: without it the
+        // save could never run, nor any that is queued behind it.
+        if self.saving_for(id) || self.queued_for(id) {
+            return Ok(());
+        }
         // A tab that the session had before is not dropped: it waits until it
         // is needed again.
         if self
@@ -1094,12 +1099,7 @@ impl Coordinator {
             state.live.is_none()
                 && (state.screen.loading
                     || state.info.as_ref().is_some_and(|info| info.revision.0 == 0))
-        }) && self
-            .saving
-            .as_ref()
-            .is_none_or(|save| save.intent.tab != id)
-            && !self.saves.iter().any(|save| save.tab == id)
-        {
+        }) {
             let startup = self.startup_tab(id);
             self.remove_tab(id)?;
             if startup && self.opening.as_ref().is_none_or(|job| job.tab != id) {
@@ -1166,13 +1166,15 @@ impl Coordinator {
     pub(super) fn poll_opens(&mut self) -> Result<bool, Error> {
         let mut changed = false;
         if let Some(opening) = self.opening.as_ref() {
-            let tab = opening.tab;
+            // A canceled load may still have reported something: the tab says
+            // that it was canceled.
+            let tab = (!opening.abandoned).then_some(opening.tab);
             while let Some(progress) = self
                 .opening
                 .as_ref()
                 .and_then(|open| open.job.take_progress())
             {
-                if let Some(state) = self.state_mut(tab) {
+                if let Some(state) = tab.and_then(|tab| self.state_mut(tab)) {
                     let message = match progress {
                         OpenProgress::Preview { text, raw_bytes } => {
                             state.screen.preview = Some(text);

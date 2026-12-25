@@ -1426,7 +1426,7 @@ fn replace_all_skips_a_tab_that_cannot_be_woken() {
 }
 
 /// Canceling a load leaves the tab as if nobody had asked for it, also when
-/// the file has been read by then.
+/// the file has been read by then, and says that the load was canceled.
 #[test]
 fn a_canceled_load_leaves_the_tab_not_loaded() {
     let root = tempfile::tempdir().unwrap();
@@ -1455,12 +1455,15 @@ fn a_canceled_load_leaves_the_tab_not_loaded() {
             }
         }
         act(&mut worker, Action::CancelOpen(tab));
+        // What the load reported before it was canceled is not shown.
+        worker.poll_opens().unwrap();
         until(&mut worker, "the load did not end", |worker| {
             worker.opening.is_none()
         });
         let state = worker.state(tab).unwrap();
         assert_eq!(state.rest, Rest::NotLoaded);
         assert_eq!(state.screen.document, None);
+        assert!(state.screen.preview.is_none());
         assert_eq!(state.screen.message, "Loading canceled");
         until(&mut worker, "it still has its document", |worker| {
             worker.service.headroom() == room
@@ -1474,6 +1477,74 @@ fn a_canceled_load_leaves_the_tab_not_loaded() {
         worker.switch_tab(other).unwrap();
         close(worker);
     }
+}
+
+/// Canceling a load that a save waits for does nothing: the save could never
+/// run, and every later one would wait behind it.
+#[test]
+fn a_load_that_a_save_waits_for_is_not_canceled() {
+    let root = tempfile::tempdir().unwrap();
+    let working = tempfile::tempdir().unwrap();
+    let mut before = window(root.path(), working.path());
+    for name in ["a", "b"] {
+        file(&mut before, root.path(), name, "text");
+    }
+    close(before);
+    let mut worker = window(root.path(), working.path());
+    until(&mut worker, "it did not start", |worker| {
+        worker.tab.screen.document.is_some() && worker.opening.is_none()
+    });
+    let shown = shown(&worker);
+    let tab = worker.session_tab_at(&root.path().join("a")).unwrap();
+    worker.queue_save(tab, None).unwrap();
+    worker.poll_opens().unwrap();
+    assert!(worker.opening.is_some());
+    act(&mut worker, Action::CancelOpen(tab));
+    assert!(worker.queued_for(tab));
+    act(&mut worker, Action::Insert("my ".into()));
+    worker.queue_save(shown, None).unwrap();
+    until(&mut worker, "the saves did not end", |worker| {
+        worker.saves.is_empty() && worker.saving.is_none()
+    });
+    assert_eq!(
+        fs::read_to_string(root.path().join("b")).unwrap(),
+        "my text"
+    );
+    assert!(worker.state(tab).unwrap().screen.document.is_some());
+    close(worker);
+}
+
+/// A save of a tab whose file cannot be loaded ends, and holds up no other.
+#[test]
+fn a_save_of_a_tab_that_cannot_be_loaded_ends() {
+    let root = tempfile::tempdir().unwrap();
+    let working = tempfile::tempdir().unwrap();
+    let mut before = window(root.path(), working.path());
+    for name in ["a", "b"] {
+        file(&mut before, root.path(), name, "text");
+    }
+    close(before);
+    let mut worker = window(root.path(), working.path());
+    until(&mut worker, "it did not start", |worker| {
+        worker.tab.screen.document.is_some() && worker.opening.is_none()
+    });
+    let shown = shown(&worker);
+    let path = root.path().join("a");
+    let tab = worker.session_tab_at(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    worker.queue_save(tab, None).unwrap();
+    act(&mut worker, Action::Insert("my ".into()));
+    worker.queue_save(shown, None).unwrap();
+    until(&mut worker, "the saves did not end", |worker| {
+        worker.saves.is_empty() && worker.saving.is_none()
+    });
+    assert_eq!(
+        fs::read_to_string(root.path().join("b")).unwrap(),
+        "my text"
+    );
+    assert!(worker.state(tab).unwrap().screen.document.is_none());
+    close(worker);
 }
 
 /// C4: the window looks at the files of tabs that are awake and of no others,
