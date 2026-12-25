@@ -15,7 +15,7 @@ mod values;
 pub(crate) use file::Base;
 pub(crate) use keys::{Chord, Context};
 pub(crate) use service::{SaveState, Service, Update};
-pub(crate) use ssh::Ssh;
+pub(crate) use ssh::{Ssh, describe as describe_refusal};
 pub(crate) use values::{
     AddCaretClick, ClipboardMode, ClipboardUnit, Flag, LineNumberStyle, Scalar, SyntaxLimits,
     Values,

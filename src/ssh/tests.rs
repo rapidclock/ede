@@ -99,7 +99,7 @@ impl Fixture {
 
     /// What `ssh` would use, as one value for each key that is given once.
     fn values(&self, name: &str, config: &Config) -> Values {
-        match self.ssh().ask(name, config) {
+        match self.ssh().ask(name, config, &|| false) {
             Answer::Values(values) => Values(values),
             other => panic!("{other:?}"),
         }
@@ -352,7 +352,7 @@ fn the_ssh_config_can_be_in_a_folder_with_a_blank() {
             Folder::new(WorkingFolder::at(fixture.root.path().join("i/work"))),
             fixture.ssh().sources().clone(),
         )
-        .ask("web1", &config([], &[]));
+        .ask("web1", &config([], &[]), &|| false);
         match answer {
             Answer::Values(values) if works => {
                 assert_eq!(Values(values).get("port"), "1002", "{name}");
@@ -555,7 +555,7 @@ fn a_name_never_reaches_ssh_as_an_option() {
     let fixture = Fixture::script("OpenSSH_9.6", "echo \"$@\" > \"$0.args\"\necho host x\n");
     let arguments = fixture.root.path().join("ssh.args");
     for name in ["-oProxyCommand=touch x", "-V", "", "-"] {
-        let answer = fixture.ssh().ask(name, &config([], &[]));
+        let answer = fixture.ssh().ask(name, &config([], &[]), &|| false);
         assert!(matches!(answer, Answer::Unavailable(_)), "{answer:?}");
         assert!(!arguments.exists(), "{name}");
     }
@@ -591,7 +591,10 @@ fn settings_can_be_saved_without_an_ssh() {
             ssh.check(&before, &after, &|| false),
             Ok(vec![words.into()])
         );
-        assert!(matches!(ssh.ask("a", &after), Answer::Unavailable(_)));
+        assert!(matches!(
+            ssh.ask("a", &after, &|| false),
+            Answer::Unavailable(_)
+        ));
         assert!(!fixture.root.path().join("ssh.ran").exists());
     }
 }
@@ -621,7 +624,7 @@ fn a_version_is_asked_for_once_and_gets_what_it_knows() {
     fs::rename(&program, &hidden).unwrap();
     assert!(matches!(ssh.found(), Found::Usable(_)));
     assert!(matches!(
-        ssh.ask("web1", &config([], &[])),
+        ssh.ask("web1", &config([], &[]), &|| false),
         Answer::Unavailable(_)
     ));
 }
@@ -669,7 +672,7 @@ fn quitting_ends_what_runs() {
     let ssh = fixture.ssh();
     let asking = {
         let ssh = ssh.clone();
-        thread::spawn(move || ssh.ask("web1", &config([], &[])))
+        thread::spawn(move || ssh.ask("web1", &config([], &[]), &|| false))
     };
     let deadline = crate::test_support::deadline();
     while runs(&fixture).is_empty() {
@@ -682,7 +685,7 @@ fn quitting_ends_what_runs() {
     assert!(nix::sys::signal::kill(runs(&fixture)[0], None).is_err());
     assert_eq!(asking.join().unwrap(), Answer::Late);
     assert_eq!(fixture.left(), 0);
-    ssh.ask("web1", &config([], &[]));
+    ssh.ask("web1", &config([], &[]), &|| false);
     assert_eq!(runs(&fixture).len(), 1);
 }
 

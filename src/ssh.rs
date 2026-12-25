@@ -172,12 +172,9 @@ impl Ssh {
         hosts::read(&sources.user, &sources.home)
     }
 
-    /// Ask `ssh` what it would use for `name`. Nothing connects.
-    pub(crate) fn ask(&self, name: &str, config: &Config) -> Answer {
-        self.ask_until(name, config, &|| false)
-    }
-
-    fn ask_until(&self, name: &str, config: &Config, stop: &dyn Fn() -> bool) -> Answer {
+    /// Ask `ssh` what it would use for `name`, until `stop` says that nobody
+    /// waits for the answer. Nothing connects.
+    pub(crate) fn ask(&self, name: &str, config: &Config, stop: &dyn Fn() -> bool) -> Answer {
         let version = match self.found() {
             Found::Usable(version) => version,
             other => return Answer::Unavailable(other.problem().unwrap_or_default()),
@@ -289,7 +286,7 @@ impl Ssh {
                         let Some((name, _)) = names.get(index) else {
                             break;
                         };
-                        let answer = self.ask_until(name, after, stop);
+                        let answer = self.ask(name, after, stop);
                         if matches!(answer, Answer::Refused(_)) {
                             refused.store(true, Ordering::Release);
                         }

@@ -1,6 +1,7 @@
 //! One detached settings operation with a coalesced reload and explicit publication authority.
 
-use super::{Base, Location, Revision, file};
+use super::{Base, Location, Revision, file, ssh};
+use crate::ssh::{Ssh, probe::Refusal};
 use std::{
     path::PathBuf,
     sync::{
@@ -46,7 +47,41 @@ impl Grant {
     }
 }
 
-type Reply = Result<(Revision, Base), file::Failure>;
+/// A read or a write that succeeded.
+#[derive(Debug)]
+struct Done {
+    revision: Revision,
+    base: Base,
+    /// What the user should know although it succeeded.
+    note: Option<String>,
+}
+
+/// One that did not.
+#[derive(Debug)]
+struct Failed {
+    failure: file::Failure,
+    /// Set when `ssh` refused the options, and nothing was written.
+    refusal: Option<Refusal>,
+}
+
+impl From<file::Failure> for Failed {
+    fn from(failure: file::Failure) -> Self {
+        Self {
+            failure,
+            refusal: None,
+        }
+    }
+}
+
+type Reply = Result<Done, Failed>;
+
+fn done((revision, base): (Revision, Base)) -> Done {
+    Done {
+        revision,
+        base,
+        note: None,
+    }
+}
 
 #[derive(Debug)]
 enum Operation {
@@ -76,10 +111,15 @@ pub(crate) struct Service {
     pub base: Option<Base>,
     pub user_config: bool,
     pub diagnostic: Option<String>,
+    /// What `ssh` refused in the last save, which [`Self::diagnostic`] says in
+    /// words.
+    pub refusal: Option<Refusal>,
+    /// What the user should know about the last save, which succeeded.
+    pub note: Option<String>,
     pub starting: bool,
     queued_reload: bool,
     task: Option<Task>,
-    ready: Option<(Update, Revision, Base)>,
+    ready: Option<(Update, Done)>,
 }
 
 impl Service {
@@ -97,7 +137,7 @@ impl Service {
         if self
             .ready
             .as_ref()
-            .is_some_and(|(update, _, _)| *update == Update::ReadApplied)
+            .is_some_and(|(update, _)| *update == Update::ReadApplied)
         {
             self.ready = None;
         }
@@ -120,7 +160,16 @@ impl Service {
     }
 
     /// Starting a write transfers one immutable draft and its original base.
-    pub fn save(&mut self, location: &Location, base: Base, draft: Revision) -> Result<(), String> {
+    ///
+    /// `ssh` checks the SSH settings that the draft changes before anything is
+    /// written, when there is one to ask.
+    pub fn save(
+        &mut self,
+        location: &Location,
+        base: Base,
+        draft: Revision,
+        ssh: Option<&Ssh>,
+    ) -> Result<(), String> {
         let root = location
             .user_directory()
             .ok_or("Settings are read-only in this session")?
@@ -133,8 +182,41 @@ impl Service {
         }
         let grant = Arc::new(Grant::default());
         let authority = grant.clone();
-        let worker = spawn(move || file::save(&root, &base, draft, || authority.grant()))
-            .map_err(|error| error.to_string())?;
+        let ssh = ssh.cloned();
+        let before = self.applied.ssh_config();
+        let write = move || {
+            let mut notes = Vec::new();
+            if let Some(ssh) = ssh {
+                let after = draft.ssh_config();
+                let stop = || authority.state() == SaveState::Cancelled;
+                notes = ssh
+                    .check(&before, &after, &stop)
+                    .map_err(|refusal| Failed {
+                        failure: file::Failure {
+                            message: crate::text::safe(&ssh::describe(&refusal, &after)),
+                            uncertain: false,
+                        },
+                        refusal: Some(refusal),
+                    })?;
+                if stop() {
+                    // Whatever is returned, the caller hears that it was
+                    // cancelled.
+                    return Err(file::Failure {
+                        message: "Settings save cancelled".into(),
+                        uncertain: false,
+                    }
+                    .into());
+                }
+            }
+            let written = file::save(&root, &base, draft, || authority.grant())?;
+            let note = (!notes.is_empty()).then(|| crate::text::safe(&notes.join(". ")));
+            Ok(Done {
+                note,
+                ..done(written)
+            })
+        };
+        let worker = spawn(write).map_err(|error| error.to_string())?;
+        self.note = None;
         self.task = Some(Task {
             operation: Operation::Write(grant),
             worker,
@@ -153,7 +235,7 @@ impl Service {
         if self
             .ready
             .as_ref()
-            .is_some_and(|(update, _, _)| *update == Update::WriteApplied)
+            .is_some_and(|(update, _)| *update == Update::WriteApplied)
         {
             return Some(SaveState::Finishing);
         }
@@ -181,7 +263,7 @@ impl Service {
                 Err(file::Failure {
                     message: "Settings worker stopped unexpectedly".into(),
                     uncertain: matches!(&task.operation, Operation::Write(grant) if grant.state() == SaveState::Finishing),
-                })
+                }.into())
             });
             // Report a definitive completion before admitting a queued reload.
             return self.complete(task.operation, result);
@@ -189,7 +271,7 @@ impl Service {
         if self.task.is_none() && self.queued_reload {
             self.queued_reload = false;
             if let Some(root) = location.user_directory().map(PathBuf::from) {
-                match spawn(move || file::load(&root)) {
+                match spawn(move || Ok(done(file::load(&root)?))) {
                     Ok(worker) => {
                         self.task = Some(Task {
                             operation: Operation::Read { obsolete: false },
@@ -217,16 +299,17 @@ impl Service {
             Operation::Write(_) => Update::WriteApplied,
         };
         match result {
-            Ok((revision, base)) => {
-                self.ready = Some((applied, revision, base));
+            Ok(done) => {
+                self.ready = Some((applied, done));
                 None
             }
-            Err(error) => {
+            Err(Failed { failure, refusal }) => {
                 self.starting = false;
-                if error.uncertain {
+                if failure.uncertain {
                     self.base = None;
                 }
-                self.diagnostic = Some(error.message);
+                self.diagnostic = Some(failure.message);
+                self.refusal = refusal;
                 Some(Update::Diagnostic)
             }
         }
@@ -237,18 +320,27 @@ impl Service {
     pub fn ready_values(&self) -> Option<(super::Values, crate::remote::Policy)> {
         self.ready
             .as_ref()
-            .map(|(_, revision, _)| (revision.values, revision.remote_policy()))
+            .map(|(_, done)| (done.revision.values, done.revision.remote_policy()))
     }
 
     /// Make a successful and ordered revision visible in the terminal owner.
     pub fn apply_ready(&mut self) -> Option<Update> {
-        let (update, revision, base) = self.ready.take()?;
+        let (update, done) = self.ready.take()?;
         self.starting = false;
-        self.applied = revision;
-        self.user_config = base.present();
-        self.base = Some(base);
+        self.applied = done.revision;
+        self.user_config = done.base.present();
+        self.base = Some(done.base);
         self.diagnostic = None;
+        self.refusal = None;
+        self.note = done.note;
         Some(update)
+    }
+
+    /// The user changed what `ssh` refused. The next save asks again.
+    pub fn forget_refusal(&mut self) {
+        if self.refusal.take().is_some() {
+            self.diagnostic = None;
+        }
     }
 
     /// Serialize exit with publication. A stalled worker is always left detached.
@@ -327,12 +419,13 @@ mod tests {
                 worker: spawn(move || {
                     held.recv_timeout(crate::test_support::timeout()).unwrap();
                     if stale_success {
-                        Ok((old, Base::Missing))
+                        Ok(done((old, Base::Missing)))
                     } else {
                         Err(file::Failure {
                             message: "obsolete error".into(),
                             uncertain: false,
-                        })
+                        }
+                        .into())
                     }
                 })
                 .unwrap(),
@@ -387,10 +480,11 @@ mod tests {
         service.task = Some(Task {
             operation: Operation::Write(grant),
             worker: spawn(move || {
-                file::save(&path, &Base::Missing, candidate, || {
+                let written = file::save(&path, &Base::Missing, candidate, || {
                     held.recv_timeout(crate::test_support::timeout()).unwrap();
                     permit.grant()
-                })
+                })?;
+                Ok(done(written))
             })
             .unwrap(),
         });
@@ -423,16 +517,18 @@ mod tests {
                 service.task = Some(Task {
                     operation: Operation::Write(grant),
                     worker: spawn(move || {
-                        file::save(&path, &Base::Missing, Revision::default(), || {
-                            let authorized = granted_first && authority.grant();
-                            staged.send(()).unwrap();
-                            held.recv_timeout(crate::test_support::timeout()).unwrap();
-                            if granted_first {
-                                authorized
-                            } else {
-                                authority.grant()
-                            }
-                        })
+                        let written =
+                            file::save(&path, &Base::Missing, Revision::default(), || {
+                                let authorized = granted_first && authority.grant();
+                                staged.send(()).unwrap();
+                                held.recv_timeout(crate::test_support::timeout()).unwrap();
+                                if granted_first {
+                                    authorized
+                                } else {
+                                    authority.grant()
+                                }
+                            })?;
+                        Ok(done(written))
                     })
                     .unwrap(),
                 });
@@ -532,7 +628,7 @@ mod tests {
         service.base = Some(Base::Missing);
         REFUSE_SPAWN.set(true);
         assert_eq!(
-            service.save(&location, Base::Missing, Revision::default()),
+            service.save(&location, Base::Missing, Revision::default(), None),
             Err("thread limit reached".into())
         );
         assert_eq!(service.save_state(), None);
@@ -550,21 +646,21 @@ mod tests {
         let mut service = Service::default();
         service.base = Some(Base::Missing);
         assert_eq!(
-            service.save(&safe, Base::Missing, Revision::default()),
+            service.save(&safe, Base::Missing, Revision::default(), None),
             Err("Settings are read-only in this session".into())
         );
         fs::write(root.path().join("config.toml"), "# present\n").unwrap();
         let (_, present) = file::load(root.path()).unwrap();
         assert!(
             service
-                .save(&location, present.clone(), Revision::default())
+                .save(&location, present.clone(), Revision::default(), None)
                 .unwrap_err()
                 .contains("base has changed")
         );
         service.reload();
         assert!(
             service
-                .save(&location, Base::Missing, Revision::default())
+                .save(&location, Base::Missing, Revision::default(), None)
                 .unwrap_err()
                 .starts_with("Busy")
         );
@@ -594,7 +690,8 @@ mod tests {
                     Err(file::Failure {
                         message: "Settings file was not saved: disk full".into(),
                         uncertain: false,
-                    })
+                    }
+                    .into())
                 })
                 .unwrap(),
             });
@@ -621,7 +718,8 @@ mod tests {
                 Err(file::Failure {
                     uncertain: true,
                     message: "reload required".into(),
-                })
+                }
+                .into())
             ),
             Some(Update::Diagnostic)
         );
@@ -630,7 +728,7 @@ mod tests {
         assert!(service.base.is_none());
         assert!(
             service
-                .save(&location, Base::Missing, Revision::default())
+                .save(&location, Base::Missing, Revision::default(), None)
                 .unwrap_err()
                 .contains("Reload")
         );

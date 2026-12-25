@@ -26,6 +26,7 @@ mod folder;
 pub(crate) use folder::FolderLayout;
 mod groups;
 mod search;
+mod ssh;
 mod strip;
 mod tab_menu;
 mod tabs;
@@ -97,6 +98,12 @@ pub(crate) enum Control {
     SettingsDomainRemove(usize),
     /// The text of the domain at this index; activating it edits the entry.
     SettingsDomainRow(usize),
+    /// A row of an SSH page.
+    SettingsSsh(settings_ui::Spot),
+    /// The `[ - ]` button of a row of an SSH page.
+    SettingsSshRemove(settings_ui::Spot),
+    /// The one of an ssh option's two fields that is not being edited.
+    SettingsSshCell,
     UseDefaults,
     Search(u8),
     SearchSurface,
@@ -259,6 +266,9 @@ impl Control {
             | Self::SettingsDomainAdd
             | Self::SettingsDomainRemove(_)
             | Self::SettingsDomainRow(_)
+            | Self::SettingsSsh(_)
+            | Self::SettingsSshRemove(_)
+            | Self::SettingsSshCell
             | Self::PaneOutside
             | Self::SearchSurface
             | Self::TabClose(_)
@@ -396,7 +406,10 @@ impl Control {
             Self::SettingsSectionStep(true) => "›",
             Self::SettingsDomainAdd => "+",
             Self::SettingsDomainRemove(_) => "-",
-            Self::SettingsDomainRow(_) => "",
+            Self::SettingsDomainRow(_)
+            | Self::SettingsSsh(_)
+            | Self::SettingsSshRemove(_)
+            | Self::SettingsSshCell => "",
             Self::UseDefaults => "Use defaults for this session",
             Self::WelcomeOpen => "Open File",
             Self::WelcomeNew => "New Scratch",
@@ -1080,7 +1093,7 @@ impl LayoutSnapshot {
                         }
                         if let Some(group) = draft.group()
                             && settings_groups_inline(overlay, group.section())
-                            && !draft.domains_page()
+                            && !draft.has_back()
                         {
                             result.add_group_selector(body, group);
                         }
@@ -1088,6 +1101,9 @@ impl LayoutSnapshot {
                         result.list_rows = rows.height;
                         if draft.domains_page() {
                             result.add_domain_list(rows, draft, writable);
+                        }
+                        if draft.ssh_shown() {
+                            result.add_ssh_page(rows, draft);
                         }
                         let entries = if draft.domains_page() {
                             Vec::new()
@@ -1822,8 +1838,8 @@ impl LayoutSnapshot {
             let state = draft.domain_row_state(entry);
             let buttons = match state {
                 DomainRow::Idle => Vec::new(),
-                DomainRow::Field(commit) => vec![commit, B::DomainCancel],
-                DomainRow::Confirm => vec![B::DomainDelete, B::DomainCancel],
+                DomainRow::Field(commit) => vec![commit, B::RowCancel],
+                DomainRow::Confirm => vec![B::RowDelete, B::RowCancel],
             };
             let cells: u16 = buttons
                 .iter()
@@ -2110,6 +2126,9 @@ impl LayoutSnapshot {
             Control::SettingsDomainRemove(index) | Control::SettingsDomainRow(index) => {
                 index + 1 == domain
             }
+            Control::SettingsSsh(spot) | Control::SettingsSshRemove(spot) => {
+                spot == draft.ssh_cursor()
+            }
             _ => true,
         })
     }
@@ -2215,11 +2234,11 @@ pub(crate) fn settings_groups_inline(overlay: Rect, section: settings_ui::Sectio
 
 /// Rows the inline group selector takes at the top of the body: 1 or 0.
 ///
-/// A domain list page has none: its title names the page, and at the
-/// minimum size the rows are needed for the list and its Back button.
+/// A page with a Back button has none: its title names the page, and at the
+/// minimum size the rows are needed for its content and that button.
 fn settings_selector_rows(overlay: Rect, draft: &settings_ui::Draft) -> u16 {
     u16::from(
-        !draft.domains_page()
+        !draft.has_back()
             && draft
                 .group()
                 .is_some_and(|group| settings_groups_inline(overlay, group.section())),
@@ -2271,10 +2290,13 @@ fn settings_entries_area(
             // Column headings.
             1
         } else {
-            // A field's range hint, or the domain list's explanation, takes a row.
-            u16::from(draft.inline_field().is_some() || draft.domains_page())
+            // A field's range hint, or the domain list's explanation, takes a
+            // row. SSH pages have theirs among their rows.
+            let hint = draft.inline_field().is_some() || draft.domains_page();
+            u16::from(hint && !draft.ssh_shown())
         };
-    let after = u16::from(compact && writable && settings_utilities(overlay, draft));
+    let buttons = writable || draft.has_back();
+    let after = u16::from(compact && buttons && settings_utilities(overlay, draft));
     Rect::new(
         body.x,
         body.y + before,
@@ -3868,8 +3890,8 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
                 use settings_ui::Button as B;
                 let (open, close) = if focus { ('>', '<') } else { ('[', ']') };
                 let foreground = match button {
-                    B::Save | B::SaveAndExit | B::DomainAdd | B::DomainSave => Some(Color::Green),
-                    B::Discard | B::DiscardAndExit | B::DiscardCapture | B::DomainDelete => {
+                    B::Save | B::SaveAndExit | B::RowAdd | B::RowSave => Some(Color::Green),
+                    B::Discard | B::DiscardAndExit | B::DiscardCapture | B::RowDelete => {
                         Some(Color::Red)
                     }
                     _ => None,
@@ -4043,6 +4065,11 @@ fn render_settings(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsho
             }
             _ => {}
         }
+    }
+    if draft.ssh_shown() {
+        let writable = app.config_location.user_directory().is_some();
+        let rows = settings_entries_area(overlay, body, draft, writable);
+        ssh::render(frame, app.focus, draft, layout, rows);
     }
     if let Some(popup) = layout.settings_unit_popup {
         clear_box(frame, popup);

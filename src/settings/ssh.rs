@@ -26,7 +26,7 @@ use super::{
 use crate::ssh::{
     options::{
         Config, Options, Origin, Part, Scope, TARGETS, Target, adds_up, check_host, check_name,
-        check_user, same_key,
+        check_user,
     },
     probe::Refusal,
 };
@@ -74,7 +74,7 @@ impl Revision {
 }
 
 /// The message for a refusal of `ssh`, with the row that it is about.
-pub(super) fn describe(refusal: &Refusal, config: &Config) -> String {
+pub(crate) fn describe(refusal: &Refusal, config: &Config) -> String {
     let Some(Origin { target, part }) = &refusal.origin else {
         return refusal.text.clone();
     };
