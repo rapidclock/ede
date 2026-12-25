@@ -9758,6 +9758,9 @@ fn placement_benchmark(
         ungroup
             .0
             .extend(time_until([editor], click.as_bytes(), [&done]));
+        // The message can be a frame ahead of the list. Home would still find
+        // the old heading then, and the highlight would follow its first tab.
+        editor.expect_absent(&format!("Selected: group Group {group}"));
     }
     medians.push(ungroup.report("ungroup a group of ten"));
     let click = click_on(editor, "[Multi Select: Off]");
