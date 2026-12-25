@@ -1,0 +1,1298 @@
+//! The questions that `ssh` asks during a login, as dialogs.
+//!
+//! A question comes up over whatever is on the screen: a login can take a while,
+//! and the user can have opened another dialog in the meantime. So the dialog is
+//! a layer of its own above the editor and its [`Modal`](super::Modal), with its
+//! own focus. It takes all input while it is open. What is under it stays as it
+//! is and goes on afterwards.
+//!
+//! What the user types goes into the locked memory of the
+//! [`Vault`](crate::ssh::secret::Vault), character by character, and from there
+//! to the helper that `ssh` waits for. It is never in a string of ede's own.
+
+use super::{AppState, Command, PasteTarget};
+use crate::{
+    command::Movement,
+    input::{Input, text},
+    settings::Context,
+    ssh::{
+        ask::Class,
+        connect::{Question, Remember, Reply},
+        outcome::ChangedKey,
+        secret::{Secret, Typing, wipe},
+    },
+    ui::{Control, LayoutSnapshot},
+};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use std::collections::VecDeque;
+
+/// Lines of the text that the wheel moves.
+const WHEEL_LINES: isize = 3;
+
+/// A part of the dialog that takes keys and clicks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Spot {
+    /// Where the answer is typed.
+    Field,
+    /// The box below it: remember a password, or show an answer.
+    Tick,
+    Button(Answer),
+}
+
+/// What a button of the dialog says.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Answer {
+    Ok,
+    Cancel,
+    Accept,
+    Yes,
+    No,
+}
+
+impl Answer {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Ok => "OK",
+            Self::Cancel => "Cancel",
+            Self::Accept => "Accept and Connect",
+            Self::Yes => "Yes",
+            Self::No => "No",
+        }
+    }
+}
+
+/// What a dialog is about.
+#[derive(Debug)]
+pub(crate) enum About {
+    Question(Question),
+    /// The login ended because the server's key changed.
+    KeyChanged {
+        /// The target.
+        name: String,
+        changed: ChangedKey,
+    },
+}
+
+impl About {
+    /// Whether the dialog is still of use. `ssh` can stop waiting.
+    fn is_open(&self) -> bool {
+        match self {
+            Self::Question(question) => question.is_open(),
+            Self::KeyChanged { .. } => true,
+        }
+    }
+
+    /// What the field of the dialog is called, when it has one.
+    pub(crate) fn field_label(&self) -> Option<&'static str> {
+        let Self::Question(question) = self else {
+            return None;
+        };
+        match question.class {
+            Class::Password => Some("Password"),
+            Class::Passphrase => Some("Passphrase"),
+            Class::Other => Some("Answer"),
+            Class::Notice | Class::Confirm | Class::NewServer => None,
+        }
+    }
+
+    /// The text of the box, when the dialog has one.
+    pub(crate) fn tick_label(&self) -> Option<&'static str> {
+        let Self::Question(question) = self else {
+            return None;
+        };
+        match (question.class, question.remember) {
+            (Class::Password, Remember::Offered) => Some("Remember until ede closes"),
+            (Class::Other, _) => Some("Show what I type"),
+            _ => None,
+        }
+    }
+
+    /// The buttons, and the one that the Escape key stands for. It has the
+    /// focus at first when there is no field, so that a key that was meant for
+    /// something else trusts nobody.
+    pub(crate) fn buttons(&self) -> (&'static [Answer], Answer) {
+        let Self::Question(question) = self else {
+            return (&[Answer::Ok], Answer::Ok);
+        };
+        match question.class {
+            Class::Password | Class::Passphrase | Class::Other => {
+                (&[Answer::Ok, Answer::Cancel], Answer::Cancel)
+            }
+            Class::NewServer => (&[Answer::Accept, Answer::Cancel], Answer::Cancel),
+            Class::Confirm => (&[Answer::Yes, Answer::No], Answer::No),
+            Class::Notice => (&[Answer::Cancel], Answer::Cancel),
+        }
+    }
+}
+
+/// The dialog on the screen.
+#[derive(Debug)]
+pub(crate) struct Dialog {
+    /// Tells it from the dialogs before and after it.
+    pub(crate) id: u64,
+    pub(crate) about: About,
+    pub(crate) focus: Spot,
+    /// The box is ticked.
+    pub(crate) is_ticked: bool,
+    /// The first line of the text that is shown.
+    pub(crate) scroll: usize,
+    /// Where the left button went down.
+    press: Option<Spot>,
+    /// Keeps a paste out of files.
+    _typing: Option<Typing>,
+}
+
+impl Dialog {
+    /// Where the answer is typed.
+    pub(crate) fn field(&self) -> Option<&Secret> {
+        match &self.about {
+            About::Question(question) => question.field.as_ref(),
+            About::KeyChanged { .. } => None,
+        }
+    }
+
+    fn field_mut(&mut self) -> Option<&mut Secret> {
+        match &mut self.about {
+            About::Question(question) => question.field.as_mut(),
+            About::KeyChanged { .. } => None,
+        }
+    }
+
+    /// Whether the field shows what is in it.
+    pub(crate) fn is_shown(&self) -> bool {
+        matches!(&self.about, About::Question(question) if question.class == Class::Other)
+            && self.is_ticked
+    }
+
+    /// End the dialog with this button.
+    fn answer(self, answer: Answer) {
+        let About::Question(mut question) = self.about else {
+            return;
+        };
+        let remember = question.remember == Remember::Offered && self.is_ticked;
+        let reply = match (answer, question.field.take()) {
+            (Answer::Ok, Some(secret)) => Reply::Text(secret, remember),
+            (Answer::Accept | Answer::Yes, _) => Reply::Yes,
+            (Answer::No, _) => Reply::No,
+            (Answer::Ok | Answer::Cancel, _) => Reply::Cancel,
+        };
+        question.answer(reply);
+    }
+}
+
+/// The dialog on the screen and those that wait for it.
+#[derive(Default)]
+pub(crate) struct Questions {
+    open: Option<Dialog>,
+    waiting: VecDeque<About>,
+    count: u64,
+    /// What had the focus under the dialog.
+    below: Option<Control>,
+}
+
+impl AppState {
+    /// The dialog that is on top of everything.
+    pub(crate) fn question(&self) -> Option<&Dialog> {
+        self.questions.open.as_ref()
+    }
+
+    /// Show something about a login, after the dialogs that are shown already.
+    pub(crate) fn ask(&mut self, about: About) {
+        self.questions.waiting.push_back(about);
+        self.poll_questions();
+    }
+
+    /// The focus of what is under the dialog.
+    pub(super) fn focus_below(&mut self) -> &mut Option<Control> {
+        if self.questions.open.is_some() {
+            &mut self.questions.below
+        } else {
+            &mut self.focus
+        }
+    }
+
+    /// Close the dialog when `ssh` does not wait any more, and open the next.
+    pub(crate) fn poll_questions(&mut self) {
+        match &self.questions.open {
+            Some(dialog) if dialog.about.is_open() => {}
+            None if self.questions.waiting.is_empty() => {}
+            _ => {
+                let closed = self.questions.open.take();
+                self.next_question(closed.is_some());
+            }
+        }
+    }
+
+    /// Open the dialog that waits first, or go back to what is under them.
+    fn next_question(&mut self, had_one: bool) {
+        self.dirty = true;
+        let waiting = &mut self.questions.waiting;
+        let next = std::iter::from_fn(|| waiting.pop_front()).find(About::is_open);
+        let Some(about) = next else {
+            // Something else can have taken the focus in the meantime.
+            let below = self.questions.below.take();
+            self.focus = self.focus.or(below);
+            return;
+        };
+        if !had_one {
+            self.questions.below = self.focus.take();
+            self.capture = None;
+            self.menu_press = None;
+            self.reset_editor_clicks();
+            self.revoke_clipboard_target();
+            self.folder_end_drag();
+        }
+        let focus = if about.field_label().is_some() {
+            Spot::Field
+        } else {
+            Spot::Button(about.buttons().1)
+        };
+        let is_password =
+            matches!(&about, About::Question(question) if question.class == Class::Password);
+        self.questions.count += 1;
+        self.questions.open = Some(Dialog {
+            id: self.questions.count,
+            about,
+            focus,
+            is_ticked: is_password,
+            scroll: 0,
+            press: None,
+            _typing: self.ssh.as_ref().map(|ssh| ssh.vault().typing()),
+        });
+    }
+
+    /// Keep the text of the dialog within its lines after a change of size.
+    pub(super) fn sync_question(&mut self, layout: &LayoutSnapshot) {
+        if let Some(dialog) = &mut self.questions.open {
+            dialog.scroll = dialog.scroll.min(layout.question_text().1);
+        }
+        // Nothing under the dialog follows the pointer.
+        self.capture = None;
+    }
+
+    /// Take an input while a dialog is open. An input that is not for the
+    /// dialog comes back.
+    pub(super) fn question_input(
+        &mut self,
+        input: Input,
+        layout: &LayoutSnapshot,
+    ) -> Result<(), Input> {
+        if !matches!(input, Input::Pointer(_)) {
+            self.end_double_click(&input);
+        }
+        match input {
+            Input::Key(key) => self.question_key(key, layout),
+            Input::Command(command) => self.question_command(command, layout),
+            Input::Text(text) => self.question_type(&text),
+            Input::Pointer(mouse) | Input::MissedPress(mouse, _) => {
+                self.question_pointer(&mouse, layout);
+            }
+            Input::Secret(secret) => self.question_paste(&secret),
+            Input::PasteStarted(cancel) => {
+                // It is on its way to a file.
+                cancel.cancel();
+                self.paste = Some((cancel, PasteTarget::Ignore));
+            }
+            input => return Err(input),
+        }
+        Ok(())
+    }
+
+    fn question_key(&mut self, key: KeyEvent, layout: &LayoutSnapshot) {
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+        if let Some(ch) = text(key) {
+            let mut bytes = [0; 4];
+            self.question_type(ch.encode_utf8(&mut bytes));
+            wipe(&mut bytes);
+            return;
+        }
+        let empties = matches!(key.code, KeyCode::Char('u' | 'U'))
+            && (key.modifiers - KeyModifiers::SHIFT) == KeyModifiers::CONTROL;
+        if empties {
+            self.edit_answer(|field| {
+                field.clear();
+                true
+            });
+            return;
+        }
+        if let Some(command) = self.settings.applied.map.command(Context::Dialog, key) {
+            self.question_command(command, layout);
+        }
+    }
+
+    /// Change what is typed. False when the change does not fit.
+    fn edit_answer(&mut self, edit: impl FnOnce(&mut Secret) -> bool) {
+        let Some(dialog) = &mut self.questions.open else {
+            return;
+        };
+        let field = dialog.field_mut();
+        if field.is_some_and(|field| !edit(field)) {
+            self.message(&format!(
+                "An answer has at most {} bytes",
+                crate::text::grouped(crate::ssh::secret::BYTES as u64)
+            ));
+        }
+        self.dirty = true;
+    }
+
+    fn question_type(&mut self, text: &str) {
+        match self.question().map(|dialog| dialog.focus) {
+            Some(Spot::Field) => self.edit_answer(|field| field.push(text)),
+            Some(spot) if text == " " => self.press_spot(spot),
+            _ => {}
+        }
+    }
+
+    fn question_paste(&mut self, secret: &Secret) {
+        let has_field = self
+            .question()
+            .is_some_and(|dialog| dialog.field().is_some());
+        if !has_field {
+            return;
+        }
+        if let Some(dialog) = &mut self.questions.open {
+            dialog.focus = Spot::Field;
+        }
+        self.edit_answer(|field| field.append(secret));
+    }
+
+    fn question_command(&mut self, command: Command, layout: &LayoutSnapshot) {
+        let (page, limit) = layout.question_text();
+        let Some(dialog) = &mut self.questions.open else {
+            return;
+        };
+        let steps = |backwards| match layout.next(Some(Control::Question(dialog.focus)), backwards)
+        {
+            Some(Control::Question(spot)) => spot,
+            _ => dialog.focus,
+        };
+        let on_button = matches!(dialog.focus, Spot::Button(_));
+        match command {
+            Command::Cancel => {
+                let (_, escape) = dialog.about.buttons();
+                self.finish_question(escape);
+            }
+            // The layout has no controls in a window that is too small.
+            _ if layout.too_small() => {}
+            Command::Newline | Command::Activate => match dialog.focus {
+                Spot::Field | Spot::Tick => self.finish_question(Answer::Ok),
+                spot => self.press_spot(spot),
+            },
+            Command::Tab | Command::FocusNext => dialog.focus = steps(false),
+            Command::PreviousControl | Command::FocusPrevious => dialog.focus = steps(true),
+            Command::Move(Movement::Left, _) if on_button => dialog.focus = steps(true),
+            Command::Move(Movement::Right, _) if on_button => dialog.focus = steps(false),
+            Command::Backspace | Command::FieldBackspace if dialog.focus == Spot::Field => {
+                self.edit_answer(|field| {
+                    field.pop();
+                    true
+                });
+            }
+            Command::Move(movement, _) => {
+                let page = page.saturating_sub(1).max(1);
+                let up = dialog.scroll.saturating_sub(match movement {
+                    Movement::Up => 1,
+                    Movement::PageUp => page,
+                    Movement::Home | Movement::Start => usize::MAX,
+                    _ => 0,
+                });
+                let down = match movement {
+                    Movement::Down => 1,
+                    Movement::PageDown => page,
+                    Movement::End | Movement::Finish => limit,
+                    _ => 0,
+                };
+                dialog.scroll = (up + down).min(limit);
+            }
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    fn question_pointer(&mut self, mouse: &MouseEvent, layout: &LayoutSnapshot) {
+        if !self.mouse_capture || self.repeats_click(mouse, layout) {
+            return;
+        }
+        let (_, limit) = layout.question_text();
+        let hit = match layout.hit(mouse.column, mouse.row) {
+            Some(Control::Question(spot)) => Some(spot),
+            _ => None,
+        };
+        let Some(dialog) = &mut self.questions.open else {
+            return;
+        };
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                dialog.press = hit;
+                if let Some(spot) = hit {
+                    dialog.focus = spot;
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if let Some(spot) = dialog.press.take().filter(|spot| hit == Some(*spot)) {
+                    self.click_completed();
+                    self.press_spot(spot);
+                }
+            }
+            MouseEventKind::ScrollUp => {
+                dialog.scroll = dialog.scroll.saturating_add_signed(-WHEEL_LINES);
+            }
+            MouseEventKind::ScrollDown => {
+                dialog.scroll = dialog.scroll.saturating_add_signed(WHEEL_LINES).min(limit);
+            }
+            _ => return,
+        }
+        self.dirty = true;
+    }
+
+    /// Activate a part of the dialog.
+    fn press_spot(&mut self, spot: Spot) {
+        match spot {
+            Spot::Field => {}
+            Spot::Tick => {
+                if let Some(dialog) = &mut self.questions.open {
+                    dialog.is_ticked = !dialog.is_ticked;
+                }
+            }
+            Spot::Button(answer) => self.finish_question(answer),
+        }
+        self.dirty = true;
+    }
+
+    fn finish_question(&mut self, answer: Answer) {
+        if let Some(dialog) = self.questions.open.take() {
+            dialog.answer(answer);
+            self.next_question(true);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        app::{Intent, Modal, tests::window_over},
+        document::Cancellation,
+        editor::Action,
+        runtime::reconcile_layout,
+        ssh::{Ssh, secret::Vault, tests::Fixture},
+    };
+    use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, layout::Rect};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::Receiver,
+    };
+
+    const USUAL: Rect = Rect::new(0, 0, 80, 24);
+    const NARROW: Rect = Rect::new(0, 0, 60, 24);
+    const SMALL: Rect = Rect::new(0, 0, 40, 8);
+
+    const PASSWORD: &str = "rt@web1.example.com's password: ";
+    const NEW_SERVER: &str = "The authenticity of host 'web1.example.com (203.0.113.7)' can't be \
+         established.\nED25519 key fingerprint is \
+         SHA256:Wk8zq1mU0cF3o0y7m2s2vJm0l7cQy4i5Tq8e1b9aXnE.\nThis key is not known by any other \
+         names.\nAre you sure you want to continue connecting (yes/no/[fingerprint])? ";
+
+    /// The editor with some text, and dialogs over it.
+    struct Window {
+        app: AppState,
+        area: Rect,
+        /// As in the program, a new layout is made only when the state says
+        /// that it changed.
+        shown: LayoutSnapshot,
+        answers: Option<Receiver<(u64, Reply)>>,
+        is_open: Arc<AtomicBool>,
+        _fixture: Fixture,
+    }
+
+    impl Window {
+        fn new(area: Rect) -> Self {
+            let fixture = Fixture::with("no-ssh-here");
+            let (mut app, shown) = window_over("text below");
+            app.ssh = Some(fixture.ssh());
+            Self {
+                app,
+                area,
+                shown,
+                answers: None,
+                is_open: Arc::default(),
+                _fixture: fixture,
+            }
+        }
+
+        /// With a question, which `change` can adapt.
+        fn asked(area: Rect, class: Class, text: &str, change: impl FnOnce(&mut Question)) -> Self {
+            let mut window = Self::new(area);
+            window.ask(class, text, change);
+            window
+        }
+
+        fn ask(&mut self, class: Class, text: &str, change: impl FnOnce(&mut Question)) {
+            let (mut question, answers, is_open) = Question::for_tests(self.vault(), class, text);
+            change(&mut question);
+            self.answers = Some(answers);
+            self.is_open = is_open;
+            self.app.ask(About::Question(question));
+        }
+
+        fn ssh(&self) -> &Ssh {
+            self.app.ssh.as_ref().unwrap()
+        }
+
+        fn vault(&self) -> &Vault {
+            self.ssh().vault()
+        }
+
+        fn layout(&mut self) -> LayoutSnapshot {
+            reconcile_layout(self.area, &mut self.app, &mut self.shown);
+            self.shown.clone()
+        }
+
+        fn draw(&mut self) -> (Buffer, Option<(u16, u16)>) {
+            let layout = self.layout();
+            let backend = TestBackend::new(self.area.width, self.area.height);
+            let mut terminal = Terminal::new(backend).unwrap();
+            let mut cursor = None;
+            terminal
+                .draw(|frame| crate::ui::render(frame, &self.app, &layout))
+                .unwrap();
+            if terminal.backend().cursor_visible() {
+                let place = terminal.get_cursor_position().unwrap();
+                cursor = Some((place.x, place.y));
+            }
+            (terminal.backend().buffer().clone(), cursor)
+        }
+
+        fn screen(&mut self) -> Vec<String> {
+            let (buffer, _) = self.draw();
+            (0..buffer.area.height)
+                .map(|y| {
+                    let cells = (0..buffer.area.width).map(|x| buffer[(x, y)].symbol());
+                    cells.collect()
+                })
+                .collect()
+        }
+
+        /// The lines of the dialog, with its border.
+        fn dialog(&mut self) -> Vec<String> {
+            let place = self.layout().overlay.expect("a dialog");
+            let lines = self.screen().into_iter();
+            lines
+                .skip(place.y.into())
+                .take(place.height.into())
+                .map(|line| {
+                    let cells = line.chars().skip(place.x.into());
+                    cells.take(place.width.into()).collect()
+                })
+                .collect()
+        }
+
+        /// The dialog without its border and without blanks at the ends.
+        fn inside(&mut self) -> Vec<String> {
+            let lines = self.dialog();
+            let lines = lines[1..lines.len() - 1].iter();
+            lines
+                .map(|line| line.trim_matches('│').trim_end().to_owned())
+                .collect()
+        }
+
+        fn focus(&self) -> Spot {
+            self.app.question().expect("a dialog").focus
+        }
+
+        fn typed(&self) -> String {
+            let dialog = self.app.question().expect("a dialog");
+            dialog.field().expect("a field").read(str::to_owned)
+        }
+
+        fn input(&mut self, input: Input) -> Option<Intent> {
+            let layout = self.layout();
+            self.app.input(input, &layout)
+        }
+
+        fn key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+            let intent = self.input(Input::Key(KeyEvent::new(code, modifiers)));
+            assert!(intent.is_none(), "{code:?}");
+        }
+
+        fn press(&mut self, code: KeyCode) {
+            self.key(code, KeyModifiers::NONE);
+        }
+
+        fn text(&mut self, text: &str) {
+            for ch in text.chars() {
+                self.press(KeyCode::Char(ch));
+            }
+        }
+
+        fn mouse(&mut self, kind: MouseEventKind, (column, row): (u16, u16)) {
+            let modifiers = KeyModifiers::NONE;
+            self.input(Input::Pointer(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers,
+            }));
+        }
+
+        fn place(&mut self, spot: Spot) -> (u16, u16) {
+            let layout = self.layout();
+            let area = layout.target_area(Control::Question(spot));
+            let area = area.expect("it is on the screen");
+            (area.x, area.y)
+        }
+
+        fn click(&mut self, spot: Spot) {
+            let place = self.place(spot);
+            self.app.forget_click();
+            self.mouse(MouseEventKind::Down(MouseButton::Left), place);
+            self.mouse(MouseEventKind::Up(MouseButton::Left), place);
+        }
+
+        /// The answer that was given, with what was typed.
+        fn answer(&self) -> Option<String> {
+            let answers = self.answers.as_ref().expect("a question");
+            let (_, reply) = answers.try_recv().ok()?;
+            Some(match reply {
+                Reply::Text(text, remember) => {
+                    format!("{} {remember}", text.read(str::to_owned))
+                }
+                other => format!("{other:?}"),
+            })
+        }
+    }
+
+    /// Check C15: the dialog of the specification, cell by cell.
+    #[test]
+    fn a_password_is_asked_for() {
+        let mut window = Window::asked(USUAL, Class::Password, PASSWORD, |_| {});
+        assert_eq!(
+            window.dialog().join("\n"),
+            "\
+┌ SSH: web1 · Password ────────────────────────────────────────────────┐
+│                                                                      │
+│ rt@web1.example.com's password:                                      │
+│                                                                      │
+│ Password                                                             │
+│                                                                      │
+│ [x] Remember until ede closes                                        │
+│     Kept in memory only. Never written to disk.                      │
+│                                                                      │
+│ [OK]  [Cancel]                                                       │
+└──────────────────────────────────────────────────────────────────────┘"
+        );
+        window.text("s3cret p4ß");
+        let lines = window.inside();
+        assert_eq!(lines[3], " Password  **********");
+        let (_, cursor) = window.draw();
+        let (x, y) = window.place(Spot::Field);
+        assert_eq!(cursor, Some((x + 10, y)));
+        // Nothing of it is anywhere on the screen.
+        assert!(!window.screen().join("").contains("s3c"));
+        window.press(KeyCode::Enter);
+        assert_eq!(window.answer().as_deref(), Some("s3cret p4ß true"));
+        assert!(window.app.question().is_none());
+        assert!(window.vault().is_wiped());
+    }
+
+    /// What was printed before the question is above it.
+    #[test]
+    fn lines_before_a_question_are_above_it() {
+        let mut window = Window::asked(NARROW, Class::Password, PASSWORD, |question| {
+            question.before = vec![
+                "Authorized users only. Everything that happens here is written down.".into(),
+                "Permission denied, please try again.".into(),
+            ];
+            question.name = "a name that is a lot longer than the dialog is wide, so it is \
+                             cut before what the dialog is about"
+                .into();
+        });
+        let lines = window.dialog();
+        assert_eq!(
+            lines[0],
+            "┌ SSH: a name that is a lot longer than th… · Password ┐"
+        );
+        assert_eq!(
+            window.inside()[..7],
+            [
+                "",
+                "   Authorized users only. Everything that happens here",
+                "   is written down.",
+                "   Permission denied, please try again.",
+                "",
+                " rt@web1.example.com's password:",
+                "",
+            ]
+        );
+    }
+
+    /// Check C15: the keys of the dialog.
+    #[test]
+    fn the_keys_of_a_password_dialog() {
+        let mut window = Window::asked(USUAL, Class::Password, PASSWORD, |_| {});
+        assert_eq!(window.focus(), Spot::Field);
+        window.text("abc");
+        window.press(KeyCode::Backspace);
+        assert_eq!(window.typed(), "ab");
+        window.key(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert_eq!(window.typed(), "");
+        window.text("pw");
+        let order = [
+            Spot::Tick,
+            Spot::Button(Answer::Ok),
+            Spot::Button(Answer::Cancel),
+            Spot::Field,
+        ];
+        for spot in order {
+            window.press(KeyCode::Tab);
+            assert_eq!(window.focus(), spot);
+        }
+        for spot in order.into_iter().rev().skip(1) {
+            window.press(KeyCode::BackTab);
+            assert_eq!(window.focus(), spot);
+        }
+        // Space belongs to the box and the buttons there, and to the text here.
+        window.press(KeyCode::Char(' '));
+        assert!(!window.app.question().unwrap().is_ticked);
+        assert_eq!(window.inside()[5], " [ ] Remember until ede closes");
+        window.press(KeyCode::Char('x'));
+        assert_eq!(window.typed(), "pw");
+        window.press(KeyCode::Enter);
+        assert_eq!(window.answer().as_deref(), Some("pw false"));
+
+        for (keys, answer) in [
+            (&[KeyCode::Esc][..], "Cancel"),
+            (&[KeyCode::BackTab, KeyCode::Enter], "Cancel"),
+            (&[KeyCode::BackTab, KeyCode::Char(' ')], "Cancel"),
+            (&[KeyCode::BackTab, KeyCode::Left, KeyCode::Enter], " true"),
+            (
+                &[
+                    KeyCode::Tab,
+                    KeyCode::Tab,
+                    KeyCode::Right,
+                    KeyCode::Char(' '),
+                ],
+                "Cancel",
+            ),
+        ] {
+            window.ask(Class::Password, PASSWORD, |_| {});
+            for code in keys {
+                window.press(*code);
+            }
+            assert_eq!(window.answer().as_deref(), Some(answer), "{keys:?}");
+        }
+    }
+
+    /// An answer that does not fit is not cut.
+    #[test]
+    fn an_answer_has_a_limit() {
+        let mut window = Window::asked(USUAL, Class::Password, PASSWORD, |_| {});
+        let most = "x".repeat(crate::ssh::secret::BYTES);
+        window.text(&most);
+        assert!(!window.screen()[23].contains("at most"));
+        window.text("y");
+        assert_eq!(window.typed(), most);
+        let status = window.screen().remove(23);
+        assert!(status.contains("An answer has at most 1,024 bytes"), "{status}");
+        // The field shows its end, where the cursor is.
+        let (_, cursor) = window.draw();
+        let layout = window.layout();
+        let area = layout
+            .target_area(Control::Question(Spot::Field))
+            .expect("a field");
+        assert_eq!(cursor, Some((area.right() - 1, area.y)));
+    }
+
+    /// Check C15: the other places of the box and the text in it.
+    #[test]
+    fn a_password_that_can_not_be_remembered_says_why() {
+        for (remember, expected) in [
+            (
+                Remember::UnknownServer,
+                &[
+                    " Not remembered: this target does not check the server's",
+                    " identity (UserKnownHostsFile=/dev/null).",
+                ][..],
+            ),
+            (
+                Remember::NoLockedMemory,
+                &[" Not remembered: this system does not allow locked memory."],
+            ),
+            (Remember::Never, &[]),
+        ] {
+            let change = |question: &mut Question| question.remember = remember;
+            let mut window = Window::asked(USUAL, Class::Password, PASSWORD, change);
+            let mut lines = vec!["", " rt@web1.example.com's password:", "", " Password"];
+            if !expected.is_empty() {
+                lines.push("");
+                // The first of them ends elsewhere on a wide window.
+                lines.extend(expected);
+            }
+            lines.extend(["", " [OK]  [Cancel]"]);
+            let shown = window.inside();
+            let joined = |lines: &[String]| {
+                let words = lines.iter().flat_map(|line| line.split_whitespace());
+                words.collect::<Vec<_>>().join(" ")
+            };
+            let expected: Vec<_> = lines.iter().map(|line| (*line).to_owned()).collect();
+            assert_eq!(joined(&shown), joined(&expected), "{shown:?}");
+            window.press(KeyCode::Tab);
+            assert_eq!(window.focus(), Spot::Button(Answer::Ok), "there is no box");
+            window.press(KeyCode::BackTab);
+            window.text("pw");
+            window.press(KeyCode::Enter);
+            assert_eq!(window.answer().as_deref(), Some("pw false"));
+        }
+    }
+
+    #[test]
+    fn a_passphrase_is_never_remembered() {
+        let text = "Enter passphrase for key '/home/rt/.ssh/id_ed25519': ";
+        let mut window = Window::asked(USUAL, Class::Passphrase, text, |question| {
+            question.again = true;
+        });
+        assert_eq!(
+            window.dialog().join("\n"),
+            "\
+┌ SSH: web1 · Key passphrase ──────────────────────────────────────────┐
+│                                                                      │
+│ ede: that passphrase did not open the key.                           │
+│                                                                      │
+│ Enter passphrase for key '/home/rt/.ssh/id_ed25519':                 │
+│                                                                      │
+│ Passphrase                                                           │
+│                                                                      │
+│ Tip: ssh-add in a terminal gives the key to ssh-agent, and nothing   │
+│ asks again.                                                          │
+│                                                                      │
+│ [OK]  [Cancel]                                                       │
+└──────────────────────────────────────────────────────────────────────┘"
+        );
+        window.text("open");
+        window.press(KeyCode::Enter);
+        assert_eq!(window.answer().as_deref(), Some("open false"));
+    }
+
+    #[test]
+    fn a_code_can_be_shown_while_it_is_typed() {
+        let text = "(rt@web1) Duo two-factor login\n\n 1. Push   (phone)\n 2. Call\n\nPasscode: ";
+        let mut window = Window::asked(USUAL, Class::Other, text, |_| {});
+        assert_eq!(
+            window.dialog().join("\n"),
+            "\
+┌ SSH: web1 · Question ────────────────────────────────────────────────┐
+│                                                                      │
+│ (rt@web1) Duo two-factor login                                       │
+│                                                                      │
+│  1. Push   (phone)                                                   │
+│  2. Call                                                             │
+│                                                                      │
+│ Passcode:                                                            │
+│                                                                      │
+│ Answer                                                               │
+│                                                                      │
+│ [ ] Show what I type                                                 │
+│                                                                      │
+│ [OK]  [Cancel]                                                       │
+└──────────────────────────────────────────────────────────────────────┘"
+        );
+        window.text("12日本");
+        assert_eq!(window.inside()[8], " Answer  ****");
+        window.click(Spot::Tick);
+        // A wide character has a second, empty cell in the buffer.
+        assert_eq!(window.inside()[8].replace(' ', ""), "Answer12日本");
+        let (x, y) = window.place(Spot::Field);
+        window.click(Spot::Field);
+        let (_, cursor) = window.draw();
+        assert_eq!(cursor, Some((x + 6, y)));
+        // A long one shows its end.
+        window.text(&format!("{}end", "-".repeat(80)));
+        assert!(window.inside()[8].ends_with("--end"));
+        window.press(KeyCode::Enter);
+        let answer = window.answer().unwrap();
+        assert!(answer.starts_with("12日本---") && answer.ends_with("end false"));
+    }
+
+    /// Check C15: nobody trusts a server by accident.
+    #[test]
+    fn a_new_server_is_shown_with_its_fingerprint() {
+        let mut window = Window::asked(USUAL, Class::NewServer, NEW_SERVER, |_| {});
+        assert_eq!(
+            window.dialog().join("\n"),
+            "\
+┌ SSH: web1 · New server ──────────────────────────────────────────────┐
+│                                                                      │
+│ ssh does not know this server yet. It says:                          │
+│                                                                      │
+│ The authenticity of host 'web1.example.com (203.0.113.7)' can't be   │
+│ established.                                                         │
+│ ED25519 key fingerprint is                                           │
+│ SHA256:Wk8zq1mU0cF3o0y7m2s2vJm0l7cQy4i5Tq8e1b9aXnE.                  │
+│ This key is not known by any other names.                            │
+│                                                                      │
+│ Compare the fingerprint with the one the server's administrator gave │
+│ you. If you accept, ssh saves the key and refuses to connect if it   │
+│ ever changes.                                                        │
+│                                                                      │
+│ [Accept and Connect]  >Cancel<                                       │
+└──────────────────────────────────────────────────────────────────────┘"
+        );
+        // A key that was meant for something else.
+        window.press(KeyCode::Enter);
+        assert_eq!(window.answer().as_deref(), Some("Cancel"));
+
+        window.ask(Class::NewServer, NEW_SERVER, |_| {});
+        window.press(KeyCode::Esc);
+        assert_eq!(window.answer().as_deref(), Some("Cancel"));
+        window.ask(Class::NewServer, NEW_SERVER, |_| {});
+        window.text("yes");
+        assert_eq!(window.answer(), None);
+        window.press(KeyCode::BackTab);
+        window.press(KeyCode::Enter);
+        assert_eq!(window.answer().as_deref(), Some("Yes"));
+    }
+
+    #[test]
+    fn a_question_with_two_answers_and_a_notice() {
+        let text = "Allow use of key id_ed25519?";
+        let mut window = Window::asked(USUAL, Class::Confirm, text, |_| {});
+        assert_eq!(
+            window.inside(),
+            [
+                "",
+                " Allow use of key id_ed25519?",
+                "",
+                " [Yes]  >No<"
+            ]
+        );
+        window.press(KeyCode::Esc);
+        assert_eq!(window.answer().as_deref(), Some("No"));
+        window.ask(Class::Confirm, text, |_| {});
+        window.click(Spot::Button(Answer::Yes));
+        assert_eq!(window.answer().as_deref(), Some("Yes"));
+
+        let text = "Confirm user presence for key ED25519-SK SHA256:abc";
+        window.ask(Class::Notice, text, |_| {});
+        assert_eq!(
+            window.inside(),
+            [
+                "",
+                " Confirm user presence for key ED25519-SK SHA256:abc",
+                "",
+                " >Cancel<"
+            ]
+        );
+        // The user touched the key, and `ssh` ended its helper.
+        window.is_open.store(false, Ordering::Release);
+        window.app.poll_settings(None);
+        assert!(window.app.question().is_none());
+        assert_eq!(window.app.focus, Some(Control::Content));
+    }
+
+    /// Check C7: what a user is told when the server's key changed.
+    #[test]
+    fn a_changed_key_is_explained() {
+        let mut window = Window::new(USUAL);
+        let mut changed = ChangedKey {
+            host: "web1".into(),
+            command: Some(
+                "ssh-keygen -f '/home/rt/.ssh/known_hosts' -R 'web1.example.com'".into(),
+            ),
+            offending: Some("Offending ED25519 key in /home/rt/.ssh/known_hosts:12".into()),
+        };
+        let show = |window: &mut Window, changed: &ChangedKey| {
+            window.app.ask(About::KeyChanged {
+                name: "web1".into(),
+                changed: changed.clone(),
+            });
+        };
+        show(&mut window, &changed);
+        assert_eq!(
+            window.dialog().join("\n"),
+            "\
+┌ SSH: web1 · Server key changed ──────────────────────────────────────┐
+│                                                                      │
+│ The key that identifies web1 is not the one ssh saved earlier, so    │
+│ ssh refused to connect. ede will not try again by itself.            │
+│                                                                      │
+│ This happens when a server is reinstalled. It also happens when      │
+│ someone is in between you and the server. Ask the server's           │
+│ administrator which it is. If the new key is right, remove the old   │
+│ one in a terminal and connect again:                                 │
+│                                                                      │
+│   ssh-keygen -f '/home/rt/.ssh/known_hosts' -R 'web1.example.com'    │
+│                                                                      │
+│ ssh: Offending ED25519 key in /home/rt/.ssh/known_hosts:12           │
+│                                                                      │
+│ >OK<                                                                 │
+└──────────────────────────────────────────────────────────────────────┘"
+        );
+        window.press(KeyCode::Esc);
+        assert!(window.app.question().is_none());
+        changed.command = None;
+        changed.offending = None;
+        show(&mut window, &changed);
+        let text = window.inside().join("\n");
+        assert!(!text.contains("terminal") && !text.contains("ssh:"), "{text}");
+        assert!(text.contains("remove the old"), "{text}");
+        window.press(KeyCode::Enter);
+        assert!(window.app.question().is_none());
+    }
+
+    /// Check C15: at the smallest size, everything that takes an answer is on
+    /// the screen, and the text scrolls.
+    #[test]
+    fn a_small_window_scrolls_the_text() {
+        let mut window = Window::asked(SMALL, Class::Password, PASSWORD, |question| {
+            question.before = vec!["Permission denied, please try again.".into()];
+        });
+        assert_eq!(
+            window.dialog(),
+            [
+                "┌ SSH: web1 · Password ────────────┐",
+                "│   Permission denied, please try ↓│",
+                "│ Password                         │",
+                "│ [x] Remember until ede closes    │",
+                "│ [OK]  [Cancel]                   │",
+                "└──────────────────────────────────┘",
+            ]
+        );
+        window.press(KeyCode::End);
+        assert_eq!(window.dialog()[1], "│ rt@web1.example.com's password: ↑│");
+        window.press(KeyCode::Up);
+        window.press(KeyCode::Up);
+        assert_eq!(window.dialog()[1], "│   again.                        ↕│");
+        // Typing goes on while the text is elsewhere.
+        window.text("pw");
+        assert_eq!(window.dialog()[2], "│ Password  **                     │");
+
+        let mut window = Window::asked(SMALL, Class::NewServer, NEW_SERVER, |_| {});
+        let top = window.dialog();
+        assert_eq!(top[1], "│ ssh does not know this server    │");
+        assert_eq!(top[3], "│                                 ↓│");
+        assert_eq!(top[4], "│ [Accept and Connect]  >Cancel<   │");
+        let mut seen = window.inside()[..3].to_vec();
+        for _ in 0..40 {
+            window.press(KeyCode::PageDown);
+            seen.extend_from_slice(&window.inside()[..3]);
+        }
+        assert!(seen.iter().any(|line| line.contains("SHA256:Wk8zq1mU")));
+        assert!(window.dialog()[3].starts_with("│ connect if it ever changes."));
+        let (x, y) = window.place(Spot::Button(Answer::Accept));
+        window.mouse(MouseEventKind::ScrollUp, (x, y - 1));
+        assert!(!window.dialog()[3].starts_with("│ connect if it ever changes."));
+        window.press(KeyCode::Home);
+        assert_eq!(window.dialog(), top);
+        // A larger window has room for all of it.
+        window.press(KeyCode::End);
+        window.area = USUAL;
+        assert!(window.inside()[1].starts_with(" ssh does not know"));
+    }
+
+    /// Below the smallest size only Escape does something.
+    #[test]
+    fn a_window_that_is_too_small_only_cancels() {
+        let mut window = Window::asked(
+            Rect::new(0, 0, 39, 8),
+            Class::Password,
+            PASSWORD,
+            |question| {
+                question.before = vec!["text".into()];
+            },
+        );
+        let screen = window.screen().join("\n");
+        assert!(screen.contains("Resize to 40x8"), "{screen}");
+        assert!(screen.contains("Escape Cancel"), "{screen}");
+        window.press(KeyCode::Enter);
+        assert_eq!(window.answer(), None);
+        window.press(KeyCode::Esc);
+        assert_eq!(window.answer().as_deref(), Some("Cancel"));
+    }
+
+    /// Text of a server can not leave its place in the dialog.
+    #[test]
+    fn control_characters_do_nothing() {
+        let text = "\u{1b}[2J\u{202e}code\u{7}:\tnow";
+        let mut window = Window::asked(USUAL, Class::Other, text, |question| {
+            question.name = "\u{1b}]0;web1\u{7}".into();
+            question.before = vec!["\u{9b}2Jbefore".into()];
+        });
+        let (buffer, _) = window.draw();
+        let is_plain = |cell: &ratatui::buffer::Cell| {
+            let mut chars = cell.symbol().chars();
+            chars.all(|ch| !ch.is_control() && !crate::text::is_bidi_format(ch))
+        };
+        assert!(buffer.content.iter().all(is_plain));
+        assert!(window.dialog().iter().all(|line| line.ends_with(['│', '┐', '┘'])));
+    }
+
+    /// The dialog is on top of whatever is open, and leaves it as it was.
+    #[test]
+    fn what_is_below_a_question_takes_no_input() {
+        let mut window = Window::new(USUAL);
+        window.app.command(Command::OpenUrl, &window.shown.clone());
+        assert!(matches!(window.app.modal, Some(Modal::OpenUrl(_))));
+        window.layout();
+        window.text("https://a");
+        let below = window.screen();
+        let focus = window.app.focus;
+        assert_eq!(focus, Some(Control::PathField));
+        window.ask(Class::Password, PASSWORD, |_| {});
+        assert_eq!(window.app.key_context(), Context::Dialog);
+        window.text("bcd");
+        assert_eq!(window.typed(), "bcd");
+        window.press(KeyCode::Up);
+        // Clicks beside the dialog do nothing.
+        let at = (2, 22);
+        window.mouse(MouseEventKind::Down(MouseButton::Left), at);
+        window.mouse(MouseEventKind::Up(MouseButton::Left), at);
+        assert_eq!(window.typed(), "bcd");
+        let screen = window.screen();
+        assert_eq!(screen[0], below[0], "the tab strip is still drawn");
+        assert!(screen.join("").contains("Password"));
+        window.press(KeyCode::Esc);
+        assert_eq!(window.app.focus, focus);
+        assert_eq!(window.screen(), below);
+        let Some(Modal::OpenUrl(field)) = &window.app.modal else {
+            panic!("the dialog below is gone");
+        };
+        assert_eq!(field, "https://a");
+    }
+
+    /// One question at a time, in the order they came.
+    #[test]
+    fn questions_wait_for_each_other() {
+        let mut window = Window::asked(USUAL, Class::Password, "first's password: ", |_| {});
+        let first = window.answers.take();
+        window.text("one");
+        window.ask(Class::Other, "gone before its turn", |_| {});
+        window.is_open.store(false, Ordering::Release);
+        window.ask(Class::Password, "second's password: ", |_| {});
+        assert!(window.inside()[1].contains("first's"));
+        assert_eq!(window.typed(), "one");
+        window.press(KeyCode::Enter);
+        let (_, reply) = first.unwrap().try_recv().unwrap();
+        assert!(matches!(reply, Reply::Text(..)));
+        drop(reply);
+        assert!(window.inside()[1].contains("second's"));
+        assert_eq!(window.typed(), "");
+        assert_eq!(window.app.focus, None);
+        // `ssh` stops waiting while the user types.
+        window.text("two");
+        window.is_open.store(false, Ordering::Release);
+        window.app.poll_settings(None);
+        assert!(window.app.question().is_none());
+        assert_eq!(window.app.focus, Some(Control::Content));
+        assert!(window.vault().is_wiped());
+    }
+
+    /// Clicks act when the button goes up where it went down.
+    #[test]
+    fn the_mouse_answers() {
+        let mut window = Window::asked(USUAL, Class::Password, PASSWORD, |_| {});
+        window.text("pw");
+        let (ok, cancel) = (Spot::Button(Answer::Ok), Spot::Button(Answer::Cancel));
+        let down = MouseEventKind::Down(MouseButton::Left);
+        let up = MouseEventKind::Up(MouseButton::Left);
+        let (at_ok, at_cancel) = (window.place(ok), window.place(cancel));
+        window.mouse(down, at_cancel);
+        window.mouse(up, at_ok);
+        assert_eq!(window.answer(), None);
+        window.click(Spot::Tick);
+        window.click(ok);
+        assert_eq!(window.answer().as_deref(), Some("pw false"));
+
+        // The second half of a double-click is not for a dialog that came up
+        // under the pointer.
+        window.app.forget_click();
+        window.mouse(down, at_ok);
+        window.mouse(up, at_ok);
+        window.ask(Class::Password, PASSWORD, |_| {});
+        assert_eq!(window.place(ok), at_ok);
+        window.mouse(down, at_ok);
+        window.mouse(up, at_ok);
+        assert_eq!(window.answer(), None);
+        window.click(ok);
+        assert_eq!(window.answer().as_deref(), Some(" true"));
+
+        // Nor is the one that closed a dialog for the next.
+        window.ask(Class::Password, PASSWORD, |_| {});
+        let first = window.answers.take();
+        window.ask(Class::Password, PASSWORD, |_| {});
+        window.click(cancel);
+        assert!(first.unwrap().try_recv().is_ok());
+        window.mouse(down, at_cancel);
+        window.mouse(up, at_cancel);
+        assert_eq!(window.answer(), None);
+        assert!(window.app.question().is_some());
+    }
+
+    /// A paste for the answer comes from the locked memory. One that began
+    /// before the question goes where it was made.
+    #[test]
+    fn a_paste_goes_to_the_answer() {
+        let mut window = Window::asked(USUAL, Class::Password, PASSWORD, |_| {});
+        assert!(window.vault().is_typing());
+        let secret = |window: &Window, text: &str| {
+            let mut secret = window.vault().secret().unwrap();
+            assert!(secret.push(text));
+            Input::Secret(Arc::new(secret))
+        };
+        window.text("a");
+        window.press(KeyCode::Tab);
+        let paste = secret(&window, "bc d");
+        window.input(paste);
+        assert_eq!(window.typed(), "abc d");
+        assert_eq!(window.focus(), Spot::Field);
+        // It is on its way to a file, and nothing is to read it.
+        let cancel = Cancellation::default();
+        window.input(Input::PasteStarted(cancel.clone()));
+        assert!(cancel.is_cancelled());
+        let spool = Arc::new(crate::spool::Spool::temporary());
+        assert!(window.input(Input::Paste(spool.clone())).is_none());
+        assert_eq!(window.typed(), "abc d");
+        window.press(KeyCode::Esc);
+        assert!(!window.vault().is_typing());
+
+        // A question without a field takes none.
+        window.ask(Class::NewServer, NEW_SERVER, |_| {});
+        let paste = secret(&window, "secret");
+        window.input(paste);
+        window.press(KeyCode::Esc);
+        assert_eq!(window.answer().as_deref(), Some("Cancel"));
+        // The question closed while the paste was on its way.
+        let paste = secret(&window, "secret");
+        assert!(window.input(paste).is_none());
+        assert!(window.vault().is_wiped());
+
+        window.input(Input::PasteStarted(Cancellation::default()));
+        window.ask(Class::Password, PASSWORD, |_| {});
+        let intent = window.input(Input::Paste(spool));
+        assert!(
+            matches!(&intent, Some(Intent::Editor(Action::ForTab(_, action)))
+                if matches!(**action, Action::Paste(_))),
+            "{intent:?}"
+        );
+        assert_eq!(window.typed(), "");
+    }
+
+    /// The document behind the dialog is not laid out again for it.
+    #[test]
+    fn the_document_stays_where_it_is() {
+        let mut window = Window::new(USUAL);
+        let before = window.layout();
+        window.ask(Class::Password, PASSWORD, |_| {});
+        let asked = window.layout();
+        assert_eq!(asked.content(), before.content());
+        assert_ne!(asked.generation, before.generation);
+        assert_eq!(asked.surface().document_generation, asked.document_generation);
+        assert!(asked.surface().overlay.is_none());
+        assert_eq!(asked.document_generation, before.document_generation);
+        assert!(window.screen().iter().any(|line| line.contains("text below")));
+    }
+}

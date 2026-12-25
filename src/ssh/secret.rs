@@ -67,6 +67,8 @@ struct State {
     remembered: Vec<(Key, usize)>,
     /// Set when ede ends: everything was wiped, and nothing comes in any more.
     closed: bool,
+    /// How many [`Typing`] there are.
+    typing: usize,
     system: System,
 }
 
@@ -216,6 +218,7 @@ impl Vault {
             area: None,
             remembered: Vec::new(),
             closed: false,
+            typing: 0,
             system,
         })))
     }
@@ -263,12 +266,26 @@ impl Vault {
     }
 
     /// Whether an answer that was given can be held until it is known to be
-    /// right. One slot always stays free for the next question.
+    /// right. Two slots always stay free: for the next question, and for what
+    /// is pasted into it.
     pub(crate) fn has_room(&self) -> bool {
         self.state()
             .area
             .as_ref()
-            .is_some_and(|area| area.count_free() > 0)
+            .is_some_and(|area| area.count_free() >= 2)
+    }
+
+    /// Say that the user types into a [`Secret`] now, until the result is
+    /// dropped.
+    pub(crate) fn typing(&self) -> Typing {
+        self.state().typing += 1;
+        Typing(self.clone())
+    }
+
+    /// Whether what comes from the terminal is for a [`Secret`]. The reader of
+    /// the terminal then keeps a paste out of files.
+    pub(crate) fn is_typing(&self) -> bool {
+        self.state().typing > 0
     }
 
     /// Remember `secret` for `key` until ede closes, in the place of what was
@@ -349,6 +366,16 @@ impl Vault {
     }
 }
 
+/// Exists while the user types into a [`Secret`] (see [`Vault::typing`]).
+#[derive(Debug)]
+pub(crate) struct Typing(Vault);
+
+impl Drop for Typing {
+    fn drop(&mut self) {
+        self.0.state().typing -= 1;
+    }
+}
+
 /// A text in the locked memory. It is overwritten when this is dropped.
 pub(crate) struct Secret {
     vault: Vault,
@@ -382,6 +409,29 @@ impl Secret {
         };
         room.copy_from_slice(text.as_bytes());
         area.lengths[self.slot] = Some(length + text.len());
+        true
+    }
+
+    /// Add the text of `other` at the end. Nothing is added when it does not
+    /// fit.
+    pub(crate) fn append(&mut self, other: &Self) -> bool {
+        debug_assert!(Arc::ptr_eq(&self.vault.0, &other.vault.0));
+        let mut state = self.vault.state();
+        if state.closed {
+            return false;
+        }
+        let Some(area) = &mut state.area else {
+            return false;
+        };
+        let [length, added] =
+            [self.slot, other.slot].map(|slot| area.lengths[slot].unwrap_or_default());
+        if length + added > BYTES {
+            return false;
+        }
+        let from = other.slot * BYTES;
+        area.all()
+            .copy_within(from..from + added, self.slot * BYTES + length);
+        area.lengths[self.slot] = Some(length + added);
         true
     }
 
@@ -477,6 +527,36 @@ mod tests {
     }
 
     #[test]
+    fn a_paste_goes_behind_what_is_typed() {
+        let vault = Vault::for_tests(true);
+        let mut secret = typed(&vault, "pass");
+        let pasted = typed(&vault, "wörd");
+        assert!(secret.append(&pasted));
+        assert_eq!(secret.read(str::to_owned), "passwörd");
+        assert_eq!(pasted.read(str::to_owned), "wörd");
+        let long = typed(&vault, &"x".repeat(BYTES - 8));
+        assert!(!secret.append(&long), "one byte too many");
+        assert_eq!(secret.read(str::to_owned), "passwörd");
+        secret.pop();
+        assert!(secret.append(&long));
+        assert_eq!(secret.characters(), 7 + BYTES - 8);
+        drop((secret, pasted, long));
+        assert!(vault.is_wiped());
+    }
+
+    #[test]
+    fn the_vault_knows_when_the_user_types() {
+        let vault = Vault::for_tests(true);
+        assert!(!vault.is_typing());
+        let (one, other) = (vault.typing(), vault.clone().typing());
+        assert!(vault.is_typing());
+        drop(one);
+        assert!(vault.is_typing());
+        drop(other);
+        assert!(!vault.is_typing());
+    }
+
+    #[test]
     fn the_system_locks_the_area() {
         let vault = Vault::with(System { lock, hide: || {} });
         let secret = typed(&vault, "a");
@@ -522,8 +602,9 @@ mod tests {
         assert_eq!(recalled(&vault, &key("web1")).as_deref(), Some("web1"));
         assert_eq!(recalled(&vault, &key("web12")).as_deref(), Some("web12"));
         let held: Vec<_> = (REMEMBERED..SLOTS)
-            .map(|_| {
-                assert!(vault.has_room());
+            .map(|slot| {
+                // The last two are for the next question and a paste.
+                assert_eq!(vault.has_room(), slot < SLOTS - 1);
                 typed(&vault, "x")
             })
             .collect();

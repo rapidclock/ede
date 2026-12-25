@@ -270,6 +270,40 @@ impl Question {
     }
 }
 
+#[cfg(test)]
+impl Question {
+    /// A question that no `ssh` waits for. The answer goes to the receiver, and
+    /// the question is open as long as the flag is set.
+    pub(crate) fn for_tests(
+        vault: &Vault,
+        class: Class,
+        text: &str,
+    ) -> (Self, Receiver<(u64, Reply)>, Arc<AtomicBool>) {
+        let has_field = matches!(class, Class::Password | Class::Passphrase | Class::Other);
+        let (to, answers) = channel();
+        let is_open = Arc::new(AtomicBool::new(true));
+        let question = Self {
+            name: "web1".into(),
+            class,
+            text: text.into(),
+            before: Vec::new(),
+            again: false,
+            remember: if class == Class::Password {
+                Remember::Offered
+            } else {
+                Remember::Never
+            },
+            field: has_field.then(|| vault.secret().expect("a free slot")),
+            is_open: is_open.clone(),
+            to,
+            id: 1,
+            wake: Wake::new().expect("a socket").0,
+            is_answered: false,
+        };
+        (question, answers, is_open)
+    }
+}
+
 impl Drop for Question {
     fn drop(&mut self) {
         if !self.is_answered {
@@ -1063,13 +1097,6 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
         connection.end();
         assert_eq!(ended(&connection), Outcome::Cancelled);
         was_asked
-    }
-
-    /// The lines that the user sees when a script stands in for `ssh`.
-    fn lines(script: &str) -> Vec<String> {
-        let fixture = stand_in(script);
-        let outcome = ended(&fixture.ssh().connect(web1()).unwrap());
-        outcome.lines("web1")
     }
 
     #[test]
