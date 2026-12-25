@@ -1,7 +1,8 @@
 //! Geometry and drawing of the Tabs pane.
 //!
 //! From top to bottom, between the borders: the buttons that choose tabs with
-//! the tab count beside them, the list, and **Back** with the action buttons.
+//! the filter and the tab count beside them, the list, and **Back** with the
+//! action buttons.
 //! A pane of [`MIN_AIRY_HEIGHT`] rows or more has a blank row above and below
 //! the list. The bottom border says what the action buttons act on.
 
@@ -9,18 +10,18 @@ use super::{
     ACCENT_BLUE, ACCENT_ORANGE, BUTTON_GAP, Control, FOCUS_STYLE, HIGHLIGHT_STYLE, LayoutSnapshot,
     button, dialog_buttons, fit_cells,
     groups::{DIM, chip_style, group_color, tab_count},
-    render_button, tab_text,
+    render_button, render_text_field, tab_text,
 };
 use crate::{
     app::{
         AppState,
-        tabs::{Button, Mark, Pane, Row, lines},
+        tabs::{Button, List, Mark, Pane, Row},
     },
     command::Command,
     editor::Screen,
     recovery::catalog::Placement,
     settings::Context,
-    text::safe,
+    text::{safe, thousands},
 };
 use ratatui::{
     Frame,
@@ -29,6 +30,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
+use std::sync::Arc;
 use unicode_width::UnicodeWidthStr;
 
 /// The least height of the pane, borders included, in a window with room for
@@ -39,8 +41,14 @@ const MIN_AIRY_HEIGHT: u16 = 12;
 /// The cells that **Back** and the longest row of short action buttons take,
 /// which is that of an ungrouped tab. A narrower pane can need a second row.
 const WIDEST_ACTIONS: u16 = 45;
-/// Fewest blank cells between the buttons above the list and the tab count.
+/// Fewest blank cells between the filter and the tab count.
 const COUNT_GAP: u16 = 2;
+const FILTER_LABEL: &str = "Filter ";
+/// The filter's brackets.
+const BRACKETS: u16 = 2;
+/// The cells of the filter's text: the fewest it gets when the short labels of
+/// the buttons leave room for them, and the most.
+const FILTER_CELLS: (u16, u16) = (12, 30);
 /// The dim note after the active tab's name.
 const ACTIVE: &str = " · active";
 
@@ -48,7 +56,9 @@ const ACTIVE: &str = " · active";
 /// when this changes before its release.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct Key {
-    lines: Vec<Option<Row>>,
+    lines: Arc<[Option<Row>]>,
+    /// How many tabs the session has. The filter leaves room for their count.
+    tabs: usize,
     current: Option<Row>,
     buttons: Vec<String>,
 }
@@ -58,7 +68,8 @@ impl Key {
         let buttons = pane.tools().into_iter().chain(pane.actions(screen));
         Self {
             // The blank lines follow from the rows.
-            lines: lines(screen, 0),
+            lines: pane.list(screen).lines(0).clone(),
+            tabs: screen.tabs.len(),
             current: pane.current(),
             buttons: buttons.map(|button| label(button, pane)).collect(),
         }
@@ -143,6 +154,50 @@ fn span(buttons: &[(Control, u16)]) -> u16 {
     widths.sum::<u16>().saturating_sub(BUTTON_GAP)
 }
 
+/// The row above the list.
+struct Top {
+    tools: Vec<(Control, u16)>,
+    label: bool,
+    /// The cells of the filter's text.
+    filter: u16,
+    count: bool,
+}
+
+impl Top {
+    /// What `cells` cells have room for. The tab count goes first, then the
+    /// filter's label, and then the full labels of the buttons. Typing in the
+    /// filter does not change this: there is room for the longest count.
+    fn new(screen: &Screen, pane: &Pane, cells: u16) -> Self {
+        let field = BUTTON_GAP + BRACKETS;
+        let tools = sized(
+            &pane.tools(),
+            pane,
+            cells.saturating_sub(field + FILTER_CELLS.0),
+        );
+        let room = cells.saturating_sub(span(&tools) + field);
+        let label = FILTER_LABEL.width() as u16;
+        let tabs = screen.tabs.len();
+        let count = COUNT_GAP + shown_of(tabs, tabs).width() as u16;
+        let fits = |beside: u16| room >= FILTER_CELLS.0 + beside;
+        let (label, count) = match () {
+            () if fits(label + count) => (label, count),
+            () if fits(label) => (label, 0),
+            () => (0, 0),
+        };
+        Self {
+            tools,
+            label: label > 0,
+            filter: (room - label - count).min(FILTER_CELLS.1),
+            count: count > 0,
+        }
+    }
+}
+
+/// The tab count beside a filter with text.
+fn shown_of(shown: usize, tabs: usize) -> String {
+    format!("{} of {}", thousands(shown), tab_count(tabs))
+}
+
 impl LayoutSnapshot {
     /// Up to 72 cells wide, and as tall as the whole list needs: at least
     /// [`MIN_HEIGHT`] rows, and at most the window less a row above and below.
@@ -150,10 +205,11 @@ impl LayoutSnapshot {
     /// Only the session's tabs and the window decide this. A click on a row or
     /// a box, which brings other buttons, leaves the pane as it is, so a pane
     /// that can need a second row of action buttons always has room for it.
-    pub(super) fn tabs_rect(&self, screen: &Screen) -> Rect {
+    /// So does a filter that leaves few rows.
+    pub(super) fn tabs_rect(&self, screen: &Screen, pane: &Pane) -> Rect {
         let inner = self.overlay_rect(76, MIN_HEIGHT).width - 2;
         let actions = if inner < WIDEST_ACTIONS { 2 } else { 1 };
-        let list = lines(screen, u16::MAX).len() as u16;
+        let list = pane.list(screen).unfiltered.min(usize::from(u16::MAX / 2)) as u16;
         // The borders, the buttons above the list and two blank rows.
         let height = (list + actions + 5).max(MIN_HEIGHT);
         self.overlay_rect(76, height + 2)
@@ -166,11 +222,19 @@ impl LayoutSnapshot {
             overlay.width - 2,
             overlay.height - 2,
         );
+        let top = Top::new(&app.screen, pane, inner.width);
         let mut x = inner.x;
-        for (control, width) in sized(&pane.tools(), pane, inner.width) {
+        for (control, width) in top.tools {
             self.add(control, Rect::new(x, inner.y, width, 1));
             x += width + BUTTON_GAP;
         }
+        if top.label {
+            x += FILTER_LABEL.width() as u16;
+        }
+        self.add(
+            Control::TabsFilter,
+            Rect::new(x + 1, inner.y, top.filter, 1),
+        );
         let back = button(Control::TabListBack);
         let beside = inner.width - back.1 - BUTTON_GAP;
         let actions = sized(&pane.actions(&app.screen), pane, beside);
@@ -185,11 +249,10 @@ impl LayoutSnapshot {
         );
         self.list_rows = list.height;
         self.add(Control::TabList, list);
-        let lines = lines(&app.screen, list.height);
-        let shown = lines
-            .iter()
-            .skip(pane.start(&lines, list.height))
-            .take(usize::from(list.height));
+        let listed = pane.list(&app.screen);
+        let start = pane.start(&listed, list.height);
+        let lines = listed.lines(list.height).iter().skip(start);
+        let shown = lines.take(usize::from(list.height));
         for (y, row) in (list.y..).zip(shown) {
             if let Some(row) = *row {
                 self.add(Control::TabsRow(row), Rect::new(list.x, y, list.width, 1));
@@ -220,20 +283,22 @@ pub(super) fn render(
         .border_style(Style::new().fg(ACCENT_BLUE));
     frame.render_widget(block, overlay);
 
-    let mut tools_end = overlay.x + 1;
+    let list = pane.list(&app.screen);
     for target in &layout.targets {
         let focused = app.focus == Some(target.control);
         match target.control {
-            Control::TabsRow(row) => render_row(frame, &app.screen, pane, row, target.area),
+            Control::TabsRow(row) => render_row(frame, &app.screen, pane, &list, row, target.area),
+            Control::TabsFilter => {
+                let label = Top::new(&app.screen, pane, overlay.width - 2).label;
+                render_filter(frame, pane, label, focused, target.area);
+            }
+            Control::TabList if list.is_empty() => render_no_match(frame, pane, target.area),
             Control::TabsButton(button) => {
                 let mut text = label(button, pane);
                 if text.width() + 2 > usize::from(target.area.width) {
                     text = short_label(button, pane);
                 }
                 render_button(frame, &text, color(button, pane), focused, target.area);
-                if target.area.y == overlay.y + 1 {
-                    tools_end = target.area.right();
-                }
             }
             Control::TabListBack => {
                 render_button(frame, target.control.label(), None, focused, target.area);
@@ -241,11 +306,45 @@ pub(super) fn render(
             _ => {}
         }
     }
-    let count = tab_count(app.screen.tabs.len());
-    let x = (overlay.right() - 1).saturating_sub(count.width() as u16);
-    if x >= tools_end + COUNT_GAP {
-        let area = Rect::new(x, overlay.y + 1, count.width() as u16, 1);
+    if Top::new(&app.screen, pane, overlay.width - 2).count {
+        let tabs = app.screen.tabs.len();
+        let count = if pane.filter().text.is_empty() {
+            tab_count(tabs)
+        } else {
+            shown_of(list.matching, tabs)
+        };
+        let width = count.width() as u16;
+        let area = Rect::new(overlay.right() - 1 - width, overlay.y + 1, width, 1);
         frame.render_widget(Paragraph::new(count).style(DIM), area);
+    }
+}
+
+/// Draw the filter with its text in `area`. In a row without room for its
+/// label, an empty filter says what it is.
+fn render_filter(frame: &mut Frame<'_>, pane: &Pane, label: bool, focused: bool, area: Rect) {
+    let before = if label { FILTER_LABEL } else { "" };
+    let around = Rect {
+        x: area.x - 1 - before.width() as u16,
+        width: before.width() as u16 + area.width + BRACKETS,
+        ..area
+    };
+    let field = pane.filter();
+    let filler = "_".repeat(usize::from(area.width));
+    frame.render_widget(format!("{before}[{filler}]"), around);
+    if !label && field.text.is_empty() {
+        frame.render_widget(Paragraph::new(FILTER_LABEL.trim_end()).style(DIM), area);
+    }
+    render_text_field(frame, field, focused, area, |_, _| Style::new());
+}
+
+/// Say in the empty list that the filter matches nothing. A long text is cut.
+fn render_no_match(frame: &mut Frame<'_>, pane: &Pane, area: Rect) {
+    let text = safe(&pane.filter().text);
+    if !text.is_empty() {
+        let around = "No tab matches \"\"".width() as u16;
+        let text = fit_cells(&text, area.width.saturating_sub(around));
+        let line = Paragraph::new(format!("No tab matches \"{text}\"")).style(DIM);
+        frame.render_widget(line, Rect { height: 1, ..area });
     }
 }
 
@@ -274,33 +373,53 @@ fn target_line(screen: &Screen, pane: &Pane, cells: u16) -> String {
         let name = fit_cells(&safe(name), cells.saturating_sub(around).max(1));
         format!("{before}{name}{after}")
     };
-    let line = match (pane.highlighted(), pane.checked_count()) {
+    let list = pane.list(screen);
+    let place = pane
+        .highlighted()
+        .and_then(|row| Some((row, list.place(row)?)));
+    let line = match (place, pane.checked_count()) {
         _ if screen.tabs.is_empty() => "No tabs".into(),
-        (Some(Row::Tab(id)), _) => {
-            let tab = screen.tabs.iter().find(|tab| tab.id == id);
-            named("Selected: ", tab.map_or("", |tab| &tab.label), "")
+        (Some((Row::Tab(_), place)), _) => {
+            named("Selected: ", &screen.tabs[place.tabs.start].label, "")
         }
-        (Some(row @ Row::Group(id)), _) => {
-            let group = screen.groups.iter().find(|group| group.id == id);
-            let count = format!(" · {}", tab_count(row.tabs(screen).count()));
+        (Some((Row::Group(_), place)), _) => {
+            let group = place.group.map(|at| &screen.groups[at]);
+            let count = format!(" · {}", tab_count(place.tabs.len()));
             named(
                 "Selected: group ",
                 group.map_or("", |group| &group.name),
                 &count,
             )
         }
-        (Some(row @ Row::Pinned), _) => {
-            format!("Selected: Pinned · {}", tab_count(row.tabs(screen).count()))
+        (Some((Row::Pinned, place)), _) => {
+            format!("Selected: Pinned · {}", tab_count(place.tabs.len()))
         }
         (None, 0) => "Nothing selected".into(),
-        (None, checked) => format!("Selected: {}", tab_count(checked)),
+        (None, checked) => {
+            let hidden = match list.hidden {
+                0 => String::new(),
+                hidden => format!(" · {} not shown", thousands(hidden)),
+            };
+            format!("Selected: {}{hidden}", tab_count(checked))
+        }
     };
     fit_cells(&line, cells)
 }
 
 /// One row: its box with Multi Select on, the tree line that joins it to its
 /// section, its name, and dim notes. Only the name is cut when it is too long.
-fn render_row(frame: &mut Frame<'_>, screen: &Screen, pane: &Pane, row: Row, area: Rect) {
+fn render_row(
+    frame: &mut Frame<'_>,
+    screen: &Screen,
+    pane: &Pane,
+    list: &List,
+    row: Row,
+    area: Rect,
+) {
+    let Some(place) = list.place(row) else {
+        return;
+    };
+    let group = place.group.map(|at| &screen.groups[at]);
     let highlighted = pane.highlighted() == Some(row);
     let (bar, dim) = if highlighted {
         (HIGHLIGHT_STYLE, HIGHLIGHT_STYLE)
@@ -322,14 +441,14 @@ fn render_row(frame: &mut Frame<'_>, screen: &Screen, pane: &Pane, row: Row, are
         };
         spans.extend([Span::styled(mark, style), Span::raw(" ")]);
     }
-    let count = || format!(" · {}", tab_count(row.tabs(screen).count()));
+    let count = || format!(" · {}", tab_count(place.tabs.len()));
     let (name, style, note) = match row {
         Row::Pinned => {
             let style = Style::new().fg(ACCENT_BLUE).add_modifier(Modifier::BOLD);
             (" ▪ Pinned".to_owned(), styled(style), count())
         }
-        Row::Group(id) => {
-            let Some(group) = screen.groups.iter().find(|group| group.id == id) else {
+        Row::Group(_) => {
+            let Some(group) = group else {
                 return;
             };
             let collapsed = if group.collapsed { " · collapsed" } else { "" };
@@ -341,16 +460,9 @@ fn render_row(frame: &mut Frame<'_>, screen: &Screen, pane: &Pane, row: Row, are
             )
         }
         Row::Tab(id) => {
-            let Some(at) = screen.tabs.iter().position(|tab| tab.id == id) else {
-                return;
-            };
-            let tab = &screen.tabs[at];
+            let tab = &screen.tabs[place.tabs.start];
             if tab.placement != Placement::Ungrouped {
-                let next = screen.tabs.get(at + 1);
-                let last = next.is_none_or(|next| next.placement != tab.placement);
-                let glyph = if last { "   └─" } else { "   ├─" };
-                let groups = &mut screen.groups.iter();
-                let group = groups.find(|group| tab.placement == Placement::Group(group.id));
+                let glyph = if place.last { "   └─" } else { "   ├─" };
                 let color = group.map(|group| group_color(group.color));
                 spans.push(Span::styled(
                     glyph,
@@ -374,7 +486,7 @@ mod tests {
     use super::*;
     use crate::app::{
         groups::tests::{dialog_rows, draw, follow, id, layout, session, update},
-        tabs::tests::{check, open_at, row},
+        tabs::tests::{check, open_at, pane, row},
     };
 
     /// The tabs of the spec's pictures.
@@ -516,7 +628,7 @@ mod tests {
             let area = Rect::new(0, 0, width, 40);
             let mut app = session(&tabs, "t0");
             app.open_tabs();
-            let rows = lines(&app.screen, 20);
+            let rows = pane(&app).list(&app.screen).lines(20).clone();
             assert_eq!((rows.len(), rows.iter().flatten().count()), (22, 19));
             let mut wrapped = false;
             let mut look = |app: &mut AppState| {
@@ -806,11 +918,12 @@ mod tests {
             let at = rows.iter().position(|row| row == first).unwrap();
             assert_eq!(rows[at + 1], last);
         }
-        let pane = crate::app::tabs::tests::pane(&app);
-        let all = lines(&app.screen, 18);
+        let pane = pane(&app);
+        let list = pane.list(&app.screen);
+        let all = list.lines(18);
         assert_eq!(all.iter().flatten().count(), 160);
         assert_eq!(all.iter().filter(|line| line.is_none()).count(), 10);
-        assert_eq!(pane.start(&all, 18), 170 - 18);
+        assert_eq!(pane.start(&list, 18), 170 - 18);
     }
 
     /// Highlight a row that may be outside the list's window.

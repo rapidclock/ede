@@ -13,7 +13,7 @@ use crate::{
     command::Command,
     recovery::catalog::groups::COLORS,
     settings::Context,
-    text::safe,
+    text::{safe, thousands},
 };
 use ratatui::{
     Frame,
@@ -45,11 +45,11 @@ pub(super) fn group_color(color: u8) -> Color {
     Color::Indexed(GROUP_COLORS[usize::from(color) % GROUP_COLORS.len()])
 }
 
-/// `1 tab`, or `N tabs`.
+/// `1 tab`, or `N tabs` with commas from 1,000.
 pub(super) fn tab_count(tabs: usize) -> String {
     match tabs {
         1 => "1 tab".to_owned(),
-        tabs => format!("{tabs} tabs"),
+        tabs => format!("{} tabs", thousands(tabs)),
     }
 }
 

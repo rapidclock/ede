@@ -567,17 +567,22 @@ impl Coordinator {
     /// The viewed session's groups in display order. One that has no tab here
     /// is about to be deleted or filled, and is left out.
     pub(in crate::editor) fn summarize_groups(&self) -> Vec<GroupSummary> {
+        let groups = self.viewed_groups();
+        if groups.is_empty() {
+            return Vec::new();
+        }
         let scope = self.session_scope();
-        self.viewed_groups()
+        let mut counts: HashMap<Id, usize> = HashMap::new();
+        for tab in self.tabs.iter().filter(|tab| tab.scope == scope) {
+            if let Some(Placement::Group(group)) = tab.shared.as_ref().map(|tab| tab.row.placement)
+            {
+                *counts.entry(group).or_default() += 1;
+            }
+        }
+        groups
             .iter()
             .filter_map(|group| {
-                let tabs = self
-                    .tabs
-                    .iter()
-                    .filter(|tab| tab.scope == scope)
-                    .filter_map(|tab| tab.shared.as_ref())
-                    .filter(|tab| tab.row.placement == Placement::Group(group.id))
-                    .count();
+                let tabs = counts.get(&group.id).copied().unwrap_or_default();
                 (tabs > 0).then(|| GroupSummary {
                     id: group.id,
                     name: group.name.as_str().into(),

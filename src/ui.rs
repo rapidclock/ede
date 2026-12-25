@@ -141,6 +141,8 @@ pub(crate) enum Control {
     TabList,
     TabsRow(crate::app::tabs::Row),
     TabsButton(crate::app::tabs::Button),
+    /// The Tabs pane's filter, between its brackets.
+    TabsFilter,
     /// Leaves the Tabs pane, or the session list of a move.
     TabListBack,
     MoveHere,
@@ -282,6 +284,7 @@ impl Control {
             | Self::PathField
             | Self::Tab(_)
             | Self::TabList
+            | Self::TabsFilter
             | Self::TabsRow(_)
             | Self::SessionRow(_)
             | Self::GroupList
@@ -406,6 +409,7 @@ impl Control {
             | Self::LanguageRow(_)
             | Self::PickerList
             | Self::PickerRow(_)
+            | Self::TabsFilter
             | Self::TabList => "",
             Self::RecoveryList | Self::RecoveryRow(_) => "",
             Self::RecoveryOpen => "Open",
@@ -1031,8 +1035,8 @@ impl LayoutSnapshot {
             result.group_chooser_rect(dialog)
         } else if matches!(app.surface(), Some(Modal::RenameGroup(_))) {
             result.group_rename_rect()
-        } else if matches!(app.surface(), Some(Modal::Tabs(_))) {
-            result.tabs_rect(&app.screen)
+        } else if let Some(Modal::Tabs(pane)) = app.surface() {
+            result.tabs_rect(&app.screen, pane)
         } else if matches!(app.surface(), Some(Modal::FolderDelete(_))) {
             result.overlay_rect(64, 12)
         } else if let Some(Modal::FolderMenu(menu)) = app.surface() {
@@ -3353,6 +3357,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Control::Content
                 | Control::PathField
                 | Control::PickerList
+                | Control::TabsFilter
                 | Control::TabList
                 | Control::SessionList
                 | Control::RecoveryList
@@ -4137,31 +4142,44 @@ fn picker_note(app: &AppState, dialog: &picker::Dialog, width: u16) -> Option<St
 /// Render escaped path text with its component colors, selection, and caret,
 /// all taken from the same draft and its horizontal scroll window.
 fn render_picker_field(frame: &mut Frame<'_>, dialog: &picker::Dialog, focused: bool, area: Rect) {
-    let field = &dialog.field;
+    render_text_field(frame, &dialog.field, focused, area, |at, part| {
+        let segments = &mut dialog.paint.iter();
+        if part == "/" {
+            Style::new().fg(ACCENT_ORANGE)
+        } else if let Some(segment) =
+            segments.find(|segment| segment.range.start < at + part.len() && at < segment.range.end)
+        {
+            Style::new().fg(match segment.tint {
+                picker::Tint::Directory => ACCENT_BLUE,
+                picker::Tint::File => Color::Green,
+                picker::Tint::Invalid => Color::Red,
+            })
+        } else {
+            Style::new()
+        }
+    });
+}
+
+/// Draw the part of a field's text around its caret. `style` gets each
+/// grapheme with its place in the text.
+fn render_text_field(
+    frame: &mut Frame<'_>,
+    field: &picker::Field,
+    focused: bool,
+    area: Rect,
+    style: impl Fn(usize, &str) -> Style,
+) {
     let (start, caret) = field.window(usize::from(area.width));
     let mut used = 0;
     let mut spans = Vec::new();
     for (offset, part) in field.text[start..].grapheme_indices(true) {
         let display = safe(part);
-        used += display.width();
-        if used > usize::from(area.width) {
+        let cells = display.width();
+        if used + cells > usize::from(area.width) {
             break;
         }
-        let at = start + offset;
-        let mut style = Style::default();
-        if part == "/" {
-            style = style.fg(ACCENT_ORANGE);
-        } else if let Some(segment) = dialog
-            .paint
-            .iter()
-            .find(|segment| segment.range.start < at + part.len() && at < segment.range.end)
-        {
-            style = style.fg(match segment.tint {
-                picker::Tint::Directory => ACCENT_BLUE,
-                picker::Tint::File => Color::Green,
-                picker::Tint::Invalid => Color::Red,
-            });
-        }
+        used += cells;
+        let mut style = style(start + offset, part);
         if focused && field.selected {
             style = style.add_modifier(Modifier::REVERSED);
         }

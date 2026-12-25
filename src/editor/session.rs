@@ -599,7 +599,10 @@ impl Coordinator {
                     shared: tab.shared.is_some(),
                 }
             });
-        if !summaries.clone().eq(self.summaries.iter().cloned()) {
+        // Compared in place: this runs for every change, over every tab.
+        let mut shown = self.summaries.iter();
+        let same = (summaries.clone()).all(|new| shown.next() == Some(&new));
+        if !same || shown.next().is_some() {
             self.summaries = summaries.collect();
         }
         self.tab.screen.tabs = self.summaries.clone();

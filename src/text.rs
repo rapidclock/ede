@@ -1112,6 +1112,19 @@ impl Checkpoints {
         self.entries.push_back((line, byte, column));
     }
 }
+/// A count with commas between its thousands: `2,000`.
+pub(crate) fn thousands(count: usize) -> String {
+    let digits = count.to_string();
+    let mut text = String::new();
+    for (at, digit) in digits.char_indices() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
+}
+
 /// Escape terminal controls and bidi formatting without modifying underlying bytes.
 pub(crate) fn safe(text: &str) -> String {
     let mut result = String::new();

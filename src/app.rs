@@ -924,6 +924,7 @@ impl AppState {
                     | Modal::SessionName { .. }
                     | Modal::GroupChooser(_)
                     | Modal::RenameGroup(_)
+                    | Modal::Tabs(_)
             )
         ) || self.search_field_focused()
             || self.folder_naming()
@@ -2180,11 +2181,12 @@ impl AppState {
                     self.edit_field(FieldEdit::Picker(picker::FieldEdit::Text(text)));
                     return None;
                 }
-                if text == " "
-                    && layout.overlay.is_some()
-                    && matches!(self.modal, Some(Modal::Tabs(_)))
-                {
-                    self.tabs_space();
+                if layout.overlay.is_some() && matches!(self.modal, Some(Modal::Tabs(_))) {
+                    if text == " " && !self.tabs_filter_focused() {
+                        self.tabs_space();
+                    } else if self.focus_tabs_filter() {
+                        self.edit_field(FieldEdit::Text(text));
+                    }
                     return None;
                 }
                 // Space activates a focused workspace control, like Enter.
@@ -2251,6 +2253,7 @@ impl AppState {
                 self.dirty = true;
                 if self.paste.is_none() {
                     self.focus_picker_paste(layout);
+                    self.focus_tabs_filter();
                 }
                 let target = match self.paste.take() {
                     Some((cancel, _)) if cancel.is_cancelled() => {
@@ -2312,6 +2315,7 @@ impl AppState {
             }
             Input::PasteStarted(cancel) => {
                 let picker = self.focus_picker_paste(layout);
+                self.focus_tabs_filter();
                 self.paste = Some((cancel, self.paste_target()));
                 self.dirty = true;
                 picker.then_some(Intent::CancelPicker)
@@ -2379,10 +2383,14 @@ impl AppState {
         } else {
             map.command(context, key).or_else(|| {
                 // Dialogs have no keys for these two edits of a field.
-                map.command(Context::Picker, key).filter(|command| {
-                    matches!(command, Command::Delete | Command::SelectAll)
-                        && self.rename_field_focused()
-                })
+                let edits = self.rename_field_focused() || self.tabs_filter_focused();
+                let edit = map.command(Context::Picker, key).filter(|command| {
+                    edits && matches!(command, Command::Delete | Command::SelectAll)
+                });
+                // The key that finds text in the editor goes to the filter.
+                let filters = matches!(self.modal, Some(Modal::Tabs(_)));
+                let find = map.command(Context::Editor, key);
+                edit.or(find.filter(|command| filters && *command == Command::Find))
             })
         };
         if context == Context::Settings {
@@ -2653,6 +2661,9 @@ impl AppState {
             }
             if matches!(&self.modal,Some(Modal::Sessions(d)) if d.closing.is_some()) {
                 return self.close_chooser_back();
+            }
+            if self.clear_tabs_filter() {
+                return None;
             }
             if matches!(self.modal, Some(Modal::GroupChooser(_))) {
                 self.cancel_group_chooser();
@@ -3927,6 +3938,15 @@ impl AppState {
                         if let Control::TabsRow(row) = capture.control {
                             return self.tabs_click(row, &mouse);
                         }
+                        if capture.control == Control::TabsFilter
+                            && let Some(area) = layout.target_area(Control::TabsFilter)
+                        {
+                            self.tabs_filter_click(mouse.column.saturating_sub(area.x), area);
+                            return None;
+                        }
+                        if capture.control == Control::TabListBack {
+                            return self.close_tabs(layout);
+                        }
                         if capture.control == Control::PathField
                             && let Some(area) = layout.target_area(Control::PathField)
                             && matches!(self.modal, Some(Modal::RenameGroup(_)))
@@ -4127,7 +4147,7 @@ impl AppState {
         } else if self.modal.is_none() && !self.help && self.search.open {
             Some(Intent::DismissSearch)
         } else {
-            self.command(Command::Cancel, layout)
+            self.close_tabs(layout)
         }
     }
     /// Hit only the exact displayed revision/geometry; stale input is visibly rejected.
@@ -4420,6 +4440,9 @@ impl AppState {
         }
         if target.is_none() && matches!(self.modal, Some(Modal::RenameGroup(_))) {
             return self.rename_edit(edit.with_caret());
+        }
+        if target.is_none() && matches!(self.modal, Some(Modal::Tabs(_))) {
+            return self.tabs_filter_edit(edit.with_caret());
         }
         if target.is_none()
             && let Some(Modal::Open(dialog)) = &mut self.modal

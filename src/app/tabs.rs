@@ -4,20 +4,29 @@
 //! [`Pane`] is the pane's state. Its action buttons only ever act on what the
 //! bottom border names: the one highlighted row or, with **Multi Select** on,
 //! the checked tabs. The two never mix, because the checks exist only while
-//! Multi Select is on. `ui::tabs` places and draws the pane.
+//! Multi Select is on. Its filter only decides which rows the list shows.
+//! `ui::tabs` places and draws the pane.
+
+mod list;
+
+pub(crate) use list::List;
 
 use super::*;
-use crate::recovery::{
-    Id,
-    catalog::registry::{PlaceTo, Section, blocked_move},
+use crate::{
+    editor::GroupSummary,
+    recovery::{
+        Id,
+        catalog::registry::{PlaceTo, Section, blocked_move},
+    },
 };
-use std::collections::HashSet;
+use picker::{Field, FieldEdit as Edit};
+use std::{cell::RefCell, collections::HashSet};
 
-/// The shortest list that has blank rows between its sections.
-const MIN_SPACED_ROWS: u16 = 6;
+/// The most characters the filter holds.
+const FILTER_CHARS: usize = 256;
 
 /// A row of the list, by what it stands for.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Row {
     /// **Pinned**, above the pinned tabs.
     Pinned,
@@ -115,11 +124,17 @@ impl Target<'_> {
 
     /// Exactly the actions that apply, in the order they are shown.
     pub(super) fn actions(self, screen: &Screen) -> Vec<Button> {
+        let targets: Vec<_> = self.tabs(screen).collect();
+        self.offers(&targets, screen)
+    }
+
+    /// The actions that apply to `targets`, the tabs of this target. Those of
+    /// a heading depend only on whether there are any.
+    fn offers(self, targets: &[&TabSummary], screen: &Screen) -> Vec<Button> {
         let session = screen.session.is_some();
         // A tab without a row in the catalog, such as a comparison, can only
         // be looked at and closed.
         let placeable = |tab: &TabSummary| session && tab.shared;
-        let targets: Vec<_> = self.tabs(screen).collect();
         if targets.is_empty() {
             return Vec::new();
         }
@@ -168,14 +183,30 @@ pub(crate) struct Pane {
     /// The highlighted row or, with Multi Select on, the keyboard's row.
     /// `None` only while the session has no tabs.
     current: Option<Row>,
-    /// The checked tabs, while Multi Select is on.
+    /// The checked tabs, while Multi Select is on. Change them with
+    /// [`Pane::check`].
     checked: Option<HashSet<TabId>>,
+    /// The filter's text decides which rows the list shows. It is empty each
+    /// time the pane opens.
+    filter: Field,
     /// The first line shown. The list moves only as far as it must to show
     /// the current row, so a click does not scroll it.
     top: usize,
-    /// The rows the list had last, to find the one nearest to a row that went.
-    rows: Vec<Row>,
+    /// The list that the pane followed last, to find the row nearest to one
+    /// that went.
+    followed: Arc<List>,
+    known: RefCell<Option<Known>>,
     click: Option<Click>,
+}
+
+/// The list for these tabs and groups, the filter and the checks. The tabs and
+/// groups are kept, so that no other ones can come to be at their addresses.
+#[derive(Clone, Debug)]
+struct Known {
+    tabs: Arc<[TabSummary]>,
+    groups: Arc<[GroupSummary]>,
+    session: bool,
+    list: Arc<List>,
 }
 
 /// The last click on a row, to recognize a double-click.
@@ -190,14 +221,63 @@ struct Click {
 impl Pane {
     /// The pane as it opens: Multi Select off, the active tab highlighted.
     pub(crate) fn new(screen: &Screen) -> Self {
-        let rows = rows(screen);
-        Self {
-            current: screen.tab.map(Row::Tab).or(rows.first().copied()),
+        let mut pane = Self {
+            current: None,
             checked: None,
+            filter: Field::empty(FILTER_CHARS),
             top: 0,
-            rows,
+            followed: Arc::default(),
+            known: RefCell::default(),
             click: None,
+        };
+        pane.followed = pane.list(screen);
+        pane.current = screen.tab.map(Row::Tab).or(pane.followed.rows().next());
+        pane
+    }
+
+    /// What the pane lists. It is worked out once for each state of the
+    /// session, the filter and the checks.
+    pub(crate) fn list(&self, screen: &Screen) -> Arc<List> {
+        let mut known = self.known.borrow_mut();
+        let current = known.as_ref().filter(|known| {
+            Arc::ptr_eq(&known.tabs, &screen.tabs)
+                && Arc::ptr_eq(&known.groups, &screen.groups)
+                && known.session == screen.session.is_some()
+        });
+        if let Some(current) = current {
+            return current.list.clone();
         }
+        let list = Arc::new(List::new(screen, &self.filter.text, self.checked.as_ref()));
+        *known = Some(Known {
+            tabs: screen.tabs.clone(),
+            groups: screen.groups.clone(),
+            session: screen.session.is_some(),
+            list: list.clone(),
+        });
+        list
+    }
+
+    /// Change what is checked.
+    fn check(&mut self, change: impl FnOnce(&mut Option<HashSet<TabId>>)) {
+        change(&mut self.checked);
+        self.known.take();
+    }
+
+    pub(crate) fn filter(&self) -> &Field {
+        &self.filter
+    }
+
+    /// Edit the filter. When it hides the current row, the first tab that it
+    /// shows becomes current. Returns why an edit was refused.
+    fn edit_filter(&mut self, edit: Edit, screen: &Screen) -> Result<(), &'static str> {
+        if self.filter.edit(edit)? {
+            self.known.take();
+            self.followed = self.list(screen);
+            let shown = |row: &Row| self.followed.place(*row).is_some();
+            self.current = self.current.filter(shown).or_else(|| self.followed.first());
+            self.click = None;
+        }
+        Ok(())
     }
 
     pub(crate) fn current(&self) -> Option<Row> {
@@ -226,18 +306,12 @@ impl Pane {
 
     /// The state of a row's checkbox.
     pub(crate) fn mark(&self, row: Row, screen: &Screen) -> Mark {
-        let (mut checked, mut unchecked) = (false, false);
-        for tab in row.tabs(screen) {
-            if self.is_checked(tab.id) {
-                checked = true;
-            } else {
-                unchecked = true;
-            }
-        }
-        match (checked, unchecked) {
-            (false, _) => Mark::None,
-            (true, true) => Mark::Some,
-            (true, false) => Mark::All,
+        let list = self.list(screen);
+        let place = list.place(row);
+        match place.map_or((0, 0), |place| (place.checked, place.tabs.len())) {
+            (0, _) => Mark::None,
+            (checked, tabs) if checked < tabs => Mark::Some,
+            _ => Mark::All,
         }
     }
 
@@ -245,17 +319,24 @@ impl Pane {
     /// or group. When the current one is gone, the nearest row that is left
     /// becomes current: for a section that was dissolved, its first tab.
     pub(super) fn follow(&mut self, screen: &Screen) {
-        let rows = rows(screen);
+        if self.checked_count() > 0 {
+            let open: HashSet<_> = screen.tabs.iter().map(|tab| tab.id).collect();
+            if !self.checked.iter().flatten().all(|id| open.contains(id)) {
+                self.check(|checked| {
+                    let checked = checked.iter_mut();
+                    checked.for_each(|checked| checked.retain(|id| open.contains(id)));
+                });
+            }
+        }
+        let list = self.list(screen);
+        let shown = |row: &Row| list.place(*row).is_some();
         self.current = self
             .current
-            .filter(|current| rows.contains(current))
-            .or_else(|| nearest(&self.rows, self.current?, &rows))
-            .or(rows.first().copied());
-        if let Some(checked) = &mut self.checked {
-            checked.retain(|id| rows.contains(&Row::Tab(*id)));
-        }
-        self.click = self.click.filter(|click| rows.contains(&click.row));
-        self.rows = rows;
+            .filter(shown)
+            .or_else(|| nearest(&self.followed, self.current?, &list))
+            .or(list.rows().next());
+        self.click = self.click.filter(|click| shown(&click.row));
+        self.followed = list;
     }
 
     /// The highlighted row, which there is only with Multi Select off.
@@ -264,30 +345,27 @@ impl Pane {
     }
 
     /// The first of the `rows` lines that are shown.
-    pub(crate) fn start(&self, lines: &[Option<Row>], rows: u16) -> usize {
+    pub(crate) fn start(&self, list: &List, rows: u16) -> usize {
+        let current = self.current.and_then(|row| list.line(row, rows));
+        let current = current.unwrap_or_default();
+        let lines = list.lines(rows).len();
         let rows = usize::from(rows);
-        let current = lines
-            .iter()
-            .position(|line| line.is_some() && *line == self.current)
-            .unwrap_or_default();
         self.top
-            .min(lines.len().saturating_sub(rows))
+            .min(lines.saturating_sub(rows))
             .clamp((current + 1).saturating_sub(rows), current)
     }
 
     /// Remember where the list is, now that it shows `rows` lines.
     pub(super) fn shown(&mut self, screen: &Screen, rows: u16) {
-        self.top = self.start(&lines(screen, rows), rows);
+        self.top = self.start(&self.list(screen), rows);
     }
 
     /// Make another row current. Paging moves by the `rows` lines shown and
     /// always onto a row; blank lines are never current.
     fn step(&mut self, movement: Movement, screen: &Screen, rows: u16) {
-        let lines = lines(screen, rows);
-        let Some(at) = lines
-            .iter()
-            .position(|line| line.is_some() && *line == self.current)
-        else {
+        let list = self.list(screen);
+        let lines = list.lines(rows);
+        let Some(at) = self.current.and_then(|row| list.line(row, rows)) else {
             return;
         };
         let page = usize::from(rows.max(1));
@@ -319,25 +397,40 @@ impl Pane {
     /// Turn Multi Select on with nothing checked, or off without a trace of
     /// what was checked.
     fn toggle_multi_select(&mut self) {
-        self.checked = match self.checked {
-            None => Some(HashSet::new()),
-            Some(_) => None,
-        };
+        self.check(|checked| {
+            *checked = match checked {
+                None => Some(HashSet::new()),
+                Some(_) => None,
+            };
+        });
     }
 
     /// Toggle a row's box, turning Multi Select on if it is off. A heading
-    /// checks all its tabs, unless all of them are checked already.
+    /// checks all its tabs, also those that the filter hides, unless all of
+    /// them are checked already.
     fn toggle(&mut self, row: Row, screen: &Screen) {
         let all = self.mark(row, screen) == Mark::All;
-        let checked = self.checked.get_or_insert_default();
-        for tab in row.tabs(screen) {
-            if all {
-                checked.remove(&tab.id);
-            } else {
-                checked.insert(tab.id);
+        self.check(|checked| {
+            let checked = checked.get_or_insert_default();
+            for tab in row.tabs(screen) {
+                if all {
+                    checked.remove(&tab.id);
+                } else {
+                    checked.insert(tab.id);
+                }
             }
-        }
+        });
         self.current = Some(row);
+    }
+
+    /// Check the tabs shown, besides those that are checked.
+    fn check_shown(&mut self, screen: &Screen) {
+        let list = self.list(screen);
+        let shown = list.rows().filter_map(|row| match row {
+            Row::Tab(id) => Some(id),
+            Row::Pinned | Row::Group(_) => None,
+        });
+        self.check(|checked| checked.get_or_insert_default().extend(shown));
     }
 
     /// The buttons above the list.
@@ -353,10 +446,18 @@ impl Pane {
     }
 
     /// The buttons below the list: exactly the actions that apply to the
-    /// target, in the order they are shown.
+    /// target, in the order they are shown. There are none while the filter
+    /// matches no tab.
     pub(crate) fn actions(&self, screen: &Screen) -> Vec<Button> {
-        let actions = self.target().map(|target| target.actions(screen));
-        actions.unwrap_or_default()
+        let list = self.list(screen);
+        match self.target() {
+            Some(target @ Target::Row(row)) => {
+                let tab = list.place(row).map(|place| &screen.tabs[place.tabs.start]);
+                target.offers(tab.as_slice(), screen)
+            }
+            Some(Target::Checked(_)) => list.actions.clone(),
+            None => Vec::new(),
+        }
     }
 
     /// What the action buttons act on: the highlighted row or, with Multi
@@ -386,37 +487,28 @@ impl Pane {
     }
 }
 
-/// The lines of a list that shows `rows` of them: the session's rows in
-/// display order, with `None` for the blank line after a section. A short list
-/// has no blank lines.
-pub(crate) fn lines(screen: &Screen, rows: u16) -> Vec<Option<Row>> {
-    let mut lines = Vec::with_capacity(screen.tabs.len() + 2 * screen.groups.len() + 2);
-    let mut above = Placement::Ungrouped;
-    for tab in screen.tabs.iter() {
-        if tab.placement != above {
-            if above != Placement::Ungrouped && rows >= MIN_SPACED_ROWS {
-                lines.push(None);
-            }
-            lines.extend(Row::heading(tab.placement).map(Some));
-            above = tab.placement;
-        }
-        lines.push(Some(Row::Tab(tab.id)));
-    }
-    lines
-}
-
-/// The rows of the list, without the blank lines.
-fn rows(screen: &Screen) -> Vec<Row> {
-    lines(screen, 0).into_iter().flatten().collect()
-}
-
-/// The row of `old` nearest to `gone` that is among `rows`. Of two that are as
+/// The row of `old` nearest to `gone` that is in `list`. Of two that are as
 /// near, it is the later one.
-fn nearest(old: &[Row], gone: Row, rows: &[Row]) -> Option<Row> {
-    let at = old.iter().position(|row| *row == gone)?;
-    let left = old.iter().enumerate().filter(|(_, row)| rows.contains(row));
+fn nearest(old: &List, gone: Row, list: &List) -> Option<Row> {
+    let at = old.line(gone, 0)?;
+    let left = (old.rows().enumerate()).filter(|(_, row)| list.place(*row).is_some());
     left.min_by_key(|(index, _)| (index.abs_diff(at), *index < at))
-        .map(|(_, row)| *row)
+        .map(|(_, row)| row)
+}
+
+/// The edit of the filter that a command stands for while it has the focus.
+/// Moving up and down is for the list.
+fn filter_edit(command: Command) -> Option<Edit> {
+    match command {
+        Command::Backspace => Some(Edit::Backspace),
+        Command::Delete => Some(Edit::Delete),
+        Command::SelectAll => Some(Edit::SelectAll),
+        Command::Move(Movement::Left, _) => Some(Edit::Left),
+        Command::Move(Movement::Right, _) => Some(Edit::Right),
+        Command::Move(Movement::Home | Movement::Start, _) => Some(Edit::Home),
+        Command::Move(Movement::End | Movement::Finish, _) => Some(Edit::End),
+        _ => None,
+    }
 }
 
 impl AppState {
@@ -433,8 +525,67 @@ impl AppState {
         self.modal = Some(Modal::Tabs(pane));
         self.focus = Some(focus);
         self.capture = None;
+        // A paste into a field that was open before is not for the filter.
+        self.field_generation = self.field_generation.wrapping_add(1);
+        self.field_paste = None;
+        self.field_error = None;
         self.dirty = true;
         self.follow_tabs();
+    }
+
+    /// Typed text goes into the pane's filter.
+    pub(crate) fn tabs_filter_focused(&self) -> bool {
+        self.focus == Some(Control::TabsFilter) && matches!(self.modal, Some(Modal::Tabs(_)))
+    }
+
+    /// Move the focus from the list to the filter, for text that is typed or
+    /// pasted there. Returns whether the filter has the focus.
+    pub(super) fn focus_tabs_filter(&mut self) -> bool {
+        if self.focus == Some(Control::TabList) && matches!(self.modal, Some(Modal::Tabs(_))) {
+            self.focus = Some(Control::TabsFilter);
+            self.dirty = true;
+        }
+        self.tabs_filter_focused()
+    }
+
+    /// Apply one edit to the filter.
+    pub(super) fn tabs_filter_edit(&mut self, edit: Edit) -> bool {
+        let Some(Modal::Tabs(pane)) = &mut self.modal else {
+            return false;
+        };
+        self.dirty = true;
+        match pane.edit_filter(edit, &self.screen) {
+            Ok(()) => {
+                self.field_error = None;
+                true
+            }
+            Err(error) => {
+                self.field_message(error);
+                false
+            }
+        }
+    }
+
+    /// Put the caret where the filter was clicked, `cell` cells into `area`.
+    pub(super) fn tabs_filter_click(&mut self, cell: u16, area: ratatui::layout::Rect) {
+        if let Some(Modal::Tabs(pane)) = &self.modal {
+            let offset = pane.filter.hit(cell.into(), area.width.into());
+            self.edit_field(FieldEdit::Picker(Edit::Click(offset)));
+        }
+    }
+
+    /// Escape: empty a filter that has text, before a second one closes the
+    /// pane.
+    pub(super) fn clear_tabs_filter(&mut self) -> bool {
+        let filtered =
+            matches!(&self.modal, Some(Modal::Tabs(pane)) if !pane.filter.text.is_empty());
+        filtered && self.tabs_filter_edit(Edit::SelectAll) && self.tabs_filter_edit(Edit::Delete)
+    }
+
+    /// Close the pane whatever its filter holds: **Back** or a click outside.
+    pub(super) fn close_tabs(&mut self, layout: &LayoutSnapshot) -> Option<Intent> {
+        self.clear_tabs_filter();
+        self.command(Command::Cancel, layout)
     }
 
     /// Bring the open pane up to date with the screen.
@@ -526,7 +677,9 @@ impl AppState {
         let row = pane.current?;
         if pane.multi_select() {
             pane.toggle(row, &self.screen);
-            self.focus = Some(Control::TabList);
+            if self.focus != Some(Control::TabsFilter) {
+                self.focus = Some(Control::TabList);
+            }
             self.dirty = true;
             return None;
         }
@@ -543,6 +696,11 @@ impl AppState {
         layout: &LayoutSnapshot,
     ) -> Option<Intent> {
         layout.overlay?;
+        let filtering = self.tabs_filter_focused();
+        if filtering && let Some(edit) = filter_edit(command) {
+            self.edit_field(FieldEdit::Picker(edit));
+            return None;
+        }
         let Some(Modal::Tabs(pane)) = &mut self.modal else {
             return None;
         };
@@ -553,15 +711,21 @@ impl AppState {
             }
             Command::Move(movement, _) => {
                 pane.step(movement, &self.screen, layout.list_rows());
-                self.focus = Some(Control::TabList);
+                if !filtering {
+                    self.focus = Some(Control::TabList);
+                }
+                self.dirty = true;
+            }
+            Command::Find => {
+                self.focus = Some(Control::TabsFilter);
                 self.dirty = true;
             }
             Command::SelectRow => return self.choose_tabs_row(),
             Command::TabContextMenu => self.tab_menu_in_pane(),
             Command::CloseSelectedTab => return self.press_tabs_button(Button::Close),
             Command::Activate | Command::Newline => match self.focus? {
-                Control::TabListBack => return self.command(Command::Cancel, layout),
-                Control::TabList => return self.choose_tabs_row(),
+                Control::TabListBack => return self.close_tabs(layout),
+                Control::TabList | Control::TabsFilter => return self.choose_tabs_row(),
                 Control::TabsButton(button) => return self.press_tabs_button(button),
                 _ => {}
             },
@@ -587,11 +751,9 @@ impl AppState {
         let tabs = targets.iter().map(|(id, _)| *id);
         match button {
             Button::MultiSelect => pane.toggle_multi_select(),
-            Button::SelectAll => {
-                pane.checked = Some(self.screen.tabs.iter().map(|tab| tab.id).collect());
-            }
+            Button::SelectAll => pane.check_shown(&self.screen),
             Button::ClearSelection => {
-                pane.checked = Some(HashSet::new());
+                pane.check(|checked| *checked = Some(HashSet::new()));
                 // This button goes with the last check.
                 self.focus = Some(Control::TabsButton(Button::SelectAll));
             }
@@ -732,7 +894,7 @@ pub(crate) mod tests {
     /// Turn Multi Select on with exactly `tabs` checked.
     pub(crate) fn check(app: &mut AppState, tabs: &[TabId]) {
         if let Some(Modal::Tabs(pane)) = &mut app.modal {
-            pane.checked = Some(tabs.iter().copied().collect());
+            pane.check(|checked| *checked = Some(tabs.iter().copied().collect()));
         }
     }
 
