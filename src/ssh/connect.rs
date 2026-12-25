@@ -1303,6 +1303,53 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
         assert!(ssh.vault().is_wiped());
     }
 
+    /// Check C4 with a real server, which has to run as root to look at
+    /// passwords. `EDE_TEST_ACCOUNT` and `EDE_TEST_PASSWORD` name an account of
+    /// this computer that nobody needs.
+    #[test]
+    #[ignore = "needs root and an account with a password"]
+    fn ssh_password_login() {
+        let account = std::env::var("EDE_TEST_ACCOUNT").unwrap();
+        let password = std::env::var("EDE_TEST_PASSWORD").unwrap();
+        let options = "Subsystem sftp internal-sftp\nPasswordAuthentication yes\n";
+        let fixture = Fixture::real().unwrap();
+        let server = Server::start(options).unwrap();
+        let known = fixture.home.join("known");
+        server.make_known(&known, &server.host());
+        let mut web1 = server.target("web1", &known);
+        web1.user = Some(account.clone());
+        web1.options.set_first("IdentityFile", None).unwrap();
+        let ssh = fixture.ssh();
+        let start = || {
+            let settings = config([web1.clone()]);
+            ssh.connect(login("web1", settings)).unwrap()
+        };
+
+        let connection = start();
+        let question = asked(&connection);
+        assert_eq!(question.class, Class::Password);
+        assert_eq!(question.text, format!("{account}@127.0.0.1's password: "));
+        assert_eq!(question.remember, Remember::Offered);
+        type_in(question, "wrong", true);
+        let question = asked(&connection);
+        assert_eq!(question.before, ["Permission denied, please try again."]);
+        type_in(question, &password, true);
+        match next(&connection) {
+            Event::LoggedIn { user, .. } => assert_eq!(user, account),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(connection.commands().are_allowed(), Allowed::Yes);
+        drop(connection);
+
+        assert!(!logged_in(&start()), "it is remembered");
+        assert_eq!(server.log().matches("Accepted password").count(), 2);
+        ssh.vault().forget_owner(&login("web1", config([])).owner);
+        let connection = start();
+        drop(asked(&connection));
+        assert_eq!(ended(&connection), Outcome::Cancelled);
+        assert_eq!(server.log().matches("Accepted password").count(), 2);
+    }
+
     /// `ssh` ends before the question is refused. Otherwise it would go on and
     /// try an empty password.
     #[test]
