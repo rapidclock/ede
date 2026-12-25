@@ -26,6 +26,7 @@ mod runtime;
 pub mod search;
 mod settings;
 mod spool;
+mod ssh;
 pub mod status;
 mod stream;
 mod syntax;
