@@ -878,6 +878,12 @@ mod tests {
                 Some(0),
                 "ssh does not trust web1:\n  Host key verification failed.",
             ),
+            // Also with the name of this server: `ssh` itself ends with 255.
+            (
+                &forged.replace(" e has", " h has"),
+                Some(0),
+                "ssh does not trust web1:\n  Host key verification failed.",
+            ),
             (
                 &forged,
                 None,
