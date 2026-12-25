@@ -496,10 +496,13 @@ impl Pane {
         let mut changed = false;
         while let Some(computer) = &self.asked.computer {
             match computer.try_recv() {
-                Ok(Computer::Hosts(hosts)) => {
+                // The same hosts as before change nothing on the page: a new
+                // layout would drop a click that is being made.
+                Ok(Computer::Hosts(hosts)) if !self.read || hosts != self.hosts => {
                     changed = true;
                     self.take_hosts(hosts);
                 }
+                Ok(Computer::Hosts(_)) => {}
                 Ok(Computer::Problem(problem)) => {
                     changed |= self.problem != problem;
                     self.problem = problem;

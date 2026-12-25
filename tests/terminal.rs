@@ -1333,6 +1333,67 @@ fn settings_ssl_skip_list_saves_from_the_remote_pages() {
     process.expect("Only for these domains (1)");
 }
 
+/// A target for SSH that is added in Settings is listed after a restart, and
+/// where the computer has an `ssh`, that says which values it would use.
+#[test]
+fn settings_ssh_target_is_there_after_a_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("ede/config.toml");
+    let open = || {
+        let mut process = PtyChild::editor_with_options(
+            Some("xterm-256color"),
+            std::iter::empty::<&str>(),
+            None,
+            Some(root.path()),
+            None,
+        );
+        process.resize(100, 30);
+        process.expect("New Scratch");
+        process.send(b"\x1b[15~");
+        process.expect("Show line numbers");
+        process.click_label("[SSH]", 1);
+        process.expect("SSH › Targets");
+        process
+    };
+    let mut process = open();
+    process.click_label("[ + ]", 1);
+    process.expect("[Add] [Cancel]");
+    process.send(b"buildbox\r");
+    process.expect("SSH › Targets › buildbox");
+    process.expect(">Host                      (not set)");
+    process.send(b"\rbuildbox.lan\r");
+    process.expect(">Host                      buildbox.lan");
+    process.send(b"\x1b[B\r2222\r");
+    process.expect(">Port                      2222");
+    process.send(b"\x1b[B\x1b[B\r~/.ssh/id_ed25519\r");
+    process.expect(">Key file                  ~/.ssh/id_ed25519");
+    assert!(!config.exists());
+    process.click_label("[Save]", 1);
+    process.expect_status("Settings saved");
+    let quit = |mut process: PtyChild| {
+        process.click_label("[Exit]", 1);
+        process.expect_absent("Settings ·");
+        process.send(b"\x11");
+        assert!(process.wait().success());
+    };
+    quit(process);
+    assert_eq!(
+        std::fs::read_to_string(&config).unwrap(),
+        "[[ssh.targets]]\nname = \"buildbox\"\nhost = \"buildbox.lan\"\nport = 2222\n\n\
+         [ssh.targets.options]\nIdentityFile = \"~/.ssh/id_ed25519\"\n"
+    );
+
+    let mut restarted = open();
+    restarted.click_label_until("buildbox.lan:2222", "SSH › Targets › buildbox");
+    restarted.expect(" Key file                  ~/.ssh/id_ed25519");
+    if Command::new("ssh").arg("-V").output().is_ok() {
+        restarted.click_label_until("Values in effect ›", "What ssh will use for buildbox");
+        restarted.expect(" Port                      2222");
+        restarted.expect("All values (");
+    }
+    quit(restarted);
+}
+
 /// Save commits a still-focused scalar, and a failed scalar edit survives a resize.
 #[test]
 fn settings_footer_saves_pending_value() {

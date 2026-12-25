@@ -937,10 +937,10 @@ the inherited Settings shortcut until that conflict is removed. Explicit
 Settings bindings and unbindings take precedence.
 
 Choose **Editor**, **Highlighting**, **Clipboard**, **Recovery**, **Remote**,
-or **Keyboard Shortcuts** in the sidebar. Narrow or short panes use
-**Editor**, **Syntax**, **Clip**, **Rec**, **Remote**, and **Keys** above the
-list, scrolling with ‹ and › when they do not fit; the sidebar needs at least
-64×9. Use Tab or Shift+Tab to focus the section selectors or rows. Move
+**SSH**, or **Keyboard Shortcuts** in the sidebar. Narrow or short panes use
+**Editor**, **Syntax**, **Clip**, **Rec**, **Remote**, **SSH**, and **Keys**
+above the list, scrolling with ‹ and › when they do not fit; the sidebar needs
+at least 64×10. Use Tab or Shift+Tab to focus the section selectors or rows. Move
 between sections with Up/Down in the sidebar and Left/Right in the compact
 layout.
 
@@ -959,6 +959,9 @@ then Enter or **[Add]** puts it at the top of the list, and Escape or
 **[Save]** and **[Cancel]**. A domain's red **[ - ]**, or Delete, asks
 **[Delete] [Cancel]** on the same row. Invalid or repeated domains are refused
 with a message.
+
+**SSH** has three pages: **Targets**, **Global Options**, and **Connection**.
+See [SSH](#ssh).
 
 **Keyboard Shortcuts** expands into groups for the screen or control that has
 focus. **App commands** covers workspace actions such as Open file and Open
@@ -987,6 +990,108 @@ as uncertain requires a reload to see what reached disk. **Use defaults for
 this session** or Escape bypasses a slow initial load. A rejected initial file
 uses defaults and keeps a diagnostic. A rejected reload retains the previous
 settings. Safe mode disables saving and reloading.
+
+### SSH
+
+ede can keep a list of servers, with the options that the system's `ssh` is to
+use for each. This version stores and checks these settings. It does not connect
+to servers yet.
+
+Open **Settings → SSH**. It has three pages:
+
+- **Targets** lists the targets that ede stores and, below them, the hosts of
+  your `~/.ssh/config`. **[ + ]** asks for the name of a new target and opens its
+  page. A target's red **[ - ]**, or Delete, asks before it deletes the target.
+  Enter or a click on a row opens it.
+- **Global Options** holds options for every connection.
+- **Connection** sets when a silent connection is dropped.
+
+A target's page has a row for the name, host, port, user, key file and jump host
+of the target, for the most common `ssh` options, and for its own drop time.
+Enter edits a row in place, and an empty value means that it is not set. The name
+is what `ssh` is asked for, so a target without a host uses its name as the host,
+or the `HostName` that your ssh config has for that name.
+**More options (N) ›** lists any other `ssh` option. An option has a key and a
+value. Tab moves between them. The value goes to `ssh` as you type it.
+**Values in effect ›** shows what `ssh` will use for the target, with everything
+that your ssh config adds, and **All values (N) ›** the complete answer of
+`ssh`.
+
+ede reads your ssh config and the files that it includes, and never writes them.
+**[Add ede options for this host]** on the page of a host from your ssh config
+makes a target of the same name. The host's own entry stays in effect after it.
+
+**Which value wins.** `ssh` uses the first value that it finds for an option, and
+ede puts them in this order:
+
+1. the target in ede,
+2. your `~/.ssh/config`,
+3. the system's `/etc/ssh/ssh_config`,
+4. Global Options, and the general drop time.
+
+`IdentityFile`, `CertificateFile` and `SendEnv` can be given several times, and
+their values add up over all four places.
+
+**Drop a silent connection after** takes 5–3,600 seconds and is 45 by default.
+ede has `ssh` ask the server for a sign of life three times in that period, so
+45 becomes `ServerAliveInterval 15` and `ServerAliveCountMax 3`. A target can
+have its own time. It wins over your ssh config, and the general one does not.
+
+ede sets some options itself, because its connections carry data and are no
+terminal: `RemoteCommand`, `RequestTTY`, `EscapeChar`, `ClearAllForwardings`,
+`ForwardX11`, `PermitLocalCommand`, `LogLevel`, `StdinNull`,
+`ForkAfterAuthentication`, `ControlMaster`, `ControlPath` and `ControlPersist`.
+Settings refuses them, as it does `LocalForward`, `RemoteForward`,
+`DynamicForward`, `Tunnel`, `TunnelDevice`, `LocalCommand` and `SessionType`.
+
+**Save** asks `ssh` about the options that you changed, without connecting.
+When `ssh` refuses one, nothing is saved, and its message is shown under that
+row. When `ssh` is missing or does not answer in 5 seconds, the settings are
+saved, and a message says that they were not checked.
+
+In `config.toml`:
+
+```toml
+[ssh]
+drop_silent_after_seconds = 45
+
+[ssh.options]
+AddKeysToAgent = "yes"
+IdentityFile = ["~/.ssh/id_work", "~/.ssh/id_ed25519"]
+
+[[ssh.targets]]
+name = "buildbox"
+host = "buildbox.lan"
+port = 22
+user = "rt"
+drop_silent_after_seconds = 20
+
+[ssh.targets.options]
+ProxyJump = "bastion"
+```
+
+Only a target's `name` is required. It has 1 to 64 letters, digits, dots, `_` and
+`-`, does not start with `-` or a dot, and is used once, in upper or lower case.
+`port` accepts 1–65,535. An option's value is a string, or a list of strings for
+the three options that add up. There can be 256 targets, 64 values in each list
+of options, and 1,024 bytes in a value. **Restore Defaults** keeps the targets.
+ede 0.4 rejects a file with an `[ssh]` table and runs with its defaults.
+
+Limits:
+
+- `ssh` on this computer must be OpenSSH 8.5 or newer.
+- The path to your ssh config must not contain `*`, `?`, `[`, `"`, `\`, `%` or
+  `$`.
+- `ssh` reads `/etc/ssh/ssh_config`, and what it includes, as if they were your
+  own files: a relative `Include` there is looked up under `~/.ssh`, and others
+  must not be able to write to them.
+- Global Options are meant for the targets that ede connects to. A jump host
+  gets them as well, but where your ssh config uses `CanonicalizeHostname` or
+  `Match final` for one of the two and not for the other, they can win over a
+  value of your ssh config for the jump host, or lose to one that they should
+  win over.
+- The list of hosts leaves out names with `*`, `?` or `!`, names that a target
+  could not have, and everything after the first 1,000.
 
 ### Command IDs and default shortcuts
 

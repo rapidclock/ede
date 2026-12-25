@@ -113,6 +113,11 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # The runners bring OpenSSH along. Tests ask it about ede's options, and
+      # fail here when it is missing instead of being skipped.
+      - name: Show the version of ssh
+        run: ssh -V
+
       - name: Run tests
         run: |
           ulimit -Sn 256
