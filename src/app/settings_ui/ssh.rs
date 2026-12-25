@@ -1587,6 +1587,12 @@ impl AppState {
             self.dirty = true;
         }
         let Some(draft) = self.settings_ui.as_deref_mut() else {
+            // A target that was deleted or renamed has no page with Forget.
+            if let Some(ssh) = &self.ssh {
+                let targets = &self.settings.applied.ssh.targets;
+                ssh.vault()
+                    .keep_targets(|name| targets.iter().any(|target| target.name == name));
+            }
             return;
         };
         if draft.section() != Section::Ssh {
@@ -1689,9 +1695,12 @@ impl AppState {
         if control == Control::SettingsSsh(Spot::Test) {
             draft.ssh.cursor = Spot::Test;
             draft.ssh.removing = false;
-            let text = draft.ssh.test.iter().flat_map(Test::lines);
-            let text = text.collect::<Vec<_>>().join("\n");
-            self.open_settings_diagnostic(text, control);
+            self.dirty = true;
+            // While it runs, there is nothing to say yet.
+            if let Some(test) = draft.ssh.test.as_ref().filter(|test| !test.is_running()) {
+                let text = test.lines().join("\n");
+                self.open_settings_diagnostic(text, control);
+            }
             return;
         }
         let page = match control {

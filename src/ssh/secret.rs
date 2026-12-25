@@ -364,6 +364,13 @@ impl Vault {
         self.state().forget(|key| key.owner == *owner);
     }
 
+    /// Wipe what is remembered for the targets of ede that `is_kept` does not
+    /// know.
+    pub(crate) fn keep_targets(&self, is_kept: impl Fn(&str) -> bool) {
+        self.state()
+            .forget(|key| key.owner.is_target && !is_kept(&key.owner.name));
+    }
+
     /// Wipe everything, also what is being typed. Nothing comes in afterwards.
     pub(crate) fn close(&self) {
         let mut state = self.state();

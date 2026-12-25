@@ -1758,6 +1758,16 @@ impl AppState {
                 draft.blocked = None;
             }
         }
+        // A key that is held starts a test, and does not end it as well.
+        let tests = matches!(
+            self.focus,
+            Some(Control::SettingsButton(Button::Test | Button::StopTest))
+        );
+        let activates =
+            command.is_none_or(|command| matches!(command, Command::Activate | Command::Newline));
+        if key.kind == KeyEventKind::Repeat && tests && activates {
+            return None;
+        }
         if let Page::Capture(operation) = draft.page {
             if layout.overlay.is_none() {
                 if command == Some(Command::Cancel) && key.kind == KeyEventKind::Press {

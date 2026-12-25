@@ -75,20 +75,21 @@ impl Desk {
         desk
     }
 
-    /// With the real `ssh`, of which every process is noted, and a target for
-    /// this server.
+    /// With the real `ssh` and a target for this server.
     fn real(server: &Server) -> Self {
-        let desk = Self::new(
-            "",
-            &format!(
-                "host = \"127.0.0.1\"\nport = {port}\n\n[ssh.targets.options]\n\
-                 IdentityFile = \"{key}\"\nIdentitiesOnly = \"yes\"\nIdentityAgent = \"none\"\n\
-                 UserKnownHostsFile = \"{known}\"\n",
-                port = server.port(),
-                key = server.key(),
-                known = server.path("known").display(),
-            ),
-        );
+        Self::with_real_ssh(&format!(
+            "host = \"127.0.0.1\"\nport = {port}\n\n[ssh.targets.options]\n\
+             IdentityFile = \"{key}\"\nIdentitiesOnly = \"yes\"\nIdentityAgent = \"none\"\n\
+             UserKnownHostsFile = \"{known}\"\n",
+            port = server.port(),
+            key = server.key(),
+            known = server.path("known").display(),
+        ))
+    }
+
+    /// With the real `ssh`, of which every process is noted.
+    fn with_real_ssh(settings: &str) -> Self {
+        let desk = Self::new("", settings);
         let found = Command::new("sh")
             .args(["-c", "command -v ssh"])
             .output()
@@ -242,6 +243,26 @@ fn ssh_leaves_nothing_behind() {
         wait_until("the command is left", || !runs(&sleep));
         server.wait_until_idle();
     }
+}
+
+/// Check C12 for a login that is not done: `ssh` does not look at its input
+/// then, so on Linux the system ends it with ede. The server here greets and
+/// then says nothing more.
+#[cfg(target_os = "linux")]
+#[test]
+fn ssh_ends_with_an_ede_that_is_killed_during_a_login() {
+    use std::{io::Write, net::TcpListener};
+
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let desk = Desk::with_real_ssh(&format!("host = \"127.0.0.1\"\nport = {port}\n"));
+    let mut process = desk.open();
+    process.click_label("[Test]", 1);
+    let (mut connection, _) = silent.accept().unwrap();
+    connection.write_all(b"SSH-2.0-silent\r\n").unwrap();
+    process.expect("Testing web1…");
+    kill(process.editor_pid(), Signal::SIGKILL).unwrap();
+    desk.wait_for_ssh();
 }
 
 /// Check C13: `ssh` has no terminal, on which it could ask or write by itself.

@@ -272,19 +272,23 @@ mod tests {
             tests::{Panel, SMALL_AREA, USUAL_AREA},
         },
     };
+    use crate::{app::Modal, input::Input};
     use crate::{
         app::question::{About, Answer, Spot as Part},
         ssh::{
             ask::Class,
-            connect::tests::{PASSWORD, stand_in, target},
-            options::{Scope, Target},
+            connect::{
+                self,
+                tests::{PASSWORD, stand_in, target},
+            },
+            options::{Config, Scope, Target},
             outcome::ChangedKey,
             test_server::{self, Server},
             tests::Fixture,
         },
     };
-    use crossterm::event::KeyCode;
-    use std::{fs, path::Path};
+    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+    use std::{fs, path::Path, time::Duration};
 
     const TEST: Control = Control::SettingsButton(Button::Test);
     const STOP: Control = Control::SettingsButton(Button::StopTest);
@@ -432,6 +436,29 @@ mod tests {
         }
     }
 
+    /// A target that was renamed or deleted has no page with Forget any more.
+    #[test]
+    fn a_target_that_is_gone_leaves_no_password() {
+        let fixture = stand_in(&format!("ask \"{PASSWORD}\"\ngreet\nserve"));
+        let mut panel = Panel::new(Some(fixture.ssh()), "[[ssh.targets]]\nname = \"web1\"\n");
+        panel.enter(Spot::Target(0));
+        panel.test();
+        panel.answer(Answer::Ok);
+        let owner = connect::tests::login("web1", Config::default()).owner;
+        let remembers = |panel: &mut Panel| {
+            panel.app.poll_settings(None);
+            panel.app.ssh.as_ref().unwrap().vault().remembers(&owner)
+        };
+        assert!(remembers(&mut panel));
+        // The change can still be discarded.
+        panel.draft_mut().revision.ssh.targets[0].name = "web2".into();
+        assert!(remembers(&mut panel));
+        panel.app.settings_ui = None;
+        assert!(remembers(&mut panel));
+        panel.app.settings.applied.ssh.targets[0].name = "web2".into();
+        assert!(!remembers(&mut panel));
+    }
+
     /// Checks C4 and C5: a wrong and a right password, and Forget.
     #[test]
     fn a_remembered_password_can_be_forgotten() {
@@ -510,11 +537,25 @@ mod tests {
         assert!(!panel.is_testing());
         assert!(panel.report().is_empty());
 
-        // The second click of a double-click does not stop it.
+        // The second click of a double-click does not stop it, however slow
+        // this machine is, and neither does a key that is still held.
         panel.app.forget_click();
+        panel.app.click_interval = Duration::from_secs(3600);
         panel.click(TEST);
         panel.click(STOP);
         assert!(panel.is_testing());
+        assert_eq!(panel.app.focus, Some(STOP));
+        for code in [KeyCode::Enter, KeyCode::Char(' ')] {
+            let kind = KeyEventKind::Repeat;
+            let key = KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind);
+            let layout = panel.layout();
+            panel.app.input(Input::Key(key), &layout);
+            assert!(panel.is_testing(), "{code:?}");
+        }
+        // Its line says all there is so far.
+        panel.app.forget_click();
+        panel.click(Control::SettingsSsh(Spot::Test));
+        assert!(matches!(panel.app.modal, Some(Modal::Settings)));
         panel.app.settings_ui = None;
         for ssh in [&slow, &fixture] {
             ssh.ssh().close();

@@ -111,7 +111,8 @@ impl Text {
     fn lines(&mut self, text: &str, indent: &str) {
         for line in text.trim_end().split('\n') {
             let width = self.width.saturating_sub(indent.len()).max(2);
-            let wrapped = wrap(line, width);
+            let line = safe(line);
+            let wrapped = wrap(&line, width);
             self.lines
                 .extend(wrapped.iter().map(|line| format!("{indent}{line}")));
         }
@@ -381,9 +382,7 @@ fn render_text(frame: &mut Frame<'_>, dialog: &Dialog, place: &Place) {
     let start = dialog.scroll.min(place.limit);
     let rows = (area.y..area.bottom()).zip(lines.iter().skip(start));
     for (y, line) in rows {
-        frame
-            .buffer_mut()
-            .set_string(area.x, y, safe(line), Style::new());
+        frame.buffer_mut().set_string(area.x, y, line, Style::new());
     }
     // In the blank cell inside the border.
     let mut mark = |sign, y| {

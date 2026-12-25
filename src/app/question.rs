@@ -285,6 +285,8 @@ impl AppState {
         match input {
             Input::Key(key) => self.question_key(key, layout),
             Input::Command(command) => self.question_command(command, layout),
+            // Nothing is typed into a dialog that can not be seen.
+            Input::Text(_) | Input::Secret(_) if layout.too_small() => {}
             Input::Text(text) => self.question_type(&text),
             Input::Pointer(mouse) | Input::MissedPress(mouse, _) => {
                 self.question_pointer(&mouse, layout);
@@ -304,22 +306,35 @@ impl AppState {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        // A key that is still held from before is no answer.
+        let is_held = key.kind == KeyEventKind::Repeat;
+        let is_shown = !layout.too_small();
         if let Some(ch) = text(key) {
-            let mut bytes = [0; 4];
-            self.question_type(ch.encode_utf8(&mut bytes));
-            wipe(&mut bytes);
+            let is_typed = self.question().map(|dialog| dialog.focus) == Some(Spot::Field);
+            if is_shown && (is_typed || !is_held) {
+                let mut bytes = [0; 4];
+                self.question_type(ch.encode_utf8(&mut bytes));
+                wipe(&mut bytes);
+            }
             return;
         }
         let empties = matches!(key.code, KeyCode::Char('u' | 'U'))
             && (key.modifiers - KeyModifiers::SHIFT) == KeyModifiers::CONTROL;
-        if empties {
+        if empties && is_shown {
             self.edit_answer(|field| {
                 field.clear();
                 true
             });
             return;
         }
-        if let Some(command) = self.settings.applied.map.command(Context::Dialog, key) {
+        let answers = |command: &Command| {
+            matches!(
+                command,
+                Command::Cancel | Command::Newline | Command::Activate
+            )
+        };
+        let command = self.settings.applied.map.command(Context::Dialog, key);
+        if let Some(command) = command.filter(|command| !is_held || !answers(command)) {
             self.question_command(command, layout);
         }
     }
@@ -487,6 +502,7 @@ mod tests {
         atomic::{AtomicBool, Ordering},
         mpsc::Receiver,
     };
+    use std::time::Duration;
 
     const USUAL: Rect = Rect::new(0, 0, 80, 24);
     const NARROW: Rect = Rect::new(0, 0, 60, 24);
@@ -1109,8 +1125,98 @@ mod tests {
         assert!(screen.contains("Escape Cancel"), "{screen}");
         window.press(KeyCode::Enter);
         assert_eq!(window.answer(), None);
+
+        // What is typed before stays, and nothing comes to it.
+        window.area = USUAL;
+        window.text("ab");
+        window.area = Rect::new(0, 0, 39, 8);
+        window.text("c d");
+        window.input(Input::Text("e".into()));
+        window.key(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        window.press(KeyCode::Backspace);
+        let mut pasted = window.vault().secret().unwrap();
+        assert!(pasted.push("f"));
+        window.input(Input::Secret(Arc::new(pasted)));
+        assert_eq!(window.typed(), "ab");
         window.press(KeyCode::Esc);
         assert_eq!(window.answer().as_deref(), Some("Cancel"));
+
+        // Nobody is trusted unseen.
+        window.area = USUAL;
+        window.ask(Class::NewServer, NEW_SERVER, |_| {});
+        window.press(KeyCode::Tab);
+        assert_eq!(window.focus(), Spot::Button(Answer::Accept));
+        window.area = Rect::new(0, 0, 80, 7);
+        window.text(" ");
+        window.input(Input::Text(" ".into()));
+        window.press(KeyCode::Enter);
+        assert_eq!(window.answer(), None);
+        window.press(KeyCode::Esc);
+        assert_eq!(window.answer().as_deref(), Some("Cancel"));
+    }
+
+    /// The key that started the login can still be down when a question comes.
+    #[test]
+    fn a_key_that_is_held_answers_nothing() {
+        let hold = |window: &mut Window, code| {
+            let kind = KeyEventKind::Repeat;
+            let key = KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind);
+            window.input(Input::Key(key));
+        };
+        let mut window = Window::asked(USUAL, Class::Password, PASSWORD, |_| {});
+        hold(&mut window, KeyCode::Char('a'));
+        for code in [KeyCode::Enter, KeyCode::Esc] {
+            hold(&mut window, code);
+            assert_eq!(window.answer(), None);
+        }
+        assert_eq!(window.typed(), "a");
+        window.press(KeyCode::Tab);
+        hold(&mut window, KeyCode::Char(' '));
+        window.press(KeyCode::Enter);
+        assert_eq!(window.answer().as_deref(), Some("a true"));
+        window.ask(Class::NewServer, NEW_SERVER, |_| {});
+        for code in [KeyCode::Char(' '), KeyCode::Enter, KeyCode::Esc] {
+            hold(&mut window, code);
+            assert_eq!(window.answer(), None);
+        }
+    }
+
+    /// Whatever the mouse has begun ends when a question comes up, and what
+    /// waits for its turn goes on afterwards.
+    #[test]
+    fn a_question_interrupts_the_mouse_but_not_what_waits() {
+        let mut window = Window::new(USUAL);
+        let content = window.layout().content();
+        let at = (content.x + 1, content.y);
+        window.mouse(MouseEventKind::Down(MouseButton::Left), at);
+        assert!(window.app.capture.is_some());
+        window.ask(Class::Password, PASSWORD, |_| {});
+        assert!(window.app.capture.is_none());
+        let intent = window.input(Input::Pointer(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: at.0 + 3,
+            row: at.1,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(intent.is_none(), "{intent:?}");
+        window.press(KeyCode::Esc);
+        assert!(window.app.capture.is_none());
+
+        window.app.menu_press = Some(crate::app::tabs::Row::Pinned);
+        window.ask(Class::Password, PASSWORD, |_| {});
+        assert!(window.app.menu_press.is_none());
+        window.press(KeyCode::Esc);
+
+        window.app.command(Command::OpenUrl, &window.shown.clone());
+        window.app.field_submit = Some(window.app.field_generation);
+        window.ask(Class::Password, PASSWORD, |_| {});
+        let layout = window.layout();
+        assert!(window.app.tick(Duration::ZERO, &layout).is_none());
+        assert!(window.app.field_submit.is_some());
+        window.press(KeyCode::Esc);
+        let layout = window.layout();
+        window.app.tick(Duration::ZERO, &layout);
+        assert!(window.app.field_submit.is_none());
     }
 
     /// Text of a server can not leave its place in the dialog.
@@ -1214,6 +1320,8 @@ mod tests {
         // The second half of a double-click is not for a dialog that came up
         // under the pointer.
         window.app.forget_click();
+        // However slow this machine is.
+        window.app.click_interval = Duration::from_secs(3600);
         window.mouse(down, at_ok);
         window.mouse(up, at_ok);
         window.ask(Class::Password, PASSWORD, |_| {});
