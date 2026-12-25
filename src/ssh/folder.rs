@@ -185,9 +185,7 @@ impl Folder {
     /// A name for a socket that `ssh` makes. Nothing has it now.
     pub(crate) fn name(&self) -> io::Result<Written> {
         self.with_name('m', |path| match fs::symlink_metadata(path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                Ok(Written(path.to_owned()))
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Written(path.to_owned())),
             Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
             Err(error) => Err(error),
         })

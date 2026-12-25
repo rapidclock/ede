@@ -62,10 +62,7 @@ impl Process {
     /// End it. It has `patience` to end by itself, because its input was
     /// closed. `meanwhile` is called many times a second.
     pub(super) fn end(&mut self, patience: Duration, mut meanwhile: impl FnMut()) {
-        for (limit, signal) in [
-            (patience, Signal::SIGTERM),
-            (TERMINATING, Signal::SIGKILL),
-        ] {
+        for (limit, signal) in [(patience, Signal::SIGTERM), (TERMINATING, Signal::SIGKILL)] {
             let until = Instant::now() + limit;
             while Instant::now() < until {
                 meanwhile();

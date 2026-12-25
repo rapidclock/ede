@@ -448,7 +448,10 @@ impl Drop for StillOpen {
 
 /// The arguments for what the user typed.
 fn typed(login: &Login) -> Vec<String> {
-    let user = login.user.iter().flat_map(|user| ["-l".into(), user.clone()]);
+    let user = login
+        .user
+        .iter()
+        .flat_map(|user| ["-l".into(), user.clone()]);
     let port = login.port.iter();
     let port = port.flat_map(|port| ["-p".into(), port.to_string()]);
     user.chain(port).collect()
@@ -516,9 +519,9 @@ impl<'a> Attempt<'a> {
         let input = process.child.stdin.take();
         let output = process.child.stdout.take();
         let other = process.child.stderr.take();
-        let greeted = input.as_ref().map_or(Ok(()), |input| {
-            pipe::send(input, &sftp::GREETING, CLOSING)
-        });
+        let greeted = input
+            .as_ref()
+            .map_or(Ok(()), |input| pipe::send(input, &sftp::GREETING, CLOSING));
         // An `ssh` that has already ended says why in its messages.
         drop(greeted);
         for pipe in [
@@ -677,7 +680,12 @@ impl<'a> Attempt<'a> {
             self.other.as_ref().map(AsFd::as_fd),
             self.output.as_ref().map(AsFd::as_fd),
         ];
-        pipes.extend(others.into_iter().flatten().map(|pipe| (pipe, PollFlags::POLLIN)));
+        pipes.extend(
+            others
+                .into_iter()
+                .flatten()
+                .map(|pipe| (pipe, PollFlags::POLLIN)),
+        );
         pipes.extend(helper);
         pipe::wait(&pipes, limit);
     }
@@ -1330,7 +1338,11 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
         assert!(!log_in_with(&ssh, web1(), ""));
 
         // Another target with the same server, and a host of the same name.
-        assert!(log_in_with(&ssh, login("web2", config([target("web2")])), "x"));
+        assert!(log_in_with(
+            &ssh,
+            login("web2", config([target("web2")])),
+            "x"
+        ));
         let mut host = web1();
         host.owner.is_target = false;
         assert!(log_in_with(&ssh, host, "x"));
@@ -1347,7 +1359,11 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
             let end = start + script[start..].find('\n').unwrap() + 1;
             let changed = format!("{}{}", &script[..start], &script[end..]);
             fixture.program("ssh", &changed);
-            fs::write(fixture.root().join("ssh.values"), format!("{values}\n{rest}")).unwrap();
+            fs::write(
+                fixture.root().join("ssh.values"),
+                format!("{values}\n{rest}"),
+            )
+            .unwrap();
             assert!(log_in_with(&ssh, web1(), "x"), "{values}");
             fixture.program("ssh", &script);
             fs::remove_file(fixture.root().join("ssh.values")).unwrap();
@@ -1446,7 +1462,9 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
 
     #[test]
     fn the_password_of_an_unchecked_server_is_not_remembered() {
-        let script = format!("[ ! -e \"$0.line\" ] || own \"$(cat \"$0.line\")\"\nask \"{PASSWORD}\"; greet; serve");
+        let script = format!(
+            "[ ! -e \"$0.line\" ] || own \"$(cat \"$0.line\")\"\nask \"{PASSWORD}\"; greet; serve"
+        );
         let mut fixture = stand_in(&script);
         let ask = |fixture: &Fixture| {
             let ssh = fixture.ssh();
@@ -1476,7 +1494,10 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
             ("none", Remember::UnknownServer),
             ("/dev/null /k", Remember::Offered),
         ] {
-            let changed = script.replace("userknownhostsfile /k", &format!("userknownhostsfile {files}"));
+            let changed = script.replace(
+                "userknownhostsfile /k",
+                &format!("userknownhostsfile {files}"),
+            );
             fixture.program("ssh", &changed);
             assert_eq!(ask(&fixture), remember, "{files}");
         }
@@ -1484,9 +1505,8 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
 
     #[test]
     fn a_login_that_the_user_did_not_start_asks_nothing() {
-        let fixture = stand_in(
-            "ask \"$(cat \"$0.question\")\"; echo went on > \"$0.on\"; greet; serve",
-        );
+        let fixture =
+            stand_in("ask \"$(cat \"$0.question\")\"; echo went on > \"$0.on\"; greet; serve");
         let ssh = fixture.ssh();
         let automatic = || {
             let mut login = web1();
@@ -1641,7 +1661,10 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
         bad.port = Some(closed);
         bad.user = Some("someone".into());
         let text = ended(&ssh.connect(bad).unwrap()).lines("web1").join("\n");
-        assert!(text.contains(&format!("port {closed}: Connection refused")), "{text}");
+        assert!(
+            text.contains(&format!("port {closed}: Connection refused")),
+            "{text}"
+        );
     }
 
     #[test]
@@ -1705,7 +1728,9 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
         fn connect(&self, change: impl Fn(&mut Target, &mut Target)) -> Connection {
             let mut web1 = self.server.target("web1", &self.known);
             let mut jump = self.jump.target("jump", &self.known_jump);
-            web1.options.add("ProxyJump", "jump", Scope::Target).unwrap();
+            web1.options
+                .add("ProxyJump", "jump", Scope::Target)
+                .unwrap();
             change(&mut web1, &mut jump);
             self.ssh
                 .connect(login("web1", config([web1, jump])))
@@ -1746,9 +1771,8 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
         });
         assert!(outcome.is_final(false));
         assert!(
-            text.starts_with(
-                "ssh could not log in on the way to web1. The way there said:\n  "
-            ) && text.contains("Permission denied (publickey")
+            text.starts_with("ssh could not log in on the way to web1. The way there said:\n  ")
+                && text.contains("Permission denied (publickey")
                 && text.ends_with(hint),
             "{text}"
         );
@@ -1797,7 +1821,9 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
         );
         let (_, text) = behind.text(|web1, _| {
             web1.options.set_first("ProxyJump", None).unwrap();
-            web1.options.set_first("ProxyCommand", Some(&program)).unwrap();
+            web1.options
+                .set_first("ProxyCommand", Some(&program))
+                .unwrap();
         });
         assert!(text.ends_with("Check the ProxyCommand of web1."), "{text}");
     }
@@ -1824,7 +1850,10 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
         let closes = thread::spawn(move || drop(greets_nobody.accept()));
         let (outcome, text) = behind.text(|web1, _| web1.port = Some(port));
         closes.join().unwrap();
-        assert!(matches!(outcome, Outcome::NotTrustedOnTheWay { .. }), "{text}");
+        assert!(
+            matches!(outcome, Outcome::NotTrustedOnTheWay { .. }),
+            "{text}"
+        );
 
         fs::write(&banner, "Authorized users only.\n").unwrap();
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1847,7 +1876,11 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
             assert!(!logged_in(&start(&|_| {})));
             make_key(&behind.fixture.root().join("x"), "secret");
             let locked = behind.fixture.root().join("x").display().to_string();
-            fs::copy(behind.fixture.root().join("x.pub"), behind.jump.path("accepted")).unwrap();
+            fs::copy(
+                behind.fixture.root().join("x.pub"),
+                behind.jump.path("accepted"),
+            )
+            .unwrap();
             let connection = start(&|target| {
                 target
                     .options
@@ -1860,7 +1893,10 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
             behind.jump.wait_until_idle();
             type_in(question, "secret", false);
             let outcome = ended(&connection);
-            assert!(matches!(outcome, Outcome::Unreachable { .. }), "{outcome:?}");
+            assert!(
+                matches!(outcome, Outcome::Unreachable { .. }),
+                "{outcome:?}"
+            );
             fs::copy(behind.jump.path("key.pub"), behind.jump.path("accepted")).unwrap();
             fs::remove_file(behind.fixture.root().join("x")).unwrap();
         }

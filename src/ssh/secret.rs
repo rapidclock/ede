@@ -142,11 +142,7 @@ impl Area {
         // SAFETY: the memory was just made. The advice changes nothing in it.
         #[cfg(target_os = "linux")]
         let _ = unsafe {
-            nix::sys::mman::madvise(
-                start,
-                AREA.get(),
-                nix::sys::mman::MmapAdvise::MADV_DONTDUMP,
-            )
+            nix::sys::mman::madvise(start, AREA.get(), nix::sys::mman::MmapAdvise::MADV_DONTDUMP)
         };
         Some(Self {
             start: start.cast(),
@@ -228,11 +224,7 @@ impl Vault {
     #[cfg(test)]
     pub(crate) fn for_tests(can_lock: bool) -> Self {
         Self::with(System {
-            lock: if can_lock {
-                |_, _| true
-            } else {
-                |_, _| false
-            },
+            lock: if can_lock { |_, _| true } else { |_, _| false },
             hide: || {},
         })
     }
@@ -264,7 +256,10 @@ impl Vault {
     /// Whether an answer can be remembered: the area is out of swap. Known
     /// once there was a [`Secret`].
     pub(crate) fn can_remember(&self) -> bool {
-        self.state().area.as_ref().is_some_and(|area| area.is_locked)
+        self.state()
+            .area
+            .as_ref()
+            .is_some_and(|area| area.is_locked)
     }
 
     /// Whether an answer that was given can be held until it is known to be
@@ -302,7 +297,10 @@ impl Vault {
 
     /// Whether something is remembered for `key`.
     pub(crate) fn has(&self, key: &Key) -> bool {
-        self.state().remembered.iter().any(|(other, _)| other == key)
+        self.state()
+            .remembered
+            .iter()
+            .any(|(other, _)| other == key)
     }
 
     /// Read what is remembered for `key`.
@@ -480,10 +478,7 @@ mod tests {
 
     #[test]
     fn the_system_locks_the_area() {
-        let vault = Vault::with(System {
-            lock,
-            hide: || {},
-        });
+        let vault = Vault::with(System { lock, hide: || {} });
         let secret = typed(&vault, "a");
         assert!(vault.can_remember());
         drop(secret);

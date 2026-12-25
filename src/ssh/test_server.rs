@@ -30,6 +30,8 @@ pub(crate) struct Server {
     is_over: Arc<AtomicBool>,
     /// How many connections there are.
     open: Arc<AtomicUsize>,
+    /// Cut them.
+    cuts: Arc<AtomicBool>,
     listens: Option<JoinHandle<()>>,
 }
 
@@ -70,13 +72,17 @@ impl Server {
         let address = listener.local_addr().unwrap();
         let is_over = Arc::new(AtomicBool::new(false));
         let open = Arc::new(AtomicUsize::new(0));
-        let (ends, count) = (is_over.clone(), open.clone());
-        let listens = thread::spawn(move || listen(&listener, &path, &ends, &count));
+        let cuts = Arc::new(AtomicBool::new(false));
+        let shared = (is_over.clone(), open.clone(), cuts.clone());
+        let listens = thread::spawn(move || {
+            listen(&listener, &path, &shared.0, &shared.1, &shared.2);
+        });
         Some(Self {
             folder,
             address,
             is_over,
             open,
+            cuts,
             listens: Some(listens),
         })
     }
@@ -146,6 +152,11 @@ impl Server {
         self.log().matches("Accepted publickey").count()
     }
 
+    /// Cut all connections, as when the server goes down.
+    pub(crate) fn stop_connections(&self) {
+        self.cuts.store(true, Ordering::Release);
+    }
+
     /// Wait until every connection has ended.
     pub(crate) fn wait_until_idle(&self) {
         let until = deadline();
@@ -185,7 +196,13 @@ pub(crate) fn config(targets: impl Into<Vec<Target>>) -> Config {
     }
 }
 
-fn listen(listener: &TcpListener, folder: &Path, is_over: &AtomicBool, open: &AtomicUsize) {
+fn listen(
+    listener: &TcpListener,
+    folder: &Path,
+    is_over: &AtomicBool,
+    open: &AtomicUsize,
+    cuts: &AtomicBool,
+) {
     let log = File::options()
         .create(true)
         .append(true)
@@ -193,6 +210,11 @@ fn listen(listener: &TcpListener, folder: &Path, is_over: &AtomicBool, open: &At
         .unwrap();
     let mut children: Vec<Child> = Vec::new();
     while !is_over.load(Ordering::Acquire) {
+        if cuts.swap(false, Ordering::AcqRel) {
+            for child in &mut children {
+                let _ = child.kill();
+            }
+        }
         children.retain_mut(|child| child.try_wait().unwrap().is_none());
         open.store(children.len(), Ordering::Release);
         let Ok((socket, _)) = listener.accept() else {

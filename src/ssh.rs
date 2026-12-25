@@ -199,12 +199,7 @@ impl Ssh {
 
     /// The same, with a program that asks the questions of `ssh`.
     #[cfg(test)]
-    fn for_tests(
-        folder: Folder,
-        program: Option<PathBuf>,
-        sources: Sources,
-        vault: Vault,
-    ) -> Self {
+    fn for_tests(folder: Folder, program: Option<PathBuf>, sources: Sources, vault: Vault) -> Self {
         let state = State {
             folder,
             program,
@@ -278,9 +273,7 @@ impl Ssh {
         options::check_name(name).map_err(Answer::Unavailable)?;
         let mut place = Place::First;
         loop {
-            let generated = self
-                .generate(config, place)
-                .map_err(Answer::Unavailable)?;
+            let generated = self.generate(config, place).map_err(Answer::Unavailable)?;
             let mut command = Command::new(&self.sources().program);
             command.arg("-F").arg(generated.file.path());
             command.args(options::fixed(version));

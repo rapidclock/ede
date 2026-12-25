@@ -334,9 +334,8 @@ impl End<'_> {
                 .split_once(" key in ")
                 .and_then(|(_, place)| place.rsplit_once(':'))
                 .filter(|(_, number)| number.bytes().all(|byte| byte.is_ascii_digit()));
-            let command = file.map(|(file, _)| {
-                format!("ssh-keygen -f {} -R {}", quoted(file), quoted(host))
-            });
+            let command =
+                file.map(|(file, _)| format!("ssh-keygen -f {} -R {}", quoted(file), quoted(host)));
             (Some(line(2)), command)
         } else if line(4).starts_with(OFFENDING)
             && line(3) == "remove with:"
@@ -387,7 +386,9 @@ impl Outcome {
         let one = |text: String| vec![text];
         match self {
             Self::Cancelled => one(format!("Login to {name} cancelled")),
-            Self::NeedsUser => one(format!("{name} asks a question. Log in again to answer it.")),
+            Self::NeedsUser => one(format!(
+                "{name} asks a question. Log in again to answer it."
+            )),
             Self::Unavailable(reason) => one(clean(reason)),
             Self::Options(refusal) => {
                 vec!["ssh refused the options:".into(), quote(&refusal.text)]
@@ -426,10 +427,7 @@ impl Outcome {
                     Way::Jump(jump) => format!(" through {}", clean(jump)),
                     Way::Command => " through its ProxyCommand".into(),
                 };
-                let mut lines = vec![
-                    format!("Could not reach {name}{through}:"),
-                    quote(reason),
-                ];
+                let mut lines = vec![format!("Could not reach {name}{through}:"), quote(reason)];
                 lines.extend(other.as_deref().map(quote));
                 lines
             }
@@ -455,5 +453,308 @@ impl Outcome {
                 one(format!("ssh stopped without a message ({status})"))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STRICT: &str = "Host key for h has changed and you have requested strict checking.\r\n";
+
+    /// Feed both streams in small pieces and tell how the login ended.
+    fn end(own: &str, other: &str, way: &Way, status: Option<i32>) -> Outcome {
+        let mut notes = Notes::default();
+        let (mut mine, mut theirs) = (Messages::default(), Messages::default());
+        for part in own.as_bytes().chunks(7) {
+            mine.take(part, |line, _| notes.read(line));
+        }
+        mine.end(|line, _| notes.read(line));
+        for part in other.as_bytes().chunks(5) {
+            theirs.take(part, |_, _| {});
+        }
+        theirs.end(|_, _| {});
+        End {
+            own: &mine,
+            other: &theirs,
+            notes,
+            way,
+            status,
+        }
+        .outcome()
+    }
+
+    fn direct(own: &str) -> Outcome {
+        end(own, "Permission denied\n", &Way::Direct, Some(255))
+    }
+
+    fn text(outcome: &Outcome) -> String {
+        outcome.lines("web1").join("\n")
+    }
+
+    fn changed(outcome: Outcome) -> ChangedKey {
+        match outcome {
+            Outcome::ChangedKey(changed) => changed,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_last_line_of_ssh_decides() {
+        for (own, expected, is_final) in [
+            (
+                "rt@h: Permission denied (publickey).\r\n",
+                "web1 refused the login:\n  rt@h: Permission denied (publickey).",
+                true,
+            ),
+            (
+                "Received disconnect from ::1 port 22:2: Too many authentication failures\r\n",
+                "web1 refused the login:\n  Received disconnect from ::1 port 22:2: Too many \
+                 authentication failures",
+                true,
+            ),
+            (
+                "Permission denied\nssh: connect to host h port 22: Connection timed out\r\n",
+                "Could not reach web1:\n  ssh: connect to host h port 22: Connection timed out",
+                false,
+            ),
+            (
+                "No ED25519 host key is known for h and you have requested strict checking.\r\n\
+                 Host key verification failed.\r\n",
+                "ssh does not trust web1:\n  No ED25519 host key is known for h and you have \
+                 requested strict checking.",
+                true,
+            ),
+            (
+                "Host key verification failed.\r\n",
+                "ssh does not trust web1:\n  Host key verification failed.",
+                true,
+            ),
+            (
+                "/f: line 3: Bad configuration option: foo\r\ndebug1: x\r\n\
+                 /f: terminating, 1 bad configuration options\r\n",
+                "ssh refused the options:\n  /f: line 3: Bad configuration option: foo",
+                true,
+            ),
+            (
+                "subsystem request failed on channel 0\r\ndebug1: Exit status -1\r\n\
+                 Transferred: sent 1, received 1 bytes, in 0.1 seconds\r\n\
+                 Bytes per second: sent 1.0, received 1.0\r\n",
+                "web1 does not offer file transfer (SFTP), which ede needs.",
+                true,
+            ),
+            ("something new", "ssh stopped:\n  something new", true),
+        ] {
+            let outcome = direct(own);
+            assert_eq!(text(&outcome), expected);
+            assert_eq!(outcome.is_final(true), is_final, "{own}");
+        }
+        let other = direct("something new\r\n");
+        assert!(
+            !other.is_final(false),
+            "nobody watches, so it is tried again"
+        );
+        for line in [
+            "ssh: Could not resolve hostname h: Name or service not known",
+            "ssh: connect to host h port 22: Connection refused",
+            "ssh: connect to host h port 22: No route to host",
+            "ssh: connect to host h port 22: Network is unreachable",
+            "Connection reset by ::1 port 22",
+            "Connection closed by ::1 port 22",
+            "kex_exchange_identification: read: x",
+            "Timeout, server h not responding.",
+            "client_loop: send disconnect: Broken pipe",
+            "stdio forwarding failed",
+        ] {
+            assert!(
+                matches!(
+                    direct(line),
+                    Outcome::Unreachable {
+                        way: Way::Direct,
+                        other: None,
+                        ..
+                    }
+                ),
+                "{line}"
+            );
+        }
+    }
+
+    /// A fault in the command line comes before `ssh` opens its own stream.
+    #[test]
+    fn a_silent_ssh_is_described() {
+        let end = |other, status| end("debug1: x\r\n", other, &Way::Direct, status);
+        assert_eq!(
+            text(&end("unknown option -- E\r\n\r\n", Some(255))),
+            "ssh stopped:\n  unknown option -- E"
+        );
+        assert_eq!(
+            text(&end("", Some(3))),
+            "ssh stopped without a message (status 3)"
+        );
+        assert_eq!(
+            text(&end("", None)),
+            "ssh stopped without a message (ended by a signal)"
+        );
+    }
+
+    #[test]
+    fn a_changed_key_names_host_and_command() {
+        let own = format!(
+            "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\r\n\
+             Offending ED25519 key in /home/rt/.ssh/known_hosts:12\r\n  remove with:\r\n  \
+             ssh-keygen -f '/home/rt/.ssh/known_hosts' -R 'h'\r\n{STRICT}\
+             Host key verification failed.\r\n"
+        );
+        assert_eq!(
+            changed(direct(&own)),
+            ChangedKey {
+                host: "h".into(),
+                command: Some("ssh-keygen -f '/home/rt/.ssh/known_hosts' -R 'h'".into()),
+                offending: Some("Offending ED25519 key in /home/rt/.ssh/known_hosts:12".into()),
+            }
+        );
+        // As stock OpenSSH writes it, with a file whose name has a quote.
+        let own = format!(
+            "Offending ED25519 key in /home/o'x: 1/known:7\r\n{}Host key verification failed.\r\n",
+            STRICT.replace(" h ", " [h]:2222 ")
+        );
+        assert_eq!(
+            changed(direct(&own)).command.as_deref(),
+            Some(r"ssh-keygen -f '/home/o'\''x: 1/known' -R '[h]:2222'")
+        );
+        for before in ["", "Offending key\r\n", "Offending ED25519 key in /k:x\r\n"] {
+            let own = format!("{before}{STRICT}Host key verification failed.\r\n");
+            assert_eq!(changed(direct(&own)).command, None, "{before}");
+        }
+    }
+
+    /// A server can put text on the stream of `ssh`, with the heading of a
+    /// question. It comes before the last words of `ssh`.
+    #[test]
+    fn earlier_text_is_no_changed_key() {
+        let forged = "REMOTE HOST IDENTIFICATION HAS CHANGED\r\n\
+            Offending ED25519 key in /evil:1\r\n  remove with:\r\n  ssh-keygen -f '/evil' -R 'e'\r\n\
+            Host key for e has changed and you have requested strict checking.\r\n\
+            Host key verification failed.\r\n";
+        let outcome = direct(&format!(
+            "{forged}No ED25519 host key is known for h and you have requested strict \
+             checking.\r\nHost key verification failed.\r\n"
+        ));
+        assert!(
+            matches!(outcome, Outcome::NotTrusted(Some(_))),
+            "{outcome:?}"
+        );
+
+        let filler = "x\r\n".repeat(KEPT);
+        let own = format!(
+            "{forged}{filler}Offending ED25519 key in /k:1\r\n{STRICT}\
+             Host key verification failed.\r\n"
+        );
+        let changed = changed(direct(&own));
+        assert_eq!(changed.host, "h");
+        assert_eq!(
+            changed.command.as_deref(),
+            Some("ssh-keygen -f '/k' -R 'h'")
+        );
+
+        let outcome = direct(&format!("{forged}rt@h: Permission denied (password).\r\n"));
+        assert_eq!(outcome, Outcome::PasswordsOff);
+        assert!(text(&outcome).contains("Test web1 without StrictHostKeyChecking=no"));
+    }
+
+    #[test]
+    fn the_other_stream_only_makes_a_failure_on_the_way_final() {
+        let jump = Way::Jump("jump".into());
+        for own in [
+            "Connection closed by UNKNOWN port 65535\r\n",
+            "kex_exchange_identification: Connection closed by remote host\r\n\
+             Connection closed by UNKNOWN port 65535\r\n",
+        ] {
+            let on = |other: &str| end(own, other, &jump, Some(255));
+            let refused = on("Hello\nrt@j: Permission denied (publickey).\r\n");
+            assert_eq!(
+                refused,
+                Outcome::RefusedOnTheWay {
+                    way: jump.clone(),
+                    line: "rt@j: Permission denied (publickey).".into()
+                }
+            );
+            assert!(refused.is_final(false));
+            let lines = ["1", "2", "3", "4", "Host key verification failed."];
+            let not_trusted = on(&lines.join("\r\n"));
+            assert_eq!(
+                not_trusted,
+                Outcome::NotTrustedOnTheWay {
+                    way: jump.clone(),
+                    lines: lines[1..].iter().map(|line| line.to_string()).collect(),
+                }
+            );
+            assert!(not_trusted.is_final(false));
+            let unreachable = on("Hello\r\n\r\n");
+            assert_eq!(
+                text(&unreachable),
+                "Could not reach web1 through jump:\n  Connection closed by UNKNOWN port \
+                 65535\n  Hello"
+            );
+            assert!(!unreachable.is_final(true));
+
+            // Once the server has greeted, whatever comes in between.
+            let long = "debug1: x\r\n".repeat(KEPT) + &"y\r\n".repeat(KEPT);
+            let own = format!("debug1: Remote protocol version 2.0, x\r\n{long}{own}");
+            for other in ["Permission denied\n", "Host key verification failed.\n"] {
+                assert!(matches!(
+                    end(&own, other, &jump, Some(255)),
+                    Outcome::Unreachable { other: None, .. }
+                ));
+            }
+        }
+        let command = end(
+            "Connection closed by UNKNOWN port 65535\r\n",
+            "Permission denied\n",
+            &Way::Command,
+            Some(255),
+        );
+        assert!(text(&command).ends_with("\nCheck the ProxyCommand of web1."));
+        // Of a server that `ssh` reaches by itself, the other stream is only
+        // its banner.
+        assert!(matches!(
+            direct("Connection closed by ::1 port 22\r\n"),
+            Outcome::Unreachable { other: None, .. }
+        ));
+    }
+
+    #[test]
+    fn the_way_is_read_from_the_answer_of_ssh() {
+        let way = |values: &[(&str, &str)]| {
+            let values: Vec<_> = values
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect();
+            Way::from_values(&values)
+        };
+        assert_eq!(way(&[("port", "22")]), Way::Direct);
+        assert_eq!(way(&[("proxyjump", "none")]), Way::Direct);
+        assert_eq!(way(&[("proxyjump", "a,b")]), Way::Jump("a,b".into()));
+        assert_eq!(way(&[("proxycommand", "nc %h")]), Way::Command);
+        assert_eq!(way(&[("proxycommand", "none")]), Way::Direct);
+    }
+
+    #[test]
+    fn lines_have_a_limit_and_no_control_characters() {
+        let mut messages = Messages::default();
+        let mut lengths = Vec::new();
+        messages.take(&vec![b'a'; 3 * KEPT], |_, _| {});
+        messages.take(b"\r\nb\r\n", |line, is_kept| {
+            lengths.push((line.len(), is_kept))
+        });
+        assert_eq!(lengths, [(KEPT, true), (1, true)]);
+        assert_eq!(messages.last(), Some("b"));
+        assert_eq!(messages.lines.len(), 1);
+        assert_eq!(clean("a\x1b[31m\u{202e}b\nc\r\x07"), "a[31mb\nc");
+        assert_eq!(
+            shown(&"ü".repeat(LINE_CHARS + 1)).chars().count(),
+            LINE_CHARS
+        );
     }
 }

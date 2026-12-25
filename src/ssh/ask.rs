@@ -315,11 +315,7 @@ struct Sending {
 }
 
 /// Take questions until `ends` is closed.
-fn receive(
-    listener: &UnixListener,
-    ends: &UnixStream,
-    mut pass_on: impl FnMut(UnixStream, &[u8]),
-) {
+fn receive(listener: &UnixListener, ends: &UnixStream, mut pass_on: impl FnMut(UnixStream, &[u8])) {
     let mut sending: Vec<Sending> = Vec::new();
     loop {
         let mut pipes = vec![
@@ -550,11 +546,7 @@ fn ask(socket: &Path, token: &OsStr, question: &OsStr) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{
-        pipe::Woken,
-        secret::Vault,
-        tests::Fixture,
-    };
+    use super::super::{pipe::Woken, secret::Vault, tests::Fixture};
     use super::*;
     use crate::test_support::{deadline, timeout};
     use nix::unistd::Pid;
@@ -645,7 +637,10 @@ mod tests {
             "for n in 1 2 3; do \"$SSH_ASKPASS\" \"question $n\" >\"$1/$n\"; echo $? >>\"$1/$n\"; done",
         );
         let first = asking.next();
-        assert_eq!((first.prompt, first.text.as_str()), (Prompt::Text, "question 1"));
+        assert_eq!(
+            (first.prompt, first.text.as_str()),
+            (Prompt::Text, "question 1")
+        );
         assert_eq!(first.from, asking.ssh.child.id());
         assert!(!first.is_gone());
         let vault = Vault::for_tests(true);
@@ -714,7 +709,12 @@ mod tests {
         // The login is over, and then the socket is gone.
         asking.ssh.end(Duration::ZERO, || {});
         let socket = asking.socket();
-        let Asking { desk, ticket, fixture, .. } = asking;
+        let Asking {
+            desk,
+            ticket,
+            fixture,
+            ..
+        } = asking;
         drop(ticket);
         assert!(desk.state().logins.is_empty());
         desk.close();
@@ -810,7 +810,10 @@ mod tests {
             ("(rt web1) Password: ", Other),
             ("(rt web1) rt@web1's password: ", Other),
             ("(web1) Password: ", Other),
-            ("The authenticity of host 'a (::1)' can't be established.\nyes? ", NewServer),
+            (
+                "The authenticity of host 'a (::1)' can't be established.\nyes? ",
+                NewServer,
+            ),
             ("Please type 'yes', 'no' or the fingerprint: ", NewServer),
             ("Please type 'yes' or 'no': ", NewServer),
             ("Please type 'yes' or 'no': no", Other),
