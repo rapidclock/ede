@@ -19,6 +19,18 @@ impl LineIndex {
             total: 0,
         })
     }
+    /// An index that was closed, with the count of its source.
+    pub(super) fn open(file: File, page: usize, total: u64) -> Self {
+        Self {
+            file,
+            page: page as u64,
+            total,
+        }
+    }
+    /// The file with the prefixes.
+    pub(super) fn file(&self) -> &File {
+        &self.file
+    }
     /// Count bytes being appended, recording only completed block prefixes.
     pub fn append(&mut self, start: u64, mut bytes: &[u8]) -> Result<(), Error> {
         let mut offset = start;
@@ -73,8 +85,12 @@ impl LineIndex {
     }
     /// Current on-disk index size.
     pub fn disk_bytes(&self, len: u64) -> u64 {
-        (len / self.page + 1) * 8
+        disk_bytes(len, self.page)
     }
+}
+/// Size of the index of `len` bytes of text in blocks of `page` bytes.
+pub(super) fn disk_bytes(len: u64, page: u64) -> u64 {
+    (len / page + 1) * 8
 }
 
 /// Incremental validator with at most three carried scalar bytes.

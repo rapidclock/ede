@@ -6862,6 +6862,32 @@ fn startup_reports_each_failure_and_falls_back() {
     assert!(process.wait().success());
     process.assert_restored();
 
+    // A pipe fails at the start as well. That a file is not UTF-8 is seen
+    // when it is read, which is when its tab is shown.
+    let pipe = directory.path().join("pipe");
+    nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRUSR).unwrap();
+    let binary = directory.path().join("binary");
+    std::fs::write(&binary, b"\xff\xfe\xfd").unwrap();
+    let mut process =
+        PtyChild::editor_with_args(Some("xterm-256color"), [&a, &pipe, &good, &binary]);
+    process.expect("Open missing-A:");
+    process.send(b"\r");
+    process.expect("Open pipe:");
+    process.send(b"\r");
+    process.expect_absent("Details");
+    process.expect_body("dash body", support::timeout());
+    process.expect_absent("Open binary:");
+    process.send(b"\x1b[19~");
+    process.expect("Open binary:");
+    process.expect("Unsupported text encoding");
+    process.expect("[Close Tab]");
+    process.send(b"\r");
+    process.expect_absent("Details");
+    process.expect_active_tab("! binary");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+
     let mut process = PtyChild::editor_with_args(Some("xterm-256color"), [&a, &b]);
     process.expect("Open missing-A:");
     process.send(b"\r");
@@ -9732,6 +9758,43 @@ fn full_session_benchmark() {
     assert!(medians.iter().all(|&median| median < 250.0), "{medians:?}");
 }
 
+/// How many descriptors the editor in `process` has open.
+#[cfg(target_os = "linux")]
+fn open_descriptors(process: &PtyChild) -> usize {
+    let folder = format!("/proc/{}/fd", process.editor_pid());
+    std::fs::read_dir(folder).unwrap().count()
+}
+
+/// Wait until the editor in `process` has fewer than `limit` descriptors open.
+#[cfg(target_os = "linux")]
+fn expect_descriptors_below(process: &mut PtyChild, limit: usize) {
+    let deadline = support::deadline();
+    while open_descriptors(process) >= limit {
+        process.drain();
+        let open = open_descriptors(process);
+        assert!(Instant::now() < deadline, "{open} descriptors are open");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Change how many descriptors the running editor in `process` may have open.
+#[cfg(target_os = "linux")]
+fn limit_descriptors(process: &PtyChild, soft: u64) {
+    use nix::libc;
+    let pid = process.editor_pid().as_raw();
+    let mut limits = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both pointers are to a valid `rlimit` or null, as prlimit allows.
+    unsafe {
+        let nofile = libc::RLIMIT_NOFILE;
+        assert_eq!(libc::prlimit(pid, nofile, std::ptr::null(), &mut limits), 0);
+        limits.rlim_cur = soft;
+        assert_eq!(libc::prlimit(pid, nofile, &limits, std::ptr::null_mut()), 0);
+    }
+}
+
 /// Hold the returned guard for a test that opens about a hundred tabs or more.
 /// Such tests run one at a time, so that together they do not take every core
 /// from the timing of the tests beside them.
@@ -9769,6 +9832,10 @@ fn a_full_session_survives_quit_and_relaunch() {
     let mut first = PtyChild::editor_with_state(Some("xterm-256color"), &paths, Some(&profile));
     first.expect_body("body f-000", support::timeout());
     first.expect_status("Ready");
+    // Only the tab on screen was loaded.
+    assert_eq!(document_folders(&profile).len(), 1);
+    #[cfg(target_os = "linux")]
+    expect_descriptors_below(&mut first, 40);
     first.send(b"\x1b[C\x1b[C\x1b[C");
     first.expect("Ln 1, Col 4");
     for (label, text) in [("Untitled 1", "scratch one"), ("Untitled 2", "scratch two")] {
@@ -9806,6 +9873,15 @@ fn a_full_session_survives_quit_and_relaunch() {
             second.expect("Ln 1, Col 4");
         }
     }
+    // The tabs used last keep their files open, and the others sleep.
+    assert_eq!(document_folders(&profile).len(), ede::TAB_LIMIT);
+    #[cfg(target_os = "linux")]
+    expect_descriptors_below(&mut second, 80);
+    let awake = |folder: &std::path::PathBuf| !folder.join("view").exists();
+    wait_until(&mut second, "more than 12 tabs stay awake", || {
+        let folders = document_folders(&profile).into_iter();
+        folders.filter(awake).count() <= 12
+    });
     second.send(b"\x1b[19~");
     second.expect_body("scratch one", support::timeout());
     second.send(b"\x11");
@@ -9842,12 +9918,10 @@ fn a_large_file_edits_beside_a_full_session() {
     process.assert_restored();
 }
 
-/// C8: under a hard limit of 256 descriptors, tabs open until descriptors
-/// run out. A tab that gets none reports it, whether from the command line or
-/// New, the earlier tabs keep editing and saving, and Quit restores the
-/// terminal.
+/// Under a hard limit of 256 descriptors a hundred tabs all open, edit and
+/// save, because those that are not in use have no file open.
 #[test]
-fn running_out_of_descriptors_fails_only_the_tab_being_opened() {
+fn a_low_descriptor_limit_does_not_limit_the_tabs() {
     let _turn = full_session_turn();
     let directory = tempfile::tempdir().unwrap();
     let paths = numbered_files(directory.path(), "f", 100);
@@ -9858,18 +9932,13 @@ fn running_out_of_descriptors_fails_only_the_tab_being_opened() {
         None,
         Some(DescriptorLimit::Hard(256)),
     );
-    // Files open in order, and each that could not has its own alert.
-    process.expect("Too many open files");
-    let screen = process.parser.screen().contents();
-    let (_, alert) = screen.split_once("Open f-").unwrap();
-    let failed: usize = alert[..3].parse().unwrap();
-    assert!(failed > 40, "only {failed} tabs opened");
-    for index in failed..paths.len() {
-        let alert = format!("Open f-{index:03}.txt: Too many open files");
-        process.expect(&alert);
-        process.send(b"\x1b");
-        process.expect_absent(&alert);
+    process.expect_body("body f-000", support::timeout());
+    process.expect_status("Ready");
+    for index in 1..paths.len() {
+        process.send(b"\x1b[19~");
+        process.expect_body(&format!("body f-{index:03}"), support::timeout());
     }
+    process.send(b"\x1b[19~");
     process.expect_body("body f-000", support::timeout());
     process.send(b"kept \x13");
     process.expect_body("kept body f-000", support::timeout());
@@ -9878,12 +9947,62 @@ fn running_out_of_descriptors_fails_only_the_tab_being_opened() {
         std::fs::read_to_string(&paths[0]).unwrap(),
         "kept body f-000\n"
     );
+    process.expect_absent("Too many open files");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// C10: when descriptors run out, the tab that is shown says so and keeps its
+/// text, and it is shown by itself once there are some again. The other tabs
+/// are not harmed.
+#[cfg(target_os = "linux")]
+#[test]
+fn running_out_of_descriptors_fails_only_the_tab_being_shown() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("state");
+    let paths = numbered_files(directory.path(), "f", 20);
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), &paths, Some(&profile));
+    process.expect_body("body f-000", support::timeout());
+    process.expect_status("Ready");
+    process.send(b"mine ");
+    process.expect_body("mine body f-000", support::timeout());
+    for index in 1..paths.len() - 1 {
+        process.send(b"\x1b[19~");
+        process.expect_body(&format!("body f-{index:03}"), support::timeout());
+    }
+    let asleep = |folder: &std::path::PathBuf| folder.join("view").exists();
+    wait_until(&mut process, "no tab went to sleep", || {
+        document_folders(&profile).iter().any(asleep)
+    });
+
+    // One that was never loaded, and New.
+    limit_descriptors(&process, 32);
     process.send(b"\x1b[19~");
-    process.expect_body("body f-001", support::timeout());
+    process.expect("Too many open files");
+    process.send(b"\x1b");
+    process.expect_absent("┌ Details");
     process.send(b"\x0e");
     process.expect("Too many open files");
     process.send(b"\x1b");
     process.expect_absent("┌ Details");
+    // One that sleeps, with edits that were not saved.
+    process.send(b"\x1b[19~");
+    process.expect("┌ Details");
+    process.send(b"\x1b");
+    process.expect_absent("┌ Details");
+    process.expect_active_tab("* f-000.txt");
+    process.expect_status("Too many open files");
+    limit_descriptors(&process, 1024);
+    process.expect_body("mine body f-000", support::timeout());
+    process.send(b"all \x13");
+    process.expect_body("mine all body f-000", support::timeout());
+    process.expect_status("Saved");
+    assert_eq!(
+        std::fs::read_to_string(&paths[0]).unwrap(),
+        "mine all body f-000\n"
+    );
+    process.send(b"\x1b[19~");
     process.expect_body("body f-001", support::timeout());
     process.send(b"\x11");
     assert!(process.wait().success());
@@ -9891,9 +10010,8 @@ fn running_out_of_descriptors_fails_only_the_tab_being_opened() {
 }
 
 /// C11: one window attaches three full sessions in turn and returns to the
-/// first under a soft limit of 256 descriptors. Tabs in each open and edit,
-/// and at least 256 descriptors stay free, more than three full sessions of
-/// 64 tabs left of the 1,024 asked for before.
+/// first. Tabs in each open and edit, and only those that were used have files
+/// open.
 #[test]
 fn a_window_visits_three_full_sessions() {
     let _turn = full_session_turn();
@@ -9919,7 +10037,6 @@ fn a_window_visits_three_full_sessions() {
     for (index, name) in names.iter().enumerate() {
         window.choose_session(&format!("Session {}", index + 1));
         window.expect_body(&format!("body {name}-000"), support::timeout());
-        // Tabs load in order, so the last one shows once all have opened.
         window.send(b"\x1b[18~");
         window.expect_body(&format!("body {name}-149"), support::timeout());
         // The text can be a read-only preview, which takes no input yet.
@@ -9932,20 +10049,7 @@ fn a_window_visits_three_full_sessions() {
         window.expect_absent("↑ ");
     }
     #[cfg(target_os = "linux")]
-    {
-        let process = std::path::PathBuf::from(format!("/proc/{}", window.editor_pid()));
-        let open = std::fs::read_dir(process.join("fd")).unwrap().count();
-        let limits = std::fs::read_to_string(process.join("limits")).unwrap();
-        let soft: usize = limits
-            .lines()
-            .find_map(|line| line.strip_prefix("Max open files"))
-            .and_then(|line| line.split_whitespace().next())
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert!(open >= 3 * 4 * ede::TAB_LIMIT, "{open} descriptors");
-        assert!(soft - open >= 256, "{open} of {soft} descriptors");
-    }
+    expect_descriptors_below(&mut window, 80);
     window.choose_session("Session 1");
     window.expect_body("new body one-149", support::timeout());
     window.send(b"\x11");
@@ -12693,12 +12797,23 @@ fn a_killed_instance_is_cleared_by_the_next_start() {
                     entries(&files).len() > 1
                 });
             }
-            Killed::TwentyTabs | Killed::Replacing => {
+            Killed::TwentyTabs => {
                 process.expect_body("apple 0", support::timeout());
                 process.expect_status("Ready");
-                wait_until(&mut process, "not every Tab was loaded", || {
-                    document_folders(&profile).len() >= count
+                for index in 1..count {
+                    process.send(b"\x1b[19~");
+                    process.expect_body(&format!("apple {index}"), support::timeout());
+                }
+                // Tabs that sleep leave their files behind as well.
+                wait_until(&mut process, "no Tab went to sleep", || {
+                    let folders = document_folders(&profile);
+                    let asleep = |folder: &&std::path::PathBuf| folder.join("view").exists();
+                    folders.iter().filter(asleep).count() >= count - 12
                 });
+            }
+            Killed::Replacing => {
+                process.expect_body("apple 0", support::timeout());
+                process.expect_status("Ready");
             }
         }
         if killed == Killed::Replacing {
@@ -12793,9 +12908,12 @@ fn a_second_instance_leaves_the_working_files_of_the_first() {
     let mut first = PtyChild::editor_with_state(Some("xterm-256color"), &paths, Some(&profile));
     first.expect_body("first text", support::timeout());
     first.expect_status("Ready");
-    wait_until(&mut first, "not every Tab was loaded", || {
-        document_folders(&profile).len() == 2
-    });
+    first.send(b"\x1b[19~");
+    first.expect_body("second text", support::timeout());
+    first.expect_status("Ready");
+    first.send(b"\x1b[18~");
+    first.expect_body("first text", support::timeout());
+    assert_eq!(document_folders(&profile).len(), 2);
     let [instance] = instance_folders(&profile).try_into().unwrap();
     let files = |folder: &std::path::Path| {
         let mut names: Vec<_> = entries(folder)

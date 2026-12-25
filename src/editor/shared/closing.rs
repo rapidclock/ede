@@ -176,7 +176,7 @@ impl Coordinator {
         let mut blockers = survey.blockers.clone();
         let mut files = 0;
         for tab in self.tabs.iter().filter(|tab| tab.scope == Some(id)) {
-            let Some(state) = self.state(tab.id) else {
+            let Some(state) = self.state_of(tab) else {
                 continue;
             };
             let label = &tab.label;
@@ -281,7 +281,7 @@ impl Coordinator {
                 })
                 .map(|tab| {
                     let revision = self
-                        .state(tab.id)
+                        .state_of(tab)
                         .and_then(|state| state.info.as_ref())
                         .map(|info| info.revision);
                     (tab.id, revision)
@@ -389,7 +389,7 @@ impl Coordinator {
             .iter()
             .filter(|tab| tab.scope == Some(target) && !approved.contains_key(&tab.id))
             .find(|tab| {
-                self.state(tab.id).is_some_and(|state| {
+                self.state_of(tab).is_some_and(|state| {
                     state
                         .screen
                         .stream
@@ -620,7 +620,7 @@ impl Coordinator {
         let mut pending = Vec::new();
         let shared = self.shared.as_ref().ok_or(Error::Closed)?;
         for tab in self.tabs.iter().filter(|tab| tab.scope == Some(target)) {
-            let state = self.state(tab.id).ok_or(Error::Closed)?;
+            let state = self.state_of(tab).ok_or(Error::Closed)?;
             if self.saving_for(tab.id)
                 || self.queued_for(tab.id)
                 || state.uncertain.is_some()
@@ -674,7 +674,10 @@ impl Coordinator {
                 continue;
             }
             if attached.loaded != Some(attached.authority()) {
-                if state.screen.document.is_some() {
+                // One that is asleep has no text that the catalog does not have.
+                if state.screen.document.is_some()
+                    && state.rest == crate::editor::session::Rest::Awake
+                {
                     return Err(io::Error::other("A scratch is refreshing. Retry Close.").into());
                 }
                 continue;
@@ -1450,6 +1453,58 @@ pub(in crate::editor) mod tests {
             .unwrap();
         assert_eq!(view.tabs.len(), 2);
         relaunched.poll_background();
+    }
+
+    /// A sleeping scratch that another window has changed does not hold up Move
+    /// All: the newer text moves, and is there when the tab is shown.
+    #[test]
+    fn move_all_takes_a_sleeping_scratch_that_changed() {
+        use crate::editor::{session::Rest, shared::tests::settle};
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("mine".into())).unwrap();
+        let scratch = local.tab.screen.tab.unwrap();
+        local.action(Action::New).unwrap();
+        local.awake_limit = 1;
+        local.shared.as_mut().unwrap().checkpoint_due = Instant::now();
+        let rest = |local: &Coordinator| local.state(scratch).unwrap().rest;
+        settle(&mut local, |local| rest(local) == Rest::Asleep);
+
+        let (mut peer, _peer_inbox) = window(&options, false);
+        peer.attach_session(Some(target)).unwrap();
+        let row = |local: &Coordinator, id| {
+            let tab = local.tabs.iter().find(|tab| tab.id == id).unwrap();
+            tab.shared.as_ref().map(|shared| shared.row.id)
+        };
+        let same = peer.tabs.iter().map(|tab| tab.id);
+        let same: Vec<_> = same
+            .filter(|id| row(&peer, *id) == row(&local, scratch))
+            .collect();
+        let same = same[0];
+        peer.switch_tab(same).unwrap();
+        settle(&mut peer, |peer| !peer.tab.screen.loading);
+        peer.action(Action::Command(Command::SelectAll)).unwrap();
+        peer.action(Action::Insert("theirs".into())).unwrap();
+        peer.shared.as_mut().unwrap().checkpoint_due = Instant::now();
+        settle(&mut peer, |peer| !peer.awaits_checkpoint(same));
+        settle(&mut local, |local| local.awaits_refresh(scratch));
+        drop(peer);
+
+        let default = sessions(&local)[0].clone();
+        let summary = survey(&mut local, &inbox, target);
+        local.close_command(CloseCommand::Choose(
+            summary.plan,
+            CloseChoice::MoveAll(default.id, default.membership),
+        ));
+        closed(&mut local, &inbox).unwrap();
+        local.switch_tab(scratch).unwrap();
+        settle(&mut local, |local| {
+            local.tab.info.as_ref().unwrap().len == 6
+        });
+        assert_eq!(contents(&mut local), "theirs");
     }
 
     /// Tabs that Move All brings into the session on the screen are at once where
@@ -2683,6 +2738,7 @@ pub(in crate::editor) mod tests {
         let summary = survey(&mut peer, &peer_inbox, target);
         assert!(summary.blockers.is_empty(), "{:?}", summary.blockers);
         // The load starts here and completes only after the close commits.
+        peer.load_wait = Duration::ZERO;
         peer.attach_session(Some(target)).unwrap();
         let moved = peer.tab.screen.tab.unwrap();
         peer.poll_opens().unwrap();

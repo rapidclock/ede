@@ -20,6 +20,19 @@ pub(super) struct History {
     pub cursor: u64,
     pub end: u64,
 }
+/// A [`History`] whose file is closed.
+#[derive(Clone, Copy)]
+pub(super) struct ClosedHistory {
+    pub begin: u64,
+    pub cursor: u64,
+    pub end: u64,
+}
+impl ClosedHistory {
+    /// The shortest that the file can be: the records that can still be read.
+    pub(super) fn length(&self) -> u64 {
+        (self.end + 1).saturating_mul(64)
+    }
+}
 impl History {
     /// Start history at one accepted state.
     pub fn new(file: File, state: State) -> Result<Self, Error> {
@@ -31,6 +44,27 @@ impl History {
         };
         history.write(0, state, 0)?;
         Ok(history)
+    }
+    /// A history that was closed, at the same place.
+    pub(super) fn open(file: File, closed: ClosedHistory) -> Self {
+        Self {
+            file,
+            begin: closed.begin,
+            cursor: closed.cursor,
+            end: closed.end,
+        }
+    }
+    /// What is needed besides the file to have this history again.
+    pub(super) fn closed(&self) -> ClosedHistory {
+        ClosedHistory {
+            begin: self.begin,
+            cursor: self.cursor,
+            end: self.end,
+        }
+    }
+    /// The file with the records.
+    pub(super) fn file(&self) -> &File {
+        &self.file
     }
     /// Capture immutable records and branch positions without copying on the owner.
     pub(super) fn reader(&self) -> Result<Self, Error> {

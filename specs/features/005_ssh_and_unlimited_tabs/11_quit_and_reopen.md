@@ -10,9 +10,9 @@ are **not connected**. ede connects to none of them by itself. Each has a
 **Reconnect** button, and each must be reconnected before it can be used.
 When the user quits while a server is not connected, unsaved edits to that
 server's files can be **kept**: they are stored on this computer and come
-back when the Session is reconnected. ede never writes them over a file
-that changed on the server meanwhile: Save then stops with the choices of
-a save conflict.
+back when the Session is reconnected. When the file changed on the server
+meanwhile, ede says so, and Save asks before it replaces anything: its
+dialog has the choices of a save conflict and a fourth one, **Overwrite**.
 
 This replaces the "Until stage 11" texts of stages 07 and 08.
 
@@ -160,7 +160,9 @@ shown:
    | The same as the base | Status: `Restored your kept edits to NAME`. Save works as usual. |
    | The same as the text of the cut-off save | That save had happened. Its text becomes the base, the kept text stays on top of it as unsaved edits, and the status is the same. Save works as usual. |
    | The same as the kept text | The edits are already there (someone made the same change, or the cut-off save wrote exactly this text). The Tab is clean: `NAME on web1 already has your kept edits`. |
-   | Different from all of them, or gone | Status: `Restored your kept edits to NAME. The file changed on web1 meanwhile, so Save will not replace it.` Save then stops with the conflict dialog of stage 07 (**Keep Editing**, **Open Saved Version**, **Save As**). There is no choice that writes over the changed file, as there is none in 0.4.0. |
+   | A regular file that differs from all of them | Status: `Restored your kept edits to NAME. The file changed on web1 meanwhile, Save asks before it replaces it.` The Tab gets the mark *changed meanwhile*, and what ede just read becomes the *warned version*. Save then asks: see [Save after the file changed](#save-after-the-file-changed). |
+   | Gone | Status: `Restored your kept edits to NAME. The file is gone from web1, Save As writes it again.` The Tab gets the mark, without a warned version. |
+   | Not to be compared: no longer a regular file, reached through a link that now leads elsewhere, or the read is refused or fails | Status: `Restored your kept edits to NAME. The file on web1 could not be compared (REASON), so Save will not replace it.` REASON is `not a regular file`, `its link leads elsewhere`, or the text stage 07 gives for a failed read. The Tab gets the mark, without a warned version. |
 
    In the first three cases ede notes the values the server's file has
    **now** (size, time, permissions, owner, group) for the next save's
@@ -179,10 +181,11 @@ shown:
 **How kept edits end.** The row stops pointing to them, and the store
 removes them, when:
 
-- the Tab is saved to the server, or by Save As, **by an Instance that
-  had restored them into the Tab**. A save by another Instance, which had
-  the Tab loaded without them, writes that Instance's text and leaves the
-  kept edits kept;
+- the Tab is saved to the server (by Save or by Overwrite), or by Save
+  As, **by an Instance that had restored them into the Tab**. A save by
+  another Instance, which had
+  the Tab loaded without them, writes that Instance's text and leaves
+  the kept edits kept;
 - step 2 finds the server's file equal to the kept text;
 - the user discards: closing the Tab asks `This Tab has kept edits that
   are not on web1. Discard them?` with `[Save Copy to This Computer…]
@@ -204,7 +207,174 @@ copy. The first save by such an Instance ends them, and another window's
 later save meets the conflict check, as two windows on one file do today.
 An Instance that had the Tab loaded before the edits were kept (a second
 window that stayed open while the first quit) does not get them and does
-not end them.
+not end them. The mark *changed meanwhile* and the warned version are each
+Instance's own. When two Instances have the mark and one overwrites, the
+other's Save finds that the file changed again and asks anew.
+
+## Save after the file changed
+
+The user decided that kept edits can be put over a file that changed on
+the server meanwhile, in one deliberate step ([decision
+25](overview.md#by-the-user)). Only a Tab with the mark *changed
+meanwhile* gets this choice. Every other conflict of a server Tab (stages
+07 and 08) and every conflict on this computer keeps the three choices of
+0.4.0.
+
+**The mark** is set by step 2 of "Coming back" in its last three rows,
+for the Tab in this Instance. It is not saved: the kept edits stay kept,
+so the next Reconnect after a quit or a crash compares and warns again.
+It ends when this Instance saves the Tab (by Overwrite or by Save As),
+closes it, or discards the kept edits. From then on the Tab is like any
+other server Tab.
+
+**The warned version** is the server's file as the user was last told
+about it: its bytes, its path as `REALPATH` answered, and its size, time,
+permissions, owner and group. The bytes are in a file of their own in the
+Instance's `work` folder (stage 01), outside the folder of the Tab's
+document. ede opens that file only to write it and to compare with it,
+and closes it again. The rest is kept in memory with the mark. Step 2
+sets the warned version, and each opening of the dialog below sets it
+again. It is removed with the mark. Both stay with a Tab that sleeps: the
+folder of a sleeping Tab's document still holds exactly the five files of
+[stage 03](03_sleeping_tabs.md#every-working-file-keeps-a-name), and no
+descriptor is open for the Tab.
+
+While the mark is set:
+
+- **Save writes nothing.** It reads what the server has at the Tab's path
+  now and opens the dialog. While the Connection is not Connected, the
+  Save waits as stage 08 says and asks when the Connection is back.
+- At Quit, **Save** for such a Tab opens the dialog too and the quit
+  stops, as a conflict stops it in 0.4.0.
+- The check for changes by others never refreshes the Tab, also when Undo
+  has returned its text to the base.
+
+### The dialog
+
+When the server has a regular file at the Tab's path, the link (if any)
+still leads where it led, and ede has read the file in full:
+
+```text
+┌ Save conflict — work retained ───────────────────────────────────────┐
+│app.conf changed on web1 while your edits were kept.                  │
+│On web1 now: 1,204 bytes, changed 2026-12-24 11:02.                   │
+│Your edits are still in this tab. Overwrite puts your text over the   │
+│file. The change made meanwhile is lost.                              │
+│ >Keep Editing<  [Open Saved Version]  [Save As]  [Overwrite]         │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+- First line: `NAME changed on web1 while your edits were kept.` When
+  there was a warned version and what ede read now differs from it in
+  bytes or in a noted value: `NAME changed again on web1.`
+- Second line: the size and the time of what ede just read, the time in
+  this computer's local time to the minute. This is the version the
+  dialog is about; it becomes the warned version.
+- The other lines are as shown.
+- The buttons stand in this order. **Keep Editing has the focus every
+  time the dialog opens**, also when it opens again after a further
+  change. Enter and Escape therefore keep editing.
+- **Overwrite** has no key of its own. It acts only on a click, or on
+  Enter or Space while it has the focus, and the focus reaches it only
+  when the user moves it there. So no single key press in the editor or
+  in the dialog replaces a file. Its label is red, like Discard and
+  Delete.
+- There is no second question after Overwrite: this dialog is the
+  question.
+- The row of four as drawn above needs 61 cells inside the border. A
+  dialog narrower than 63 columns, its border included, uses the two rows
+  of 0.4.0's narrow form: Keep Editing above, the other three below in
+  this order.
+- **Keep Editing** closes the dialog and changes nothing. **Open Saved
+  Version** and **Save As** are those of
+  [stage 07](07_server_files.md#conflicts).
+
+When the server has nothing that Overwrite could replace, the dialog has
+the three buttons of 0.4.0 and no Overwrite. Its first line gives the
+reason, the second reads `Your edits are still in this tab. Save As
+writes them to a file on web1.`
+
+| The server has | First line |
+| --- | --- |
+| No file at the path | `NAME is gone from web1.` |
+| Something that is not a regular file | `NAME on web1 is not a regular file any more.` |
+| A link that now leads elsewhere | `The link NAME on web1 leads elsewhere now.` |
+| A file ede can not read in full | `NAME on web1 could not be read: REASON.` |
+
+The mark stays, and the warned version is dropped. A later Save looks
+again, so a file that is back gets the dialog with Overwrite. A file that
+is gone is not made again by Overwrite: Save As under the same name does
+that, as the name is free.
+
+### Overwrite
+
+Overwrite is a save of [stage 07](07_server_files.md#saving) with every
+step of it, and with one difference: where steps 1 and 7 compare the
+server's file with what ede noted for the Tab, they compare it with the
+**warned version**. So ede replaces the version the dialog named and no
+other.
+
+- Step 1: `REALPATH` must answer the warned version's path, `LSTAT` must
+  show a regular file with its size, time, permissions, owner and group,
+  and the bytes ede reads must equal its bytes.
+- Step 2 judges the file as it is now: a second hard link, special
+  permission bits, an ACL or an unusable answer refuse with their texts,
+  and so does a server without `posix-rename@openssh.com`.
+- Step 5 gives the new file the permissions, owner and group of the file
+  it replaces, which are the warned version's and not the base's.
+- Steps 3, 4, 6, 8 and 9 are unchanged: room, a new `.ede-save-` file
+  beside the old one, the sync and the close, one swap, the confirmation.
+  Step 7 takes its lock as in stage 07 and keeps it through step 9.
+- The text written is the Tab's text as it stands when Overwrite is
+  pressed: the kept text with every edit made since.
+
+**When it succeeds.** Status: `Saved NAME to web1 over the changed
+file`.
+
+- The Tab's saved version is the text written, and ede notes the values
+  of step 9 for the next save. The unsaved mark is gone.
+- The undo history stays whole. Undo still steps back through the edits
+  to the base's text, and a Tab undone that way has its unsaved mark, as
+  after any save.
+- The kept edits end: the row stops pointing to the stored files and the
+  store removes them.
+- The mark and the warned version end. A later conflict of this Tab has
+  three buttons.
+
+**When the file is no longer the warned version** (step 1 or step 7
+finds a difference): nothing is replaced, and ede removes its new file.
+ede reads what the server has now and the dialog opens again, with
+`changed again` and Overwrite when there is a regular file it could
+read, else with three buttons and the reason. A second Overwrite then
+replaces that newer version, after the user was told about it.
+
+**When a step fails otherwise** (no room, permissions that can not be
+carried, a file ede does not replace): as for any save of stage 07.
+Nothing is replaced, and the Tab keeps its edits, the mark and the kept
+edits.
+
+**When the connection drops.** An Overwrite is never made later by
+itself: the press was given for one version at one moment.
+
+- Not Connected when Overwrite is pressed, or cut before the swap was
+  sent: nothing is replaced and nothing waits. Status: `Overwrite of NAME
+  did not happen: web1 is not connected. Save again when it is back.` The
+  Tab keeps its edits, the mark and the kept edits. The unfinished
+  `.ede-save-` file is removed at the next login (stage 07).
+- Cut after the swap was sent, before its answer or the confirmation
+  arrived: the uncertain save of [stage
+  08](08_dropped_connections.md#a-save-that-was-cut-off), with its
+  status. After the reconnect ede reads the server's file and compares:
+
+  | The server's file is | Then |
+  | --- | --- |
+  | The text ede was writing | The Overwrite happened: everything under "When it succeeds". |
+  | Still the warned version | It did not happen and is not tried again. Status: `Overwrite of NAME did not happen. Save again to be asked again.` |
+  | Anything else, or gone | The dialog opens again, as when the file is no longer the warned version. |
+
+- At Quit, an Overwrite that was cut off and not yet checked counts as
+  any cut-off save: Keep Edits stores the text it was writing as the
+  third file, and "Coming back" tells whether it had happened.
 
 ## Saved state
 
@@ -234,10 +404,11 @@ remembered is gone, and the next launch shows the Sessions not connected.
 
 "Sessions": a part on servers after a restart (dimmed, Reconnect per
 Session, nothing connects by itself). "Quit": keeping edits, where they
-are stored, the outcomes when they come back, that Save never replaces a
-file that changed meanwhile, how they end, Save Copy to This Computer as
-the way to get kept text out without the server, and that a crash still
-loses edits that were never kept.
+are stored, the outcomes when they come back, that Save asks before it
+replaces a file that changed meanwhile, what Overwrite does and that
+only kept edits have it, how they end, Save Copy to This Computer as the
+way to get kept text out without the server, and that a crash still loses
+edits that were never kept.
 
 ## Acceptance and checks
 
@@ -249,7 +420,7 @@ loses edits that were never kept.
 | C4 | **No schedule before Reconnect.** With the server refused, a not connected Session makes no attempt for an hour of controlled clock. |
 | C5 | **Rename, close, move while not connected** work and send nothing. |
 | C6 | **Keep and restore.** Cut the connection, edit two server Tabs, Quit, Keep Edits for both; the profile holds the four stored files, synced (fault hook order: files before row). Relaunch: both Tabs show the unsaved mark while not connected. Reconnect: each shows the kept text when shown, one Undo returns to the base, Save writes it, and the stored files are removed. |
-| C7 | **The outcomes.** With the server's file unchanged, equal to the kept text, changed otherwise, and removed: each status text, the clean Tab in the second case, and the conflict dialog at Save in the third and fourth, after which the server's file is still the other party's. With the server's file unchanged in content but with a newer time (`touch`), the edits are restored and Save succeeds without a conflict. |
+| C7 | **The outcomes.** With the server's file unchanged, equal to the kept text, changed otherwise, and removed: each status text, the clean Tab in the second case, at Save the dialog with Overwrite in the third and the dialog with three buttons in the fourth; after Keep Editing the server's file is still as the other party left it. Replaced by a folder, reached through a redirected link, and made unreadable (`chmod 000`): the third status text with its reason and three buttons at Save. With the server's file unchanged in content but with a newer time (`touch`), the edits are restored and Save succeeds without a conflict. |
 | C8 | **Cut-off save, then Quit.** A save cut after the swap was sent (both cases of stage 08's stand-in), then Quit with Keep Edits, relaunch, Reconnect: when the swap had happened the Tab is clean; when not, the edits are restored. **With further edits after the cut-off save**, then Quit and Keep: three files are stored; when the swap had happened, the Tab comes back with the saved text as its base and the further edits unsaved, and Save succeeds without a conflict; when not, the base is the old text and Save succeeds too. |
 | C9 | **Discard and Cancel.** Discard at the question leaves no stored file. Cancel keeps ede running with the edits. Closing a Tab with kept edits asks and discards; Close Session lists them with its line. **Without the server:** in a not connected Session, with the server unreachable, Save Copy to This Computer writes a Tab's kept text and an untitled Tab's text to local files byte for byte, starts no `ssh`, and leaves the kept edits kept; the same from the discard question, which then is still open. |
 | C10 | **Kept twice.** Keep, relaunch, Reconnect, edit further, cut, Quit, Keep: one pair of stored files, with the newer text. |
@@ -257,9 +428,15 @@ loses edits that were never kept.
 | C12 | **Failures.** No room for the stored files: the question stays with the reason and nothing is half stored. A stored file shortened or with a flipped bit: the Tab opens from the server with its status text and the files stay. |
 | C13 | **Every row of the table** "Quit and kill in every state", each ended by Quit and by `kill -9`, followed by a relaunch: Sessions not connected, no `ssh` left, working files gone after the next start, and the server's files whole. |
 | C14 | **Saved state.** Round trip of Tab kind `5`; the audit refuses it in a local Session and with a missing stored file; the sweep keeps referenced files and removes them once the row is plain again. |
-| C15 | **Two Instances.** A second Instance opened while the first is connected shows the Session not connected until its own Reconnect. Both restore the same kept edits; after one saves, the other's save meets the conflict dialog. **A window that never had them:** Instances A and B have the Tab loaded, the connection is cut, A edits, quits and keeps; B reconnects and saves its own text: the row still has the kept edits and the stored files; A's relaunch and Reconnect restores them and reports that the file changed meanwhile. |
+| C15 | **Two Instances.** A second Instance opened while the first is connected shows the Session not connected until its own Reconnect. Both restore the same kept edits; after one saves, the other's save meets the conflict dialog. **A window that never had them:** Instances A and B have the Tab loaded, the connection is cut, A edits, quits and keeps; B reconnects and saves its own text: the row still has the kept edits and the stored files; A's relaunch and Reconnect restores them and reports that the file changed meanwhile; A's Save offers Overwrite. |
 | C16 | **Nothing secret stored.** After a run with a remembered password and kept edits, the profile holds the kept text and no trace of the password (the search of stage 06). |
-| C17 | Terminal tests: quit while cut with Keep Edits, relaunch, Reconnect from the Sessions pane, see the text, save. |
+| C17 | Terminal tests: quit while cut with Keep Edits, relaunch, Reconnect from the Sessions pane, see the text, save. The same with the file changed on the server meanwhile: the status line, Save, the dialog, Enter (nothing replaced), Save again, the focus moved to Overwrite, Enter, and the server's file has the text. |
+| C18 | **The dialog.** Interface tests with the file changed meanwhile: the three lines of text with the size and time of the server's file, the four buttons in their order, Overwrite in red, in one row in a terminal of 100 columns and in two rows (Keep Editing above the other three) in one of 60 columns. Keep Editing has the focus when the dialog opens and when it opens again. Enter, Escape and every other single key pressed on the fresh dialog (a table of all keys ede reads) leave the server's file untouched: the test proxy sees no request that writes. A Save key held down from the editor, repeating 50 times, replaces nothing. Overwrite acts on a click and on Enter or Space with the focus on it. At Quit, Save for the Tab opens the dialog and ede keeps running. The three-button form with each of its four first lines. |
+| C19 | **Overwrite replaces.** The other party changed the content and the permissions (0640 where the base had 0644). Restore, type one more line, Save, Overwrite: the server's file is the Tab's text byte for byte (kept text and the new line), with mode 0640 and the other party's owner and group, no `.ede-save-` file is left, the status text is shown, the Tab is clean, Undo steps back to the base's text and sets the unsaved mark, the stored files are gone and the row is plain, and a relaunch with Reconnect restores nothing. Then the other party changes the file again and the Tab is edited: Save gives three buttons. |
+| C20 | **Only the warned version.** With fault hooks, the other party changes the file between the dialog's opening and the press: new content with a new time; new content with the same size and the same whole-second time; permissions only; and between steps 4 and 7. Each time nothing is replaced, the server's file is the other party's newest, no `.ede-save-` file is left, and the dialog opens again with `changed again`, the new size and time, and the focus on Keep Editing; Overwrite there replaces that version. A change between the restore and the first Save gives `changed again` in the first dialog. File removed, replaced by a folder, link redirected, `chmod 000` between the opening and the press: three buttons with the reason, nothing replaced and nothing created; with the file put back, the next Save offers Overwrite. |
+| C21 | **The steps of a save, and drops.** The connection is cut at each step of an Overwrite (fault hook of stage 07): the server's file is byte for byte the warned version or the Tab's text, never anything else. For every cut before the swap was sent: the status text, and after restore no request that writes is sent for 2 minutes of controlled clock, the file is still the other party's, the Tab has its edits and the mark, the stored files are there, the leftover file is gone after the login, and Save asks again. Overwrite pressed while the proxy refuses: the same. For a cut after the swap was sent, each row of the table (the stand-in server decides whether the swap happened; in the third the other party writes during the cut). Then Quit with Keep Edits in the uncertain state, relaunch, Reconnect: clean when the swap had happened, restored with the warning when not. With a second hard link, a set-group-ID bit or an ACL on the changed file, and against a server without `posix-rename@openssh.com`, Overwrite refuses with the text of stage 07 and the file is untouched. |
+| C22 | **Nothing else gets the button.** Three buttons, and no way to Overwrite, in: a conflict of a server Tab that never had kept edits (stage 07's C5); a waiting save after a drop (stage 08's C8); the third row of a cut-off save in the same run (stage 08's C9); a Tab whose kept edits were restored onto an unchanged file and whose file the other party changed afterwards; the second Instance of C15's first case; a file on this computer. |
+| C23 | **Marks.** Two Instances restore the same kept edits onto a changed file; one overwrites; the other's Save shows `changed again` with the first one's text as the version, and its Overwrite replaces that. `kill -9` with the mark set: the next Reconnect warns again. With the mark set, one Undo (the text equals the base) and 12 seconds on screen: the Tab is not refreshed, and Redo brings the kept text back. A marked Tab that slept and woke still asks at Save. Save As from the dialog ends the mark and the kept edits. |
 | Regression | The commands of stage 05; the 0.4.0 tests of Quit, Close Session and the Sessions pane. |
 
 Mutation checks:
@@ -279,6 +456,25 @@ Mutation checks:
 - With the old noted values kept after a restore, C7's `touch` case
   meets a conflict.
 - With Save Copy disabled while not connected, C9's last case fails.
+- With the dialog opened with the focus on Overwrite, C18 fails (Enter
+  replaces the file).
+- With a key bound to Overwrite, C18's table of keys fails.
+- With step 1 of Overwrite skipped, C20 fails: the other party's newest
+  text is lost.
+- With step 1 of Overwrite comparing size and time without the bytes,
+  C20's same-second case fails.
+- With step 7 of Overwrite comparing with the Tab's base, or skipped,
+  C20's case between steps 4 and 7 fails.
+- With Overwrite making a file where none is, C20's removed case fails.
+- With the new file given the base's permissions, C19 fails.
+- With the stored files or the mark left after an Overwrite, C19 fails.
+- With a cut Overwrite queued like a waiting save, C21 fails: the file
+  is replaced after the restore.
+- With the swap of Overwrite done as remove-then-rename, C21 fails.
+- With the button shown for every conflict of a server Tab, C22 fails.
+- With the mark set whenever kept edits are restored, C22's fourth case
+  fails.
+- With the refresh check left on for a marked Tab, C23 fails.
 
 ## Validation record
 

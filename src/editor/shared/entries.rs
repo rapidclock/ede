@@ -376,14 +376,8 @@ impl Coordinator {
         if !directory {
             // The file exists now; a failure to open it is reported like any
             // other open failure, in its tab.
-            match self.add_named(&path, true) {
-                Ok(()) => {
-                    if self.tab.screen.loading
-                        && let Some(tab) = self.tab.screen.tab
-                    {
-                        self.active_open_admission = Some((tab, self.active_sequence));
-                    }
-                }
+            match self.open_and_show(&path) {
+                Ok(()) => {}
                 Err(error) => {
                     // No tab could be admitted (for example, out of memory
                     // for its history): take back the empty file this call
@@ -415,7 +409,7 @@ impl Coordinator {
         }
     }
 
-    fn rename_entry(&mut self, from: &Path, name: &OsStr) -> Result<PathBuf, String> {
+    pub(super) fn rename_entry(&mut self, from: &Path, name: &OsStr) -> Result<PathBuf, String> {
         if !single_component(name) {
             return Err("Invalid name.".into());
         }
@@ -2470,7 +2464,10 @@ pub(in crate::editor::shared) mod tests {
         let mut local = window(&options);
         local.open_and_switch(&file).unwrap();
         settle(&mut local, |local| !local.tab.screen.loading);
-        let mut peer = window(&options);
+        let mut peer = crate::editor::tests::coordinator(crate::editor::OpenOptions::default());
+        peer.load_wait = Duration::ZERO;
+        peer.shared = Some(super::super::Shared::new(options.clone()).unwrap());
+        peer.attach_startup(false, None).unwrap();
         let tab = peer.tab.screen.tab.unwrap();
         // The peer's open of docs/a.txt runs to its end, unreceived.
         peer.poll_opens().unwrap();

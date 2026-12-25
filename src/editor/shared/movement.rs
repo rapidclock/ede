@@ -67,8 +67,12 @@ impl Coordinator {
             if attached.conflicted || state.attention || state.uncertain.is_some() {
                 return Err(io::Error::other("Resolve tab errors before moving").into());
             }
-            if attached.loaded != Some(attached.authority())
-                || attached.pending_load
+            // A tab that rests moves as it is. One that is not loaded has no
+            // text here, and the text of one that is asleep is in the catalog
+            // or in its file, or stays with it as unsaved edits.
+            let resting = state.rest != crate::editor::session::Rest::Awake;
+            if (!resting
+                && (attached.loaded != Some(attached.authority()) || attached.pending_load))
                 || state.pending_edit.is_some()
                 || state.pending_shared_save.is_some()
                 || state.screen.loading
@@ -80,17 +84,25 @@ impl Coordinator {
             {
                 return Err(io::Error::other("Tab busy. Retry Move when ready.").into());
             }
-            let mark = self.shared_mark(id).ok_or(Error::Busy)?;
+            let mark = self.shared_mark(id);
+            if mark.is_none() && !resting {
+                return Err(Error::Busy);
+            }
             let item = MoveItem {
                 at: TabAuthority::from(&attached.row),
                 base: attached.content(),
                 checkpoint: None,
             };
-            let changed = attached.is_scratch()
-                && !attached
-                    .acknowledged
-                    .is_some_and(|ack| ack.same_content(mark));
-            let snapshot = if changed {
+            // Never the text of a resting scratch: another window may have stored
+            // a newer one, which this would replace.
+            let changed = mark.filter(|mark| {
+                !resting
+                    && attached.is_scratch()
+                    && !attached
+                        .acknowledged
+                        .is_some_and(|ack| ack.same_content(*mark))
+            });
+            let snapshot = if let Some(mark) = changed {
                 let snapshot = self.snapshot_of(mark.document)?;
                 if snapshot.revision() != mark.revision {
                     return Err(Error::StaleRevision);
@@ -176,6 +188,10 @@ impl Coordinator {
             let attached = entry.shared.as_mut().expect("reserved shared row");
             entry.scope = Some(dest);
             attached.row = row;
+            // What was still to be loaded still is.
+            if attached.pending_load {
+                continue;
+            }
             attached.loaded = Some(attached.authority());
             if attached.is_scratch() {
                 attached.acknowledged = mark;
@@ -272,8 +288,8 @@ mod tests {
         editor::{
             shared::{
                 placement::tests::{
-                    FailSync, Window, collapse, collapsed, group, loaded, new_group, open, options,
-                    place, quit, shown, tab,
+                    FailSync, Window, collapse, collapsed, group, load_all, new_group, open,
+                    options, place, quit, shown, tab,
                 },
                 tests::{settle, window},
             },
@@ -881,13 +897,13 @@ mod tests {
             new_group(local, names, group);
         }
         local.action(Action::SelectSession(home)).unwrap();
-        settle(local, loaded);
+        load_all(local);
         other
     }
 
     fn select(local: &mut Coordinator, session: Id) {
         local.action(Action::SelectSession(session)).unwrap();
-        settle(local, loaded);
+        load_all(local);
     }
 
     /// Poll until the viewed session has the tabs `expected`.
@@ -996,7 +1012,7 @@ mod tests {
         quit(local);
 
         let mut local = self::window(&options);
-        settle(&mut local, loaded);
+        load_all(&mut local);
         assert_eq!(shown(&mut local), "d e");
         select(&mut local, other);
         assert_eq!(shown(&mut local), moved);
@@ -1050,6 +1066,7 @@ mod tests {
         other_session(&mut local, &root, "", "");
         let path = root.path().join("b");
         std::fs::write(&path, "b\n").unwrap();
+        local.load_wait = Duration::ZERO;
         local.action(Action::Open(path)).unwrap();
         let mut window = Window::new(local, "a");
         let b = tab(&window.local, "b");
@@ -1057,7 +1074,7 @@ mod tests {
         move_from_pane(&mut window, "Docs", |_| {});
         assert_eq!(active(&window.local), "b");
         assert!(window.local.tab.screen.loading);
-        settle(&mut window.local, loaded);
+        load_all(&mut window.local);
         window.show();
         assert_eq!(window.app.status.text(), "Moved group Docs to Other");
     }
@@ -1108,7 +1125,7 @@ mod tests {
                 new_group(&mut local, "abc", "Docs");
                 let other = other_session(&mut local, &root, "f", "Text");
                 let mut peer = window(&options);
-                settle(&mut peer, loaded);
+                load_all(&mut peer);
                 let mut window = Window::new(local, "e");
                 move_from_pane(&mut window, "Docs", |local| {
                     change(&mut peer);
@@ -1239,7 +1256,7 @@ mod tests {
         let one = group(&mut there, "One").id;
         collapse(&mut there, one, true);
         let mut here = window(&options);
-        settle(&mut here, loaded);
+        load_all(&mut here);
         here.switch_tab(tab(&here, "d")).unwrap();
         for local in [&mut here, &mut local] {
             local.switch_tab(tab(local, "d")).unwrap();
@@ -1257,7 +1274,7 @@ mod tests {
         // `here` sees only the outcome of both moves.
         select(&mut window.local, other);
         window.show();
-        settle(&mut window.local, loaded);
+        load_all(&mut window.local);
         move_from_pane(&mut window, "Docs", |_| {});
         assert_eq!(window.app.status.text(), "Moved group Docs to default");
         settle(&mut there, |there| collapsed(there).len() == 2);

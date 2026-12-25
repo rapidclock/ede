@@ -84,7 +84,7 @@ impl Coordinator {
                     .shared
                     .as_ref()
                     .filter(|attached| attached.claim && !attached.conflicted)?;
-                let state = self.state(tab.id)?;
+                let state = self.state_of(tab)?;
                 if state.pending_edit.is_some()
                     || state.uncertain.is_some()
                     || self.saving_for(tab.id)
@@ -126,6 +126,23 @@ impl Coordinator {
             && stored
                 .zip(self.shared_mark(id))
                 .is_some_and(|(stored, now)| stored.same_content(now))
+    }
+
+    /// Whether tab `id` is a scratch whose text the catalog does not have yet,
+    /// or is just getting.
+    pub(in crate::editor) fn awaits_checkpoint(&self, id: TabId) -> bool {
+        let Some(shared) = &self.shared else {
+            return self
+                .state(id)
+                .is_some_and(|state| self.retention.is_some() && state.scratch.is_some());
+        };
+        self.shared_scratch(id)
+            && (!self.is_stored(id)
+                || shared
+                    .checkpoint
+                    .as_ref()
+                    .is_some_and(|work| work.tab == id)
+                || shared.checkpoint_ack.is_some_and(|work| work.tab == id))
     }
 
     pub(super) fn release_shared_dirty(
@@ -234,7 +251,7 @@ impl Coordinator {
         let shared = self.shared.as_ref().expect("shared profile");
         if shared.checkpoint.is_none()
             && let Some(id) = self.tabs.iter().find_map(|tab| {
-                let state = self.state(tab.id)?;
+                let state = self.state_of(tab)?;
                 let live = state.live.as_ref()?;
                 (live.adoption.is_some()
                     && state
@@ -279,7 +296,7 @@ impl Coordinator {
                         && !attached.conflicted
                         && !self.is_stored(tab.id)
                         && self
-                            .state(tab.id)
+                            .state_of(tab)
                             .is_some_and(|state| !state.screen.loading)
                         && !self.saving_for(tab.id)
                         && !self.queued_for(tab.id)

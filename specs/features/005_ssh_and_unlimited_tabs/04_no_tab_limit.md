@@ -45,11 +45,25 @@ removed, with every use:
 What still bounds the number of Tabs:
 
 - **The Tab allowance** (`StorageLimits::tab_bytes`, 48 MiB). A Tab that is
-  asleep or not loaded is charged 1 KiB plus four times its path's length
-  (stage 03), so the default admits about 35,000 such Tabs over all Sessions
-  an Instance has visited. Past that, opening a Tab or attaching a Session
-  is refused with the existing `Storage resource limit: memory for open
-  tabs`, and nothing else changes.
+  asleep or not loaded is charged 5 KiB plus six times its path's length
+  ([stage 03](03_sleeping_tabs.md#launch-attach-and-loading), which
+  measured it), and a Tab in use 96 KiB. With paths of 80 bytes the default
+  admits close to 9,000 resting Tabs over all Sessions an Instance has
+  visited (8,777 beside 12 Tabs in use). Past that, opening a Tab or
+  attaching a Session is refused with the existing `Storage resource
+  limit: memory for open tabs`, and nothing else changes.
+
+  **Open for this stage.** One Session of 2,000 Tabs needs about 11 MiB
+  and fits. Five Sessions of 2,000 visited by one Instance (C3) and the
+  10,000 Tabs of C15 need about 53 MiB with paths of 80 bytes, and more
+  than 48 MiB even with no path at all, so they do not fit the default.
+  Before C3 and C15 can pass, this stage has to raise `tab_bytes`, make a
+  resting Tab smaller, or drop the Tabs of a Session that the Instance has
+  left. The choice is not made here. Recommended: raise
+  `StorageLimits::tab_bytes` to 96 MiB in this stage. It is an allowance,
+  not a use of memory: a resting Tab keeps what it keeps whatever the
+  allowance is, and 10,000 resting Tabs with paths of 80 bytes reserve
+  about 53 MiB of it.
 - **Tabs with unsaved changes: 4,096 per Instance** (`MAX_CLAIMS` in
   [`registry/work.rs`](../../../src/recovery/catalog/registry/work.rs)).
   This bound exists today and stays: every such Tab is listed in the
@@ -63,6 +77,50 @@ What still bounds the number of Tabs:
 - **Disk**, with the existing reserve and messages.
 - **The catalog's memory**, about 760 bytes per Tab of the profile
   (measured in stage 02; about 8 MB for 10,000 Tabs).
+
+## Launch with many files
+
+Since stage 03 a launch loads only the Tab it shows, but each file named
+on the command line still enters the saved Tab list by itself: one catalog
+change with its own sync for each (`publish_shared_tab`, called once per
+file from the loop over the startup paths in `src/editor/session.rs`).
+Stage 03 found a sync to take about 0.1 to 0.3 ms on its build machine,
+more on a slow disk, and that these changes are most of the difference
+between a launch with one file (38 ms to first text) and one with 150
+files (59 ms). With 2,000 files they alone would take most of the 0.5 s of
+C1.
+
+From this stage:
+
+- The files named at launch enter the list in one catalog change, or in a
+  few of a fixed size, not in one change per file.
+- Their order in the Session is the order on the command line, as today.
+- Each file is still accepted or refused by itself, with the reports of
+  [stage 03](03_sleeping_tabs.md#launch-attach-and-loading). A file that
+  is refused does not keep the others out.
+- A path that is already a Tab of the Session is not added again, as
+  today: the Tab that is there is used.
+- After a crash each change is in the list whole or not at all, as
+  [stage 02](02_saved_tab_list.md) has it for every change. With one
+  change, either all the files of the launch are in the list or none is.
+
+## Idle work with 2,000 Tabs
+
+Stage 03 brought the idle work of 150 Tabs within C4's bound
+([Idle work](03_sleeping_tabs.md#idle-work)). Some work still visits every
+Tab in every round of an idle Instance. With 150 Tabs it is little; C3 of
+this stage has to look at it. The list is where to start, not a rule:
+
+- `poll_opens`, through `next_open`;
+- `poll_refreshes`;
+- `release_clean_claims`;
+- `poll_checkpoints`;
+- `rest_unused` while Tabs are held by a search or a dialog: it asks
+  `can_sleep` for each of them every 100 ms, and each call looks the Tab up
+  in the list again;
+- the search panel's poll (`poll_search`);
+- `Sections::new` for the Tab strip, in the terminal loop;
+- the copy of the label widths that `LabelWidths::of` hands out.
 
 ## Older versions
 
@@ -194,10 +252,17 @@ walk leaves out hidden entries and `.git`. For Tabs:
   binary file`) and a search passes it by. That stays. Such a Tab is not
   loaded for a search, and no error dialog appears because of one.
 
+**Where stage 03 leaves this.** A search across the Session and Replace
+All load or wake every Tab they reach, once each, wait for its file, and
+count the Tab as used. That is right for 150 Tabs. The table above
+replaces it: with 2,000 Tabs it would load every file and create 2,000
+working folders.
+
 **What a search keeps open.** Today the result list keeps one open file
 for every Tab with matches, and after a Replace All it also keeps, for
 every changed Tab, the text from before the change as a live snapshot,
-until the next Find. Measured on `0.4.0` with 40 Tabs: 165 open files,
+until the next Find. Stage 03 did not change that. Measured on `0.4.0`
+with 40 Tabs: 165 open files,
 205 after a Find, 445 after a Replace All, and 80 working folders. About
 370 changed Tabs would use up all 4,096 descriptors, and a Tab whose
 snapshot is held can not sleep (stage 03). From this stage:
@@ -211,11 +276,22 @@ snapshot is held can not sleep (stage 03). From this stage:
   drawing them loads nothing.
 - The text from before a Replace All is still kept for every changed Tab,
   so that the list can show what was replaced, but **closed**: it is put
-  to sleep as a document is (its files by path, as in stage 03's sleeping
-  record) and opened only while its rows are drawn, at most 4 at a time.
+  to sleep as a document is (its files keep their fixed names in a folder
+  of its own, as a sleeping document's do in stage 03) and opened only
+  while its rows are drawn, at most 4 at a time.
   It holds no lease on the Tab's document, so the Tab can sleep. Its
   files are removed when the list is replaced by the next Find or
   closed, as today.
+- **The result list holds no snapshot of a Tab's document between
+  drawings.** *(A decision made in this specification, after stage 03 was
+  built; the user has not seen it.)* It is the smallest rule that lets
+  2,000 Tabs sleep with what the code has. The list already takes a
+  snapshot of a Tab only for the page it draws, and compares the Tab's
+  revision with the one the matches were found in; when they differ, the
+  existing "Results changed" handling applies. That stays. A snapshot
+  taken for a page is dropped when the page is drawn, and none is held
+  while the list is only open. So after a Find, and after a Replace All,
+  every Tab that is not on screen can sleep, whatever the list shows.
 
 - Results, counts and messages do not say whether a Tab was awake. A match
   in a not loaded Tab is listed under the Tab, and choosing it loads the Tab
@@ -253,7 +329,7 @@ of them pinned and two hundred in ten groups.
 
 | Check | Criterion |
 | --- | --- |
-| C1 | `ede` with 2,000 file arguments starts: text of the shown Tab within 0.5 s; under 100 open descriptors then and after 60 s idle; one working folder. |
+| C1 | `ede` with 2,000 file arguments starts: text of the shown Tab within 0.5 s; under 100 open descriptors then and after 60 s idle; one working folder. The 2,000 files enter the saved Tab list in fewer than ten catalog changes ([Launch with many files](#launch-with-many-files)); their order is that of the command line; a missing file among them is reported and the others are Tabs; a path named twice, or already in the Session, is one Tab. A SIGKILL during the launch leaves a list that holds all files of each change or none. |
 | C2 | Relaunch with the 2,000 Tabs restored: the same three numbers hold. Order, pins, groups, the active Tab and its caret are as before Quit. A Tab that was asleep at Quit and a Tab that was never loaded in that run come back with the caret, selection and scroll position they had when last shown. |
 | C3 | Idle CPU over 60 s with 2,000 Tabs is within 1.5 times that with 10 Tabs. With five Sessions of 2,000 Tabs visited in turn, within 2 times. |
 | C4 | Visiting 200 of the 2,000 Tabs in turn (Next Tab), typing a character in every tenth: each switch shows text within the existing switch budget for a restored Tab; never more than 100 open descriptors (sampled every 10 ms); at the end every edited Tab still has its edit and Quit asks about each. |

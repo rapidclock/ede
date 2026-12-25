@@ -9,6 +9,7 @@ use super::{
     Window,
     model::Document,
     resources::{Permit, Resources},
+    sleep::Sleeping,
     types::identity,
 };
 use std::{
@@ -130,6 +131,22 @@ pub enum Request {
         /// Its new absolute path.
         to: PathBuf,
     },
+    /// Close the document's files until [`Request::Wake`], when nothing uses
+    /// it. Its text, undo steps and save point stay, and so does `view`.
+    ///
+    /// Refused with [`Error::Busy`] while there is a snapshot, a staged
+    /// transaction, or work that holds one. A document that sleeps answers
+    /// only [`Request::Info`], [`Request::Retarget`], [`Request::Wake`] and
+    /// [`StorageService::close`]; everything else gets [`Error::Asleep`].
+    Sleep {
+        /// Document whose files are closed.
+        document: DocumentId,
+        /// What the caller wants back on waking, such as the carets.
+        view: Vec<u8>,
+    },
+    /// Open the files of a sleeping document again. It stays asleep when that
+    /// fails. An open document answers with [`Error::Busy`].
+    Wake(DocumentId),
     /// Capture immutable clean named state for background refresh preparation.
     PrepareRefresh(DocumentId),
     #[doc(hidden)]
@@ -164,6 +181,7 @@ impl Request {
             | Self::Stats(id)
             | Self::Snapshot(id)
             | Self::BackgroundSnapshot(id)
+            | Self::Wake(id)
             | Self::Compact(id)
             | Self::PrepareRefresh(id)
             | Self::PrepareScratchRefresh(id)
@@ -178,6 +196,7 @@ impl Request {
             | Self::Redo { document, .. } => Some(*document),
             Self::Refresh { document, .. }
             | Self::FinishEdit { document, .. }
+            | Self::Sleep { document, .. }
             | Self::Retarget { document, .. } => Some(*document),
         }
     }
@@ -185,6 +204,7 @@ impl Request {
     fn payload(&self) -> usize {
         match self {
             Self::Replace { text, .. } => text.capacity(),
+            Self::Sleep { view, .. } => view.capacity(),
             Self::Open(path) | Self::Restore { path, .. } => path.capacity(),
             Self::Save {
                 target: SaveTarget::New(path),
@@ -231,6 +251,16 @@ pub enum Response {
     Saved(SaveReport),
     /// Compaction finished without changing text, revision, or undo semantics.
     Compacted,
+    /// The document's files are closed.
+    Asleep,
+    /// The document's files are open again.
+    Awake {
+        /// Current document metadata, as from [`Request::Info`].
+        info: DocumentInfo,
+        /// What [`Request::Sleep`] was given, or `None` when it cannot be read
+        /// any more. The text and the undo steps are there in any case.
+        view: Option<Vec<u8>>,
+    },
     /// Immutable owner-captured task; its caller performs preparation off the mutation path.
     RefreshTask(Box<super::RefreshTask>),
     /// Atomic refresh outcome with explicit history pruning/reset information.
@@ -369,6 +399,169 @@ struct OwnedDocument {
     closed: Arc<AtomicBool>,
     _permit: Permit,
 }
+/// What an open document reserves of the buffer pool besides its working files.
+const DOCUMENT_CHARGE: usize = 4096;
+/// A document as its owner has it: open, or with all its files closed.
+enum Held {
+    Open(Box<OwnedDocument>),
+    Asleep {
+        document: Box<Sleeping>,
+        closed: Arc<AtomicBool>,
+    },
+}
+impl Held {
+    /// Whether the caller has closed the document.
+    fn is_closed(&self) -> bool {
+        let closed = match self {
+            Self::Open(owned) => &owned.closed,
+            Self::Asleep { closed, .. } => closed,
+        };
+        closed.load(Ordering::Acquire)
+    }
+}
+/// The documents of one owner.
+struct Documents {
+    held: HashMap<DocumentId, Held>,
+    resources: Arc<Resources>,
+}
+impl Documents {
+    /// The document `id` for a request that needs its files.
+    fn open(&mut self, id: DocumentId) -> Result<&mut Document, Error> {
+        match self.held.get_mut(&id) {
+            Some(Held::Open(owned)) => Ok(&mut owned.document),
+            Some(Held::Asleep { .. }) => {
+                self.resources.asleep.fetch_add(1, Ordering::Relaxed);
+                Err(Error::Asleep)
+            }
+            None => Err(Error::Closed),
+        }
+    }
+
+    /// Current metadata of the document `id`, open or not.
+    fn info(&self, id: DocumentId) -> Result<DocumentInfo, Error> {
+        match self.held.get(&id) {
+            Some(Held::Open(owned)) => owned.document.info(),
+            Some(Held::Asleep { document, .. }) => Ok(document.info()),
+            None => Err(Error::Closed),
+        }
+    }
+
+    /// Follow a rename on disk with the document `id`, open or not.
+    fn retarget(&mut self, id: DocumentId, from: &Path, to: &Path) -> Result<(), Error> {
+        match self.held.get_mut(&id) {
+            Some(Held::Open(owned)) => owned.document.retarget(from, to),
+            Some(Held::Asleep { document, .. }) => document.retarget(from, to),
+            None => return Err(Error::Closed),
+        }
+        Ok(())
+    }
+
+    /// Close the files of the document `id` and give back what they reserve.
+    /// A document that sleeps already keeps the `view` that it has.
+    fn sleep(&mut self, id: DocumentId, view: &[u8]) -> Result<(), Error> {
+        let owned = match self.held.remove(&id) {
+            Some(Held::Open(owned)) => owned,
+            Some(asleep) => {
+                self.held.insert(id, asleep);
+                return Ok(());
+            }
+            None => return Err(Error::Closed),
+        };
+        let OwnedDocument {
+            document,
+            closed,
+            _permit,
+        } = *owned;
+        let (held, result) = match document.sleep(view) {
+            Ok(document) => {
+                let document = Box::new(document);
+                (Held::Asleep { document, closed }, Ok(()))
+            }
+            Err((document, error)) => {
+                let owned = OwnedDocument {
+                    document: *document,
+                    closed,
+                    _permit,
+                };
+                (Held::Open(Box::new(owned)), Err(error))
+            }
+        };
+        self.held.insert(id, held);
+        result
+    }
+
+    /// Open the files of the document `id` again. Answers with the view that
+    /// it was given, or that there is none any more. Nothing changes when it
+    /// fails.
+    fn wake(&mut self, id: DocumentId, options: &OpenOptions) -> Result<Response, Error> {
+        match self.held.get(&id) {
+            Some(Held::Asleep { .. }) => {}
+            Some(Held::Open(_)) => return Err(Error::Busy),
+            None => return Err(Error::Closed),
+        }
+        let _permit = self.resources.buffers.acquire(DOCUMENT_CHARGE)?;
+        let Some(Held::Asleep { document, closed }) = self.held.remove(&id) else {
+            return Err(Error::Closed);
+        };
+        let (held, result) = match document.wake(options, &self.resources) {
+            Ok((document, view)) => {
+                let owned = OwnedDocument {
+                    document,
+                    closed,
+                    _permit,
+                };
+                (Held::Open(Box::new(owned)), Ok(view))
+            }
+            Err((document, error)) => (Held::Asleep { document, closed }, Err(error)),
+        };
+        self.held.insert(id, held);
+        Ok(Response::Awake {
+            view: result?,
+            info: self.info(id)?,
+        })
+    }
+
+    /// Let go of the documents that were closed, except of the one with a
+    /// running save.
+    fn dispose_closed(&mut self, saving: Option<DocumentId>) {
+        self.held.retain(|id, held| {
+            matches!(held, Held::Asleep { .. }) || !held.is_closed() || saving == Some(*id)
+        });
+        // An open document goes to the reclaimer by itself. The folders of
+        // sleeping ones go there together, with the one reservation that
+        // everything in its queue holds.
+        let closed: Vec<Held> = self
+            .held
+            .extract_if(|_, held| held.is_closed() && matches!(held, Held::Asleep { .. }))
+            .map(|(_, held)| held)
+            .collect();
+        if closed.is_empty() {
+            return;
+        }
+        match self
+            .resources
+            .buffers
+            .acquire(super::source::GENERATION_CHARGE)
+        {
+            Ok(_permit) => self.resources.cleanup.retire(ClosedAsleep {
+                documents: closed,
+                _permit,
+            }),
+            Err(_) => drop(closed),
+        }
+    }
+}
+/// Sleeping documents that were closed, on their way to the reclaimer.
+struct ClosedAsleep {
+    documents: Vec<Held>,
+    _permit: Permit,
+}
+impl super::cleanup::Garbage for ClosedAsleep {
+    fn observe(&self) {}
+    fn dispose(self: Box<Self>) {
+        drop(self.documents);
+    }
+}
 /// A named document prepared off the owner, still subject to cancellation on transfer.
 struct PreparedOpen {
     envelope: Envelope,
@@ -443,6 +636,10 @@ impl StorageService {
     pub(crate) fn reserve_interaction(&self, bytes: usize) -> Result<Permit, Error> {
         self.resources.buffers.acquire(bytes)
     }
+    /// How many tabs the editor keeps awake.
+    pub(crate) fn awake_tabs(&self) -> usize {
+        self.limits.awake_tabs
+    }
     /// Charge one open tab's editor state to the tab allowance, which document
     /// work never draws on.
     pub(crate) fn reserve_tab(&self, bytes: usize) -> Result<Permit, Error> {
@@ -455,6 +652,12 @@ impl StorageService {
             self.resources.buffers.available(),
             self.resources.tabs.available(),
         )
+    }
+    /// How often a request needed the files of a sleeping document. Every one
+    /// is a caller that should have woken it first.
+    #[cfg(test)]
+    pub(crate) fn asleep_requests(&self) -> usize {
+        self.resources.asleep.load(Ordering::Relaxed)
     }
 
     /// Spawn the mutation, read, and preparation workers over one resource pool.
@@ -783,7 +986,7 @@ fn prepare_opens(
         let result = (|| {
             envelope.cancel.check()?;
             super::platform::check_descriptors()?;
-            let permit = resources.buffers.acquire(4096)?;
+            let permit = resources.buffers.acquire(DOCUMENT_CHARGE)?;
             let progress = |update| {
                 if let Ok(mut slot) = envelope.progress.lock() {
                     match update {
@@ -901,14 +1104,10 @@ impl Envelope {
 }
 
 /// Assign the service identity only when the owner accepts the prepared document.
-fn install(
-    id: DocumentId,
-    mut owned: OwnedDocument,
-    documents: &mut HashMap<DocumentId, OwnedDocument>,
-) -> Response {
+fn install(id: DocumentId, mut owned: OwnedDocument, documents: &mut Documents) -> Response {
     owned.document.id = id;
     let revision = owned.document.revision();
-    documents.insert(id, owned);
+    documents.held.insert(id, Held::Open(Box::new(owned)));
     Response::Ready {
         document: id,
         revision,
@@ -925,7 +1124,10 @@ fn worker(
     resources: Arc<Resources>,
     save_profile: Option<Arc<std::path::Path>>,
 ) {
-    let mut documents: HashMap<DocumentId, OwnedDocument> = HashMap::new();
+    let mut documents = Documents {
+        held: HashMap::new(),
+        resources: resources.clone(),
+    };
     // Requests can use Job.document before Ready. Preserve admission order for
     // that identity while allowing unrelated documents to keep making progress.
     let mut opening: HashMap<DocumentId, VecDeque<Envelope>> = HashMap::new();
@@ -941,13 +1143,8 @@ fn worker(
                 checking.take().expect("finished refresh validation");
             let result = worker.join().and_then(|prepared| {
                 documents
-                    .get_mut(&envelope.document)
-                    .ok_or(Error::Closed)
-                    .and_then(|owned| {
-                        owned
-                            .document
-                            .finish_refresh_validated(*prepared, &envelope.cancel)
-                    })
+                    .open(envelope.document)?
+                    .finish_refresh_validated(*prepared, &envelope.cancel)
                     .map(Response::Refreshed)
             });
             let revision = match &result {
@@ -1003,12 +1200,11 @@ fn worker(
             } = saving.take().expect("finished save");
             let result = match worker.join() {
                 Ok(saved) => documents
-                    .get_mut(&envelope.document)
-                    .map(|owned| Response::Saved(owned.document.finish_save(saved)))
-                    .ok_or(Error::Closed),
+                    .open(envelope.document)
+                    .map(|document| Response::Saved(document.finish_save(saved))),
                 Err(_) => {
-                    if let Some(owned) = documents.get_mut(&envelope.document) {
-                        owned.document.attention = true;
+                    if let Ok(document) = documents.open(envelope.document) {
+                        document.attention = true;
                     }
                     Err(Error::SaveWorkerPanicked)
                 }
@@ -1018,12 +1214,7 @@ fn worker(
                 break;
             }
         }
-        documents.retain(|id, owned| {
-            !owned.closed.load(Ordering::Acquire)
-                || saving
-                    .as_ref()
-                    .is_some_and(|save| save.envelope.document == *id)
-        });
+        documents.dispose_closed(saving.as_ref().map(|save| save.envelope.document));
         let mut envelope = match ready
             .pop_front()
             .map(Ok)
@@ -1038,9 +1229,9 @@ fn worker(
                     worker,
                 }) = saving.take()
                     && let Ok(saved) = worker.join()
-                    && let Some(owned) = documents.get_mut(&envelope.document)
+                    && let Ok(document) = documents.open(envelope.document)
                 {
-                    owned.document.finish_save(saved);
+                    document.finish_save(saved);
                 }
                 break;
             }
@@ -1121,9 +1312,8 @@ fn worker(
                 Err(Error::Busy)
             } else {
                 documents
-                    .get(&envelope.document)
-                    .ok_or(Error::Closed)
-                    .and_then(|owned| owned.document.prepare_save(&snapshot, target))
+                    .open(envelope.document)
+                    .and_then(|document| document.prepare_save(&snapshot, target))
             };
             if let Ok(task) = task {
                 let cancel = envelope.cancel.clone();
@@ -1186,7 +1376,7 @@ fn worker(
                 Some(*revision)
             }
             Ok(Response::Snapshot(snapshot)) => Some(snapshot.revision()),
-            Ok(Response::Info(info)) => Some(info.revision),
+            Ok(Response::Info(info) | Response::Awake { info, .. }) => Some(info.revision),
             Ok(Response::Stats { revision, .. }) => Some(*revision),
             Ok(Response::Transaction(transaction)) => Some(transaction.expected),
             Ok(Response::Saved(report)) => Some(report.revision),
@@ -1204,9 +1394,9 @@ fn worker(
         worker,
     }) = saving.take()
         && let Ok(saved) = worker.join()
-        && let Some(owned) = documents.get_mut(&envelope.document)
+        && let Ok(document) = documents.open(envelope.document)
     {
-        owned.document.finish_save(saved);
+        document.finish_save(saved);
     }
 }
 /// Captured revision for stale viewport checks; Ready gets its revision in its response.
@@ -1226,7 +1416,7 @@ fn request_revision(request: &Request) -> Option<Revision> {
 fn execute(
     request: Request,
     envelope: &Envelope,
-    documents: &mut HashMap<DocumentId, OwnedDocument>,
+    documents: &mut Documents,
     options: &OpenOptions,
     resources: Arc<Resources>,
 ) -> Result<Response, Error> {
@@ -1239,7 +1429,7 @@ fn execute(
             {
                 faults.check(super::IoPoint::Adopt)?;
             }
-            let permit = resources.buffers.acquire(4096)?;
+            let permit = resources.buffers.acquire(DOCUMENT_CHARGE)?;
             let document = match request {
                 Request::Adopt(value) => value.take(&envelope.cancel)?,
                 _ => {
@@ -1257,17 +1447,19 @@ fn execute(
                 documents,
             ))
         }
+        Request::Info(id) => Ok(Response::Info(documents.info(id)?)),
+        Request::Retarget { document, from, to } => {
+            documents.retarget(document, &from, &to)?;
+            Ok(Response::Info(documents.info(document)?))
+        }
+        Request::Sleep { document, view } => {
+            documents.sleep(document, &view)?;
+            Ok(Response::Asleep)
+        }
+        Request::Wake(id) => documents.wake(id, options),
         request => {
-            let document = &mut documents
-                .get_mut(&envelope.document)
-                .ok_or(Error::Closed)?
-                .document;
+            let document = documents.open(envelope.document)?;
             match request {
-                Request::Info(_) => Ok(Response::Info(document.info()?)),
-                Request::Retarget { from, to, .. } => {
-                    document.retarget(&from, &to);
-                    Ok(Response::Info(document.info()?))
-                }
                 Request::Snapshot(_) => Ok(Response::Snapshot(document.snapshot()?)),
                 Request::BackgroundSnapshot(_) => {
                     Ok(Response::Snapshot(document.background_snapshot()?))
@@ -1339,7 +1531,11 @@ fn execute(
                 | Request::Restore { .. }
                 | Request::RestorePinned { .. }
                 | Request::Adopt(_)
-                | Request::New => unreachable!("routed before executing a document mutation"),
+                | Request::New
+                | Request::Info(_)
+                | Request::Retarget { .. }
+                | Request::Sleep { .. }
+                | Request::Wake(_) => unreachable!("routed before executing a document mutation"),
             }
         }
     }

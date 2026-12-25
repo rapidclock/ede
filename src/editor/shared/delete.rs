@@ -511,7 +511,7 @@ impl Coordinator {
             let Some(tab) = self.tab_path(entry.id).filter(|tab| inside(tab)) else {
                 continue;
             };
-            let state = self.state(entry.id);
+            let state = self.state_of(entry);
             if self.saving_for(entry.id)
                 || self.queued_for(entry.id)
                 || state.is_some_and(|state| {

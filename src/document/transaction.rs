@@ -8,12 +8,32 @@ use super::{
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
+
+/// Counts one staged transaction of a document for as long as it is there. A
+/// document with an open one does not sleep (see [`super::sleep`]).
+pub(super) struct OpenTransaction(Arc<AtomicUsize>);
+impl OpenTransaction {
+    /// Count one more in `transactions`.
+    pub(super) fn new(transactions: &Arc<AtomicUsize>) -> Self {
+        transactions.fetch_add(1, Ordering::AcqRel);
+        Self(transactions.clone())
+    }
+}
+impl Drop for OpenTransaction {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Disk-spooled transaction; descriptors and insertion bytes never grow resident with batch size.
 pub struct StagedTransaction {
     pub(super) _permit: Permit,
+    pub(super) _open: OpenTransaction,
     pub(super) file: File,
     pub(super) document: DocumentId,
     pub(super) expected: Revision,
@@ -123,10 +143,7 @@ impl StagedTransaction {
 mod tests {
     use super::*;
     use crate::document::{Document, FaultInjector, IoPoint, OpenOptions, StorageLimits};
-    use std::sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
-    };
+    use std::sync::{Mutex, atomic::AtomicBool};
 
     /// Records each sync and fails the next one once armed.
     #[derive(Debug, Default)]

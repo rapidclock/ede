@@ -866,7 +866,7 @@ pub(in crate::editor::shared) mod tests {
             fs::write(&path, format!("{name}\n")).unwrap();
             local.open_and_switch(&path).unwrap();
         }
-        settle(local, loaded);
+        load_all(local);
     }
 
     pub(in crate::editor::shared) fn loaded(local: &Coordinator) -> bool {
@@ -881,6 +881,17 @@ pub(in crate::editor::shared) mod tests {
             })
     }
 
+    /// Load every tab of the session, as visiting each of them would.
+    pub(in crate::editor::shared) fn load_all(local: &mut Coordinator) {
+        let scope = local.session_scope();
+        let tabs = local.tabs.iter().filter(|tab| tab.scope == scope);
+        for id in tabs.map(|tab| tab.id).collect::<Vec<_>>() {
+            local.need(id).unwrap();
+        }
+        settle(local, loaded);
+    }
+
+    #[track_caller]
     pub(in crate::editor::shared) fn tab(local: &Coordinator, label: &str) -> TabId {
         let scope = local.session_scope();
         let mut tabs = local.tabs.iter().filter(|tab| tab.scope == scope);
@@ -1239,7 +1250,7 @@ pub(in crate::editor::shared) mod tests {
         let mut local = window(&options);
         let (events, inbox) = sync_channel(256);
         local.events = events;
-        settle(&mut local, loaded);
+        load_all(&mut local);
         assert_eq!(shown(&mut local), "a b c d");
 
         // An unsaved edit in `b`, which also conflicts with the file on disk,
@@ -1262,7 +1273,7 @@ pub(in crate::editor::shared) mod tests {
         });
         let conflict = conflict.unwrap();
         local.action(Action::OpenSavedVersion(conflict)).unwrap();
-        settle(&mut local, loaded);
+        load_all(&mut local);
         let comparison = local.tab.screen.tab.unwrap();
         assert_ne!(comparison, edited);
         local.switch_tab(edited).unwrap();
@@ -1647,7 +1658,7 @@ pub(in crate::editor::shared) mod tests {
         assert_eq!(saved_flags(&local).0, [false, true]);
         quit(local);
         let mut again = window(&options);
-        settle(&mut again, loaded);
+        load_all(&mut again);
         assert_eq!(shown(&mut again), "*c Text:a Docs:b");
     }
 
@@ -2101,7 +2112,7 @@ pub(in crate::editor::shared) mod tests {
         let mut local = window(&options);
         open(&mut local, &root, "abc");
         let mut peer = window(&options);
-        settle(&mut peer, loaded);
+        load_all(&mut peer);
         let (events, inbox) = sync_channel(256);
         local.events = events;
         // `new_group` proposes color 0.
@@ -2417,6 +2428,9 @@ pub(in crate::editor::shared) mod tests {
         owner.action(Action::Insert("mine ".into())).unwrap();
         let mut peer = window(&options);
         let theirs = "Stdin (another window)";
+        for id in peer.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>() {
+            peer.need(id).unwrap();
+        }
         settle(&mut peer, |peer| {
             peer.tabs.iter().all(|entry| {
                 &*entry.label == theirs || peer.state(entry.id).unwrap().info.is_some()
@@ -2551,7 +2565,7 @@ pub(in crate::editor::shared) mod tests {
         new_group(&mut local, "f", "Text");
         let all = "Docs:a Docs:b Docs:c Docs:d Docs:e Text:f g";
         let mut peer = window(&options);
-        settle(&mut peer, loaded);
+        load_all(&mut peer);
         assert_eq!(shown(&mut peer), all);
         let mut window = Window::new(local, "a");
         let target = window.local.tab.screen.tab;
@@ -2602,7 +2616,7 @@ pub(in crate::editor::shared) mod tests {
             let mut local = window(&options);
             open(&mut local, &root, names);
             let mut peer = window(&options);
-            settle(&mut peer, loaded);
+            load_all(&mut peer);
             let mut window = Window::new(local, "a");
             let b = tab(&window.local, "b");
             window.command(Command::CloseTabsToRight, |local, action| {
@@ -2628,7 +2642,7 @@ pub(in crate::editor::shared) mod tests {
         let mut local = window(&options);
         open(&mut local, &root, "abc");
         let mut peer = window(&options);
-        settle(&mut peer, loaded);
+        load_all(&mut peer);
         local.switch_tab(tab(&local, "b")).unwrap();
         local.action(Action::Insert("mine ".into())).unwrap();
         let mut window = Window::new(local, "a");
@@ -2703,7 +2717,7 @@ pub(in crate::editor::shared) mod tests {
             pin(&mut local, "a");
             let docs = new_group(&mut local, "bc", "Docs");
             let mut peer = window(&options);
-            settle(&mut peer, loaded);
+            load_all(&mut peer);
             let mut window = Window::new(local, "d");
             window.press(heading, button, |_, action| {
                 assert!(matches!(action, Action::Placement(_)));
@@ -2729,7 +2743,7 @@ pub(in crate::editor::shared) mod tests {
             open(&mut local, &root, "abcd");
             let docs = new_group(&mut local, "ab", "Docs");
             let mut peer = window(&options);
-            settle(&mut peer, loaded);
+            load_all(&mut peer);
             let mut window = Window::new(local, "c");
             let mut first = true;
             window.press("Docs", Button::CloseGroup, |_, action| {
@@ -2895,7 +2909,7 @@ pub(in crate::editor::shared) mod tests {
         open(&mut local, &root, "abc");
         let docs = new_group(&mut local, "a", "Docs");
         let mut peer = window(&options);
-        settle(&mut peer, loaded);
+        load_all(&mut peer);
         let session = local.session_scope().unwrap();
         let peer_renames = |peer: &mut Coordinator, from: &str, to: &str| {
             let request = PlacementRequest::RenameGroup {
@@ -3278,7 +3292,7 @@ pub(in crate::editor::shared) mod tests {
             let mut local = window(&options);
             open(&mut local, &root, "abc");
             let mut peer = window(&options);
-            settle(&mut peer, loaded);
+            load_all(&mut peer);
             let mut window = Window::new(local, "a");
             open_for(&mut window.app, "b", in_pane);
             pin(&mut peer, "c");

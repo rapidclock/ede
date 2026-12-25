@@ -335,8 +335,10 @@ impl Coordinator {
         let mut changed = false;
         let now = Instant::now();
         for index in 0..self.tabs.len() {
-            let id = self.tabs[index].id;
-            if self.remote_poll_mut(id).is_none() {
+            let entry = &self.tabs[index];
+            let id = entry.id;
+            let live = self.state_of(entry).and_then(|state| state.live.as_ref());
+            if live.is_none_or(|live| live.poll.is_none()) {
                 continue;
             }
             // A search holding this tab's text sees no replacement until it ends.

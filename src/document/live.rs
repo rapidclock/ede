@@ -4,6 +4,7 @@ use super::{
     Cancellation, Document, Error, Format, Newline, OpenOptions, Revision, Snapshot,
     history::{History, State},
     resources::Resources,
+    source::{HISTORY, replacement_file},
     tree::{Entry, Root},
     types::identity,
 };
@@ -72,10 +73,6 @@ impl CaptureFactory {
         let staging = self.resources.buffers.acquire((64 << 10) + 512)?;
         {
             let mut store = document.store.lock().map_err(|_| Error::CorruptStorage)?;
-            // Open descriptors pin captured data, even if process exit abandons a blocked write.
-            for name in ["text", "lines", "tree", "history"] {
-                std::fs::remove_file(store.directory.path().join(name))?;
-            }
             store.captured = Some(Payload {
                 quota: self.quota.clone(),
                 committed: 0,
@@ -301,7 +298,10 @@ impl Capture {
                 identity: id,
                 ..old
             };
-            let history = History::new(tempfile::tempfile_in(store.directory.path())?, state)?;
+            let history = History::new(
+                replacement_file(&store.directory.path().join(HISTORY))?,
+                state,
+            )?;
             cancel.check()?;
             self.document.current = state;
             self.document.revision = revision;

@@ -28,6 +28,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::Paragraph,
 };
+use std::{cell::RefCell, sync::Arc};
 use unicode_width::UnicodeWidthStr;
 
 /// Widest tab heading label, including its markers and trailing space.
@@ -421,6 +422,32 @@ fn strip_label(tab: &TabSummary) -> String {
 /// at [`MAX_TAB_LABEL`] cells.
 pub(super) fn tab_label_width(tab: &TabSummary) -> u16 {
     strip_label(tab).width().min(usize::from(MAX_TAB_LABEL)) as u16
+}
+
+/// The widths of the tab labels, worked out once for each list of tabs that
+/// the editor sends: the terminal loop asks for them many times a second.
+#[derive(Default)]
+pub(crate) struct LabelWidths(RefCell<Known>);
+
+/// A list of tabs and the widths of its labels. The list is kept, so that no
+/// other one can come to be at its address.
+#[derive(Default)]
+struct Known {
+    tabs: Arc<[TabSummary]>,
+    widths: Vec<(TabId, u16)>,
+}
+
+impl LabelWidths {
+    /// Each tab of `tabs` with [`tab_label_width`].
+    pub(super) fn of(&self, tabs: &Arc<[TabSummary]>) -> Vec<(TabId, u16)> {
+        let mut known = self.0.borrow_mut();
+        if !Arc::ptr_eq(&known.tabs, tabs) {
+            known.tabs = tabs.clone();
+            let widths = tabs.iter().map(|tab| (tab.id, tab_label_width(tab)));
+            known.widths = widths.collect();
+        }
+        known.widths.clone()
+    }
 }
 
 /// A heading label fitted to `cells`: truncated with `…` and still followed
@@ -987,6 +1014,24 @@ mod tests {
     /// The tabs of the specification's examples.
     const EXAMPLE: &str = "*main.rs *lib.rs Docs:README.md Docs:notes.txt \
         Build:Cargo.toml Build:build.rs Build:ci.yml app.rs ui.rs config.toml todo.md";
+
+    /// Widths that were worked out for one list never describe another one.
+    #[test]
+    fn label_widths_follow_the_list() {
+        let mut app = session("One", "a.rs b.rs", "a.rs");
+        let widths = |app: &AppState| -> Vec<u16> {
+            let widths = app.label_widths.of(&app.screen.tabs).into_iter();
+            widths.map(|(_, width)| width).collect()
+        };
+        assert_eq!(widths(&app), [5, 5]);
+        assert_eq!(widths(&app), [5, 5]);
+        let mut tabs = app.screen.tabs.to_vec();
+        tabs[1].label = "longer.rs".into();
+        app.screen.tabs = tabs.into();
+        assert_eq!(widths(&app), [5, 10]);
+        app.screen.tabs = Arc::from([]);
+        assert!(widths(&app).is_empty());
+    }
 
     /// A session called `name` with `tabs`: `*a` is pinned, `Docs:b` is in the
     /// group Docs, a name after `!` has a modified tab, `d` is ungrouped, and

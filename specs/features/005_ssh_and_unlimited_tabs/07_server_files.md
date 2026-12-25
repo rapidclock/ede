@@ -324,7 +324,10 @@ edits. Status: `Saved a copy of NAME to PATH on this computer`.
 The dialog of 0.4.0, `Save conflict — work retained`, with `[Keep
 Editing] [Open Saved Version] [Save As]`. Open Saved Version opens the
 server's file as it is now in a comparison Tab; Save As is the server's
-Save As.
+Save As. One case has a fourth button, Overwrite: a Tab whose kept edits
+came back onto a file that changed meanwhile ([stage
+11](11_quit_and_reopen.md#save-after-the-file-changed)). No other
+conflict has it.
 
 ### Files ede does not replace
 

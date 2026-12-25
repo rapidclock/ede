@@ -89,7 +89,7 @@ impl Coordinator {
         let path = absolute(&self.launch_directory, &path);
         let taken = self.reserved(&path)
             || self.tabs.iter().any(|entry| {
-                self.state(entry.id)
+                self.state_of(entry)
                     .and_then(|state| state.screen.path.as_deref())
                     .is_some_and(|open| open.as_os_str() == path.as_os_str())
             });

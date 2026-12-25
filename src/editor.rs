@@ -1285,6 +1285,16 @@ struct Coordinator {
     cancel: Cancellation,
     tab: TabState,
     tabs: Vec<Tab>,
+    /// The tabs that are awake, the one used last at the end.
+    awake: Vec<TabId>,
+    /// How many tabs stay awake while the window is idle.
+    awake_limit: usize,
+    /// How long showing a tab waits for its file (see `session::LOAD_WAIT`).
+    load_wait: Duration,
+    /// When to look again at tabs that could not be put to sleep.
+    rest_due: Option<Instant>,
+    /// When to try again to have the content of the tab on screen.
+    show_due: Option<Instant>,
     next_tab: u64,
     next_untitled: u64,
     launch_directory: PathBuf,
@@ -1378,6 +1388,7 @@ impl Coordinator {
         activity: Arc<Mutex<Cancellation>>,
         view_cancel: Arc<ViewControl>,
     ) -> Self {
+        let awake_limit = service.awake_tabs();
         Self {
             syntax: syntax_state::State::default(),
             search: search::State::default(),
@@ -1391,6 +1402,11 @@ impl Coordinator {
             cancel: Cancellation::default(),
             tab: TabState::default(),
             tabs: Vec::new(),
+            awake: Vec::new(),
+            awake_limit,
+            load_wait: session::LOAD_WAIT,
+            rest_due: None,
+            show_due: None,
             next_tab: 0,
             next_untitled: 0,
             launch_directory: PathBuf::new(),
@@ -1697,7 +1713,11 @@ impl Coordinator {
     }
 
     /// Capture a bounded immutable lease for background navigation/layout/staging.
+    ///
+    /// Everything that reads the text of a tab gets it here or from
+    /// [`Self::background_snapshot`], which wake a tab that is asleep.
     fn snapshot_of(&mut self, document: DocumentId) -> Result<Snapshot, Error> {
+        self.need_document(document)?;
         match self.call(Request::Snapshot(document))? {
             Response::Snapshot(snapshot) => Ok(snapshot),
             _ => Err(Error::CorruptStorage),
@@ -1718,6 +1738,21 @@ impl Coordinator {
             .transpose()
     }
 
+    /// Leave one caret at the character where it was, or at the end of a text
+    /// that has become shorter, when nothing says where it belongs.
+    fn keep_caret_in_text(&mut self) -> Result<(), Error> {
+        let len = self.tab.info.as_ref().ok_or(Error::Busy)?.len;
+        let caret = ByteOffset(self.tab.screen.position.caret.min(len));
+        let snapshot = self.snapshot()?;
+        let caret = snapshot.floor_scalar(caret)?.0;
+        let caret = Text::new(&snapshot, &self.cancel).ceil(caret)?;
+        self.tab.screen.position = Position {
+            caret,
+            anchor: caret,
+        };
+        Ok(())
+    }
+
     fn snapshot(&mut self) -> Result<Snapshot, Error> {
         if let Some(snapshot) = self
             .tab
@@ -1732,6 +1767,10 @@ impl Coordinator {
 
     /// Resolve a caret after a parked edit or when navigation superseded its layout.
     fn cursor_without_view(&mut self) -> Option<(u64, u64)> {
+        if self.tab.rest != session::Rest::Awake {
+            // It could not be woken, so nothing moved the caret either.
+            return self.tab.parked_cursor;
+        }
         if self.tab.pending_edit.is_some() || self.cancel.is_cancelled() {
             return None;
         }
@@ -1763,7 +1802,8 @@ impl Coordinator {
 
     fn prepare_layout(&mut self, reveal: Reveal, match_end: Option<u64>) -> Result<(), Error> {
         self.tab.screen.view = None;
-        if self.parked_action {
+        // A tab that could not be woken is drawn once it is (`poll_shown`).
+        if self.parked_action || self.tab.rest != session::Rest::Awake {
             return Ok(());
         }
         // Drop an unconsumed replacement before building another: the UI's current
@@ -1980,7 +2020,11 @@ impl Coordinator {
                 | self.poll_refreshes()?
                 | self.poll_deletions()
                 | self.poll_search()?
-                | self.settle_shown()?;
+                | self.settle_shown()?
+                | self.poll_shown();
+            self.rest_unused();
+            #[cfg(test)]
+            self.check_awake();
             let mut syntax = std::mem::take(&mut self.syntax);
             let syntax_changed = syntax.poll(self);
             self.syntax = syntax;
@@ -2455,6 +2499,24 @@ impl Coordinator {
         if self.search.defer_lifecycle(&action, self.active_sequence) {
             return Ok(());
         }
+        // An edit or a movement starts from the carets, which a sleeping tab
+        // has not got. When it cannot be woken, nothing below may have changed.
+        if matches!(
+            action,
+            Action::Insert(_)
+                | Action::Paste(_)
+                | Action::Clipboard { .. }
+                | Action::Command(_)
+                | Action::NativeCopy { .. }
+                | Action::NativePaste { .. }
+                | Action::GoTo(_)
+                | Action::Scroll(..)
+                | Action::ClearSelection
+                | Action::Hit { .. }
+        ) && !self.need_shown()?
+        {
+            return Ok(());
+        }
         if search::clears_anchor(&action) {
             self.search.leave_match();
         }
@@ -2627,14 +2689,7 @@ impl Coordinator {
                 return Err(Error::Cancelled);
             }
             Action::New => self.add_new()?,
-            Action::Open(path) => {
-                self.add_named(&path, true)?;
-                if self.tab.screen.loading
-                    && let Some(tab) = self.tab.screen.tab
-                {
-                    self.active_open_admission = Some((tab, self.active_sequence));
-                }
-            }
+            Action::Open(path) => self.open_and_show(&path)?,
             Action::OpenSavedVersion(conflict) => self.open_saved_version(conflict)?,
             Action::SaveConflictCopy(conflict, path) => self.save_conflict_copy(conflict, path)?,
             Action::KeepSeparateScratch(conflict) => self.keep_separate_scratch(conflict)?,
@@ -2983,6 +3038,7 @@ impl Coordinator {
                     } else {
                         Request::Redo { document, expected }
                     })?;
+                    let mut unrecorded = false;
                     if matches!(response, Response::Changed {revision, ..} if revision != expected)
                     {
                         self.tab.screen.view = None;
@@ -2995,12 +3051,16 @@ impl Coordinator {
                         } else {
                             views.redo()
                         };
-                        if let Some(selections) = selections {
-                            self.tab.set_selections(selections);
+                        match selections {
+                            Some(selections) => self.tab.set_selections(selections),
+                            None => unrecorded = true,
                         }
                         self.tab.whole_word = false;
                     }
                     self.refresh()?;
+                    if unrecorded {
+                        self.keep_caret_in_text()?;
+                    }
                     self.tab.preferred = None;
                     self.tab.preferred_all.clear();
                     self.layout(true)?;

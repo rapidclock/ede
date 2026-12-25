@@ -29,8 +29,9 @@ mod search;
 mod strip;
 mod tab_menu;
 mod tabs;
-use strip::tab_label_width;
-pub(crate) use strip::{StripAnchor, StripStart, TabScroll, anchor_at, edge, has_anchor};
+pub(crate) use strip::{
+    LabelWidths, StripAnchor, StripStart, TabScroll, anchor_at, edge, has_anchor,
+};
 
 /// Blank terminal cells between adjacent buttons in the header and dialogs.
 const BUTTON_GAP: u16 = 1;
@@ -847,19 +848,11 @@ impl LayoutSnapshot {
             modal,
             detail,
             active: app.screen.tab,
-            tabs: app
-                .screen
-                .tabs
-                .iter()
-                .map(|tab| {
-                    let width = if app.help || app.surface().is_some() {
-                        0
-                    } else {
-                        tab_label_width(tab)
-                    };
-                    (tab.id, width)
-                })
-                .collect(),
+            tabs: if app.help || app.surface().is_some() {
+                app.screen.tabs.iter().map(|tab| (tab.id, 0)).collect()
+            } else {
+                app.label_widths.of(&app.screen.tabs)
+            },
             welcome: app.screen.tab.is_none() && !app.screen.loading,
             picker_revision,
             picker_request,

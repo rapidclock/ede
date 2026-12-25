@@ -368,6 +368,9 @@ struct Run {
     read_only: Vec<TabId>,
     progress: Arc<Mutex<Progress>>,
     receipts_started: bool,
+    /// The target that this run had loaded or woken. One that is not at hand
+    /// after that is skipped.
+    asked: Option<TabId>,
 }
 struct Worker {
     tab: TabId,
@@ -909,6 +912,7 @@ impl State {
             read_only,
             progress: Arc::new(Mutex::new(Progress::default())),
             receipts_started: false,
+            asked: None,
         };
         if self.run.is_some() || self.maintaining.is_some() {
             self.cancel(false);
@@ -1252,9 +1256,11 @@ impl State {
         });
         let Some(entry) = self.maintenance.iter_mut().find(|(tab, attempted)| {
             *attempted != Some(owner.acknowledged)
-                && owner
-                    .state(*tab)
-                    .is_some_and(|s| s.pending_edit.is_none() && !s.screen.loading)
+                && owner.state(*tab).is_some_and(|s| {
+                    s.rest == super::session::Rest::Awake
+                        && s.pending_edit.is_none()
+                        && !s.screen.loading
+                })
         }) else {
             return;
         };
@@ -1965,16 +1971,35 @@ impl State {
                 }
             );
         }
+        let mut unavailable = None;
+        if run.request.operation != Operation::Decorate {
+            if run.asked != Some(tab) {
+                run.asked = Some(tab);
+                unavailable = owner.need(tab).err().map(|error| error.to_string());
+            }
+            if owner.loads_file(tab) {
+                self.run = Some(run);
+                return Ok(false);
+            }
+        }
         run.next += 1;
-        let eligible = owner
-            .state(tab)
-            .filter(|s| s.info.is_some() && !s.screen.loading && s.pending_edit.is_none());
+        let eligible = owner.state(tab).filter(|s| {
+            s.rest == super::session::Rest::Awake
+                && s.info.is_some()
+                && !s.screen.loading
+                && s.pending_edit.is_none()
+        });
         let Some(target) = eligible else {
             self.status.outcomes.push(Outcome {
                 tab,
                 count: 0,
                 revision: None,
-                message: "Skipped: loading, closed or unavailable".into(),
+                message: format!(
+                    "Skipped: {}",
+                    unavailable
+                        .as_deref()
+                        .unwrap_or("loading, closed or unavailable")
+                ),
             });
             self.run = Some(run);
             return Ok(true);
@@ -2566,7 +2591,13 @@ impl State {
         for file in &files {
             // A failure is reported by the open itself and in the Summary
             // once the replacement finishes.
-            if let Err(error) = owner.add_named(&file.path, false) {
+            let opened = owner.add_named(&file.path, false).and_then(|()| {
+                match owner.session_tab_at(&file.path) {
+                    Some(tab) => owner.need(tab),
+                    None => Ok(()),
+                }
+            });
+            if let Err(error) = opened {
                 owner.open_error(&file.path, &error);
             }
         }
@@ -2598,7 +2629,10 @@ impl State {
         let loading = opening.paths.iter().any(|path| {
             owner.session_tab_at(path).is_some_and(|tab| {
                 owner.state(tab).is_none_or(|state| {
-                    state.screen.loading || (state.info.is_none() && !state.open_failed)
+                    state.screen.loading
+                        || (state.rest == super::session::Rest::Awake
+                            && state.info.is_none()
+                            && !state.open_failed)
                 })
             })
         });
@@ -2761,7 +2795,7 @@ impl Coordinator {
             .iter()
             .filter(|tab| tab.scope == scope && tab.comparison_of.is_none())
             .find(|tab| {
-                self.state(tab.id).is_some_and(|state| {
+                self.state_of(tab).is_some_and(|state| {
                     state.live.is_none() && state.screen.path.as_deref() == Some(path)
                 })
             })
@@ -2799,7 +2833,7 @@ impl Coordinator {
             .iter()
             .filter(|tab| tab.scope == scope)
             .filter_map(|tab| {
-                self.state(tab.id)
+                self.state_of(tab)
                     .and_then(|state| state.screen.path.clone())
             })
             .collect()
@@ -4329,6 +4363,7 @@ mod tests {
         worker.action(Action::Insert("one".into())).unwrap();
         worker.add_named(&root.join("blob.bin"), false).unwrap();
         let failed = worker.tabs.last().unwrap().id;
+        worker.need(failed).unwrap();
         let deadline = crate::test_support::deadline();
         while !worker.state(failed).is_some_and(|state| state.open_failed) {
             assert!(
@@ -4354,11 +4389,12 @@ mod tests {
         assert_eq!((counts.tabs, counts.files), (1, 2));
     }
 
-    /// E-1: a tab that is still loading may hold matches that Replace All
-    /// would change, so a count that skipped it stays incomplete and cannot
-    /// be confirmed. Counting again once it has loaded is complete.
+    /// E-1: a tab that has not loaded may hold matches that Replace All would
+    /// change. The count has it loaded and waits for it, and is not finished
+    /// before that. When its loading is canceled meanwhile, the count skips it,
+    /// stays incomplete and cannot be confirmed.
     #[test]
-    fn a_tab_still_loading_keeps_the_count_incomplete() {
+    fn a_count_waits_for_a_tab_that_has_not_loaded() {
         let dir = sample();
         let root = dir.path();
         let mut worker = coordinator(OpenOptions::default());
@@ -4372,28 +4408,28 @@ mod tests {
                 .is_some_and(|state| state.info.is_none() && !state.open_failed)
         };
         assert!(is_loading(&worker), "fixture: the tab has not loaded");
+        assert!(!worker.loads_file(loading), "nobody has asked for it");
         let mut count = find(root, Operation::List);
         count.count = Some(5);
         worker.action(Action::Search(count)).unwrap();
         // Only the search is polled, so the tab's load makes no progress.
         let deadline = crate::test_support::deadline();
-        while worker.search.status.counted.is_none() {
-            assert!(Instant::now() < deadline, "the count did not finish");
+        while !worker.loads_file(loading) {
+            assert!(Instant::now() < deadline, "the count did not ask for it");
             worker.poll_search().unwrap();
             thread::yield_now();
         }
-        assert!(is_loading(&worker), "fixture: the tab is still loading");
+        for _ in 0..100 {
+            worker.poll_search().unwrap();
+        }
+        assert_eq!(worker.search.status.counted, None, "it has not loaded");
+        worker.unload(loading);
+        settle(&mut worker);
         let (token, counts) = worker.search.status.counted.unwrap();
         assert_eq!(token, 5);
         assert!(!counts.complete, "{counts:?}");
+        assert!(is_loading(&worker), "it was asked for once");
 
-        settle(&mut worker);
-        let deadline = crate::test_support::deadline();
-        while is_loading(&worker) {
-            assert!(Instant::now() < deadline, "the tab did not load");
-            worker.poll_background();
-            thread::yield_now();
-        }
         let mut count = find(root, Operation::List);
         count.count = Some(6);
         worker.action(Action::Search(count)).unwrap();

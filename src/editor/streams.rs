@@ -370,8 +370,13 @@ impl Coordinator {
         let mut changed = false;
         let now = std::time::Instant::now();
         for index in 0..self.tabs.len() {
-            let id = self.tabs[index].id;
-            if self.search.holds_stream(id) {
+            let entry = &self.tabs[index];
+            let id = entry.id;
+            if self
+                .state_of(entry)
+                .is_none_or(|state| state.live.is_none())
+                || self.search.holds_stream(id)
+            {
                 continue;
             }
             let Some(live) = self.state_mut(id).and_then(|state| state.live.as_mut()) else {
@@ -726,6 +731,7 @@ impl Coordinator {
         {
             return snapshot.duplicate_live();
         }
+        self.need(id)?;
         match self.call_background(Request::BackgroundSnapshot(document))? {
             Response::Snapshot(snapshot) => Ok(snapshot),
             _ => Err(Error::CorruptStorage),

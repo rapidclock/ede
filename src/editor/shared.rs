@@ -1,6 +1,6 @@
 //! Process-local views of the durable Sessions catalog.
 
-use super::*;
+use super::{session::Rest, *};
 use crate::recovery::{
     Id, Options, View as SavedView,
     catalog::{
@@ -95,6 +95,15 @@ impl AttachedTab {
             pending_load,
             loaded: None,
             conflicted: false,
+        }
+    }
+
+    /// What the row's own texts take in memory.
+    #[cfg(test)]
+    pub(super) fn heap_bytes(&self) -> usize {
+        match &self.row.kind {
+            TabKind::Named { path, diagnostic } => path.capacity() + diagnostic.capacity(),
+            _ => 0,
         }
     }
 
@@ -649,8 +658,11 @@ impl Coordinator {
                 }
                 _ => fallback,
             };
-            if let Some(tab) = target {
-                self.switch_tab(tab)?;
+            // The session is attached, whether or not its tab can be shown.
+            if let Some(tab) = target
+                && let Err(error) = self.switch_tab(tab)
+            {
+                self.event(Event::Failure(error.to_string()));
             }
             self.settle_shown()?;
         }
@@ -835,20 +847,22 @@ impl Coordinator {
                 .find(|tab| tab.id == id)
                 .and_then(|tab| tab.shared.as_ref())
         {
-            if tab.is_scratch()
-                && !tab.claim
-                && tab.loaded != Some(tab.authority())
-                && self
-                    .state(id)
-                    .is_some_and(|state| state.screen.document.is_some())
+            let behind = tab.is_scratch() && !tab.claim && tab.loaded != Some(tab.authority());
+            let state = self.state(id);
+            // One that sleeps gets the newer text when a choice needs it.
+            if behind
+                && state.is_some_and(|state| {
+                    state.screen.document.is_some() && state.rest == Rest::Awake
+                })
             {
                 return Err(Error::Busy);
             }
-            Some(CloseGuard {
+            let guard = CloseGuard {
                 tab: id,
                 authority: tab.authority(),
                 section: None,
-            })
+            };
+            Some(guard)
         } else {
             None
         };
@@ -979,10 +993,53 @@ impl Coordinator {
             return false;
         }
         attached.pending_load = true;
-        if let Some(state) = self.state_mut(id) {
-            state.screen.loading = state.screen.document.is_none();
+        let state = self.state(id);
+        if state.is_some_and(|state| state.screen.document.is_none())
+            && let Err(error) = self.load(id)
+            && let Some(state) = self.state_mut(id)
+        {
+            state.screen.message = error.to_string();
         }
         true
+    }
+
+    /// Whether tab `id` still has the text from before another window changed
+    /// it.
+    pub(super) fn awaits_refresh(&self, id: TabId) -> bool {
+        let mut tabs = self.tabs.iter();
+        let refresh = self
+            .shared
+            .as_ref()
+            .and_then(|s| s.scratch_refresh.as_ref());
+        refresh.is_some_and(|refresh| refresh.tab == id)
+            || tabs.any(|tab| {
+                tab.id == id
+                    && tab
+                        .shared
+                        .as_ref()
+                        .is_some_and(|attached| attached.pending_load)
+            })
+    }
+
+    /// Tab `id` has lost its document, with every edit that was not saved.
+    pub(super) fn forget_loaded(&mut self, id: TabId) {
+        let Some(attached) = self
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id == id)
+            .and_then(|tab| tab.shared.as_mut())
+        else {
+            return;
+        };
+        attached.loaded = None;
+        attached.acknowledged = None;
+        attached.conflicted = false;
+        // The claim protected those edits. Others look at the claims of rows
+        // only, so one that cannot be taken back now is nothing to tell.
+        if std::mem::take(&mut attached.claim) {
+            let at = TabAuthority::from(&attached.row);
+            let _ = self.release_shared_dirty(id, at);
+        }
     }
 
     pub(super) fn acknowledge_shared_open(&mut self, id: TabId) {
@@ -1029,6 +1086,9 @@ impl Coordinator {
             // Only a tab that never loaded failed to open; a failed refresh
             // keeps the document it has.
             state.open_failed = state.info.is_none();
+            if state.open_failed {
+                state.rest = Rest::Awake;
+            }
             state.screen.preview = None;
             state.attention = true;
             state.screen.message = format!("Could not open shared tab: {error}");
@@ -1036,7 +1096,21 @@ impl Coordinator {
         } else {
             None
         };
-        if !matches!(error, Error::Cancelled) {
+        if self
+            .state(id)
+            .is_some_and(|state| state.screen.document.is_none())
+        {
+            // It is loaded again when the user asks for it.
+            self.clear_shared_load(id);
+            self.charge_at_rest(id);
+        }
+        if matches!(error, Error::WorkingCopyLost) {
+            let message = format!("{}: {error}", self.shared_name(id));
+            if let Some(state) = self.state_mut(id) {
+                state.screen.message.clone_from(&message);
+            }
+            self.event(Event::TabOpenFailed(id, message));
+        } else if !matches!(error, Error::Cancelled) {
             if let Some(path) = path {
                 // The tab stays, marked `!`: name it so the alert can close it.
                 self.event(Event::TabOpenFailed(
@@ -1049,6 +1123,7 @@ impl Coordinator {
                 )));
             }
         }
+        // At launch another file that was named is shown instead.
         if self.startup_tab(id)
             && self.tab.screen.tab == Some(id)
             && self.tab.screen.document.is_none()
@@ -1059,8 +1134,10 @@ impl Coordinator {
                 .find(|tab| {
                     self.visible(tab)
                         && tab.id != id
-                        && self.state(tab.id).is_some_and(|state| {
-                            state.screen.loading || state.screen.document.is_some()
+                        && self.state_of(tab).is_some_and(|state| {
+                            state.rest != Rest::Awake
+                                || state.screen.loading
+                                || state.screen.document.is_some()
                         })
                 })
                 .map(|tab| tab.id);
@@ -1091,6 +1168,7 @@ impl Coordinator {
             return Ok(());
         }
         let saved = tab.row.view;
+        let changed_since = tab.pending_load;
         let old = self.state(id).and_then(|state| state.screen.document);
         let prepared = completion.result.and_then(|response| {
             if matches!(response, Response::Ready { document: ready, .. } if ready == document) {
@@ -1103,6 +1181,14 @@ impl Coordinator {
             Ok(info) => info,
             Err(error) => {
                 self.service.close(document);
+                // One whose row has changed since is loaded again: its file may
+                // have a new name.
+                if changed_since {
+                    return Ok(());
+                }
+                if self.made_room(&error) && self.load(id).is_ok() {
+                    return Ok(());
+                }
                 self.shared_open_failed(id, &error);
                 return Ok(());
             }
@@ -1197,6 +1283,11 @@ impl Coordinator {
         state.attention = false;
         state.undo_views.clear();
         state.apply_info(info);
+        // One file is shown, so a later failure moves nobody away.
+        for tab in &mut self.tabs {
+            tab.startup = false;
+        }
+        let state = self.state_mut(id).ok_or(Error::Closed)?;
         match state.loaded_message.take() {
             Some(message) => state.screen.message = message,
             None if old.is_some() => state.screen.report_routine("Refreshed from session"),
@@ -1335,7 +1426,7 @@ impl Coordinator {
                 TabKind::Named { path, .. } => Some(path.clone()),
                 _ => None,
             };
-            match self.admit_tab(path.clone()) {
+            match self.admit_tab_in_scope(path.clone(), self.session_scope()) {
                 Ok(id) => self.configure_shared_row(id, row, true)?,
                 Err(error @ Error::ResourceLimit(_)) => refused.push((path, error)),
                 Err(error) => return Err(error),
@@ -1472,8 +1563,17 @@ impl Coordinator {
             }
             TabKind::Stream { .. } => return Ok(()),
         }
-        if initial {
-            state.screen.loading = loading;
+        if !loading {
+            state.rest = Rest::Awake;
+            state.screen.loading = false;
+        } else if !initial && state.screen.document.is_none() && !state.screen.loading {
+            // It could not be opened as it was. Its new row may fare better.
+            state.rest = Rest::NotLoaded;
+            state.open_failed = false;
+            state.screen.message = "Waiting to load".into();
+            if self.tab.screen.tab == Some(id) {
+                self.show_due = Some(Instant::now());
+            }
         }
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
             if let Some(label) = label {
@@ -1484,13 +1584,21 @@ impl Coordinator {
             }
             tab.shared = Some(AttachedTab::new(row, loading));
         }
+        let rests = |state: &TabState| state.rest != super::session::Rest::Awake;
+        if self.state(id).is_some_and(rests) {
+            // Its path may be another one.
+            self.charge_at_rest(id);
+        }
         if let Some(remote) = restore
-            && let Err(error) = self.restore_remote(id, &remote)
+            && let Err(error) = self
+                .charge_in_use(id)
+                .and_then(|()| self.restore_remote(id, &remote))
             && let Some(state) = self.state_mut(id)
         {
             state.screen.loading = false;
             state.screen.message = format!("Cached copy unavailable: {error}");
         }
+        self.used(id);
         Ok(())
     }
 
@@ -1570,16 +1678,20 @@ impl Coordinator {
         self.poll_collapsed();
         self.retry_crowded();
         let scope = self.session_scope();
-        let has_streams = self.tabs.iter().any(|tab| {
-            tab.scope == scope
-                && tab
-                    .shared
-                    .as_ref()
-                    .is_some_and(|attached| matches!(attached.row.kind, TabKind::Stream { .. }))
-        });
-        let (parked, rows) = self.parked_rows();
-        let shared = self.shared.as_mut().expect("the profile remains loaded");
-        if shared.observation.is_none() && Instant::now() >= shared.due && scope.is_some() {
+        if scope.is_some()
+            && let Some(shared) = &self.shared
+            && shared.observation.is_none()
+            && Instant::now() >= shared.due
+        {
+            let has_streams = self.tabs.iter().any(|tab| {
+                tab.scope == scope
+                    && tab
+                        .shared
+                        .as_ref()
+                        .is_some_and(|attached| matches!(attached.row.kind, TabKind::Stream { .. }))
+            });
+            let (parked, rows) = self.parked_rows();
+            let shared = self.shared.as_mut().expect("the profile remains loaded");
             let mut generation = shared.generation;
             let events = self.events.clone();
             shared.observation = Some(shared.profile.submit(move |registry| {
@@ -1737,7 +1849,7 @@ impl Coordinator {
                     return None;
                 }
                 let attached = tab.shared.as_ref()?;
-                let state = self.state(tab.id)?;
+                let state = self.state_of(tab)?;
                 if attached.loaded != Some(attached.authority())
                     || state.screen.loading
                     || attached.claim
@@ -1820,6 +1932,9 @@ fn content_of(tab: &CatalogTab) -> Option<u64> {
 mod discard_tests;
 
 #[cfg(test)]
+mod resting_tests;
+
+#[cfg(test)]
 pub(in crate::editor) mod tests {
     pub(in crate::editor) use super::placement::tests::FailSync;
     use super::*;
@@ -1835,6 +1950,7 @@ pub(in crate::editor) mod tests {
     }
 
     /// Poll `local` until `done` holds, failing after ten seconds.
+    #[track_caller]
     pub(in crate::editor) fn settle(
         local: &mut Coordinator,
         mut done: impl FnMut(&Coordinator) -> bool,
@@ -2101,17 +2217,17 @@ pub(in crate::editor) mod tests {
         }
     }
 
-    /// Reserve all that is left for open tabs.
-    fn take_places(local: &Coordinator) -> Vec<crate::document::Permit> {
-        let charge = crate::editor::session::TAB_CHARGE;
-        std::iter::from_fn(|| local.service.reserve_tab(charge).ok()).collect()
+    /// Reserve what is left for open tabs, but for `spare` bytes.
+    pub(super) fn take_places(local: &Coordinator, spare: usize) -> crate::document::Permit {
+        let (_, free) = local.service.headroom();
+        local.service.reserve_tab(free - spare).unwrap()
     }
 
     /// A window that has no room for a tab another one opened says so once, and
     /// goes on following the rest. The tab comes as soon as there is room.
     #[test]
     fn a_window_without_room_says_so_once_and_follows_the_rest() {
-        use super::placement::tests::{loaded, open, options, pin};
+        use super::placement::tests::{load_all, open, options, pin};
         let root = tempfile::tempdir().unwrap();
         let options = options(&root);
         let looks = Arc::new(CountLooks::default());
@@ -2121,12 +2237,12 @@ pub(in crate::editor) mod tests {
         });
         open(&mut local, &root, "ab");
         let mut peer = window(&options);
-        settle(&mut peer, loaded);
+        load_all(&mut peer);
         let (events, inbox) = std::sync::mpsc::sync_channel(256);
         local.events = events;
         // Like a comparison, this tab has no row.
         let private = local.admit_tab(None).unwrap();
-        let held = take_places(&local);
+        let held = take_places(&local, 0);
         let told = || {
             inbox
                 .try_iter()
@@ -2146,7 +2262,10 @@ pub(in crate::editor) mod tests {
         follow(&mut local, "*b *a Untitled 2");
         assert_eq!(told(), [notice]);
 
+        // It is replaced by exactly the room that one tab needs.
+        let place = Coordinator::idle_charge(Some(&root.path().join("c")));
         local.remove_tab(private).unwrap();
+        let held = [held, take_places(&local, place)];
         follow(&mut local, "*b *a c");
         assert_eq!(told(), [""; 0]);
 
@@ -2174,14 +2293,14 @@ pub(in crate::editor) mod tests {
     /// is enough for it, whatever the others need.
     #[test]
     fn the_smallest_missing_tab_comes_first() {
-        use super::placement::tests::{loaded, open, options, shown};
+        use super::placement::tests::{load_all, open, options, shown};
         let root = tempfile::tempdir().unwrap();
         let options = options(&root);
         let mut local = window(&options);
         open(&mut local, &root, "a");
         let mut peer = window(&options);
-        settle(&mut peer, loaded);
-        let places = take_places(&local);
+        load_all(&mut peer);
+        let places = take_places(&local, 0);
 
         // The last one has a path that needs more room than the first. macOS
         // takes no path of 1,024 bytes or more.
@@ -2192,19 +2311,18 @@ pub(in crate::editor) mod tests {
         long.push("c");
         fs::write(&long, "c\n").unwrap();
         peer.open_and_switch(&long).unwrap();
-        settle(&mut peer, loaded);
+        load_all(&mut peer);
         settle(&mut local, |local| {
             local.shared.as_ref().unwrap().crowded.is_some()
         });
         assert_eq!(shown(&mut local), "a");
 
-        // Now there are places for both, and memory for the short path alone.
-        let short = 4096 + 8 * 400;
-        let (free, _) = local.service.headroom();
-        let memory = local.service.reserve_interaction(free - short).unwrap();
+        // Now there is room for the tab with the short path alone.
+        let short = Coordinator::idle_charge(Some(&root.path().join("b")));
         drop(places);
+        let places = take_places(&local, short);
         follow(&mut local, "a b");
-        drop(memory);
+        drop(places);
         follow(&mut local, "a b c");
     }
 
@@ -2632,43 +2750,36 @@ mod capacity_tests {
     };
     use std::thread;
 
-    /// Run `local` until every tab of its session has loaded.
+    /// Load every tab of the session of `local`, one after the other.
     fn load(local: &mut Coordinator) {
-        let deadline = crate::test_support::deadline();
-        let loaded = |local: &Coordinator| {
-            local.opening.is_none()
-                && local.tabs.iter().all(|tab| {
-                    local
-                        .state(tab.id)
-                        .is_some_and(|state| state.info.is_some())
-                })
-        };
-        while !loaded(local) {
-            assert!(Instant::now() < deadline, "the tabs did not load");
-            local.poll_background();
-            thread::sleep(Duration::from_millis(1));
+        let scope = local.session_scope();
+        let tabs = local.tabs.iter().filter(|tab| tab.scope == scope);
+        for id in tabs.map(|tab| tab.id).collect::<Vec<_>>() {
+            local.need(id).unwrap();
+            let deadline = crate::test_support::deadline();
+            while local.state(id).unwrap().info.is_none() {
+                assert!(Instant::now() < deadline, "the tab did not load");
+                local.poll_background();
+                thread::yield_now();
+            }
         }
     }
 
     /// C9, C11: a window visits three full sessions and returns to the first.
-    /// Every attach succeeds, tabs of each session load and edit, one full
-    /// session leaves document work at least 24 MiB of the default buffer pool
-    /// and three leave at least 8 MiB. A session that no longer fits the tab
-    /// allowance is refused whole, with the current session intact.
+    /// Every attach succeeds, the tabs of each session load and edit, and only
+    /// those used last keep files open and memory reserved, so document work
+    /// always has at least 24 MiB of the default buffer pool. A session that
+    /// does not fit the tab allowance is refused whole, with the current session
+    /// intact.
     #[test]
     fn a_window_visits_three_full_sessions_and_refuses_a_fourth() {
-        use super::closing::tests::{profile, window};
+        use super::closing::tests::profile;
+        use crate::editor::tests::coordinator;
         let root = tempfile::tempdir().unwrap();
         let options = profile(&root);
         let mut peer = Registry::open(options.clone()).unwrap();
         let mut sessions = Vec::new();
-        // The allowance has room for 62 tabs after three full sessions.
-        for (name, tabs) in [
-            ("One", TAB_LIMIT),
-            ("Two", TAB_LIMIT),
-            ("Three", TAB_LIMIT),
-            ("Four", 63),
-        ] {
+        for name in ["One", "Two", "Three", "Four"] {
             let generation = transact(
                 &mut peer,
                 Change::Create {
@@ -2678,7 +2789,7 @@ mod capacity_tests {
             )
             .unwrap();
             let session = peer.created_at(generation).unwrap();
-            for n in 0..tabs {
+            for n in 0..TAB_LIMIT {
                 let path = root.path().join(format!("{name}-{n}"));
                 std::fs::write(&path, name).unwrap();
                 let id = Id::fresh().unwrap();
@@ -2688,21 +2799,29 @@ mod capacity_tests {
             sessions.push(session);
         }
 
-        let (mut local, _events) = window(&options, false);
+        let mut local = coordinator(crate::document::OpenOptions::default());
+        local.shared = Some(Shared::new(options.clone()).unwrap());
+        local.attach_startup(false, None).unwrap();
         local.start_file_monitor().unwrap();
         // The fixture's own tab belongs to no session.
         let unscoped = local.tabs[0].id;
         local.remove_tab(unscoped).unwrap();
-        for (index, spare) in [(0, 24 << 20), (1, 0), (2, 8 << 20)] {
+        for index in 0..3 {
             local.attach_session(Some(sessions[index])).unwrap();
+            let awake = local.awake.len();
+            assert!(awake <= local.awake_limit + 1, "{awake} to begin with");
             load(&mut local);
             assert_eq!(local.tabs.len(), (index + 1) * TAB_LIMIT);
             local.action(Action::Insert("edited ".into())).unwrap();
             let text = crate::editor::tests::contents(&mut local);
             assert_eq!(text, format!("edited {}", ["One", "Two", "Three"][index]));
             let (buffers, _) = local.service.headroom();
-            assert!(buffers >= spare, "{} sessions leave {buffers}", index + 1);
+            assert!(buffers >= 24 << 20, "{} leave {buffers}", index + 1);
+            super::tests::settle(&mut local, |local| local.awake.len() <= local.awake_limit);
         }
+        // Now there is room for almost all of the fourth.
+        let idle = Coordinator::idle_charge(Some(&root.path().join("Four-0")));
+        let _held = super::tests::take_places(&local, (TAB_LIMIT - 1) * idle);
         let shown = local.tab.screen.tab;
         let before = local.service.headroom();
         let error = local.attach_session(Some(sessions[3])).unwrap_err();

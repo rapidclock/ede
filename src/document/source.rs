@@ -17,6 +17,20 @@ use std::{
 };
 use tempfile::TempDir;
 
+/// The name of a document's text in its own folder.
+///
+/// Every file that a document holds open has its name there for as long as the
+/// document lives, so that all of them can be closed and opened again (see
+/// [`super::sleep`]). A generation that replaces another one has a folder of
+/// its own with the same names.
+pub(super) const TEXT: &str = "text";
+/// The name of the line index beside [`TEXT`].
+pub(super) const LINES: &str = "lines";
+/// The name of the tree beside [`TEXT`].
+pub(super) const TREE: &str = "tree";
+/// The name of the undo history beside [`TEXT`].
+pub(super) const HISTORY: &str = "history";
+
 /// Immutable-prefix text arena and block index. Only unpublished suffix bytes are mutable.
 pub(super) struct Source {
     pub file: File,
@@ -63,6 +77,25 @@ impl Source {
             uncached: self.uncached,
         })
     }
+    /// What is needed besides the two files to have this source again.
+    pub(super) fn closed(&self) -> ClosedSource {
+        ClosedSource {
+            length: self.length,
+            lines: self.index.total(),
+            generation: self.generation,
+            uncached: self.uncached,
+        }
+    }
+    /// The text and the line index, which [`ClosedSource::open`] takes again.
+    pub(super) fn files(&self) -> (&File, &File) {
+        (&self.file, self.index.file())
+    }
+    /// Whether [`TEXT`] and [`LINES`] in `folder` are the files of this source.
+    pub(super) fn is_named_in(&self, folder: &Path) -> bool {
+        let (text, lines) = self.files();
+        platform::is_named(&folder.join(TEXT), text)
+            && platform::is_named(&folder.join(LINES), lines)
+    }
     /// Current immutable prefix length, including a possible raw BOM.
     pub fn len(&self) -> u64 {
         self.length
@@ -106,13 +139,18 @@ impl Source {
         }
         Ok(())
     }
-    /// Discard an unpublished failed suffix without modifying previously referenced bytes.
-    pub(super) fn rollback(&mut self, length: u64, lines: u64) -> Result<(), Error> {
+    /// Forget the pages of this source that are in the shared cache.
+    pub(super) fn discard_cached(&self) -> Result<(), Error> {
         self.resources
             .text
             .lock()
             .map_err(|_| Error::CorruptStorage)?
             .discard_generation(self.generation.0);
+        Ok(())
+    }
+    /// Discard an unpublished failed suffix without modifying previously referenced bytes.
+    pub(super) fn rollback(&mut self, length: u64, lines: u64) -> Result<(), Error> {
+        self.discard_cached()?;
         self.file.set_len(length)?;
         self.index.rollback(length, lines)?;
         self.length = length;
@@ -224,9 +262,50 @@ impl Source {
     }
 }
 
+/// A [`Source`] whose files are closed. What all documents of a service share,
+/// such as the limits, is not in it.
+pub(super) struct ClosedSource {
+    pub(super) length: u64,
+    lines: u64,
+    pub(super) generation: SourceId,
+    uncached: bool,
+}
+impl ClosedSource {
+    /// The shortest that the text and the line index can be.
+    pub(super) fn lengths(&self, limits: &StorageLimits) -> (u64, u64) {
+        (
+            self.length,
+            super::index::disk_bytes(self.length, limits.text_page_bytes as u64),
+        )
+    }
+    /// The source again, with its files opened by name.
+    pub(super) fn open(
+        &self,
+        text: File,
+        lines: File,
+        options: &OpenOptions,
+        resources: Arc<Resources>,
+    ) -> Source {
+        Source {
+            file: text,
+            index: LineIndex::open(lines, options.limits.text_page_bytes, self.lines),
+            length: self.length,
+            dirty_bytes: 0,
+            generation: self.generation,
+            limits: options.limits.clone(),
+            resources,
+            faults: options.faults.clone(),
+            uncached: self.uncached,
+        }
+    }
+}
+
+/// What every open generation of working files reserves of the buffer pool.
+pub(super) const GENERATION_CHARGE: usize = 32 << 10;
+
 /// A generation of private working files. Dropping the last reference removes only its directory.
 pub(super) struct StoreData {
-    _permit: Permit,
+    pub(super) _permit: Permit,
     pub source: Source,
     pub tree: Tree,
     pub directory: TempDir,
@@ -258,6 +337,17 @@ impl Drop for Store {
     }
 }
 impl Store {
+    /// A generation of its parts, with the reservation that every one holds.
+    pub(super) fn new(data: StoreData) -> Self {
+        Self {
+            cleanup: data.source.resources.cleanup.clone(),
+            data: Some(data),
+        }
+    }
+    /// The parts, for the caller to dispose of.
+    pub(super) fn into_data(mut self) -> StoreData {
+        self.data.take().expect("live generation")
+    }
     /// Borrow disjoint tree/source fields through the retirement wrapper.
     pub(super) fn initial(
         &mut self,
@@ -309,7 +399,7 @@ impl Store {
             progress(offset, reader.source.length);
         }
         fresh.tree = reader.tree.fork_to(
-            private_file(&fresh.directory.path().join("fork-tree"))?,
+            replacement_file(&fresh.directory.path().join(TREE))?,
             &fresh.source,
             cancel,
         )?;
@@ -326,7 +416,7 @@ impl Store {
             None => tempfile::Builder::new().prefix("ede-").tempdir()?,
         };
         platform::secure_directory(directory.path())?;
-        let path = directory.path().join("text");
+        let path = directory.path().join(TEXT);
         let cloned = if !options.force_copy {
             original
                 .map(|file| platform::clone_file(file, &path))
@@ -342,29 +432,26 @@ impl Store {
         };
         let source = Source::new(
             file,
-            private_file(&directory.path().join("lines"))?,
+            private_file(&directory.path().join(LINES))?,
             options,
             resources.clone(),
         )?;
         let tree = Tree::new(
-            private_file(&directory.path().join("tree"))?,
+            private_file(&directory.path().join(TREE))?,
             options.limits.node_page_bytes,
             source.generation.0,
             resources.nodes.clone(),
         );
         Ok((
-            Self {
-                cleanup: resources.cleanup.clone(),
-                data: Some(StoreData {
-                    _permit: resources.buffers.acquire(32 << 10)?,
-                    source,
-                    tree,
-                    directory,
-                    original_longest: 0,
-                    cloned: is_clone,
-                    captured: None,
-                }),
-            },
+            Self::new(StoreData {
+                _permit: resources.buffers.acquire(GENERATION_CHARGE)?,
+                source,
+                tree,
+                directory,
+                original_longest: 0,
+                cloned: is_clone,
+                captured: None,
+            }),
             is_clone,
         ))
     }
@@ -410,6 +497,15 @@ pub(super) fn private_file(path: &Path) -> Result<File, Error> {
         .open(path)?;
     file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     Ok(file)
+}
+
+/// Like [`private_file`], in the place of a file with that name. The name goes
+/// to the new file, and who holds the old one open keeps it.
+pub(super) fn replacement_file(path: &Path) -> Result<File, Error> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => private_file(path),
+    }
 }
 
 /// Traverse logical pieces into an already bounded caller buffer.
