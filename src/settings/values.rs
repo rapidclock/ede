@@ -15,10 +15,13 @@ pub(crate) enum Scalar {
     TmuxTimeout,
     MaxRedirects,
     PollDelay,
+    /// Seconds without a sign of life after which an ssh connection is
+    /// dropped.
+    DropSilent,
 }
 
 impl Scalar {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Checkpoint,
         Self::Document,
         Self::Line,
@@ -28,6 +31,7 @@ impl Scalar {
         Self::TmuxTimeout,
         Self::MaxRedirects,
         Self::PollDelay,
+        Self::DropSilent,
     ];
 
     /// Dotted TOML table path holding the key, such as `remote.http.redirects`.
@@ -38,6 +42,7 @@ impl Scalar {
             Self::RemoteCopyLimit | Self::TmuxTimeout => "clipboard",
             Self::MaxRedirects => REDIRECTS,
             Self::PollDelay => POLLING,
+            Self::DropSilent => "ssh",
             _ => "highlighting",
         }
     }
@@ -53,6 +58,7 @@ impl Scalar {
             Self::TmuxTimeout => "tmux_timeout",
             Self::MaxRedirects => "max",
             Self::PollDelay => "delay_seconds",
+            Self::DropSilent => "drop_silent_after_seconds",
         }
     }
 
@@ -67,6 +73,7 @@ impl Scalar {
             Self::TmuxTimeout => "tmux clipboard timeout",
             Self::MaxRedirects => "Max redirects",
             Self::PollDelay => "Poll delay (s)",
+            Self::DropSilent => "Drop a silent connection after (s)",
         }
     }
 
@@ -81,6 +88,7 @@ impl Scalar {
             Self::TmuxTimeout => 2,
             Self::MaxRedirects => 5,
             Self::PollDelay => 60,
+            Self::DropSilent => 45,
         }
     }
 
@@ -88,13 +96,14 @@ impl Scalar {
     pub const fn minimum(self) -> u64 {
         match self {
             Self::PollDelay => 10,
+            Self::DropSilent => 5,
             _ => 1,
         }
     }
 
     pub const fn maximum(self) -> u64 {
         match self {
-            Self::Checkpoint => 3600,
+            Self::Checkpoint | Self::DropSilent => 3600,
             Self::FindMatchRows => 10,
             Self::RemoteCopyLimit | Self::TmuxTimeout => i64::MAX as u64,
             Self::MaxRedirects => crate::remote::MAX_REDIRECTS,

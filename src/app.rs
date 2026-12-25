@@ -466,6 +466,9 @@ pub(crate) struct AppState {
     pub(crate) config_location: crate::settings::Location,
     pub(crate) settings: settings::Service,
     pub(crate) settings_ui: Option<Box<settings_ui::Draft>>,
+    /// Runs the system's `ssh`. `None` in tests that have none: nothing about
+    /// SSH is asked or checked then.
+    pub(crate) ssh: Option<crate::ssh::Ssh>,
     pub(crate) settings_generation: u64,
     clipboard_epoch: u64,
     pub(crate) desktop_clipboard: Option<Arc<Backend>>,
@@ -591,6 +594,7 @@ impl AppState {
             config_location: crate::settings::Location::default(),
             settings: settings::Service::default(),
             settings_ui: None,
+            ssh: None,
             settings_generation: 0,
             clipboard_epoch: 0,
             desktop_clipboard: None,
@@ -2451,6 +2455,7 @@ impl AppState {
             self.line_numbers_settled(update, old_clipboard);
             self.dirty = true;
         }
+        self.poll_ssh();
         self.save_line_numbers();
         let save_state = self.settings.save_state();
         if self.settings_save_state != save_state {
@@ -3777,6 +3782,7 @@ impl AppState {
                             | Control::SettingsFindRowsStep(_)
                             | Control::SettingsUnitButton(_)
                             | Control::SettingsUnit(_)
+                            | Control::SettingsSshCell
                     )
                 }) {
                     if let Control::Search(index @ (0 | 1)) = control {
@@ -4005,6 +4011,12 @@ impl AppState {
                         | Control::SettingsDomainRow(_)) = capture.control
                         {
                             self.settings_domain(control, layout);
+                        } else if let control @ (Control::SettingsSsh(_)
+                        | Control::SettingsSshRemove(_)) = capture.control
+                        {
+                            self.settings_ssh(control, layout);
+                        } else if capture.control == Control::SettingsSshCell {
+                            self.settings_ssh_cell();
                         } else if let Control::SettingsRow(row) = capture.control {
                             self.settings_row(row, layout);
                         } else if let Control::SettingsUnitButton(row) = capture.control {

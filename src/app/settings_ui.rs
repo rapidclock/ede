@@ -11,6 +11,9 @@ use unicode_width::UnicodeWidthStr;
 mod shortcuts;
 pub(crate) use shortcuts::group_label;
 use shortcuts::{Category, command_label};
+mod ssh;
+pub(crate) use ssh::{Cell, Row, RowState, Spot, SshPage, WIDE};
+use ssh::{Edit, Pane};
 
 /// One general (non-shortcut) row of the Settings list.
 ///
@@ -18,7 +21,8 @@ use shortcuts::{Category, command_label};
 /// row index: general rows occupy indices `0..GENERAL_ROWS`, and keyboard
 /// shortcut rows follow. Rows of one section must stay contiguous and sections
 /// must follow [`Section::ALL`]; within Remote, rows of one [`RemotePage`] stay
-/// contiguous too. To add a setting, add a variant at its place, list it in
+/// contiguous too. SSH has one row for each [`SshPage`], which stands for the
+/// whole page and is never drawn. To add a setting, add a variant at its place, list it in
 /// [`General::ALL`], and give it a section, a heading when it starts a group,
 /// and, for a plain numeric field, a [`Scalar`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -48,11 +52,14 @@ enum General {
     AllowedDomains,
     SkipVerification,
     SkipDomains,
+    SshTargets,
+    SshOptions,
+    SshConnection,
 }
 
 impl General {
     /// Every general row in display order; index `i` holds the variant with discriminant `i`.
-    const ALL: [Self; 25] = [
+    const ALL: [Self; 28] = [
         Self::LineNumbers,
         Self::LineNumberStyle,
         Self::AddCaretClick,
@@ -78,6 +85,9 @@ impl General {
         Self::AllowedDomains,
         Self::SkipVerification,
         Self::SkipDomains,
+        Self::SshTargets,
+        Self::SshOptions,
+        Self::SshConnection,
     ];
 
     /// The row at a list index, or `None` for shortcut rows.
@@ -114,6 +124,7 @@ impl General {
             | Self::AllowedDomains
             | Self::SkipVerification
             | Self::SkipDomains => Section::Remote,
+            Self::SshTargets | Self::SshOptions | Self::SshConnection => Section::Ssh,
         }
     }
 
@@ -131,6 +142,16 @@ impl General {
             | Self::AllowedDomains
             | Self::SkipVerification
             | Self::SkipDomains => Some(RemotePage::Http),
+            _ => None,
+        }
+    }
+
+    /// The SSH page this row stands for, or `None` outside SSH.
+    const fn ssh_page(self) -> Option<SshPage> {
+        match self {
+            Self::SshTargets => Some(SshPage::Targets),
+            Self::SshOptions => Some(SshPage::Options),
+            Self::SshConnection => Some(SshPage::Connection),
             _ => None,
         }
     }
@@ -202,7 +223,10 @@ impl General {
             | Self::RedirectsHttpsToHttp
             | Self::AllowedDomains
             | Self::SkipVerification
-            | Self::SkipDomains => None,
+            | Self::SkipDomains
+            | Self::SshTargets
+            | Self::SshOptions
+            | Self::SshConnection => None,
         }
     }
 }
@@ -234,11 +258,12 @@ impl RemotePage {
 }
 
 /// The second level of the Settings sidebar, listed under its section:
-/// a keyboard shortcut context or a Remote page.
+/// a keyboard shortcut context, a Remote page or an SSH page.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Group {
     Shortcuts(Context),
     Remote(RemotePage),
+    Ssh(SshPage),
 }
 
 impl Group {
@@ -247,6 +272,7 @@ impl Group {
         match self {
             Self::Shortcuts(context) => group_label(context),
             Self::Remote(page) => page.label(),
+            Self::Ssh(page) => page.label(),
         }
     }
 
@@ -255,6 +281,7 @@ impl Group {
         match self {
             Self::Shortcuts(_) => Section::Keyboard,
             Self::Remote(_) => Section::Remote,
+            Self::Ssh(_) => Section::Ssh,
         }
     }
 
@@ -263,6 +290,7 @@ impl Group {
         match section {
             Section::Keyboard => Context::ALL.into_iter().map(Self::Shortcuts).collect(),
             Section::Remote => RemotePage::ALL.into_iter().map(Self::Remote).collect(),
+            Section::Ssh => SshPage::ALL.into_iter().map(Self::Ssh).collect(),
             _ => Vec::new(),
         }
     }
@@ -323,6 +351,8 @@ pub(crate) enum Operation {
     Scalar(Scalar),
     /// A text field on a row of the Allowed domains list.
     Domain(DomainEdit),
+    /// A text field on a row of an SSH page.
+    Ssh(Edit),
     Add,
     Replace,
 }
@@ -339,14 +369,14 @@ pub(crate) enum DomainEdit {
 impl Operation {
     /// Whether this edit happens in a field on its own list row.
     const fn inline(self) -> bool {
-        matches!(self, Self::Scalar(_) | Self::Domain(_))
+        matches!(self, Self::Scalar(_) | Self::Domain(_) | Self::Ssh(_))
     }
 
     /// Label shown before an inline field.
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Scalar(scalar) => scalar.label(),
-            Self::Domain(_) | Self::Add | Self::Replace => "",
+            Self::Domain(_) | Self::Ssh(_) | Self::Add | Self::Replace => "",
         }
     }
 }
@@ -400,6 +430,8 @@ enum Page {
     Domains,
     /// The domain at this index shows `[Delete] [Cancel]`.
     DomainDelete(usize),
+    /// This row of an SSH page shows `[Delete] [Cancel]`.
+    SshDelete(Spot),
 }
 
 /// Settings categories share a draft while exposing disjoint editor rows.
@@ -412,16 +444,18 @@ pub(crate) enum Section {
     Clipboard,
     Recovery,
     Remote,
+    Ssh,
     Keyboard,
 }
 
 impl Section {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Editor,
         Self::Highlighting,
         Self::Clipboard,
         Self::Recovery,
         Self::Remote,
+        Self::Ssh,
         Self::Keyboard,
     ];
 
@@ -436,6 +470,7 @@ impl Section {
             (Self::Clipboard, true) => "Clip",
             (Self::Clipboard, false) => "Clipboard",
             (Self::Remote, _) => "Remote",
+            (Self::Ssh, _) => "SSH",
             (Self::Keyboard, true) => "Keys",
             (Self::Keyboard, false) => "Keyboard Shortcuts",
         }
@@ -472,14 +507,14 @@ pub(crate) enum Button {
     Restore,
     CancelSave,
     Diagnostic,
-    /// Insert the typed domain below the `[ + ]` row.
-    DomainAdd,
-    /// Replace the domain being edited.
-    DomainSave,
-    /// Remove the domain awaiting confirmation.
-    DomainDelete,
-    /// Close a domain row's field or confirmation without changes.
-    DomainCancel,
+    /// Add the entry typed in the `[ + ]` row of a list.
+    RowAdd,
+    /// Take what was typed in place of the row's value.
+    RowSave,
+    /// Remove the list entry awaiting confirmation.
+    RowDelete,
+    /// Close a row's field or confirmation without changes.
+    RowCancel,
 }
 
 impl Button {
@@ -519,10 +554,10 @@ impl Button {
             Self::Restore => "Restore Defaults",
             Self::CancelSave => "Cancel Save",
             Self::Diagnostic => "Details",
-            Self::DomainAdd => "Add",
-            Self::DomainSave => "Save",
-            Self::DomainDelete => "Delete",
-            Self::DomainCancel => "Cancel",
+            Self::RowAdd => "Add",
+            Self::RowSave => "Save",
+            Self::RowDelete => "Delete",
+            Self::RowCancel => "Cancel",
         }
     }
 }
@@ -554,6 +589,8 @@ pub(crate) struct Draft {
     domain: usize,
     /// On a domain row, whether focus is on its text rather than its `[ - ]`.
     domain_text: bool,
+    /// The SSH pages.
+    ssh: Pane,
 }
 
 impl Draft {
@@ -584,6 +621,7 @@ impl Draft {
             field_action: None,
             domain: 0,
             domain_text: true,
+            ssh: Pane::new(),
         }
     }
 
@@ -614,6 +652,7 @@ impl Draft {
                 Page::Edit(Operation::Domain(DomainEdit::Edit(index))) => {
                     self.domains().get(index) != Some(&self.field)
                 }
+                Page::Edit(Operation::Ssh(edit)) => self.ssh_field_dirty(edit),
                 Page::Edit(Operation::Add) | Page::Capture(Operation::Add) => {
                     !self.field.is_empty()
                 }
@@ -692,6 +731,7 @@ impl Draft {
                     self.revision.skip_domains.len()
                 );
             }
+            row if let Some(page) = row.ssh_page() => return page.label().into(),
             row if let Some(flag) = row.flag() => {
                 return format!(
                     "{} · {}",
@@ -948,15 +988,16 @@ impl Draft {
 
     /// The sidebar group shown as active, if the section has groups.
     ///
-    /// Shortcut groups exist only in the shortcut list. Remote pages stay
-    /// marked on their domain list pages too.
+    /// Shortcut groups exist only in the shortcut list. Remote and SSH pages
+    /// stay marked on the pages that are opened from them too.
     pub(crate) fn group(&self) -> Option<Group> {
         if let Some(context) = self.shortcut_group() {
             return Some(Group::Shortcuts(context));
         }
-        self.remote_page()
+        let remote = self.remote_page().map(Group::Remote);
+        remote
+            .or_else(|| self.ssh_page().map(Group::Ssh))
             .filter(|_| self.show_sections())
-            .map(Group::Remote)
     }
 
     /// The first row of `group`.
@@ -967,6 +1008,11 @@ impl Draft {
                 .iter()
                 .find(|row| row.remote_page() == Some(page))
                 .expect("every Remote page has a row")
+                .index(),
+            Group::Ssh(page) => General::ALL
+                .iter()
+                .find(|row| row.ssh_page() == Some(page))
+                .expect("every SSH page has a row")
                 .index(),
         }
     }
@@ -1049,9 +1095,18 @@ impl Draft {
     }
 
     pub(crate) fn show_sections(&self) -> bool {
-        matches!(self.page, Page::List | Page::UnitPicker(_))
-            || self.inline_field().is_some()
+        matches!(
+            self.page,
+            Page::List | Page::UnitPicker(_) | Page::SshDelete(_)
+        ) || self.inline_field().is_some()
             || self.domains_page()
+    }
+
+    /// Whether the page was opened from a row of another one, to which
+    /// `[Back]` leads. Such a page shows no group selector: its title names it,
+    /// and at the minimum size the rows are needed.
+    pub(crate) fn has_back(&self) -> bool {
+        self.domains_page() || self.ssh_deep()
     }
 
     /// Rows of the Allowed domains list in display order.
@@ -1078,12 +1133,12 @@ impl Draft {
     pub(crate) fn domain_row_state(&self, entry: DomainEntry) -> DomainRow {
         match (self.page, entry) {
             (Page::Edit(Operation::Domain(DomainEdit::Add)), DomainEntry::Add) => {
-                DomainRow::Field(Button::DomainAdd)
+                DomainRow::Field(Button::RowAdd)
             }
             (Page::Edit(Operation::Domain(DomainEdit::Edit(edit))), DomainEntry::Domain(index))
                 if edit == index =>
             {
-                DomainRow::Field(Button::DomainSave)
+                DomainRow::Field(Button::RowSave)
             }
             (Page::DomainDelete(delete), DomainEntry::Domain(index)) if delete == index => {
                 DomainRow::Confirm
@@ -1095,6 +1150,9 @@ impl Draft {
     /// The breadcrumb of the page shown, such as `Remote › HTTP`.
     fn breadcrumb(&self, compact: bool) -> String {
         let section = self.section().label(compact);
+        if let Some(pages) = self.ssh_breadcrumb() {
+            return format!("{section} › {pages}");
+        }
         match self.remote_page() {
             Some(page) if self.domains_page() => {
                 format!(
@@ -1148,7 +1206,12 @@ impl Draft {
     }
 
     pub(crate) fn feedback<'a>(&'a self, settings: &'a settings::Service) -> Option<&'a str> {
-        self.feedback.as_deref().or(settings.diagnostic.as_deref())
+        // What is wrong with a value on an SSH page is shown under its row.
+        let feedback = self.feedback.as_deref();
+        feedback
+            .filter(|_| !matches!(self.page, Page::Edit(Operation::Ssh(_))))
+            .or(settings.diagnostic.as_deref())
+            .or(settings.note.as_deref())
     }
 
     pub(crate) fn editing(&self) -> bool {
@@ -1166,7 +1229,7 @@ impl Draft {
     /// Select the first row of `group`, for layout tests outside this module.
     #[cfg(test)]
     pub(crate) fn selected_for_test(&mut self, group: Group) {
-        self.selected = self.group_start(group);
+        self.select(self.group_start(group));
     }
 
     /// Show the Only for these domains page, for layout tests outside this module.
@@ -1210,7 +1273,7 @@ impl Draft {
     /// Keep the selected command visible, including categories when the pane has room.
     pub(crate) fn entries(&self, capacity: u16) -> Vec<ListEntry> {
         let capacity = usize::from(capacity);
-        if capacity == 0 || !self.show_sections() {
+        if capacity == 0 || !self.show_sections() || self.ssh_shown() {
             return Vec::new();
         }
         let mut entries = Vec::new();
@@ -1282,13 +1345,13 @@ impl Draft {
         }
         let mut result = vec![(footer, vec![B::Save, B::Discard, B::Exit])];
         match self.page {
-            Page::List | Page::Domains if show_utilities && (writable || self.domains_page()) => {
+            Page::List | Page::Domains if show_utilities && (writable || self.has_back()) => {
                 let row = if compact { footer - 1 } else { footer };
                 let mut buttons = Vec::new();
-                if self.domains_page() {
+                if self.has_back() {
                     buttons.push(B::Back);
                 }
-                if writable {
+                if writable && !self.ssh_deep() {
                     buttons.extend([B::Reload, B::Restore]);
                 }
                 result.push((row, buttons));
@@ -1319,7 +1382,10 @@ impl Draft {
 
     pub(crate) fn lines(&self, settings: &settings::Service) -> Vec<(u16, String)> {
         match self.page {
-            Page::List | Page::UnitPicker(_) => Vec::new(),
+            Page::List
+            | Page::UnitPicker(_)
+            | Page::SshDelete(_)
+            | Page::Edit(Operation::Ssh(_)) => Vec::new(),
             Page::Binding => {
                 let row = &self.revision.map.rows[self.index()];
                 let value = row.keys().get(self.chord).map_or_else(
@@ -1356,7 +1422,9 @@ impl Draft {
                 (
                     1,
                     match op {
-                        Operation::Scalar(_) | Operation::Domain(_) => unreachable!(),
+                        Operation::Scalar(_) | Operation::Domain(_) | Operation::Ssh(_) => {
+                            unreachable!()
+                        }
                         Operation::Add => "Type a shortcut to add".into(),
                         Operation::Replace => "Type the replacement shortcut".into(),
                     },
@@ -1405,15 +1473,20 @@ impl Draft {
     fn reset(&mut self, service: &settings::Service) {
         let (selected, domain, domain_text) = (self.selected, self.domain, self.domain_text);
         let generation = self.generation.wrapping_add(1);
-        *self = Self::new(service);
+        let before = std::mem::replace(self, Self::new(service));
         self.selected = selected.min(self.count() - 1);
         self.domain = domain.min(self.domains().len());
         self.domain_text = domain_text;
+        self.renew_ssh(before.ssh, &before.revision);
         self.generation = generation;
     }
 
     fn adjacent(&mut self, delta: isize) {
         match self.page {
+            Page::List if self.ssh_shown() => {
+                self.move_ssh(delta);
+                return;
+            }
             Page::List => {
                 if let Some(context) = self.shortcut_group() {
                     let rows = self.group_rows(context);
@@ -1461,7 +1534,9 @@ impl Draft {
             Some((Operation::Replace, chord)) => {
                 *keys.get_mut(self.chord).ok_or("Select a shortcut first")? = chord;
             }
-            Some((Operation::Scalar(_) | Operation::Domain(_), _)) => unreachable!(),
+            Some((Operation::Scalar(_) | Operation::Domain(_) | Operation::Ssh(_), _)) => {
+                unreachable!()
+            }
             None if self.chord < keys.len() => {
                 keys.remove(self.chord);
                 self.chord = self.chord.min(keys.len().saturating_sub(1));
@@ -1524,6 +1599,10 @@ impl Draft {
                 }
                 Ok(Page::Domains)
             }
+            Page::Edit(Operation::Ssh(edit)) => {
+                self.accept_ssh(edit)?;
+                Ok(Page::List)
+            }
             Page::Edit(operation) => {
                 let chord = self.field.parse::<Chord>().map_err(str::to_owned)?;
                 self.update_keys(Some((operation, chord)))?;
@@ -1541,6 +1620,7 @@ impl Draft {
     pub(crate) fn focus(&self) -> Control {
         use Button as B;
         match self.page {
+            Page::List if self.ssh_shown() => self.ssh_focus(),
             Page::List => Control::SettingsRow(self.selected),
             Page::UnitPicker(unit) => Control::SettingsUnit(unit),
             Page::Edit(_) => Control::SettingsField,
@@ -1549,7 +1629,7 @@ impl Draft {
             Page::Binding => Control::SettingsButton(B::PreviousKey),
             Page::Writing { .. } => Control::SettingsButton(B::CancelSave),
             Page::Domains => self.domain_focus(),
-            Page::DomainDelete(_) => Control::SettingsButton(B::DomainCancel),
+            Page::DomainDelete(_) | Page::SshDelete(_) => Control::SettingsButton(B::RowCancel),
             _ => Control::SettingsButton(B::Back),
         }
     }
@@ -1568,6 +1648,7 @@ impl AppState {
         let draft = self
             .settings_ui
             .get_or_insert_with(|| Box::new(Draft::new(&self.settings)));
+        draft.ssh.writable = self.config_location.user_directory().is_some();
         self.opener = self.focus;
         self.help = false;
         self.modal = Some(Modal::Settings);
@@ -1614,6 +1695,9 @@ impl AppState {
             }
             Update::WriteApplied if draft.page == (Page::Writing { exit: true }) => {
                 self.close_settings();
+                if let Some(note) = self.settings.note.take() {
+                    self.message(&note);
+                }
             }
             Update::WriteApplied => {
                 draft.reset(&self.settings);
@@ -1624,6 +1708,7 @@ impl AppState {
                 self.switch_settings(Page::List);
             }
             Update::Diagnostic if matches!(draft.page, Page::Writing { .. }) => {
+                draft.show_refusal(self.settings.refusal.clone());
                 self.switch_settings(Page::List);
             }
             _ => {}
@@ -1693,6 +1778,15 @@ impl AppState {
             self.settings_domain(Control::SettingsDomainRemove(index), layout);
             return None;
         }
+        if key.kind == KeyEventKind::Press
+            && key.code == KeyCode::Delete
+            && key.modifiers.is_empty()
+            && let Some(Control::SettingsSsh(spot) | Control::SettingsSshRemove(spot)) = self.focus
+            && draft.page == Page::List
+        {
+            self.settings_ssh(Control::SettingsSshRemove(spot), layout);
+            return None;
+        }
         if let Some(command) = command {
             let old_page = draft.page;
             self.settings_command(command, layout);
@@ -1732,8 +1826,11 @@ impl AppState {
         let area = layout.overlay?;
         let button = match command {
             Command::Tab | Command::FocusNext | Command::FocusPrevious => {
-                self.focus =
-                    layout.next_setting(self.focus, command == Command::FocusPrevious, draft);
+                let backwards = command == Command::FocusPrevious;
+                match layout.next_setting(self.focus, backwards, draft) {
+                    Some(Control::SettingsSshCell) => self.settings_ssh_cell(),
+                    next => self.focus = next,
+                }
                 self.dirty = true;
                 return None;
             }
@@ -1880,6 +1977,10 @@ impl AppState {
                         _ => {}
                     }
                 }
+                if draft.page == Page::List && self.settings_ssh_move(movement, layout) {
+                    return None;
+                }
+                let draft = self.settings_ui.as_deref()?;
                 if draft.page == Page::List
                     && matches!(self.focus, Some(Control::SettingsRow(_)))
                     && (movement == Movement::Left && !compact
@@ -1892,13 +1993,18 @@ impl AppState {
                     return None;
                 }
                 let page = layout.list_rows().max(1) as isize;
+                let all = if draft.ssh_shown() {
+                    draft.ssh_spots().len() as isize
+                } else {
+                    draft.count() as isize
+                };
                 let step = match movement {
                     Movement::Up | Movement::Left => -1,
                     Movement::Down | Movement::Right => 1,
                     Movement::PageUp => -page,
                     Movement::PageDown => page,
-                    Movement::Home | Movement::Start => -(draft.count() as isize),
-                    Movement::End | Movement::Finish => draft.count() as isize,
+                    Movement::Home | Movement::Start => -all,
+                    Movement::End | Movement::Finish => all,
                 };
                 self.settings_adjacent(step);
                 return None;
@@ -1941,6 +2047,10 @@ impl AppState {
                     | Control::SettingsDomainRow(_)),
                 ) => {
                     self.settings_domain(control, layout);
+                    return None;
+                }
+                Some(control @ (Control::SettingsSsh(_) | Control::SettingsSshRemove(_))) => {
+                    self.settings_ssh(control, layout);
                     return None;
                 }
                 Some(Control::SettingsField) => B::Accept,
@@ -2086,8 +2196,8 @@ impl AppState {
 
     /// Select a sidebar group without changing the working draft.
     ///
-    /// A shortcut group shows its bindings; a Remote page shows its rows,
-    /// leaving a domain list that has no field open.
+    /// A shortcut group shows its bindings; a Remote or SSH page shows its
+    /// rows, leaving a page that was opened from it and has no field open.
     pub(super) fn settings_group(&mut self, group: Group) {
         let Some(draft) = self.settings_ui.as_deref_mut() else {
             return;
@@ -2098,7 +2208,7 @@ impl AppState {
         if active.section() != group.section() {
             return;
         }
-        let from_list = draft.domains_page();
+        let from_list = draft.has_back() || matches!(draft.page, Page::SshDelete(_));
         if draft.inline_field().is_some() {
             // Settle a number or domain field as changing sections does:
             // keep it open while a paste is arriving or its value is invalid.
@@ -2120,8 +2230,7 @@ impl AppState {
             return;
         };
         if active != group || from_list {
-            draft.selected = draft.group_start(group);
-            draft.chord = 0;
+            draft.select(draft.group_start(group));
             draft.field.clear();
             if draft.page != Page::List {
                 draft.feedback = None;
@@ -2173,12 +2282,13 @@ impl AppState {
             draft.feedback = None;
         }
         if section != draft.section() {
-            draft.selected = if section == Section::Keyboard {
+            draft.select(if section == Section::Keyboard {
                 draft.group_rows(Context::Global)[0]
             } else {
                 draft.section_rows(section).start
-            };
-            draft.chord = 0;
+            });
+        } else if draft.ssh_deep() {
+            draft.select(draft.selected);
         }
         self.switch_settings(Page::List);
         self.focus = Some(Control::SettingsSection(section));
@@ -2254,6 +2364,7 @@ impl AppState {
             return;
         };
         match draft.page {
+            Page::List if draft.ssh_deep() => self.settings_up_level(),
             Page::List if !draft.dirty() => self.close_settings(),
             Page::List => self.settings_button(Button::Exit, layout),
             Page::Domains => self.switch_settings(Page::List),
@@ -2263,6 +2374,13 @@ impl AppState {
                     draft.feedback = None;
                 }
                 self.switch_settings(Page::Domains)
+            }
+            Page::SshDelete(_) | Page::Edit(Operation::Ssh(_)) => {
+                if let Some(draft) = self.settings_ui.as_deref_mut() {
+                    draft.field.clear();
+                    draft.feedback = None;
+                }
+                self.switch_settings(Page::List)
             }
             Page::Binding | Page::UnitPicker(_) => self.switch_settings(Page::List),
             Page::Edit(operation) if operation.inline() => self.switch_settings(Page::List),
@@ -2277,12 +2395,10 @@ impl AppState {
         }
     }
 
-    /// Return from a domain list to its link row.
+    /// Return from a page to the row that opened it.
     fn settings_up_level(&mut self) {
-        if self
-            .settings_ui
-            .as_deref()
-            .is_some_and(|draft| draft.domains_page())
+        if let Some(draft) = self.settings_ui.as_deref_mut()
+            && (draft.domains_page() || draft.leave_ssh())
         {
             self.switch_settings(Page::List);
         }
@@ -2355,7 +2471,7 @@ impl AppState {
         let return_page = draft.return_page;
         let direct = match button {
             B::Edit => page == Page::List,
-            B::Accept | B::DomainAdd | B::DomainSave => draft.inline_field().is_some(),
+            B::Accept | B::RowAdd | B::RowSave => draft.inline_field().is_some(),
             B::Reload | B::Restore => matches!(page, Page::List | Page::Binding),
             _ => false,
         };
@@ -2373,16 +2489,16 @@ impl AppState {
                     | B::Reload
                     | B::Restore
                     | B::Capture
-                    | B::DomainAdd
-                    | B::DomainSave
-                    | B::DomainDelete
+                    | B::RowAdd
+                    | B::RowSave
+                    | B::RowDelete
             )
         {
             return;
         }
         if matches!(
             button,
-            B::Accept | B::Save | B::Exit | B::DomainAdd | B::DomainSave
+            B::Accept | B::Save | B::Exit | B::RowAdd | B::RowSave
         ) && let Some(pending) = &mut self.field_paste
         {
             pending.submit = true;
@@ -2393,6 +2509,10 @@ impl AppState {
             B::PreviousKey => self.settings_adjacent(-1),
             B::NextKey => self.settings_adjacent(1),
             B::Back | B::DiscardCapture => self.settings_back(layout),
+            B::Edit if draft.ssh_shown() => {
+                let control = draft.focus();
+                self.settings_ssh(control, layout);
+            }
             B::Edit => {
                 let general = General::at(draft.selected);
                 if general == Some(General::FindMatchRows) {
@@ -2482,7 +2602,11 @@ impl AppState {
                     self.switch_settings(Page::Capture(operation));
                 }
             }
-            B::DomainDelete => {
+            B::RowDelete if let Page::SshDelete(spot) = page => {
+                draft.delete_ssh(spot);
+                self.switch_settings(Page::List);
+            }
+            B::RowDelete => {
                 if let Page::DomainDelete(index) = page
                     && index < draft.domains().len()
                 {
@@ -2491,12 +2615,9 @@ impl AppState {
                 }
                 self.switch_settings(Page::Domains);
             }
-            B::DomainCancel => {
-                draft.field.clear();
-                draft.feedback = None;
-                self.switch_settings(Page::Domains);
-            }
-            B::Accept | B::DomainAdd | B::DomainSave => match draft.accept_field() {
+            B::RowCancel => self.settings_back(layout),
+            B::Accept | B::RowAdd if draft.ssh_wants_value() => self.settings_ssh_cell(),
+            B::Accept | B::RowAdd | B::RowSave => match draft.accept_field() {
                 Ok(next) => self.switch_settings(next),
                 Err(error) => {
                     draft.feedback = Some(error);
@@ -2505,9 +2626,13 @@ impl AppState {
                 }
             },
             B::Restore => {
-                draft.revision = Revision::default();
+                let mut revision = Revision::default();
+                // Targets are the user's own list, not settings with a default.
+                revision.ssh.targets = std::mem::take(&mut draft.revision.ssh.targets);
+                draft.revision = revision;
                 draft.chord = 0;
                 draft.revalidate();
+                draft.restored_ssh();
                 self.switch_settings(Page::List);
             }
             B::Exit if !draft.dirty() => self.close_settings(),
@@ -2580,12 +2705,14 @@ impl AppState {
                 .base
                 .clone()
                 .ok_or("Reload a valid settings file before saving")?;
+            let (location, ssh) = (&self.config_location, self.ssh.as_ref());
             self.settings
-                .save(&self.config_location, base, draft.revision.clone())
+                .save(location, base, draft.revision.clone(), ssh)
         })();
         match result {
             Ok(()) => {
                 draft.feedback = None;
+                draft.ssh.refusal = None;
                 self.switch_settings(Page::Writing { exit });
             }
             Err(error) => {
@@ -2626,6 +2753,7 @@ mod tests {
                 Section::Clipboard,
                 Section::Recovery,
                 Section::Remote,
+                Section::Ssh,
                 Section::Keyboard,
             ]
         );
@@ -2641,6 +2769,7 @@ mod tests {
                 ("Clipboard", "Clip"),
                 ("Recovery", "Rec"),
                 ("Remote", "Remote"),
+                ("SSH", "SSH"),
                 ("Keyboard Shortcuts", "Keys"),
             ]
         );
@@ -2681,6 +2810,9 @@ mod tests {
             (Section::Remote, "Allowed domains (0) ›"),
             (Section::Remote, "Skip SSL Verification · Off"),
             (Section::Remote, "Only for these domains (0) ›"),
+            (Section::Ssh, "Targets"),
+            (Section::Ssh, "Global Options"),
+            (Section::Ssh, "Connection"),
         ];
         assert_eq!(GENERAL_ROWS, expected.len());
         for (row, (section, label)) in expected.into_iter().enumerate() {
@@ -3071,9 +3203,12 @@ mod tests {
             .unwrap();
         let first = layout.target_area(protocols).unwrap();
         let second = layout.target_area(http).unwrap();
+        let ssh = layout
+            .target_area(Control::SettingsSection(Section::Ssh))
+            .unwrap();
         assert_eq!(
-            (first.y, second.y, keys.y),
-            (remote.y + 1, remote.y + 2, remote.y + 3)
+            (first.y, second.y, ssh.y, keys.y),
+            (remote.y + 1, remote.y + 2, remote.y + 3, remote.y + 4)
         );
         assert!(first.x > remote.x, "pages are indented under Remote");
 
@@ -3088,7 +3223,7 @@ mod tests {
         assert_eq!(draft.selected, General::RemoteEnabled.index());
         assert_eq!(
             draft.page_rows(),
-            General::RemoteEnabled.index()..GENERAL_ROWS
+            General::RemoteEnabled.index()..General::SshTargets.index()
         );
 
         // Left from a row reaches the page; Up walks pages, then the section.
@@ -3160,10 +3295,7 @@ mod tests {
         app.focus = Some(http);
         app.settings_group(Group::Remote(RemotePage::Http));
         command(&mut app, area, Command::Move(Movement::Down, false));
-        assert_eq!(
-            app.settings_ui.as_ref().unwrap().section(),
-            Section::Keyboard
-        );
+        assert_eq!(app.settings_ui.as_ref().unwrap().section(), Section::Ssh);
 
         let layout = LayoutSnapshot::for_app(area, &app, 1);
         app.settings_section(Section::Remote, &layout);
@@ -3231,10 +3363,7 @@ mod tests {
         app.settings_section(Section::Remote, &layout);
         app.focus = Some(Control::SettingsSection(Section::Remote));
         command(&mut app, area, Command::Move(Movement::Down, false));
-        assert_eq!(
-            app.settings_ui.as_ref().unwrap().section(),
-            Section::Keyboard
-        );
+        assert_eq!(app.settings_ui.as_ref().unwrap().section(), Section::Ssh);
     }
 
     /// A page step that goes nowhere keeps a domain list open, while
@@ -3307,17 +3436,17 @@ mod tests {
             ),
             (
                 64,
-                9,
-                [Command::Move(Movement::Right, false), Command::Activate],
-            ),
-            (
-                76,
                 10,
                 [Command::Move(Movement::Right, false), Command::Activate],
             ),
             (
                 76,
                 11,
+                [Command::Move(Movement::Right, false), Command::Activate],
+            ),
+            (
+                76,
+                12,
                 [Command::Move(Movement::Right, false), Command::Activate],
             ),
             (
@@ -3539,11 +3668,11 @@ mod tests {
         assert_eq!(draft.selected, General::RemoteEnabled.index());
         // A short but wide pane also moves the pages into the body.
         assert!(crate::ui::settings_groups_inline(
-            Rect::new(0, 0, 76, 10),
+            Rect::new(0, 0, 76, 11),
             Section::Remote
         ));
         assert!(!crate::ui::settings_groups_inline(
-            Rect::new(0, 0, 76, 11),
+            Rect::new(0, 0, 76, 12),
             Section::Remote
         ));
     }
@@ -3596,10 +3725,10 @@ mod tests {
             let field = layout.target_area(Control::SettingsField).unwrap();
             assert_eq!((field.x, field.y), (plus.x + DOMAIN_INDENT, plus.y));
             let add = layout
-                .target_area(Control::SettingsButton(Button::DomainAdd))
+                .target_area(Control::SettingsButton(Button::RowAdd))
                 .unwrap();
             let cancel = layout
-                .target_area(Control::SettingsButton(Button::DomainCancel))
+                .target_area(Control::SettingsButton(Button::RowCancel))
                 .unwrap();
             assert!(field.right() < add.x && add.right() < cancel.x && cancel.y == plus.y);
             type_text(&mut app, area, domain);
@@ -3636,7 +3765,7 @@ mod tests {
         command(&mut app, area, Command::Activate);
         assert_eq!(app.settings_ui.as_ref().unwrap().field, "a.example");
         let layout = LayoutSnapshot::for_app(area, &app, 1);
-        assert!(layout.contains(Control::SettingsButton(Button::DomainSave)));
+        assert!(layout.contains(Control::SettingsButton(Button::RowSave)));
         command(&mut app, area, Command::FieldBackspace);
         type_text(&mut app, area, "org");
         command(&mut app, area, Command::Activate);
@@ -3660,13 +3789,10 @@ mod tests {
             text.x
         );
         let delete = layout
-            .target_area(Control::SettingsButton(Button::DomainDelete))
+            .target_area(Control::SettingsButton(Button::RowDelete))
             .unwrap();
         assert_eq!(delete.y, text.y);
-        assert_eq!(
-            app.focus,
-            Some(Control::SettingsButton(Button::DomainCancel))
-        );
+        assert_eq!(app.focus, Some(Control::SettingsButton(Button::RowCancel)));
         command(&mut app, area, Command::Activate);
         assert_eq!(app.settings_ui.as_ref().unwrap().revision.domains.len(), 2);
 
@@ -3681,7 +3807,7 @@ mod tests {
             Page::DomainDelete(0)
         );
         let layout = LayoutSnapshot::for_app(area, &app, 1);
-        app.settings_button(Button::DomainDelete, &layout);
+        app.settings_button(Button::RowDelete, &layout);
         let draft = app.settings_ui.as_ref().unwrap();
         assert_eq!(draft.revision.domains, ["b.example"]);
         assert_eq!(draft.page, Page::Domains);
@@ -3720,7 +3846,17 @@ mod tests {
                 .iter()
                 .all(|row| (row.section() == Section::Remote) == row.remote_page().is_some())
         );
-        let numeric: Vec<_> = General::ALL.iter().filter_map(|row| row.scalar()).collect();
+        let pages: Vec<_> = General::ALL.iter().map(|row| row.ssh_page()).collect();
+        let ssh = pages.iter().flatten().copied();
+        assert!(ssh.eq(SshPage::ALL), "each SSH page has one row: {pages:?}");
+        assert!(
+            General::ALL
+                .iter()
+                .all(|row| (row.section() == Section::Ssh) == row.ssh_page().is_some())
+        );
+        let mut numeric: Vec<_> = General::ALL.iter().filter_map(|row| row.scalar()).collect();
+        // On the Connection page of SSH, which has rows of its own.
+        numeric.push(Scalar::DropSilent);
         assert_eq!(numeric.len(), Scalar::ALL.len());
         assert!(Scalar::ALL.iter().all(|scalar| numeric.contains(scalar)));
     }

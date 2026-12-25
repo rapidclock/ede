@@ -171,6 +171,7 @@ pub(crate) fn run(
     // share the folder for working files, which is known only then.
     let folder = WorkingFolder::default();
     let ingress = Ingress::new(session.driver().input()?, (width, height), folder.clone())?;
+    let ssh = crate::ssh::Ssh::new(crate::ssh::folder::Folder::new(folder.clone()));
     let mut host = TerminalHost {
         terminal,
         session,
@@ -196,6 +197,7 @@ pub(crate) fn run(
     app.set_launch_directory(launch.directory);
     app.desktop_clipboard = launch.desktop_clipboard;
     app.config_location = launch.config;
+    app.ssh = Some(ssh.clone());
     app.settings.startup(&app.config_location);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         event_loop_impl(&mut host, inbox, Some(&mut editor), Some(&picker), &mut app)
@@ -203,6 +205,8 @@ pub(crate) fn run(
     app.revoke_clipboard();
     let settings_exit = app.settings.exit(&app.config_location);
     host.ingress.stop();
+    // Before the editor gives up the profile, in which the ssh folder is.
+    ssh.close();
     let streamed = editor.streamed();
     let worker = editor.shutdown();
     let picker_worker = picker.shutdown();
@@ -514,7 +518,7 @@ fn deliver_clipboard(
 }
 
 /// Keep displayed controls and focus consistent after asynchronous or timer-driven transitions.
-fn reconcile_layout(area: Rect, app: &mut AppState, layout: &mut LayoutSnapshot) {
+pub(crate) fn reconcile_layout(area: Rect, app: &mut AppState, layout: &mut LayoutSnapshot) {
     if layout.area != area || layout.signature != LayoutSnapshot::signature(app) {
         let mut next = LayoutSnapshot::for_app(area, app, layout.generation.wrapping_add(1));
         next.keep_document(layout);

@@ -5,7 +5,7 @@ use super::{
 };
 #[cfg(test)]
 use crate::document::IoPoint;
-use crate::recovery::catalog::TabKind;
+use crate::{recovery::catalog::TabKind, ssh};
 use std::{
     collections::HashSet,
     fs::{self, DirBuilder},
@@ -149,6 +149,12 @@ pub(super) fn remove_dead(_options: Options, dead: Vec<PathBuf>) {
                 if _options.check(IoPoint::WorkRemoval).is_err() {
                     continue;
                 }
+                // It can be outside the profile, and only a file in here
+                // tells where. That file stays until the folder is gone.
+                if ssh::folder::remove(&directory).is_err() {
+                    let _ = fs::remove_dir_all(work_folder(&directory));
+                    continue;
+                }
                 // Not only `work`: an Instance that was killed while it
                 // replaced its state has left the new one as well.
                 let _ = fs::remove_dir_all(directory);
@@ -156,13 +162,15 @@ pub(super) fn remove_dead(_options: Options, dead: Vec<PathBuf>) {
         });
 }
 
-/// Remove an Instance's state, format, lease and folder. The folder stays, and this
-/// fails, while its working files are still in it (see [`remove_work`]).
-/// Without a lease the Instance counts as dead from then on.
+/// Remove an Instance's state, format, ssh folder, lease and folder. The folder
+/// stays, and this fails, while its working files are still in it (see
+/// [`remove_work`]). Without a lease the Instance counts as dead from then on.
 pub(super) fn remove_instance(options: &Options, instance: Id) -> io::Result<()> {
     let directory = instance_directory(&options.root.join("instances"), instance);
     remove_file(&directory.join("state"))?;
     remove_file(&directory.join("format"))?;
+    // A few small files. It can be outside the profile.
+    ssh::folder::remove(&directory)?;
     remove_file(&directory.join("lease"))?;
     match fs::remove_dir(directory) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),

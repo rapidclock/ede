@@ -996,8 +996,10 @@ fn settings_sections_and_menu_about_at_minimum_size() {
     process.click_label("[Syntax]", 1);
     process.expect("Document limit");
     process.expect_absent("Checkpoint interval");
-    // The compact header scrolls: step past Clip, Rec, and Remote to Keys.
+    // The compact header scrolls: step past Clip, Rec, Remote, and SSH to Keys.
     process.click_label("›", 4);
+    process.expect(">SSH<");
+    process.click_label_until("[Keys]", "App commands");
     process.expect("Command");
     process.expect("Shortcut");
     process.expect("App commands");
@@ -1017,7 +1019,7 @@ fn settings_sections_and_menu_about_at_minimum_size() {
     assert!(config.contains("[keybindings.controls]") && config.contains("activate = [\"F10\"]"));
     process.send(b"\x1b\x1bOQ\x1b[F\x1b[C\x1b[B\r");
     process.expect(concat!("ede ", env!("CARGO_PKG_VERSION")));
-    process.resize(100, 18);
+    process.resize(100, 19);
     process.expect("ede/config.toml");
     process.send(b"\x1b");
     process.expect_absent("About");
@@ -1075,7 +1077,8 @@ fn settings_diagnostic_opens_and_returns_to_settings() {
     process.send(b"\x1b");
     process.expect("Show line numbers");
     process.click_label("›", 5);
-    process.expect(">Keys<");
+    process.expect(">SSH<");
+    process.click_label_until("[Keys]", "App commands");
     process.click_label("[›]", 2);
     process.expect("Focused buttons");
     process.click_label("Activate button", 1);
@@ -1331,6 +1334,67 @@ fn settings_ssl_skip_list_saves_from_the_remote_pages() {
     process.resize(40, 8);
     process.expect("[HTTP");
     process.expect("Only for these domains (1)");
+}
+
+/// A target for SSH that is added in Settings is listed after a restart, and
+/// where the computer has an `ssh`, that says which values it would use.
+#[test]
+fn settings_ssh_target_is_there_after_a_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("ede/config.toml");
+    let open = || {
+        let mut process = PtyChild::editor_with_options(
+            Some("xterm-256color"),
+            std::iter::empty::<&str>(),
+            None,
+            Some(root.path()),
+            None,
+        );
+        process.resize(100, 30);
+        process.expect("New Scratch");
+        process.send(b"\x1b[15~");
+        process.expect("Show line numbers");
+        process.click_label("[SSH]", 1);
+        process.expect("SSH › Targets");
+        process
+    };
+    let mut process = open();
+    process.click_label("[ + ]", 1);
+    process.expect("[Add] [Cancel]");
+    process.send(b"buildbox\r");
+    process.expect("SSH › Targets › buildbox");
+    process.expect(">Host                      (not set)");
+    process.send(b"\rbuildbox.lan\r");
+    process.expect(">Host                      buildbox.lan");
+    process.send(b"\x1b[B\r2222\r");
+    process.expect(">Port                      2222");
+    process.send(b"\x1b[B\x1b[B\r~/.ssh/id_ed25519\r");
+    process.expect(">Key file                  ~/.ssh/id_ed25519");
+    assert!(!config.exists());
+    process.click_label("[Save]", 1);
+    process.expect_status("Settings saved");
+    let quit = |mut process: PtyChild| {
+        process.click_label("[Exit]", 1);
+        process.expect_absent("Settings ·");
+        process.send(b"\x11");
+        assert!(process.wait().success());
+    };
+    quit(process);
+    assert_eq!(
+        std::fs::read_to_string(&config).unwrap(),
+        "[[ssh.targets]]\nname = \"buildbox\"\nhost = \"buildbox.lan\"\nport = 2222\n\n\
+         [ssh.targets.options]\nIdentityFile = \"~/.ssh/id_ed25519\"\n"
+    );
+
+    let mut restarted = open();
+    restarted.click_label_until("buildbox.lan:2222", "SSH › Targets › buildbox");
+    restarted.expect(" Key file                  ~/.ssh/id_ed25519");
+    if Command::new("ssh").arg("-V").output().is_ok() {
+        restarted.click_label_until("Values in effect ›", "What ssh will use for buildbox");
+        restarted.expect(" Port                      2222");
+        restarted.expect("All values (");
+    }
+    quit(restarted);
 }
 
 /// Save commits a still-focused scalar, and a failed scalar edit survives a resize.
@@ -4538,7 +4602,8 @@ fn settings_capture_and_dirty_confirmation_at_minimum_size() {
     process.send(b"\x1b[20~");
     process.expect("Show line numbers");
     process.click_label("›", 5);
-    process.expect(">Keys<");
+    process.expect(">SSH<");
+    process.click_label_until("[Keys]", "App commands");
     process.send(b"\t\x1b[C\x1b[C\x1b[B");
     process.click_label("Activate button", 1);
     process.expect("1/1 Enter (Default)");
@@ -7271,8 +7336,8 @@ fn default_line_ending_applies_to_open_documents_without_endings() {
             .unwrap()
             .contains("[editor]\ndefault_line_ending = \"crlf\"")
     );
-    // The sidebar needs a row per section, so 64x9 is its smallest size.
-    process.resize(64, 9);
+    // The sidebar needs a row per section, so 64x10 is its smallest size.
+    process.resize(64, 10);
     process.click_label("[Keyboard Shortcuts]", 1);
     process.expect(">Keyboard Shortcuts<");
     process.expect("App commands");
@@ -9693,6 +9758,9 @@ fn placement_benchmark(
         ungroup
             .0
             .extend(time_until([editor], click.as_bytes(), [&done]));
+        // The message can be a frame ahead of the list. Home would still find
+        // the old heading then, and the highlight would follow its first tab.
+        editor.expect_absent(&format!("Selected: group Group {group}"));
     }
     medians.push(ungroup.report("ungroup a group of ten"));
     let click = click_on(editor, "[Multi Select: Off]");
