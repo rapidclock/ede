@@ -60,16 +60,23 @@ fn owns_master(pid: u32, tty: i32) -> bool {
     })
 }
 
+/// The program that process `pid` runs, when the process is one of `uid`.
+fn program(pid: u32, uid: u32) -> Option<PathBuf> {
+    let process = PathBuf::from(format!("/proc/{pid}"));
+    let is_own = fs::metadata(&process).ok()?.uid() == uid;
+    is_own.then(|| fs::read_link(process.join("exe")).ok())?
+}
+
 fn terminal_process(uid: u32) -> Option<u32> {
     let (mut pid, tty) = stat(std::process::id())?;
     if tty == 0 || !(136..=143).contains(&libc::major(tty as libc::dev_t)) {
         return None;
     }
     for _ in 0..32 {
-        if pid <= 1 || fs::metadata(format!("/proc/{pid}")).ok()?.uid() != uid {
+        if pid <= 1 {
             return None;
         }
-        let executable = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        let executable = program(pid, uid)?;
         if transport_process(&executable) {
             return None;
         }
@@ -522,6 +529,34 @@ mod tests {
         assert!(!compositor_service(&format!(
             "{scope}/session.slice/nested-shell.scope"
         )));
+    }
+
+    /// Told to a test process that it is to be the ede of
+    /// [`the_clipboard_is_found_from_a_protected_ede`].
+    const PROTECTED: &str = "EDE_TEST_PROTECTED";
+
+    /// Check C14 of logging in: ede looks at itself first when it looks for its
+    /// terminal. After it has kept a password, the system shows the files of
+    /// its process in `/proc` to nobody else.
+    #[test]
+    fn the_clipboard_is_found_from_a_protected_ede() {
+        if std::env::var_os(PROTECTED).is_none() {
+            // A process of its own, since protection is for a whole process.
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("clipboard::linux::tests::the_clipboard_is_found_from_a_protected_ede")
+                .env(PROTECTED, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        crate::ssh::secret::hide();
+        assert!(!nix::sys::prctl::get_dumpable().unwrap());
+        let (ede, uid) = (std::process::id(), Uid::current().as_raw());
+        assert_eq!(program(ede, uid), std::env::current_exe().ok());
+        assert_eq!(program(ede, uid + 1), None);
+        assert_eq!(stat(ede).unwrap().0, std::os::unix::process::parent_id());
     }
 
     use std::collections::HashMap;

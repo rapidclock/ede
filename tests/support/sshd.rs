@@ -5,11 +5,14 @@
 //! left behind.
 
 use super::deadline;
-use nix::unistd::{User, getuid};
+use nix::{
+    sys::signal::{Signal, killpg},
+    unistd::{Pid, User, getuid},
+};
 use std::{
     fs::{self, File},
     net::{SocketAddr, TcpListener},
-    os::fd::OwnedFd,
+    os::{fd::OwnedFd, unix::process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -191,9 +194,7 @@ fn listen(
     let mut children: Vec<Child> = Vec::new();
     while !is_over.load(Ordering::Acquire) {
         if cuts.swap(false, Ordering::AcqRel) {
-            for child in &mut children {
-                let _ = child.kill();
-            }
+            children.iter().for_each(cut);
         }
         children.retain_mut(|child| child.try_wait().unwrap().is_none());
         open.store(children.len(), Ordering::Release);
@@ -210,12 +211,19 @@ fn listen(
             .stdin(input)
             .stdout(output)
             .stderr(log.try_clone().unwrap())
+            .process_group(0)
             .spawn()
             .unwrap();
         children.push(child);
     }
     for mut child in children {
-        let _ = child.kill();
+        cut(&child);
         let _ = child.wait();
     }
+}
+
+/// End an `sshd` that was not waited for yet, with the second process that it
+/// has after a login. That one would keep the connection.
+fn cut(child: &Child) {
+    let _ = killpg(Pid::from_raw(child.id().cast_signed()), Signal::SIGKILL);
 }

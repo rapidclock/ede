@@ -111,9 +111,9 @@ fn lock(start: NonNull<c_void>, length: usize) -> bool {
 }
 
 /// Turn off crash dumps of this process. On Linux this also stops other
-/// programs of the same user from reading its memory. Programs that ede starts
-/// are not affected.
-pub(super) fn hide() {
+/// programs of the same user from reading its memory, and holds for ede alone.
+/// Elsewhere the programs that ede starts afterwards leave no dumps either.
+pub(crate) fn hide() {
     #[cfg(target_os = "linux")]
     let _ = nix::sys::prctl::set_dumpable(false);
     #[cfg(not(target_os = "linux"))]

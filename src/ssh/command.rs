@@ -277,7 +277,7 @@ mod tests {
                 ),
             );
             let server = Server::start(&format!(
-                "Subsystem sftp internal-sftp\nForceCommand {}\n{options}",
+                "Subsystem sftp internal-sftp\nForceCommand exec {}\n{options}",
                 force.display()
             ))?;
             let known = fixture.home.join("known");
