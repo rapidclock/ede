@@ -113,6 +113,10 @@ ssh -F GENERATED -E LOG
     answer, and a question that closes.
   - Lines and bytes alone are no progress. A server could write them
     without end.
+  - ede takes at most about 1 MiB from a stream at a time and then looks
+    at everything else again. So a program that never stops writing
+    holds up neither Cancel nor this limit, nor the end of a Connection
+    after the login.
 - **Ending after the login.** ede first ends the commands in flight
   (below), then closes the pipe to `ssh`; `ssh` exits by itself. ede
   waits 2 seconds, sends `SIGTERM`, waits 1 second, sends `SIGKILL`.
@@ -460,6 +464,10 @@ field does.
 
 - The middle part is `ssh`'s text as it came, without its last line (the
   question itself).
+  - The words around the fingerprint differ between versions of `ssh`.
+    10.2 writes `key fingerprint is: SHA256:…`, with a colon and without
+    the full stop at the end. ede shows them as they come and does not
+    read them.
 - **No lines above it.** What arrived since the previous question is not
   shown here. Nobody knows who wrote such a line, and next to a
   fingerprint it could persuade: a server could write `ede has verified
@@ -1352,6 +1360,30 @@ last fixes at `c559fb5`.
   this is one more case of wiping, and for the user to see.
 - **A tab** in a server's text was removed with the control
   characters. It is a blank now.
+- **A stream is read in limited amounts.** The text did not say how
+  much ede reads at a time. ede read a stream until it was empty. A
+  program that writes faster than ede reads, for example a proxy
+  command that runs `yes >&2`, kept ede there for good: Cancel, the
+  limit of 120 seconds and the end of a Connection after the login did
+  nothing. ede now takes at most about 1 MiB in one go, also from the
+  output of a command on the server. Found by the automated review of
+  the pull request, after the four reviews, and fixed in `9d80dd0`. It
+  is real: the new test failed before the fix. The user has not seen
+  it.
+- **What is written at the end is read.** A command that was not wanted
+  any more while its output was coming, such as `yes`, took the full 2
+  seconds and a signal to end: `ssh` does not end before its output was
+  taken. ede now reads and drops it meanwhile, and the server's output
+  at the end of a Connection as well. Found by a test that the look at
+  the item above asked for.
+- **The words around the fingerprint** are not the same in every
+  version of `ssh`. 9.6 and 8.5 write `ED25519 key fingerprint is
+  SHA256:….` and 10.2 writes `ED25519 key fingerprint is: SHA256:…`,
+  with a colon and without the full stop. Found by GitHub's Linux job,
+  which has 10.2p1. ede shows the text as it came and does not read the
+  fingerprint, so only a test changed: it expected the words of 9.6,
+  and now looks for the fingerprint that `ssh-keygen -lf` prints for
+  the server's key.
 
 ### Code
 
@@ -1434,7 +1466,7 @@ ports.
 | C5 | Test: `a_target_that_is_gone_leaves_no_password`. connect: `a_remembered_password_is_given_to_its_own_server_only`, `a_remembered_password_is_given_once`, `a_server_that_was_just_accepted_gets_no_remembered_password`, `a_question_from_a_jump_host_is_never_remembered`, `the_password_of_an_unchecked_server_is_not_remembered`. secret: `an_answer_is_remembered_for_its_own_question_only`, `the_oldest_answer_makes_room`, `closing_wipes_everything_and_lets_nothing_in`, `nothing_is_remembered_without_locked_memory`, `the_system_locks_the_area`, `the_area_stays_with_ede` (Linux: the area is neither copied nor dumped). |
 | C6 | terminal: `ssh_password_is_in_memory_only`, run as an ordinary user. `a_paste_into_a_question_never_is_in_a_file` and `the_buffer_of_a_paste_is_overwritten` (`src/ingress.rs`). `the_clipboard_is_found_from_a_protected_ede` (`src/clipboard/linux.rs`) asks the system whether the process is dumpable. **Without a test:** the core limit on macOS. That the input thread overwrites its own read buffer: it is a buffer of one thread, and nothing outside can look at it. |
 | C7 | connect: `a_changed_key_is_told_with_the_words_of_ssh`, and the jump host's changed key in `failures_on_the_way`. `a_server_can_not_forge_a_changed_key`, `a_server_can_not_choose_what_ede_shows` (real `ssh`). outcome: `a_changed_key_names_host_and_command`, `a_changed_key_shows_nothing_that_is_new_to_ede`, `a_changed_key_can_not_be_hidden`, `earlier_text_is_no_changed_key` (also the "turned password login off" text), `nothing_from_before_the_key_check_counts`. Test: `a_changed_key_is_shown_in_a_dialog`. dialogs: `a_changed_key_is_explained`. |
-| C8 | connect: `failures_of_the_real_ssh` (also the server with `MaxAuthTries 1`), `a_server_without_file_transfer`, `failures_on_the_way`, `a_banner_decides_nothing`, `a_server_that_only_writes_is_given_up`, `a_server_can_not_choose_what_ede_shows` (real `ssh`). outcome: `the_last_line_of_ssh_decides`, `a_silent_ssh_is_described` (status 3 before the login, with and without a kept last line; the other stream when `ssh` wrote only a set-aside line), `the_goodbye_of_a_server_is_only_shown`, `no_line_after_the_login_is_believed` (statuses 0 and 127 after the login, with a kept last line), `a_sentence_of_a_server_is_no_list`, `the_reason_of_a_drop_has_no_words_of_a_server`. connect: `a_lost_connection_has_a_reason` (stand-in). Also outcome: `the_other_stream_only_makes_a_failure_on_the_way_final`, `the_way_is_read_from_the_answer_of_ssh`, `lines_have_a_limit_and_no_control_characters`. Test: `a_failure_is_readable_in_a_small_window`, `a_refused_option_is_shown_under_its_row`, `a_connection_that_ends_during_the_test_is_told`. |
+| C8 | connect: `failures_of_the_real_ssh` (also the server with `MaxAuthTries 1`), `a_server_without_file_transfer`, `failures_on_the_way`, `a_banner_decides_nothing`, `a_server_that_only_writes_is_given_up`, `output_without_end_holds_nothing_up` (a stand-in that runs `yes` on either stream of messages: Cancel, the limit, and the end after the login, that also with the server's output), `what_is_written_at_the_end_does_not_stop_the_end` (stand-in), `a_server_can_not_choose_what_ede_shows` (real `ssh`). `a_read_takes_what_is_there_and_ends` (`src/ssh/pipe.rs`). outcome: `the_last_line_of_ssh_decides`, `a_silent_ssh_is_described` (status 3 before the login, with and without a kept last line; the other stream when `ssh` wrote only a set-aside line), `the_goodbye_of_a_server_is_only_shown`, `no_line_after_the_login_is_believed` (statuses 0 and 127 after the login, with a kept last line), `a_sentence_of_a_server_is_no_list`, `the_reason_of_a_drop_has_no_words_of_a_server`. connect: `a_lost_connection_has_a_reason` (stand-in). Also outcome: `the_other_stream_only_makes_a_failure_on_the_way_final`, `the_way_is_read_from_the_answer_of_ssh`, `lines_have_a_limit_and_no_control_characters`. Test: `a_failure_is_readable_in_a_small_window`, `a_refused_option_is_shown_under_its_row`, `a_connection_that_ends_during_the_test_is_told`. |
 | C9 | connect: `a_login_that_the_user_did_not_start_asks_nothing`, and the attempts without the user in `a_server_that_was_just_accepted_gets_no_remembered_password`. |
 | C10 | ask: `be_the_helper`, `an_answer_is_one_line_and_a_refusal_is_a_status`, `the_kind_of_question_comes_with_it`, `a_helper_that_ends_is_noticed`, `only_a_descendant_of_the_login_is_heard`, `a_wrong_token_is_not_heard`, `a_frame_has_a_limit`, `a_silent_program_is_no_obstacle`, `a_socket_that_was_lost_is_made_anew`, `questions_are_told_apart_by_their_text`. "One variable or two arguments": `a_question_of_ssh_needs_both_variables_and_one_argument` (`tests/cli.rs`). |
 | C11 | connect: a jump host that is an ede target logs in (`failures_on_the_way`); the jump host's own question is a dialog (`a_passphrase_is_asked_for_every_time` with the real `ssh`, `a_question_from_a_jump_host_is_never_remembered` with the stand-in). **Without a test of this stage:** a login with the profile in a folder whose path holds a blank. The folder's place is tested by [stage 05](05_ssh_settings.md#validation-record)'s C9. |
@@ -1443,7 +1475,7 @@ ports.
 | C14 | terminal: the syntax helper at the end of `ssh_password_is_in_memory_only`. `the_clipboard_is_found_from_a_protected_ede` (`src/clipboard/linux.rs`). **Not run:** the X11 clipboard of the whole program (below). |
 | C15 | dialogs: `a_password_is_asked_for`, `lines_before_a_question_are_above_it`, `the_keys_of_a_password_dialog`, `an_answer_has_a_limit`, `a_password_that_can_not_be_remembered_says_why`, `a_passphrase_is_never_remembered`, `a_code_can_be_shown_while_it_is_typed`, `a_new_server_is_shown_with_its_fingerprint`, `a_question_with_two_answers_and_a_notice`, `a_small_window_scrolls_the_text`, `a_window_that_is_too_small_only_cancels`, `a_key_that_is_held_answers_nothing`, `control_characters_do_nothing`, `what_is_below_a_question_takes_no_input`, `questions_wait_for_each_other`, `the_mouse_answers`, `a_paste_goes_to_the_answer`, `the_document_stays_where_it_is`. connect: `yes_and_no_are_answers_and_a_notice_goes_away`. |
 | C16 | terminal: `ssh_test_logs_in`. |
-| C17 | command: `a_command_gives_its_output_and_status` (with `dash` and `bash`, the cancels, the stand-in `ps`), `a_script_in_two_pieces_runs_once_and_whole`, `four_commands_run_at_a_time`, `a_command_never_logs_in_by_itself`, `a_killed_connection_logs_in_no_more`, `one_channel_is_for_file_transfer`, `a_command_that_is_ended_on_the_server_ends_nothing_else`, `a_missing_socket_ends_the_connection`, `output_starts_after_the_line_with_the_mark`, `a_server_that_answers_no_command`, `a_word_is_quoted_for_the_shell`. **Without a test:** a first command that gives no mark in 10 seconds or can not be started, and the line `NAME: commands give no usable answer`. |
+| C17 | command: `a_command_gives_its_output_and_status` (with `dash` and `bash`, the cancels, also of `yes`, the stand-in `ps`), `a_script_in_two_pieces_runs_once_and_whole`, `four_commands_run_at_a_time`, `a_command_never_logs_in_by_itself`, `a_killed_connection_logs_in_no_more`, `one_channel_is_for_file_transfer`, `a_command_that_is_ended_on_the_server_ends_nothing_else`, `a_missing_socket_ends_the_connection`, `output_starts_after_the_line_with_the_mark`, `a_server_that_answers_no_command`, `a_word_is_quoted_for_the_shell`. **Without a test:** a first command that gives no mark in 10 seconds or can not be started, and the line `NAME: commands give no usable answer`. |
 | Test | Beside the checks: `a_test_ends_with_what_it_is_about` (Stop, leaving the page, a change of the settings, the double click, a key that is held, the line `Testing NAME…`), `a_result_survives_a_save`. |
 | Regression | connect: `the_ssh_config_does_not_change_a_connection`. Stage 05's checks run in the same suite. |
 
@@ -1488,9 +1520,31 @@ One fault of the 43 was **not** noticed by any test: leaving out the
 overwriting of the input thread's own read buffer. It is a local buffer
 of a thread, and nothing outside can look at it.
 
+### Other versions of ssh
+
+Run by the implementer on this Linux machine with the final code.
+OpenSSH was built from the signed source packages and put in the place
+of the system's `ssh`, `sshd` and `ssh-keygen`.
+
+- **10.2p1.** The 257 unit tests for ssh, questions, clipboard and
+  ingress pass, as root and as an ordinary user. So do the ssh terminal
+  tests, and `ssh_password_login` with a real account.
+- **8.5p1**, the oldest version that ede accepts. It was built without
+  OpenSSL, so it has fewer ciphers. 255 of the same 257 tests pass, as
+  root and as an ordinary user. So do the ssh terminal tests, and
+  `ssh_password_login`. Two tests fail:
+  - `the_first_place_that_sets_a_value_wins` uses a cipher
+    (`aes128-cbc`) which that build does not have.
+  - `the_ssh_config_can_be_in_a_folder_with_a_blank` uses a folder with
+    `#` in its name. `ssh` 8.5 takes `#` for the start of a comment
+    also between quotes. So it does not read a user's ssh config that
+    lies in such a folder. Tried; 9.6 and 10.2 read it. **Left as it
+    is:** it needs a home folder with `#` in its name together with
+    `ssh` 8.5.
+
 ### Regression
 
-On Linux all 2,005 tests pass, in a run as root and, for the ssh unit
+On Linux all 2,008 tests pass, in a run as root and, for the ssh unit
 tests and the ssh terminal tests, in a run as an ordinary user. Clippy is
 clean for Linux and for `aarch64-apple-darwin`, where it only checks
 types.
@@ -1506,7 +1560,8 @@ tests 6 times beside six busy loops, without a failure.
 - The X11 clipboard of the whole program on a real Linux desktop after
   a password was remembered. It is the live check L9 of
   [stage 12](12_final_checks.md#live-scenarios).
-- A real OpenSSH other than 9.6p1.
+- A real OpenSSH other than 8.5p1, 9.6p1 and 10.2p1: the versions
+  between these. And macOS's own build of `ssh` outside GitHub's jobs.
 - The parts marked "Without a test" in the table above.
 - The live checks L8 to L10 of stage 12 in real terminals against real
   servers.

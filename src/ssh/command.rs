@@ -175,7 +175,10 @@ impl Commands {
             let is_late = start.is_none() && Instant::now() >= late;
             if is_late || stop() {
                 drop(input);
-                process.end(CLOSING, || {});
+                process.end(CLOSING, || {
+                    // `ssh` does not end before its output was taken.
+                    let _ = pipe::read(&mut output, |_| {});
+                });
                 return Ok(if is_late {
                     Ran::NoAnswer(None)
                 } else {
@@ -400,6 +403,8 @@ mod tests {
 
             let sleep = format!("sleep {}", seconds());
             on.cancel(&sleep, CLOSING, || runs(&sleep));
+            let endless = format!("yes {}", seconds());
+            on.cancel(&endless, CLOSING, || runs(&endless));
             // With the programs that the command has started itself.
             let sleep = format!("sleep {}", seconds());
             let find = format!("find . -maxdepth 0 -exec {sleep} ;");

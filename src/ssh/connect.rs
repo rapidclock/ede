@@ -694,10 +694,14 @@ impl<'a> Attempt<'a> {
     fn leave(&mut self) {
         self.input = None;
         let (own, other) = (&mut self.own.reader, &mut self.other);
+        let output = &mut self.output;
         self.process.end(CLOSING, || {
             // A full pipe would keep it from ending.
             read(own, |_| {});
             if let Some(pipe) = other {
+                read(pipe, |_| {});
+            }
+            if let Some(pipe) = output {
                 read(pipe, |_| {});
             }
         });
@@ -2023,12 +2027,26 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
                 ended(&connection).lines("web1"),
                 ["Could not reach web1:", "  No progress in 0 seconds"]
             );
-
+        }
+        for stream in [1, 2, 3] {
             let fixture = stand_in(&format!("greet; exec yes >&{stream}"));
             let connection = fixture.ssh().connect(web1()).unwrap();
             assert!(!logged_in(&connection));
             connection.end();
             assert_eq!(ended(&connection), Outcome::Cancelled);
+        }
+    }
+
+    #[test]
+    fn what_is_written_at_the_end_does_not_stop_the_end() {
+        for stream in [1, 2, 3] {
+            let last = "yes | head -c 1000000";
+            let fixture = stand_in(&format!("greet; serve; {last} >&{stream}; : >\"$0.over\""));
+            let connection = fixture.ssh().connect(web1()).unwrap();
+            assert!(!logged_in(&connection));
+            connection.end();
+            assert_eq!(ended(&connection), Outcome::Cancelled);
+            assert!(fixture.root().join("ssh.over").exists(), "{stream}");
         }
     }
 
