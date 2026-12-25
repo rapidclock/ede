@@ -26,7 +26,11 @@ open a connection. ede never writes to the user's ssh config.
   the user's account record, as `ssh` does; `HOME` does not move it. Inside
   the file, `~` and a relative path on an `Include` line follow `HOME`,
   again as in `ssh`, and the account record when `HOME` is not set or
-  empty. `~name` is the home folder of that user's account record.
+  empty. `~name` is the home folder of that user's account record. A
+  user without an account record, or with a home folder there that is
+  not an absolute path, has no user ssh config for ede: no hosts are
+  listed, and the generated file has no part 2. ede does not look for
+  `.ssh/config` in the folder it was started in.
 - **ede target.** A target stored in ede's `config.toml`.
 - **Global options.** ssh options that ede adds to every connection it
   makes. They are the weakest: a target's own value and the ssh config both
@@ -144,8 +148,8 @@ so would win over them, which is against the order above.
   then apply where it does not in a terminal.
 - The second run (about 10 ms) happens only for a name for which `ssh`
   reads twice. Both runs share the one limit of 5 seconds of
-  [Checking](#checking-with-ssh); when it passes, the question has no
-  answer.
+  [Checking](#checking-with-ssh), which before a save is the limit of
+  the whole check; when it passes, the question has no answer.
 
 ### ede's ssh folder
 
@@ -228,6 +232,14 @@ with the other sections.
   `[Reload]` and `[Restore Defaults]`, and no selector of pages in the
   compact layout. Escape, `[Back]`, and Left on a row without a `[ - ]`
   to go to, return to the row that opened it.
+- Home and End go to the first and the last row of a page, however long
+  its list is.
+- After Reload, Discard or Save, the page of a target stays open while a
+  target of that name exists; otherwise Targets is shown. The cursor
+  stays on its target, which is found by its name, or on its option,
+  which is found by its key and value on the same page. When that
+  target or option is gone, the cursor keeps its place in the list
+  where a row is still there, and goes to the first row otherwise.
 - In a Settings that can not change the settings file, the pages are
   shown without `[ + ]`, `[ - ]` and `[Add ede options for this host]`,
   and no row opens a field. An empty list of options reads `No options`.
@@ -270,9 +282,12 @@ on them.
   no hosts by `No hosts found in ~/.ssh/config`. The file is read on a
   thread of its own, each time Settings shows newly loaded, saved or
   discarded settings.
-- When the hosts arrive, the cursor stays on its row. A click that is
-  being made while the rows of the page change does nothing; it never
-  lands on another row.
+- When the hosts arrive, the cursor stays on its row. The hosts, the red
+  line about `ssh` and the values in effect arrive while a page is
+  shown. A click that is being made then does nothing when what arrived
+  changed the rows of the page, the name of a host, or a heading, note
+  or red text wider than 32 columns, which can take more than one line.
+  Otherwise the click counts. It never lands on another row.
 - The text after a name is `[user@]host[:port]` as the entry itself gives
   them: an ede target's fields, or the `User`, `HostName` and `Port` written
   in that host's own `Host` block. Parts that are not written are left out.
@@ -347,7 +362,8 @@ interpreted by ede; every question about values goes to `ssh -G`.
   narrower than 70 columns the two buttons are on the line below the
   field.
 - A value that breaks a rule stays in its field, with the reason in red
-  under the row.
+  under the row. The rows below move down by the lines of the reason,
+  on the screen and for a click.
 - A value is at most 1,024 bytes and has no line break or NUL.
 - The page of an ssh config host that has no ede target shows the dim line
   `From your ssh config. ede does not change that file.`, then only
@@ -530,8 +546,8 @@ They are also the keys the option rows refuse, together with
   effect, and about the name `ede-check.invalid`, which matches no
   target, when Global options or the general drop time changed. A target
   that the draft deletes is not asked about. At most 4 names are asked at
-  a time, with 5 seconds for each name. Every question uses the whole
-  generated file of the draft.
+  a time. The whole check has one limit of 5 seconds, for all names
+  together. Every question uses the whole generated file of the draft.
   - Exit status 0: accepted.
   - Otherwise nothing is saved, and the first refusal ends the check.
     `ssh` names the line of the generated file (`FILE: line 7: Bad
@@ -557,11 +573,15 @@ They are also the keys the option rows refuse, together with
     the question for the Global options, it is in the message line only.
     When `ssh` says nothing, the text is `ssh: refused the configuration
     without saying why`.
-  - No answer in 5 seconds: the `ssh` process is ended with everything it
-    started, the draft **is** saved, and the note `SSH options of NAME
-    were not checked: ssh did not answer in 5 seconds` is shown. Several
-    names are joined with `, `, and the Global options are named `Global
-    Options`. A slow name lookup or a `Match exec` of the user's ssh
+  - The 5 seconds are over: every `ssh` that still runs is ended with
+    everything it started, and a name that was not asked by then is not
+    asked. The draft **is** saved, and the note `SSH options of NAME
+    were not checked: ssh did not answer in 5 seconds` is shown. It
+    names what has no answer: the Global options as `Global Options`,
+    then the targets in the order of the file, joined with `, `. At
+    most three are named, and the others are counted: `SSH options of
+    t0, t1, t2 and 9 more were not checked: ssh did not answer in 5
+    seconds`. A slow name lookup or a `Match exec` of the user's ssh
     config must not make Settings impossible to save; a wrong option then
     shows at the first login, with `ssh`'s own words.
   - `ssh` can not be asked, because there is [no place for ede's ssh
@@ -636,7 +656,12 @@ ProxyJump = "bastion"
   folder, the only part that writes), `probe.rs` (`ssh -V`, `ssh -G`
   with a time limit, mapping of messages). `Ssh` in `ssh.rs` ties them
   together: `found`, `hosts`, `ask` for one name and `check` for a save.
-  No type of the module depends on the interface.
+  No type of the module depends on the interface. `Sources` names the
+  program, the two ssh configs and the home folder; `Sources::of` makes
+  it from the account record and `HOME`.
+- Unit tests are in `mod tests` of the file whose code they test, as
+  `AGENTS.md` asks: those of `Ssh` in `src/ssh.rs`, those of the pages
+  in `src/app/settings_ui/ssh.rs`.
 - Settings values in a new `src/settings/ssh.rs`, read and written through
   `file.rs`. The check before a save runs on the thread of the save, in
   `src/settings/service.rs`. The general drop time is a `Scalar` like the
@@ -646,6 +671,9 @@ ProxyJump = "bastion"
   [`src/app/settings_ui.rs`](../../../src/app/settings_ui.rs) gains `Ssh`.
   The hosts, the state of `ssh` and the values in effect are asked on
   threads of their own, and `AppState::poll_ssh` takes the answers in.
+  `LayoutSnapshot::signature` in `src/ui.rs` holds the reason under an
+  open field, so that the layout is made anew when the reason moves the
+  rows.
 - `ssh` is run with `std::process::Command`: arguments as a list, never
   through a shell; stdin from `/dev/null`; the environment as ede's own;
   a process group of its own. The host name is the last argument and is
@@ -660,7 +688,15 @@ ProxyJump = "bastion"
 A section "SSH" under configuration: the three pages, the order of options
 with the four places, the drop time, the options ede sets itself, that ede
 reads `~/.ssh/config` and never writes it, the TOML keys with ranges, and
-the note about 0.4.x. Its limits, each in a sentence: OpenSSH 8.5 or newer
+the note about 0.4.x. It also says that the ssh config is the one in the
+home folder of the account, also when `HOME` names another folder, and
+that `~` on an `Include` line follows `HOME`; that Settings refuses
+`ServerAliveInterval` and `ServerAliveCountMax`, `Host`, `Match` and
+`Include`, and in a target `HostName`, `Port` and `User`; and that a
+command on a `Match exec` line of the ssh config runs when ede asks
+`ssh`, before a save and for Values in effect.
+
+Its limits, each in a sentence: OpenSSH 8.5 or newer
 on this computer; a path to the ssh config must not hold `*`, `?`, `[`,
 `"`, a backslash, `%` or `$`; `/etc/ssh/ssh_config` and what it includes
 are read as the user's files (relative `Include`, not writable by
@@ -679,17 +715,17 @@ parameter of `src/ssh/` (`Sources`), not through `HOME` or `PATH`.
 
 | Check | Criterion |
 | --- | --- |
-| C1 | **Host names.** A table of ssh config texts gives the expected names: several patterns on one line, wildcards and negations left out, `Host=a`, quoted names, keyword case, comments, `Match` blocks skipped, `Include` with a relative path, a wildcard, `~`, a missing file, a loop and 17 levels; the 1,000 host, 1,000 file and 1 MiB caps. |
+| C1 | **Host names.** A table of ssh config texts gives the expected names: several patterns on one line, wildcards and negations left out, `Host=a`, quoted names, keyword case, comments, `Match` blocks skipped, `Include` with a relative path, a wildcard, `~`, a missing file, a loop and 17 levels; the 1,000 host, 1,000 file and 1 MiB caps. **No account record:** without one, and with a home folder there that is empty or relative, there is no user ssh config, no host is listed and the generated file has no `Include` for it. |
 | C2 | **Order.** For a matrix of one parameter set in each subset of the four places (target, user's ssh config, system config, Global), `ssh -G` on the generated file reports the value of the first place in order. Run for `Port`, `Ciphers`, `StrictHostKeyChecking` and `ServerAliveInterval`. For `IdentityFile` it reports every value, in order. **Read twice:** with a user's ssh config that has `Match final all` setting `ServerAliveInterval 60`, and with one that sets `CanonicalizeHostname yes` and gives the value in a `Host` block for the full name, `ssh -G` reports the user's value and not the Global one, and the generated file's part 4 starts with `Match final all`; with neither, it starts with `Host *` and a `Match canonical` block of the user stays without effect. **Jump host:** the file generated for a target holds the block of a second ede target, and `ssh -G` for that second name on the same file reports its Host, Port and User. **Include paths:** a home folder whose path holds a blank is included (its hosts' values are reported); one with a `*`, a `"`, a backslash, a `%` or a `$` gives the refusal. With a Global `CanonicalizeHostname yes` and a user's `Match canonical` block, the user's value wins (part 4 is under `Match final all`), the generated file holds the Global `CanonicalizeHostname` under `Host *`, and a user's `CanonicalizeHostname no` for the host is what `ssh -G` reports. |
 | C3 | **Drop time.** General 45 s gives interval 15 and count 3; 5 s gives 2 and 3; a target's 20 s gives 7 and 3 in the target's block and wins over an ssh config that sets 60 and 5; with the ssh config setting only the interval to 20, Values in effect shows `60 s (ServerAliveInterval 20 × 3)`. |
 | C4 | **Options ede sets itself.** With `RemoteCommand`, `RequestTTY force`, `LocalForward`, `RemoteForward`, `DynamicForward`, `ForwardX11 yes`, `PermitLocalCommand yes`, `LocalCommand`, `EscapeChar ~` and `LogLevel QUIET` in the ssh config, `ssh -G` with ede's arguments reports ede's values; from OpenSSH 8.7 also with `StdinNull yes` and `ForkAfterAuthentication yes`. `ControlMaster auto` in the ssh config is checked in [stage 06](06_logging_in.md#acceptance-and-checks), which gives `ssh` the three `Control` arguments; this stage opens no Connection and has no socket. |
 | C5 | **Rules of rows.** Each rule of the target page and of option rows is a unit test: name characters and uniqueness, leading `-`, port range, value length and line breaks, repeated keys, each refused key with its text, the caps. |
 | C6 | **ssh's refusals.** A bad key, a bad cipher list and a bad `StrictHostKeyChecking` value in a target, and a bad key in Global options, each refuse Save, show `ssh`'s words under the right row, and leave `config.toml` untouched. Fixing the row saves. |
-| C7 | **No ssh, old ssh.** With `PATH` holding no `ssh`, and with stand-ins that report `OpenSSH_7.9` and `OpenSSH_8.4`, the pages show the two messages, Save works and shows the note. An `ssh` that appears later is found without a restart. A stand-in that reports 8.5 is accepted and is not given `StdinNull` or `ForkAfterAuthentication`; one that reports 8.7 is given both. A stand-in that sleeps on `-G` lets Save finish after 5 seconds with the "not checked" note and leaves no process behind. A save that waits for `ssh` can be cancelled: nothing is written and the process is ended. |
+| C7 | **No ssh, old ssh.** With `PATH` holding no `ssh`, and with stand-ins that report `OpenSSH_7.9` and `OpenSSH_8.4`, the pages show the two messages, Save works and shows the note. An `ssh` that appears later is found without a restart. A stand-in that reports 8.5 is accepted and is not given `StdinNull` or `ForkAfterAuthentication`; one that reports 8.7 is given both. A stand-in that sleeps on `-G` lets Save finish after 5 seconds with the "not checked" note and leaves no process behind. With 12 changed targets and that stand-in the check ends after 5 seconds and before 10, 4 processes were started, and the note names three targets and `9 more`. A save that waits for `ssh` can be cancelled: nothing is written and the process is ended. |
 | C8 | **The ssh config is never written.** With the test ssh config and its included file read-only and their bytes, sizes and modification times recorded: after adding, editing and deleting targets, saving, opening Values in effect for an ede target and an ssh config host, and `[Add ede options for this host]`, all are unchanged. A unit test over `src/ssh/` finds no call that opens a path for writing except in ede's ssh folder. |
 | C9 | **Generated files and their folder.** Files are in ede's ssh folder, mode 0600, and gone after each `ssh -G`. Each candidate folder is chosen when the ones before it are too long or not plain (profile paths of 26, 27, 40, 90 and 200 bytes, of which only the first has the folder inside, and short ones with a blank or another character that is not plain); mode 0700; an existing folder of another owner, a link and a folder with mode 0755 are refused; `ssh-folder` names an outside folder, and the sweep removes it after a killed Instance and removes nothing whose name has another form. With the folder removed while ede runs, the next `ssh -G` works from a new folder. A value with a line break can not reach a file (refused before). A value with `#`, quotes and blanks is in the file byte for byte as typed, and `ssh -G` reports for it what it reports for the same line in an ssh config. |
 | C10 | **Settings file.** Round trip of every field; comments and unrelated tables kept; a file with a refused key, a duplicate target name or a port of 0 is rejected with a diagnostic naming the key; Restore Defaults keeps targets and says so; ede 0.4.0 rejects a file with `[ssh]` and leaves it as it is (tried with the real `0.4.0` program; the repository holds no 0.4.0 settings reader to test against). |
-| C11 | **Pages.** Interface tests on the Settings state and drawn rows: sidebar with SSH and its three pages, compact layout, Targets with both lists and the empty case, the target page's rows and in-place edit, More options, Global Options, Connection with its two lines, Values in effect with `Asking ssh…`, a refusal and a timeout (a stand-in `ssh` that sleeps), All values, focus order and Back; a refusal after Save under its row; a read-only Settings; a page narrower than 70 columns with the buttons below the field. |
+| C11 | **Pages.** Interface tests on the Settings state and drawn rows: sidebar with SSH and its three pages, compact layout, Targets with both lists and the empty case, the target page's rows and in-place edit, More options, Global Options, Connection with its two lines, Values in effect with `Asking ssh…`, a refusal and a timeout (a stand-in `ssh` that sleeps), All values, focus order and Back; a refusal after Save under its row; a read-only Settings; a page narrower than 70 columns with the buttons below the field. The tests keep a layout as the program does (`runtime::reconcile_layout`), so a click goes to the rows as they are placed. A click that is being made while hosts arrive opens nothing when the names of the hosts changed, and opens its row when they did not. After a reload the cursor is on its option and on its target. With 1,000 hosts, End goes to the last and Home to the first row. A click on the page's name in the sidebar closes a `[Delete] [Cancel]` question and deletes nothing. |
 | C12 | A terminal test: open Settings, add a target, set Host, Port and Key file, Save, quit, relaunch: the target is listed and `config.toml` holds it. |
 | Regression | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, also for `aarch64-apple-darwin`, `cargo test --workspace --locked` with `ulimit -Sn 256`, the ignored tmux tests as CI runs them. |
 
@@ -725,6 +761,15 @@ Added when the stage was built:
 - With a host listed twice, C11 fails.
 - With a call that could write in the code that reads the ssh config,
   C8 fails.
+
+Added after the reviews:
+
+- With the names of the hosts not compared when hosts arrive, C11 fails.
+- With the cursor kept by its place after a reload, C11 fails.
+- With the reason under an open field left out of the layout's
+  signature, C11 fails.
+- With the question left open after a click in the sidebar, C11 fails.
+- With the ssh folder not closed at quit, C7 fails.
 
 ## Implementation notes and amendments
 
@@ -879,25 +924,107 @@ touched.
 - **The mutation "probe on parts 1 to 3 only"** speaks of the first run
   now. Thirteen mutations were added.
 
+### After the reviews
+
+These items came from the two separate reviews and from Codex's review
+([Validation record](#validation-record)). Here "the text" is this
+document as it was compared with the code at `552dc3d`.
+
+- **One limit for the whole check.** The text gave each name 5 seconds.
+  With many changed targets a save could wait for minutes. The whole
+  check before a save now has one limit of 5 seconds. A name that was
+  not asked by then counts as not checked.
+- **The note names at most three.** The text joined all names with
+  `, `. The note now names three and counts the others, as in `t0, t1,
+  t2 and 9 more`.
+- **No account record, no user ssh config.** The text did not have the
+  case. For a user without an account record, or with a relative home
+  folder in it, the code at `552dc3d` would have read `.ssh/config` in
+  the folder ede was started in. Such a user now has no user ssh config.
+- **The reason under a field moves the rows.** The text said only that
+  the reason is under the row. At `552dc3d` the rows moved in the
+  drawing and not in the layout: the reason was drawn over the next
+  row, and a click went to the old places, at every size. The layout's
+  signature now holds the reason.
+- **A click while something arrives.** The text spoke of the hosts and
+  of rows that change. The rule now holds for the line about `ssh` and
+  the values in effect too, and the click is also dropped when the name
+  of a host changed or a text that can take more than one line.
+- **The cursor after a reload.** The text did not say where the cursor
+  is after Reload, Discard or Save. At `552dc3d` it kept its place in
+  the list. It now stays on its target or option.
+- **Home and End.** The text did not name the keys. They moved by as
+  many rows as the general settings have, which is fewer than a long
+  list of hosts. They now reach the first and the last row.
+- **The tests are beside their code.** The text named
+  `src/ssh/tests.rs` and `src/app/settings_ui/ssh/tests.rs`. `AGENTS.md`
+  wants unit tests in the file of the code, so they are now `mod tests`
+  of `src/ssh.rs` and `src/app/settings_ui/ssh.rs`.
+- **README.** It gained the other refused keys, that a `Match exec`
+  line of the ssh config runs when ede asks `ssh`, and where the ssh
+  config is found and what `HOME` changes.
+- **Checks.** C1, C7 and C11 name the new cases, and five mutations
+  were added.
+- **Left as it is: the table of a new target.** When the last target is
+  deleted and another is added in one draft, the new target's table in
+  `config.toml` takes the place of the old one's, with the comments
+  that stood there. The first review found it. No comment is lost and
+  no value is wrong, so the code was not changed.
+
 ## Validation record
 
 Status: implemented on `stage/ssh_settings` at `0.5.0-dev.5`, based on
 `4fb7390` of `feat/ssh-and-unlimited-tabs`. This text was compared with
-the code at `552dc3d`.
-
-Review: the separate review is still to come.
+the code at `552dc3d`, and what the reviews changed at `245fc3d`.
 
 The checks ran on Linux with OpenSSH_9.6p1 and `ulimit -Sn 256`. The
 counts and the planted faults are the implementer's. For this record the
 92 unit tests with `ssh` in their names were run again at `552dc3d`, and
-all passed. The pictures were taken from a debug build in tmux at 100
-columns and 30 lines, with a made-up ssh config. Nothing connected to a
-server: only `ssh -V` and `ssh -G` ran.
+all passed; at `245fc3d` the text was compared with the code and the
+tests were read, not run again. The pictures were taken from a debug
+build in tmux at 100 columns and 30 lines, with a made-up ssh config.
+Nothing connected to a server: only `ssh -V` and `ssh -G` ran.
+
+### Reviews
+
+Three reviews were made after `552dc3d`. None had a blocking or a major
+finding. What they changed is under [After the
+reviews](#after-the-reviews).
+
+- **First separate review, at `552dc3d`:** six minor findings. The
+  limit of 5 seconds was for each name. A user without an account
+  record got the ssh config of the folder ede was started in. The
+  README did not say three things. The closing of the ssh folder at
+  quit had no test. A doc comment was wrong. A new target's table takes
+  the place of a deleted one's. The first five were corrected in
+  `75f3569`; the last is left as it is. The review also ran `strace` on
+  the real `ssh`: `ssh -G` with `ProxyCommand`, `KnownHostsCommand`,
+  backticks and `$(…)` in values started no other program and opened no
+  network connection. It tried stand-ins that hang, a settings file
+  changed by another process, and 40 columns by 8 lines.
+- **Second separate review, by another reviewer, at `1a1edb3`:** five
+  minor findings. The reason under a refused value was drawn over the
+  next row and clicks went to the old places; the reviewer saw it at
+  40 by 8, and the implementer found it at every size. The rule for a
+  user without an account record had no test of its own. A click was
+  kept when only the names of the hosts changed. The cursor kept its
+  place and not its target after a reload. A guard had no test: a click
+  on the page's name in the sidebar closes an open `[Delete] [Cancel]`
+  question. All five were corrected or tested in `25dac08`, `4c70f52`
+  and `b6494d5`. The review tried with the real `ssh`: the hosts, the
+  order of the four places and `Match final`, with a made-up ssh config
+  bound over the account's folder; `kill -9` with the ssh folder in
+  `/tmp`, which the next start removed while similar folders of others
+  stayed; and a read-only Settings.
+- **Codex's review of `1a1edb3`:** two findings, both real. Home and End
+  did not reach the ends of a long list of hosts. The unit tests were
+  not in the files of their code. Both were corrected in `245fc3d`.
 
 ### Tests for each check
 
-"ssh" is [`src/ssh/tests.rs`](../../../src/ssh/tests.rs), "pages" is
-[`src/app/settings_ui/ssh/tests.rs`](../../../src/app/settings_ui/ssh/tests.rs),
+"ssh" is `mod tests` of [`src/ssh.rs`](../../../src/ssh.rs), "pages" is
+`mod tests` of
+[`src/app/settings_ui/ssh.rs`](../../../src/app/settings_ui/ssh.rs),
 "file" is the tests in [`src/settings/ssh.rs`](../../../src/settings/ssh.rs),
 "terminal" is `tests/terminal.rs`. The other names are files of
 `src/ssh/`. Tests of "ssh" and "pages" that need the real `ssh` are
@@ -905,46 +1032,74 @@ skipped where there is none, and fail there when `CI` is set.
 
 | Check | Tests, and what has none |
 | --- | --- |
-| C1 | `hosts.rs`: `hosts_are_the_patterns_for_one_name`, `included_files_are_read_in_place`, `includes_end_somewhere` (a file that includes itself, 17 levels, the 1,000 files), `lists_and_files_have_a_limit`, `what_is_no_file_gives_no_names`, `a_host_is_shown_with_what_its_entry_says`. |
+| C1 | `hosts.rs`: `hosts_are_the_patterns_for_one_name`, `included_files_are_read_in_place`, `includes_end_somewhere` (a file that includes itself, 17 levels, the 1,000 files), `lists_and_files_have_a_limit`, `what_is_no_file_gives_no_names`, `a_host_is_shown_with_what_its_entry_says`. ssh: `there_can_be_no_ssh_config`. |
 | C2 | ssh, with the real `ssh`: `the_first_place_that_sets_a_value_wins` (all 16 subsets of the four places; in the fourth place the interval is that of the general drop time), `values_of_the_second_reading_win_over_global_options`, `a_global_option_can_ask_for_the_second_reading`, `a_jump_host_can_be_a_target`, `the_ssh_config_can_be_in_a_folder_with_a_blank`. With a stand-in: `the_file_for_a_target_has_all_targets`. `options.rs`: `the_file_holds_the_four_parts_in_order`, `global_options_wait_for_the_second_reading`, `a_path_with_a_special_meaning_is_not_included`. `probe.rs`: `a_second_reading_is_announced_by_ssh_itself`. **Without a test:** the value "in a `Host` block for the full name"; the test gives it in a `Match canonical host` block. That part 4 starts with `Match final all` or `Host *`, and that the Global `CanonicalizeHostname` is under `Host *`, is asserted on the text that `options.rs` makes for each place, not on the file of a run with the real `ssh`; those runs assert the values that `ssh` reports. |
 | C3 | `the_drop_time_is_three_intervals` (`options.rs`), `a_targets_drop_time_wins_and_the_general_one_comes_last` (ssh), `values_in_effect_are_those_of_ssh` (pages: `60 s (ServerAliveInterval 20 × 3)`), `the_summary_puts_the_answer_of_ssh_in_words` and `the_connection_page_sets_the_general_drop_time` (pages). |
 | C4 | `an_ssh_config_does_not_change_what_ede_sets` (ssh), `newer_options_are_for_newer_versions` (`options.rs`). `ControlMaster auto` waits for stage 06. |
 | C5 | `options.rs`: `names_hosts_and_users_have_a_plain_form`, `a_port_is_a_number_from_1_to_65535`, `refused_keys_say_what_to_do_instead`, `a_value_is_one_line`, `only_options_that_add_up_have_several_values`, `a_value_is_replaced_whole_or_not_at_all`, `a_list_has_at_most_64_values`, `a_row_sets_the_first_value`. Pages: `a_name_is_used_once`, `the_number_of_targets_has_a_limit`, `a_refused_option_says_why_under_its_row`. ssh: `a_name_never_reaches_ssh_as_an_option`. |
 | C6 | `a_refusal_of_ssh_leads_to_its_row` (ssh), `a_message_is_traced_to_its_row` (`probe.rs`), `a_refusal_names_its_row` (file), `a_refused_option_is_shown_under_its_row_and_not_saved` (pages: the three faults in a target and a bad key in Global options, the file untouched, and a save after the row is fixed), `a_check_of_many_targets_shares_the_work` (ssh). |
-| C7 | ssh: `settings_can_be_saved_without_an_ssh`, `a_version_is_asked_for_once_and_gets_what_it_knows` (8.5 and 8.7, and an `ssh` that appears later), `an_ssh_that_does_not_answer_is_ended`, `quitting_ends_what_runs`. `probe.rs`: `versions_are_read_and_compared`, `an_unusable_ssh_is_named`, `a_program_that_takes_too_long_is_ended`, `a_program_left_behind_is_not_waited_for`, `long_output_does_not_hold_the_program_up`. Pages: `settings_are_saved_without_an_ssh_to_check_them`. `a_save_is_cancelled_while_ssh_is_asked` (`src/settings/service.rs`). **Without a test:** the sleeping stand-in is asked through the check of a save (`Ssh::check`), which ends after 5 seconds with the note and no process left. No test presses Save in Settings and waits the 5 seconds. |
+| C7 | ssh: `settings_can_be_saved_without_an_ssh`, `a_version_is_asked_for_once_and_gets_what_it_knows` (8.5 and 8.7, and an `ssh` that appears later), `an_ssh_that_does_not_answer_is_ended`, `quitting_ends_what_runs`. `probe.rs`: `versions_are_read_and_compared`, `an_unusable_ssh_is_named`, `a_program_that_takes_too_long_is_ended`, `a_program_left_behind_is_not_waited_for`, `long_output_does_not_hold_the_program_up`. Pages: `settings_are_saved_without_an_ssh_to_check_them`. `a_save_is_cancelled_while_ssh_is_asked` (`src/settings/service.rs`). The one limit: `many_targets_share_one_limit` (ssh: 12 targets and a stand-in that sleeps, the check ends in 5 to 10 seconds, 4 processes were started, the note names `t0, t1, t2 and 9 more`). Save in Settings with the sleeping stand-in: `an_ssh_that_does_not_answer_stops_nothing` (pages) presses Save, waits, and finds the note in the message line and the change in the file. **Without a test:** that no process is left after that Save in Settings. `an_ssh_that_does_not_answer_is_ended` shows it for the check of a save itself (`Ssh::check`). A note that names `Global Options` beside more than three targets. |
 | C8 | `the_ssh_config_is_never_changed` and `only_the_ssh_folder_is_written_to` (ssh), `the_ssh_config_stays_as_it_is` (pages). |
 | C9 | `folder.rs`: `the_folder_is_the_first_with_a_short_plain_path`, `a_path_that_is_not_plain_is_passed_over`, `only_a_new_folder_is_used_outside_the_profile`, `a_folder_that_was_lost_is_made_anew` (mode 0600, the file's name, a folder with mode 0755, 0710 or 0701, a link), `nothing_else_is_removed`, `a_closed_folder_is_not_created`. `an_ssh_folder_goes_with_its_instance` (`src/recovery/catalog/tests.rs`). ssh: `a_value_means_what_it_means_in_an_ssh_config`, `the_path_of_the_file_is_plain`; several tests of ssh end with no file left in the folder. The line break: `a_value_is_one_line` (`options.rs`), `a_broken_rule_is_named` (file). **Without a test:** an existing folder of another owner where the folder is made (it needs a second user; a folder that exists outside the profile is passed over whoever owns it, and the removal skips another owner's folder only in a run as root). After the folder is removed, the test writes the next file into a new folder; it does not run `ssh -G` on it. |
 | C10 | File: `every_field_goes_around`, `a_change_leaves_the_rest_of_the_file`, `many_changes_at_once`, `other_forms_of_toml_can_be_edited`, `a_broken_rule_is_named`. Pages: `restoring_the_defaults_keeps_the_targets`. **Without a test:** ede 0.4.0 and a file with `[ssh]`. The implementer tried it with the real `0.4.0` program; it was not tried again for this record. |
-| C11 | Pages: `ssh_has_three_pages_in_the_sidebar`, `a_narrow_pane_selects_the_pages_above_the_rows`, `targets_come_before_the_hosts_of_the_ssh_config`, `an_empty_list_of_hosts_is_named`, `a_target_is_added_and_edited_in_place`, `a_target_is_deleted_after_a_question`, `options_are_added_edited_and_deleted`, `an_option_with_a_row_of_its_own_is_shown_there`, `the_connection_page_sets_the_general_drop_time`, `values_in_effect_are_those_of_ssh`, `values_in_effect_include_what_is_not_saved_yet`, `values_that_ssh_did_not_give_are_explained`, `a_question_ends_with_its_page`, `a_host_of_the_ssh_config_becomes_a_target`, `tab_visits_the_row_the_buttons_and_the_sidebar`, `the_mouse_opens_edits_and_leaves`, `a_field_without_room_for_its_buttons_has_them_below`, `a_read_only_session_shows_the_pages`, `texts_are_wrapped_to_the_width`, `save_takes_the_open_field_in`, `a_page_stays_open_while_its_target_exists`, `hosts_that_come_in_keep_the_cursor_on_its_host`. The sizes of the layouts are tested in `src/ui.rs` and `src/app/settings_ui.rs`. **Without a test:** the page with `ssh did not answer in 5 seconds` after a stand-in that sleeps. The text is tested from the late answer itself, and the stand-in shows `Asking ssh…` and is ended when the page is left; no test waits the 5 seconds on the page. |
+| C11 | Pages: `ssh_has_three_pages_in_the_sidebar`, `a_narrow_pane_selects_the_pages_above_the_rows`, `targets_come_before_the_hosts_of_the_ssh_config`, `an_empty_list_of_hosts_is_named`, `a_target_is_added_and_edited_in_place`, `a_target_is_deleted_after_a_question`, `options_are_added_edited_and_deleted`, `an_option_with_a_row_of_its_own_is_shown_there`, `the_connection_page_sets_the_general_drop_time`, `values_in_effect_are_those_of_ssh`, `values_in_effect_include_what_is_not_saved_yet`, `values_that_ssh_did_not_give_are_explained`, `a_question_ends_with_its_page`, `a_host_of_the_ssh_config_becomes_a_target`, `tab_visits_the_row_the_buttons_and_the_sidebar`, `the_mouse_opens_edits_and_leaves`, `a_field_without_room_for_its_buttons_has_them_below`, `a_read_only_session_shows_the_pages`, `texts_are_wrapped_to_the_width`, `save_takes_the_open_field_in`, `a_page_stays_open_while_its_target_exists`, `hosts_that_come_in_keep_the_cursor_on_its_host`, `hosts_that_come_in_do_not_take_a_click` (with the real `ssh`), `a_text_moves_the_rows_when_it_can_take_more_lines`, `home_and_end_go_all_the_way`, `an_ssh_that_does_not_answer_stops_nothing` (Values in effect shows `ssh did not answer in 5 seconds` after a stand-in that sleeps). `a_page_stays_open_while_its_target_exists` also has the cursor on its option and target after a reload, and `a_target_is_deleted_after_a_question` the click in the sidebar. The tests keep their layout with `runtime::reconcile_layout`, as the program does. The sizes of the layouts are tested in `src/ui.rs` and `src/app/settings_ui.rs`. **Without a test:** a click that is being made while the line about `ssh` or the values in effect arrive. What is compared then is tested (`a_text_moves_the_rows_when_it_can_take_more_lines`); the click itself is tested for arriving hosts only. The cursor after Discard and Save; the test reloads. |
 | C12 | `settings_ssh_target_is_there_after_a_restart` (terminal). It passed 20 of 20 runs beside 6 busy loops. |
 
 ### Planted faults
 
-20 faults were planted, one at a time, in one build that an environment
-variable switched. That build is not in the repository. 18 were caught at
-once. Two were not:
+20 different faults were planted, one at a time, in one build that an
+environment variable switched. That build is not in the repository. The
+lists under [Acceptance and checks](#acceptance-and-checks) name 21
+mutations, 8 and 13: "part 4 always under `Host *`" and "the second run
+left out" are one fault in the build. 18 were caught at once. For two a
+test was added, and both tests are in `552dc3d`.
 
-1. Only the connecting target's block written: the test asked the
-   function that builds the file, not the one that asks `ssh`.
-   `the_file_for_a_target_has_all_targets` (ssh) was added and fails with
-   the fault.
-2. A question that goes on after its page is left: there was no test.
-   `a_question_ends_with_its_page` (pages) was added and fails with the
-   fault.
+| Fault | Tests that failed |
+| --- | --- |
+| The target's block after the `Include` lines | `options.rs`: `the_file_holds_the_four_parts_in_order`. ssh: `a_targets_drop_time_wins_and_the_general_one_comes_last`, `the_first_place_that_sets_a_value_wins`. |
+| Part 4 always under `Host *` (no second run) | ssh: `a_global_option_can_ask_for_the_second_reading`, `values_of_the_second_reading_win_over_global_options`. |
+| Only the connecting target's block written | Not caught at first: the test asked the function that builds the file, not the one that asks `ssh`. Added: `the_file_for_a_target_has_all_targets` (ssh). |
+| The plain-path rule of the ssh folder removed | `folder.rs`: `a_path_that_is_not_plain_is_passed_over`. |
+| The first run on parts 1 to 3 only | ssh: `a_global_option_can_ask_for_the_second_reading`, `values_of_the_second_reading_win_over_global_options`, `the_first_place_that_sets_a_value_wins`, `a_refusal_of_ssh_leads_to_its_row`, `the_ssh_config_is_never_changed`. Pages: `a_refused_option_is_shown_under_its_row_and_not_saved`. |
+| `-o RemoteCommand=none` removed | `options.rs`: `newer_options_are_for_newer_versions`. ssh: `a_version_is_asked_for_once_and_gets_what_it_knows`, `an_ssh_config_does_not_change_what_ede_sets`. |
+| The check for a line break in a value removed | `options.rs`: `a_value_is_one_line`, `a_row_sets_the_first_value`. File: `a_broken_rule_is_named`. |
+| The leading `-` rule removed | `options.rs`: `names_hosts_and_users_have_a_plain_form`. `hosts.rs`: `hosts_are_the_patterns_for_one_name`. File: `a_broken_rule_is_named`. Pages: `a_name_is_used_once`. ssh: `a_name_never_reaches_ssh_as_an_option`. |
+| A host that is a target listed twice | Pages: `targets_come_before_the_hosts_of_the_ssh_config`, `an_empty_list_of_hosts_is_named`. |
+| No check before a save | ssh: `a_refusal_of_ssh_leads_to_its_row`, `a_check_of_many_targets_shares_the_work`, `an_ssh_that_does_not_answer_is_ended`, `settings_can_be_saved_without_an_ssh`. Pages: `a_refused_option_is_shown_under_its_row_and_not_saved`, `settings_are_saved_without_an_ssh_to_check_them`. `a_save_is_cancelled_while_ssh_is_asked` (`src/settings/service.rs`). |
+| The ssh folder left when an Instance ends | `an_ssh_folder_goes_with_its_instance` (`src/recovery/catalog/tests.rs`). |
+| A save that can not be cancelled while `ssh` is asked | `a_save_is_cancelled_while_ssh_is_asked` (`src/settings/service.rs`). |
+| The targets lost by Restore Defaults | Pages: `restoring_the_defaults_keeps_the_targets`. |
+| The refused row not shown | Pages: `a_refused_option_is_shown_under_its_row_and_not_saved`. |
+| The "not checked" note not shown | Pages: `settings_are_saved_without_an_ssh_to_check_them`. |
+| A question that goes on after its page is left | Not caught at first: there was no test. Added: `a_question_ends_with_its_page` (pages). |
+| Old values shown again for a changed draft | Pages: `values_in_effect_include_what_is_not_saved_yet`. |
+| A refusal kept after an edit | Pages: `a_refused_option_is_shown_under_its_row_and_not_saved`. |
+| Changes allowed in a read-only Settings | Pages: `a_read_only_session_shows_the_pages`. |
+| A call that can write in the code that reads the ssh config | ssh: `only_the_ssh_folder_is_written_to`. |
 
-Both tests are in `552dc3d`. For the other 18 the implementer's list
-does not say which assertion failed; the checks beside the mutations
-under [Acceptance and checks](#acceptance-and-checks) are those whose
-tests cover them. The list names 13 faults beside "the ones the spec
-lists", which were 8; which of these 21 was not planted is not recorded.
+After the second review five more were planted, and all were caught:
+
+| Fault | Tests that failed |
+| --- | --- |
+| The names of the hosts not compared when hosts arrive | Pages: `hosts_that_come_in_do_not_take_a_click`. |
+| The cursor kept by its place after a reload | Pages: `a_page_stays_open_while_its_target_exists`. |
+| The reason under an open field not in the layout's signature | Pages: `a_field_without_room_for_its_buttons_has_them_below`, `a_name_is_used_once`, `a_target_is_added_and_edited_in_place`, `options_are_added_edited_and_deleted`, `the_number_of_targets_has_a_limit`. |
+| The question left open after a click in the sidebar | Pages: `a_target_is_deleted_after_a_question`. |
+| The ssh folder not closed at quit | ssh: `quitting_ends_what_runs`. |
 
 ### Regression
 
-On Linux, with `ulimit -Sn 256`: 1,887 tests pass, of them 1,574 unit
-tests, 216 terminal tests and 97 others. The 7 tmux tests and the 6 X11
-clipboard tests, which are ignored in ordinary runs, pass too. `cargo fmt
---check` passes. Clippy passes with warnings denied, also for
-`aarch64-apple-darwin`, where it only checks types.
+On Linux, with `ulimit -Sn 256`, at `245fc3d`: 1,893 tests pass, of them
+1,580 unit tests, 216 terminal tests and 97 others. At `552dc3d` there
+were 1,887, of them 1,574 unit tests; the six new ones are named in the
+table above. `cargo fmt --check` passes. Clippy passes with warnings
+denied, also for `aarch64-apple-darwin`, where it only checks types. The
+7 tmux tests and the 6 X11 clipboard tests, which are ignored in
+ordinary runs, pass too.
+
+GitHub: all jobs passed at `1a1edb3`, on Linux and on macOS, the tmux
+tests on macOS among them. Pull request 77 shows the jobs of the later
+commits.
 
 ### Other checks
 
@@ -953,7 +1108,7 @@ clipboard tests, which are ignored in ordinary runs, pass too. `cargo fmt
 
 ### Not run
 
-- macOS itself; CI runs it on the pull request.
+- macOS outside GitHub's jobs (Regression).
 - A real OpenSSH older than 9.6. Versions 7.9, 8.4, 8.5 and 8.7 are
   stand-ins that print the version.
 - The parts marked "Without a test" in the table above.
