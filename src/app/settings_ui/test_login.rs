@@ -268,12 +268,8 @@ mod tests {
             tests::{Panel, SMALL_AREA, USUAL_AREA},
         },
     };
-    use crate::app::question::About;
     use crate::{
-        app::{
-            Modal,
-            question::{Answer, Spot as Part},
-        },
+        app::question::{About, Answer, Spot as Part},
         ssh::{
             ask::Class,
             connect::tests::{PASSWORD, stand_in, target},
@@ -592,25 +588,40 @@ mod tests {
     /// of its own.
     #[test]
     fn a_failure_is_readable_in_a_small_window() {
-        let fixture = stand_in("refuse");
+        let fixture = stand_in(
+            "own 'ssh: connect to host web1.example.com port 22: Connection timed out'\nexit 255",
+        );
         let mut panel = Panel::on(&fixture, [target("web1")]);
         panel.area = SMALL_AREA;
         panel.test();
+        let screen = panel.screen();
         assert_eq!(
-            panel.page()[..2],
+            screen[2].trim_matches('│').trim_end(),
+            " Could not reach web1:"
+        );
+        assert_eq!(
+            screen[3].trim_matches('│').trim_end(),
+            "   ssh: connect to host"
+        );
+        assert!(panel.is_red("ssh: connect"));
+        assert!(screen[4].contains(">Test<"), "{}", screen[4]);
+        panel.enter(Spot::Test);
+        let screen = panel.screen();
+        let lines: Vec<_> = screen[1..5]
+            .iter()
+            .map(|line| line.trim_matches([' ', '─', '│', '┌', '┐']))
+            .collect();
+        assert_eq!(
+            lines,
             [
-                " web1 refused the login:",
-                "   rt@h: Permission denied (password).",
+                "Settings Details",
+                "Could not reach web1:",
+                "ssh: connect to host",
+                "web1.example.com port 22:",
             ]
         );
-        assert!(panel.is_red("Permission denied"));
-        assert!(panel.footer().starts_with("[Back] >Test<") || panel.footer().contains("Save"));
-        panel.enter(Spot::Test);
-        assert!(matches!(
-            &panel.app.modal,
-            Some(Modal::SettingsDiagnostic { text, .. })
-                if text == "web1 refused the login:\n  rt@h: Permission denied (password)."
-        ));
+        panel.press(KeyCode::Down);
+        assert!(panel.screen().join("\n").contains("Connection timed out"));
         panel.press(KeyCode::Esc);
         assert_eq!(panel.app.focus, Some(Control::SettingsSsh(Spot::Test)));
         // The rows of the page can still be reached.

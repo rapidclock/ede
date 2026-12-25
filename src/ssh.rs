@@ -1384,9 +1384,12 @@ pub(crate) mod tests {
                 .unwrap()
                 .map(|entry| entry.unwrap().path()),
         );
+        // The server of the tests is in no program.
+        let own = fs::read_to_string(&files[0]).unwrap();
+        assert!(own.contains("#[cfg(test)]\npub(crate) mod test_server;"));
         let mut looked_at = 0;
         for file in files {
-            if file.ends_with("folder.rs") {
+            if file.ends_with("folder.rs") || file.ends_with("test_server.rs") {
                 continue;
             }
             looked_at += 1;

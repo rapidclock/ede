@@ -3105,7 +3105,10 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             }
             Some(Modal::TabDetails { .. }) => app.tab_details(),
             Some(Modal::About { .. }) => app.about(),
-            Some(Modal::SettingsDiagnostic { text, .. }) => safe(text),
+            Some(Modal::SettingsDiagnostic { text, .. }) => {
+                let lines: Vec<_> = text.split('\n').map(safe).collect();
+                lines.join("\n")
+            }
             Some(
                 Modal::Details(text, _)
                 | Modal::SaveError(text)
