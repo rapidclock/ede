@@ -15,6 +15,8 @@ use std::{
     ops::Range,
 };
 pub(crate) mod folder;
+#[cfg(test)]
+mod many_tests;
 pub(crate) mod results;
 pub(super) mod unread;
 use folder::{FileMatches, Left, Scan, Scope, grouped, plural};
@@ -547,7 +549,11 @@ struct Seen {
     changes: bool,
 }
 enum Unseen {
+    /// It has no text to search, or not one that can be read like this.
     Refused(Refusal),
+    /// It rests, and its text cannot be read: the search passes it by.
+    Passed(Error),
+    /// The search ends here.
     Failed(Error),
 }
 
@@ -1988,6 +1994,14 @@ impl State {
                                 run.load = Some(looked.tab);
                                 break;
                             }
+                            Err(Unseen::Passed(error)) => {
+                                self.status.outcomes.push(Outcome {
+                                    tab: looked.tab,
+                                    count: 0,
+                                    revision: None,
+                                    message: format!("Skipped: {error}"),
+                                });
+                            }
                             Err(Unseen::Failed(error)) => {
                                 self.status.outcomes.push(Outcome {
                                     tab: looked.tab,
@@ -2836,7 +2850,10 @@ impl Looker {
             }
             self.cancel.check()?;
             let found = self.look_at(tab, text, &literal);
-            let goes_on = matches!(found, Ok(_) | Err(Unseen::Refused(Refusal::Left(_))));
+            let goes_on = !matches!(
+                found,
+                Err(Unseen::Failed(_) | Unseen::Refused(Refusal::Load))
+            );
             looked.push(Looked { place, tab, found });
             if !goes_on {
                 break;
@@ -2851,6 +2868,12 @@ impl Looker {
         text: LyingText,
         literal: &crate::search::Literal,
     ) -> Result<Seen, Unseen> {
+        let rests = !matches!(text, LyingText::Open(_));
+        let failed = |error| match error {
+            Error::Cancelled => Unseen::Failed(error),
+            error if rests => Unseen::Passed(error),
+            error => Unseen::Failed(error),
+        };
         let mut index = Writer::new(&self.keep);
         let mut tally = Tally {
             bound: self.bound,
@@ -2870,7 +2893,7 @@ impl Looker {
                         tally.add(&range);
                         true
                     })
-                    .map_err(Unseen::Failed)?;
+                    .map_err(failed)?;
                 let of = Origin::Unread(Arc::new(unread));
                 return Ok(Seen {
                     index: (index.finish(tab, of.clone(), None), index.failed),
@@ -2885,7 +2908,7 @@ impl Looker {
             // reports it when they are lost.
             LyingText::Closed(text) => text.open().map_err(|error| match error {
                 Error::WorkingCopyLost => Unseen::Refused(Refusal::Load),
-                error => Unseen::Failed(error),
+                error => failed(error),
             })?,
         };
         let of = Origin::Document(snapshot.document(), snapshot.revision());
@@ -2908,7 +2931,7 @@ impl Looker {
                     }
                 },
             )
-            .map_err(Unseen::Failed)?;
+            .map_err(failed)?;
         Ok(Seen {
             index: (index.finish(tab, of.clone(), None), index.failed),
             of,
@@ -4970,14 +4993,20 @@ mod tests {
     }
 
     /// E-1: a tab that has not loaded may hold matches that Replace All would
-    /// change. The count has it loaded and waits for it, and is not finished
-    /// before that. When its loading is canceled meanwhile, the count skips it,
+    /// change. Where the count has to have it loaded, it waits for it, and is not
+    /// finished before that. When its loading is canceled meanwhile, the count skips it,
     /// stays incomplete and cannot be confirmed.
     #[test]
     fn a_count_waits_for_a_tab_that_has_not_loaded() {
         let dir = sample();
         let root = dir.path();
+        // Its file is too large to be searched where it is.
+        fs::write(root.join("a.txt"), format!("one\n{}\n", "x".repeat(20))).unwrap();
         let mut worker = coordinator(OpenOptions::default());
+        worker.search.limits = Some(folder::Limits {
+            size: 16,
+            ..folder::Limits::default()
+        });
         worker.add_new().unwrap();
         worker.action(Action::Insert("one".into())).unwrap();
         worker.add_named(&root.join("a.txt"), false).unwrap();
