@@ -1,5 +1,6 @@
 //! ede's ssh folder: where the files are that ede generates for `ssh`, and
-//! from the first login on the sockets of its connections.
+//! from the first login on the sockets of its connections and the pipes for
+//! the messages of `ssh`.
 //!
 //! Each Instance has one. It is not simply a folder of the profile, for two
 //! reasons:
@@ -24,7 +25,10 @@
 //! This is the only place in `crate::ssh` that writes.
 
 use crate::working_folder::WorkingFolder;
-use nix::unistd::geteuid;
+use nix::{
+    sys::stat::Mode,
+    unistd::{geteuid, mkfifo},
+};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     hash::{BuildHasher, RandomState},
@@ -32,6 +36,7 @@ use std::{
     os::unix::{
         ffi::OsStrExt,
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        net::UnixListener,
     },
     path::{Path, PathBuf},
     sync::{
@@ -85,12 +90,13 @@ pub(crate) struct Folder {
     closed: Arc<AtomicBool>,
 }
 
-/// A generated file. It is removed when this is dropped.
+/// A generated file, a socket, a pipe, or a name for a socket that `ssh`
+/// makes. What has the name is removed when this is dropped.
 #[derive(Debug)]
 pub(crate) struct Written(PathBuf);
 
 impl Written {
-    /// The path for `ssh -F`.
+    /// The path that `ssh` is given.
     pub(crate) fn path(&self) -> &Path {
         &self.0
     }
@@ -100,6 +106,14 @@ impl Drop for Written {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
+}
+
+/// The two ends of a pipe that has a name.
+#[derive(Debug)]
+pub(crate) struct Pipe {
+    pub reader: File,
+    /// Keeps the pipe from being at its end while nobody writes.
+    _writer: File,
 }
 
 impl Folder {
@@ -130,17 +144,68 @@ impl Folder {
     /// the user's last login, and `/tmp` is cleaned by age. ede then makes a
     /// new one.
     pub(crate) fn write(&self, bytes: &[u8]) -> io::Result<Written> {
+        self.with_name('c', |path| {
+            let mut file = private().create_new(true).open(path)?;
+            // Removed when it is not written whole.
+            let written = Written(path.to_owned());
+            file.write_all(bytes)?;
+            Ok(written)
+        })
+    }
+
+    /// Make a pipe with a name, for the messages of one `ssh`. Both ends are
+    /// open here and never wait: a read of the empty pipe says so, also before
+    /// `ssh` has opened it and after `ssh` has ended.
+    pub(crate) fn pipe(&self) -> io::Result<(Written, Pipe)> {
+        self.with_name('l', |path| {
+            mkfifo(path, Mode::S_IRUSR | Mode::S_IWUSR)?;
+            let name = Written(path.to_owned());
+            let never_wait = nix::libc::O_NONBLOCK | nix::libc::O_NOFOLLOW;
+            let reader = File::options()
+                .read(true)
+                .custom_flags(never_wait)
+                .open(path)?;
+            let writer = private().custom_flags(never_wait).open(path)?;
+            let pipe = Pipe {
+                reader,
+                _writer: writer,
+            };
+            Ok((name, pipe))
+        })
+    }
+
+    /// Make a socket on which this Instance listens.
+    pub(crate) fn socket(&self) -> io::Result<(Written, UnixListener)> {
+        self.with_name('a', |path| {
+            let listener = UnixListener::bind(path)?;
+            Ok((Written(path.to_owned()), listener))
+        })
+    }
+
+    /// A name for a socket that `ssh` makes. Nothing has it now.
+    pub(crate) fn name(&self) -> io::Result<Written> {
+        self.with_name('m', |path| match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Ok(Written(path.to_owned()))
+            }
+            Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+            Err(error) => Err(error),
+        })
+    }
+
+    /// Call `make` with a new name in the folder, and with another one when
+    /// the name is taken.
+    fn with_name<T>(&self, kind: char, make: impl Fn(&Path) -> io::Result<T>) -> io::Result<T> {
         let folder = self.ready()?;
         for _ in 0..32 {
-            let path = folder.join(format!("c{:08x}", random()));
-            let mut file = match private().create_new(true).open(&path) {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error),
-            };
-            let written = Written(path);
-            file.write_all(bytes)?;
-            return Ok(written);
+            match make(&folder.join(format!("{kind}{:08x}", random()))) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::AlreadyExists | io::ErrorKind::AddrInUse
+                    ) => {}
+                result => return result,
+            }
         }
         Err(io::Error::other("Could not create a file for ssh"))
     }

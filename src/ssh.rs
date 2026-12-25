@@ -21,23 +21,43 @@
 //!   generated files are in.
 //! - [`probe`]: runs `ssh -V` and `ssh -G` with a time limit, and finds the
 //!   option that a message of `ssh` is about.
+//! - [`connect`]: logs in to a server, and keeps the connection.
+//! - [`outcome`]: why a login did not succeed, by the messages of `ssh`.
+//! - [`ask`]: the questions of `ssh`, and ede as the program that `ssh` starts
+//!   to ask them.
+//! - [`secret`]: the locked memory for what the user types, and what ede
+//!   remembers of it until it closes.
+//! - [`command`]: runs a command on the server over a connection.
+//! - [`sftp`]: the file transfer of a connection.
+//! - [`pipe`] and [`process`]: pipes that never make a thread wait too long,
+//!   and an `ssh` that runs for longer.
 //!
-//! [`Ssh`] ties them together. All of its calls wait for a program or a file
-//! and belong on a thread of their own. No type here depends on the interface.
+//! [`Ssh`] ties them together. Its calls wait for a program or a file and
+//! belong on a thread of their own, except where they say otherwise. No type
+//! here depends on the interface.
 //!
 //! ede never writes to the user's ssh config. The only place in this module
 //! that writes is [`folder`], in ede's own folder.
 
+pub(crate) mod ask;
+pub(crate) mod command;
+pub(crate) mod connect;
 pub(crate) mod folder;
 pub(crate) mod hosts;
 pub(crate) mod options;
+pub(crate) mod outcome;
+mod pipe;
 pub(crate) mod probe;
+mod process;
+pub(crate) mod secret;
+mod sftp;
 
 use folder::Folder;
 use hosts::Host;
 use nix::unistd::{User, getuid};
 use options::{Config, Origin, Part, Place};
 use probe::{Ended, Found, LIMIT, Refusal};
+use secret::Vault;
 use std::{
     ffi::OsString,
     fmt, io,
@@ -61,6 +81,9 @@ const NAMED: usize = 3;
 /// changed. The top-level domain `invalid` never exists.
 const NO_HOST: &str = "ede-check.invalid";
 
+/// How long a login can go on without progress, while no question is open.
+const PATIENCE: Duration = Duration::from_secs(120);
+
 /// Which program is `ssh`, and where its configuration files are.
 #[derive(Clone, Debug)]
 pub(crate) struct Sources {
@@ -73,6 +96,12 @@ pub(crate) struct Sources {
     /// The home folder that `~` and relative paths in an `Include` line are
     /// under. `ssh` takes it from `HOME`, unlike the place of the config.
     pub home: PathBuf,
+    /// How long a login can go on without progress.
+    pub patience: Duration,
+    /// Read the messages of `ssh` only when a question has arrived, to force
+    /// the order in which that could go wrong.
+    #[cfg(test)]
+    pub reads_late: bool,
 }
 
 impl Sources {
@@ -97,6 +126,9 @@ impl Sources {
             user: account.map(|home| home.join(".ssh/config")),
             system: "/etc/ssh/ssh_config".into(),
             home,
+            patience: PATIENCE,
+            #[cfg(test)]
+            reads_late: false,
         }
     }
 }
@@ -122,13 +154,22 @@ pub(crate) struct Ssh(Arc<State>);
 #[derive(Default)]
 struct State {
     sources: OnceLock<Sources>,
+    /// ede itself, which `ssh` starts for its questions. `None` when the
+    /// system did not tell where it is.
+    program: Option<PathBuf>,
     folder: Folder,
     /// The version of `ssh`, once it was asked and can be used.
     found: Mutex<Option<Found>>,
     /// Set when ede ends: nothing is started any more, and what runs is ended.
     closed: AtomicBool,
-    /// The `ssh` processes that run.
+    /// The `ssh` processes that run to answer ede's own questions.
     running: AtomicUsize,
+    /// Where the questions of `ssh` arrive.
+    desk: ask::Desk,
+    /// What the user types, and what is remembered of it.
+    vault: Vault,
+    /// The connections that are not at their end, also those that log in.
+    connections: Mutex<Vec<Arc<connect::Shared>>>,
 }
 
 impl fmt::Debug for Ssh {
@@ -139,18 +180,29 @@ impl fmt::Debug for Ssh {
 
 impl Ssh {
     /// Use the system's `ssh`, with ede's ssh folder beside the working files
-    /// of this Instance.
-    pub(crate) fn new(folder: Folder) -> Self {
+    /// of this Instance. `program` is ede itself.
+    pub(crate) fn new(folder: Folder, program: Option<PathBuf>) -> Self {
         Self(Arc::new(State {
             folder,
+            program,
             ..State::default()
         }))
     }
 
     /// Use other programs and files than the user's, for tests.
     #[cfg(test)]
-    pub(crate) fn with_sources(folder: Folder, sources: Sources) -> Self {
-        let ssh = Self::new(folder);
+    pub(crate) fn with_sources(
+        folder: Folder,
+        program: Option<PathBuf>,
+        sources: Sources,
+        vault: Vault,
+    ) -> Self {
+        let ssh = Self(Arc::new(State {
+            folder,
+            program,
+            vault,
+            ..State::default()
+        }));
         ssh.0.sources.set(sources).expect("a new value");
         ssh
     }
@@ -193,24 +245,38 @@ impl Ssh {
         until: Instant,
         stop: &dyn Fn() -> bool,
     ) -> Answer {
+        match self.resolve(name, config, &[], until, stop) {
+            Ok(resolved) => Answer::Values(resolved.values),
+            Err(answer) => answer,
+        }
+    }
+
+    /// Ask `ssh` what it would use for `name`, and keep the file that it was
+    /// asked with. `typed` are more arguments, for what the user typed.
+    fn resolve(
+        &self,
+        name: &str,
+        config: &Config,
+        typed: &[String],
+        until: Instant,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Resolved, Answer> {
         let version = match self.found() {
             Found::Usable(version) => version,
-            other => return Answer::Unavailable(other.problem().unwrap_or_default()),
+            other => return Err(Answer::Unavailable(other.problem().unwrap_or_default())),
         };
         // The name is the last argument, where a leading `-` would make it an
         // option. No name in ede has one; this is the last look before `ssh`.
-        if let Err(reason) = options::check_name(name) {
-            return Answer::Unavailable(reason);
-        }
+        options::check_name(name).map_err(Answer::Unavailable)?;
         let mut place = Place::First;
         loop {
-            let generated = match self.generate(config, place) {
-                Ok(generated) => generated,
-                Err(reason) => return Answer::Unavailable(reason),
-            };
+            let generated = self
+                .generate(config, place)
+                .map_err(Answer::Unavailable)?;
             let mut command = Command::new(&self.sources().program);
             command.arg("-F").arg(generated.file.path());
             command.args(options::fixed(version));
+            command.args(typed);
             command.args(["-G", name]);
             match self.run(command, until, stop) {
                 // The first run also tells whether `ssh` reads its
@@ -224,21 +290,27 @@ impl Ssh {
                         place = Place::Final;
                         continue;
                     }
-                    return Answer::Values(probe::values(&output));
+                    return Ok(Resolved {
+                        values: probe::values(&output),
+                        file: generated.file,
+                        version,
+                    });
                 }
                 Ok(Ended::Exited {
                     success: false,
                     messages,
                     ..
                 }) => {
-                    return Answer::Refused(probe::refusal(
+                    return Err(Answer::Refused(probe::refusal(
                         &messages,
                         generated.file.path(),
                         &generated.origins,
-                    ));
+                    )));
                 }
-                Ok(Ended::Stopped) => return Answer::Late,
-                Err(error) => return Answer::Unavailable(format!("ssh did not start: {error}")),
+                Ok(Ended::Stopped) => return Err(Answer::Late),
+                Err(error) => {
+                    return Err(Answer::Unavailable(format!("ssh did not start: {error}")));
+                }
             }
         }
     }
@@ -354,10 +426,19 @@ impl Ssh {
         Ok(notes)
     }
 
-    /// End what still runs. Nothing is started or written afterwards, so that
-    /// the profile's registry can remove the ssh folder for good.
+    /// The locked memory of this Instance. Does not wait.
+    pub(crate) fn vault(&self) -> &Vault {
+        &self.0.vault
+    }
+
+    /// End what still runs, and wipe what the user typed. Nothing is started
+    /// or written afterwards, so that the profile's registry can remove the
+    /// ssh folder for good.
     pub(crate) fn close(&self) {
         self.0.closed.store(true, Ordering::Release);
+        self.0.vault.close();
+        self.end_connections();
+        self.0.desk.close();
         // The thread that waits for an `ssh` looks at `closed` many times a
         // second and ends the process.
         let until = Instant::now() + Duration::from_millis(500);
@@ -384,6 +465,13 @@ impl Ssh {
         }
         probe::run(command, until, &stop)
     }
+}
+
+/// What `ssh` uses for a name, and the file that says so.
+struct Resolved {
+    values: Vec<(String, String)>,
+    file: folder::Written,
+    version: probe::Version,
 }
 
 /// A generated file and what each of its lines came from.

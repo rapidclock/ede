@@ -171,7 +171,10 @@ pub(crate) fn run(
     // share the folder for working files, which is known only then.
     let folder = WorkingFolder::default();
     let ingress = Ingress::new(session.driver().input()?, (width, height), folder.clone())?;
-    let ssh = crate::ssh::Ssh::new(crate::ssh::folder::Folder::new(folder.clone()));
+    let ssh = crate::ssh::Ssh::new(
+        crate::ssh::folder::Folder::new(folder.clone()),
+        launch.syntax_program.clone(),
+    );
     let mut host = TerminalHost {
         terminal,
         session,

@@ -12,6 +12,8 @@ pub use clipboard::macos_worker;
 #[doc(hidden)]
 pub use clipboard::x11_worker;
 #[doc(hidden)]
+pub use ssh::ask::helper as ssh_helper;
+#[doc(hidden)]
 pub use syntax::serve as syntax_worker;
 mod command;
 pub mod document;

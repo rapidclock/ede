@@ -10,6 +10,11 @@ use std::{env, panic, path::PathBuf, process::ExitCode};
 /// Parse native path arguments and report usage errors before acquiring the terminal.
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    // `ssh` starts ede to ask its questions. The question is the argument, so
+    // this comes before the arguments are read.
+    if let Some(status) = ede::ssh_helper(&args) {
+        return ExitCode::from(status);
+    }
     match args.as_slice() {
         #[cfg(target_os = "macos")]
         [arg] if arg == "--ede-pasteboard-read" || arg == "--ede-pasteboard-write" => {
