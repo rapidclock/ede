@@ -615,7 +615,7 @@ fn a_tab_that_is_read_or_edited_stays_awake() {
     let epochs = worker.view_cancel.epochs(&queued);
     epochs.iter().for_each(|epoch| epoch.admit());
     can_sleep(&mut worker, tab, "queueing an action");
-    for epoch in epochs {
+    for epoch in epochs.iter() {
         epoch.pending.fetch_sub(1, Ordering::AcqRel);
     }
 

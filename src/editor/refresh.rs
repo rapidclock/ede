@@ -780,7 +780,7 @@ mod tests {
             1
         );
         assert_eq!(worker.tab.screen.tab, Some(other));
-        for epoch in held {
+        for epoch in held.iter() {
             epoch.pending.fetch_sub(1, Ordering::AcqRel);
         }
         shutdown(worker);

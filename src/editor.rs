@@ -66,6 +66,28 @@ impl InputEpoch {
         self.value.fetch_add(2, Ordering::AcqRel);
     }
 }
+
+/// The tabs of the window, each with its epoch.
+type Targets = Vec<(TabId, Arc<InputEpoch>)>;
+
+/// The epochs of the tabs that an action is input for. It keeps them as long as
+/// it is queued, and there can be hundreds of actions and thousands of tabs, so
+/// one that is for every tab shares the list of the window.
+enum Epochs {
+    One(Option<Arc<InputEpoch>>),
+    All(Arc<Targets>),
+}
+
+impl Epochs {
+    fn iter(&self) -> impl Iterator<Item = &InputEpoch> {
+        let (one, all) = match self {
+            Self::One(epoch) => (epoch.as_deref(), &[][..]),
+            Self::All(targets) => (None, targets.as_slice()),
+        };
+        one.into_iter().chain(all.iter().map(|(_, epoch)| &**epoch))
+    }
+}
+
 /// Shared tab admission state is small and never holds a lock during filesystem I/O.
 #[derive(Default)]
 struct ViewControl {
@@ -73,7 +95,7 @@ struct ViewControl {
     active: Mutex<Cancellation>,
     layout: Arc<AtomicU64>,
     navigation: Arc<AtomicU64>,
-    targets: Mutex<Vec<(TabId, Arc<InputEpoch>)>>,
+    targets: Mutex<Arc<Targets>>,
     current: Mutex<Option<TabId>>,
     receiving: Mutex<Option<TabId>>,
     search: Mutex<Cancellation>,
@@ -141,7 +163,7 @@ impl ViewControl {
     }
 
     /// The epochs of the Tabs that `action` is input for.
-    fn epochs(&self, action: &Action) -> Vec<Arc<InputEpoch>> {
+    fn epochs(&self, action: &Action) -> Epochs {
         let current = *self
             .current
             .lock()
@@ -182,11 +204,11 @@ impl ViewControl {
             .targets
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        targets
-            .iter()
-            .filter(|(tab, _)| all || Some(*tab) == target)
-            .map(|(_, epoch)| epoch.clone())
-            .collect()
+        if all {
+            return Epochs::All(targets.clone());
+        }
+        let mut epochs = targets.iter().filter(|(tab, _)| Some(*tab) == target);
+        Epochs::One(epochs.next().map(|(_, epoch)| epoch.clone()))
     }
 
     fn set_receiving(&self, tab: Option<TabId>) {
@@ -477,8 +499,7 @@ impl Action {
         }
     }
 
-    /// Resident payload accounting; disk-backed paste bytes are excluded, and
-    /// so are the epochs that a queued action carries, which depend on the Tabs.
+    /// Resident payload accounting; disk-backed paste bytes are excluded.
     fn bytes(&self) -> usize {
         (match self {
             Self::Search(request) => {
@@ -835,11 +856,11 @@ struct Envelope {
     navigation_epoch: u64,
     paste_slot: Arc<Mutex<Option<Cancellation>>>,
     used: Arc<QueueBudget>,
-    epochs: Vec<Arc<InputEpoch>>,
+    epochs: Epochs,
 }
 impl Drop for Envelope {
     fn drop(&mut self) {
-        for epoch in &self.epochs {
+        for epoch in self.epochs.iter() {
             epoch.pending.fetch_sub(1, Ordering::AcqRel);
         }
         self.used.bytes.fetch_sub(self.charge, Ordering::AcqRel);
@@ -1037,7 +1058,7 @@ impl Editor {
     /// Admit an ordered operation or visibly reject it without changing the document.
     pub fn submit(&mut self, mut action: Action) -> bool {
         let epochs = self.view_cancel.epochs(&action);
-        let charge = action.bytes() + size_of_val(epochs.as_slice());
+        let charge = action.bytes();
         if self
             .used
             .entries
@@ -1149,7 +1170,7 @@ impl Editor {
         };
         let reject_read_only =
             matches!(inner, Action::Save(_) | Action::SaveGuard(..)) || search::mutates(inner);
-        for epoch in &epochs {
+        for epoch in epochs.iter() {
             epoch.admit();
         }
         let reject_read_only = reject_read_only
@@ -5398,6 +5419,25 @@ mod ordering_tests {
             inbox,
         )
     }
+    /// The queue holds as many tab switches with thousands of tabs as with one,
+    /// and each is input for every tab.
+    #[test]
+    fn the_queue_has_room_for_as_many_switches_with_thousands_of_tabs() {
+        let (mut editor, inbox) = bridge();
+        let targets = (0..10_000).map(|n| (TabId(n), Arc::default()));
+        *editor.view_cancel.targets.lock().unwrap() = Arc::new(targets.collect());
+        for _ in 0..256 {
+            assert!(editor.submit(Action::CycleTab(false)));
+        }
+        let pending = |n: usize| {
+            let targets = editor.view_cancel.targets.lock().unwrap();
+            targets[n].1.pending.load(Ordering::Acquire)
+        };
+        assert_eq!((pending(0), pending(9_999)), (256, 256));
+        while inbox.try_recv().is_ok() {}
+        assert_eq!((pending(0), pending(9_999)), (0, 0));
+    }
+
     /// All admitted interactions remain owned on overload; cancellation reaches a queued paste.
     #[test]
     fn queue_overload_and_queued_paste_cancellation() {

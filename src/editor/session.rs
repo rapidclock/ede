@@ -682,11 +682,13 @@ impl Coordinator {
             },
             ..TabState::default()
         };
-        self.view_cancel
+        let mut targets = self
+            .view_cancel
             .targets
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .push((id, state.input.clone()));
+            .unwrap_or_else(|poison| poison.into_inner());
+        Arc::make_mut(&mut targets).push((id, state.input.clone()));
+        drop(targets);
         self.tabs.push(Tab {
             id,
             label,
@@ -1066,11 +1068,13 @@ impl Coordinator {
         }
         let removed = self.tabs.remove(index);
         self.awake.retain(|tab| *tab != id);
-        self.view_cancel
+        let mut targets = self
+            .view_cancel
             .targets
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .retain(|(tab, _)| *tab != id);
+            .unwrap_or_else(|poison| poison.into_inner());
+        Arc::make_mut(&mut targets).retain(|(tab, _)| *tab != id);
+        drop(targets);
         if let Some(opening) = self.opening.as_mut().filter(|job| job.tab == id) {
             opening.job.cancel();
             self.service.close(opening.job.document);
