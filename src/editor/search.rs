@@ -845,8 +845,8 @@ impl State {
                     .filter(|id| {
                         owner
                             .tabs
-                            .iter()
-                            .any(|tab| tab.id == *id && tab.scope == owner.session_scope())
+                            .with_id(*id)
+                            .is_some_and(|tab| tab.scope == owner.session_scope())
                     })
                     .filter(|id| request.all || Some(*id) == active)
                     .collect()
@@ -3691,7 +3691,7 @@ mod tests {
         let dir = sample();
         let (mut worker, other) = start_opening(dir.path());
         worker.action(Action::RemoveTab(other)).unwrap();
-        assert!(!worker.tabs.iter().any(|tab| tab.id == other));
+        assert!(!worker.tabs.with_id(other).is_some());
         assert!(worker.search.opening.is_none() && !worker.search.status.busy);
         settle(&mut worker);
         assert_eq!(contents(&mut worker), "one");

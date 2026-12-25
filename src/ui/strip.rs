@@ -30,6 +30,7 @@ use ratatui::{
 };
 use std::{
     cell::{OnceCell, RefCell},
+    collections::HashMap,
     sync::Arc,
 };
 use unicode_width::UnicodeWidthStr;
@@ -239,20 +240,16 @@ impl<'a> Scrolling<'a> {
     fn new(screen: &'a Screen) -> Self {
         let mut items = Vec::new();
         let mut units = Vec::new();
-        let mut current = None;
         let mut before = 0;
-        for tab in screen.tabs.iter() {
-            let group = match tab.placement {
+        for (placement, tabs) in runs(&screen.tabs) {
+            let group = match placement {
                 Placement::Pinned => continue,
                 Placement::Ungrouped => None,
                 Placement::Group(id) => screen.groups.iter().find(|group| group.id == id),
             };
-            let first = items.len();
-            let id = group.map(|group| group.id);
-            if let Some(group) = group
-                && current != id
-            {
-                items.push(Item::Chip(chip(screen, group)));
+            let mut first = items.len();
+            if let Some(group) = group {
+                items.push(Item::Chip(chip(group, tabs)));
                 if group.collapsed {
                     units.push(Unit {
                         first,
@@ -261,10 +258,10 @@ impl<'a> Scrolling<'a> {
                         before,
                     });
                     before += group.tabs;
+                    continue;
                 }
             }
-            current = id;
-            if group.is_none_or(|group| !group.collapsed) {
+            for tab in tabs {
                 items.push(Item::Heading(tab));
                 units.push(Unit {
                     first,
@@ -273,6 +270,7 @@ impl<'a> Scrolling<'a> {
                     before,
                 });
                 before += 1;
+                first = items.len();
             }
         }
         Self {
@@ -337,15 +335,28 @@ impl<'a> Scrolling<'a> {
     }
 }
 
-fn chip<'a>(screen: &Screen, group: &'a GroupSummary) -> Chip<'a> {
+/// The tabs of each section, in display order: a section's tabs are side by
+/// side.
+fn runs(tabs: &[TabSummary]) -> impl Iterator<Item = (Placement, &[TabSummary])> {
+    let runs = tabs.chunk_by(|a, b| a.placement == b.placement);
+    runs.map(|run| (run[0].placement, run))
+}
+
+/// The tabs of the group `id`.
+fn group_tabs(screen: &Screen, id: Id) -> &[TabSummary] {
+    let mut runs = runs(&screen.tabs);
+    let run = runs.find(|(placement, _)| *placement == Placement::Group(id));
+    run.map_or(&[], |(_, tabs)| tabs)
+}
+
+/// The chip of `group`, which holds `tabs`.
+fn chip<'a>(group: &'a GroupSummary, tabs: &[TabSummary]) -> Chip<'a> {
     let mut marks = String::new();
     if group.collapsed {
-        let inside = |tab: &&TabSummary| tab.placement == Placement::Group(group.id);
-        let mut tabs = screen.tabs.iter().filter(inside);
-        if tabs.clone().any(|tab| tab.attention) {
+        if tabs.iter().any(|tab| tab.attention) {
             marks.push('!');
         }
-        if tabs.any(|tab| tab.modified) {
+        if tabs.iter().any(|tab| tab.modified) {
             marks.push('*');
         }
     }
@@ -395,11 +406,15 @@ pub(super) struct Sections {
 
 impl Sections {
     pub(super) fn new(screen: &Screen) -> Self {
-        let pinned = |tab: &&TabSummary| tab.placement == Placement::Pinned;
-        let width = |group| Item::Chip(chip(screen, group)).size().natural;
+        let runs: HashMap<_, _> = runs(&screen.tabs).collect();
+        let tabs = |placement| runs.get(&placement).copied().unwrap_or_default();
+        let width = |group: &GroupSummary| {
+            let tabs = tabs(Placement::Group(group.id));
+            Item::Chip(chip(group, tabs)).size().natural
+        };
         let groups = screen.groups.iter();
         Self {
-            pinned: screen.tabs.iter().filter(pinned).count(),
+            pinned: tabs(Placement::Pinned).len(),
             groups: groups
                 .map(|group| (group.id, group.collapsed, group.tabs, width(group)))
                 .collect(),
@@ -438,29 +453,49 @@ pub(super) fn tab_label_width(tab: &TabSummary) -> u16 {
     strip_label(tab).width().min(usize::from(MAX_TAB_LABEL)) as u16
 }
 
-/// The widths of the tab labels, worked out once for each list of tabs that
-/// the editor sends: the terminal loop asks for them many times a second.
+/// What the layout depends on of the tabs and groups that the editor sends.
+/// It is worked out once for each list: the terminal loop asks for it many
+/// times a second.
 #[derive(Default)]
-pub(crate) struct LabelWidths(RefCell<Known>);
+pub(crate) struct StripKeys(RefCell<Known>);
 
-/// A list of tabs and the widths of its labels. The list is kept, so that no
-/// other one can come to be at its address.
+/// The lists that `keys` describes. They are kept, so that no other ones can
+/// come to be at their addresses.
 #[derive(Default)]
 struct Known {
     tabs: Arc<[TabSummary]>,
-    widths: Vec<(TabId, u16)>,
+    groups: Arc<[GroupSummary]>,
+    keys: StripKey,
 }
 
-impl LabelWidths {
-    /// Each tab of `tabs` with [`tab_label_width`].
-    pub(super) fn of(&self, tabs: &Arc<[TabSummary]>) -> Vec<(TabId, u16)> {
+#[derive(Clone, Default)]
+pub(super) struct StripKey {
+    /// Each tab with [`tab_label_width`].
+    pub(super) widths: Arc<[(TabId, u16)]>,
+    /// Each tab without its width, for when the strip has no targets.
+    pub(super) tabs: Arc<[(TabId, u16)]>,
+    pub(super) sections: Arc<Sections>,
+}
+
+impl StripKeys {
+    pub(super) fn of(&self, screen: &Screen) -> StripKey {
         let mut known = self.0.borrow_mut();
-        if !Arc::ptr_eq(&known.tabs, tabs) {
-            known.tabs = tabs.clone();
-            let widths = tabs.iter().map(|tab| (tab.id, tab_label_width(tab)));
-            known.widths = widths.collect();
+        if !Arc::ptr_eq(&known.tabs, &screen.tabs) || !Arc::ptr_eq(&known.groups, &screen.groups) {
+            let tabs = screen.tabs.iter();
+            *known = Known {
+                tabs: screen.tabs.clone(),
+                groups: screen.groups.clone(),
+                keys: StripKey {
+                    widths: tabs
+                        .clone()
+                        .map(|tab| (tab.id, tab_label_width(tab)))
+                        .collect(),
+                    tabs: tabs.map(|tab| (tab.id, 0)).collect(),
+                    sections: Sections::new(screen).into(),
+                },
+            };
         }
-        known.widths.clone()
+        known.keys.clone()
     }
 }
 
@@ -972,7 +1007,7 @@ pub(super) fn render(
             let Some(group) = screen.groups.iter().find(|group| group.id == id) else {
                 return true;
             };
-            let text = chip(screen, group).text(area.width);
+            let text = chip(group, group_tabs(screen, group.id)).text(area.width);
             (Line::from(text), chip_style(group.color))
         }
         Control::Tab(id) | Control::TabClose(id) => {
@@ -1035,8 +1070,8 @@ mod tests {
     fn label_widths_follow_the_list() {
         let mut app = session("One", "a.rs b.rs", "a.rs");
         let widths = |app: &AppState| -> Vec<u16> {
-            let widths = app.label_widths.of(&app.screen.tabs).into_iter();
-            widths.map(|(_, width)| width).collect()
+            let keys = app.strip_keys.of(&app.screen);
+            keys.widths.iter().map(|(_, width)| *width).collect()
         };
         assert_eq!(widths(&app), [5, 5]);
         assert_eq!(widths(&app), [5, 5]);
@@ -1046,6 +1081,11 @@ mod tests {
         assert_eq!(widths(&app), [5, 10]);
         app.screen.tabs = Arc::from([]);
         assert!(widths(&app).is_empty());
+    }
+
+    fn first_chip(app: &AppState) -> Chip<'_> {
+        let group = &app.screen.groups[0];
+        chip(group, group_tabs(&app.screen, group.id))
     }
 
     /// A session called `name` with `tabs`: `*a` is pinned, `Docs:b` is in the
@@ -1897,7 +1937,7 @@ mod tests {
         }
         let narrow = |text: &str, cells: u16| {
             let app = session("Session 1", text, "");
-            chip(&app.screen, &app.screen.groups[0]).text(cells)
+            first_chip(&app).text(cells)
         };
         assert_eq!(narrow("Docs-:a", 9), " Do… 1 ▾ ");
         assert_eq!(narrow("Docs-:a", 7), " … 1 ▾ ");
@@ -1909,7 +1949,7 @@ mod tests {
         assert_eq!(narrow("文档:a", 2), "▸");
         let mut app = session("Session 1", "Docs-:a", "");
         edit(&mut app, "a", |tab| tab.modified = true);
-        let marked = |cells| chip(&app.screen, &app.screen.groups[0]).text(cells);
+        let marked = |cells| first_chip(&app).text(cells);
         assert_eq!(marked(7), "* … 1 ▾");
         assert_eq!(marked(6), "… 1 ▾");
     }

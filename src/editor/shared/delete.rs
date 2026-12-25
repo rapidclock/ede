@@ -507,7 +507,7 @@ impl Coordinator {
         }
         let mut unsaved = BTreeSet::new();
         // This window's tabs.
-        for entry in &self.tabs {
+        for entry in self.tabs.iter() {
             let Some(tab) = self.tab_path(entry.id).filter(|tab| inside(tab)) else {
                 continue;
             };

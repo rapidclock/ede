@@ -86,7 +86,7 @@ impl TabState {
 
 impl Coordinator {
     fn entry_mut(&mut self, id: TabId) -> Option<&mut Tab> {
-        self.tabs.iter_mut().find(|tab| tab.id == id)
+        self.tabs.with_id_mut(id)
     }
 
     /// What a tab for `path` reserves while it rests.
@@ -146,6 +146,15 @@ impl Coordinator {
         full && self.put_to_sleep(&self.awake.clone()) != 0
     }
 
+    /// The tabs in use, in display order. Work that comes up again and again
+    /// looks at these, and not at every tab that is open.
+    pub(in crate::editor) fn tabs_in_use(&self) -> Vec<TabId> {
+        let place = |id: &TabId| Some((self.tabs.place(*id)?, *id));
+        let mut places: Vec<_> = self.awake.iter().filter_map(place).collect();
+        places.sort_unstable_by_key(|(place, _)| *place);
+        places.into_iter().map(|(_, id)| id).collect()
+    }
+
     /// Note that tab `id` is used now. Tabs that rest or have failed to open
     /// are not among those that count.
     pub(in crate::editor) fn used(&mut self, id: TabId) {
@@ -182,7 +191,7 @@ impl Coordinator {
             self.tab.screen.tab
         } else {
             let mut tabs = self.tabs.iter();
-            tabs.find(|tab| tab.state.as_ref().is_some_and(has))
+            tabs.find(|tab| tab.state.as_deref().is_some_and(has))
                 .map(|tab| tab.id)
         };
         id.map_or(Ok(()), |id| self.need(id))
@@ -323,8 +332,8 @@ impl Coordinator {
     /// reserved what it needs. No other tab has.
     #[cfg(test)]
     pub(in crate::editor) fn check_awake(&self) {
-        for tab in &self.tabs {
-            let state = tab.state.as_ref().unwrap_or(&self.tab);
+        for tab in self.tabs.iter() {
+            let state = tab.state.as_deref().unwrap_or(&self.tab);
             let (id, label) = (tab.id, &tab.label);
             let counted = self.awake.iter().filter(|awake| **awake == id).count();
             assert_eq!(counted, state.in_use().into(), "{label} is counted");
@@ -393,7 +402,7 @@ impl Coordinator {
 
     /// Whether the window has no reason of its own to keep tab `id` awake.
     fn can_sleep(&self, id: TabId) -> bool {
-        let entry = self.tabs.iter().find(|tab| tab.id == id);
+        let entry = self.tabs.with_id(id);
         entry.is_some_and(|tab| !self.must_stay_awake(tab))
     }
 

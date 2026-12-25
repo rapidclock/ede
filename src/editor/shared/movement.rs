@@ -52,8 +52,8 @@ impl Coordinator {
         for &id in &request.tabs {
             let entry = self
                 .tabs
-                .iter()
-                .find(|t| t.id == id && t.scope == Some(request.source.0))
+                .with_id(id)
+                .filter(|t| t.scope == Some(request.source.0))
                 .ok_or_else(|| self.tab_left(request))?;
             let attached = entry
                 .shared
@@ -180,11 +180,7 @@ impl Coordinator {
             .collect();
         for (&id, row) in request.tabs.iter().zip(rows) {
             let mark = self.shared_mark(id);
-            let entry = self
-                .tabs
-                .iter_mut()
-                .find(|t| t.id == id)
-                .expect("reserved tab");
+            let entry = self.tabs.with_id_mut(id).expect("reserved tab");
             let attached = entry.shared.as_mut().expect("reserved shared row");
             entry.scope = Some(dest);
             attached.row = row;
@@ -201,7 +197,8 @@ impl Coordinator {
                 }
             }
         }
-        self.tabs.sort_by_key(|t| request.tabs.contains(&t.id));
+        let moved: HashSet<TabId> = request.tabs.iter().copied().collect();
+        self.tabs.sort_by_key(|t| moved.contains(&t.id));
         self.search.invalidate_documents();
         let visible = self.tabs.iter().filter(|tab| self.visible(tab));
         let visible: Vec<_> = visible.map(|tab| tab.id).collect();
@@ -244,6 +241,8 @@ impl Coordinator {
             .tab
             .and_then(|id| local.iter().position(|t| *t == id && departing.contains(t)));
         if let Some(index) = active {
+            let departing: HashSet<_> = departing.iter().collect();
+            let visible: HashSet<_> = visible.iter().collect();
             let fallback = local
                 .iter()
                 .enumerate()
@@ -605,8 +604,8 @@ mod tests {
         assert!(
             local
                 .tabs
-                .iter()
-                .any(|t| t.id == id && t.scope == Some(dest))
+                .with_id(id)
+                .is_some_and(|t| t.scope == Some(dest))
         );
         let path = root.path().join("copy");
         local

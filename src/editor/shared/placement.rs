@@ -15,7 +15,6 @@ use crate::{
         registry::{PlaceBatch, PlaceTab, PlaceTo, PlacementError, Section},
     },
 };
-use std::collections::{HashMap, HashSet};
 
 /// How long after a change the collapsed groups are saved.
 const SAVE_DELAY: Duration = Duration::from_secs(1);
@@ -325,7 +324,7 @@ impl Coordinator {
         let mut batch = Vec::with_capacity(tabs.len());
         for &(tab, from) in tabs {
             let row = self.placed_row(session, tab)?;
-            let entry = self.tabs.iter().find(|entry| entry.id == tab);
+            let entry = self.tabs.with_id(tab);
             batch.push(PlaceTab {
                 at: TabAuthority::from(row),
                 from,
@@ -361,8 +360,8 @@ impl Coordinator {
     fn placed_row(&self, session: Id, tab: TabId) -> io::Result<&CatalogTab> {
         let entry = self
             .tabs
-            .iter()
-            .find(|entry| entry.id == tab && entry.scope == Some(session))
+            .with_id(tab)
+            .filter(|entry| entry.scope == Some(session))
             .ok_or(PlacementError::Changed)?;
         // A saved-version comparison is private to this window, and a new
         // tab's row may not be committed yet.
@@ -408,13 +407,9 @@ impl Coordinator {
     /// without waiting for the next observation.
     fn follow_placement(&mut self, session: Id, view: &CatalogView) {
         let standing = self.standing(session, &[]);
-        for row in &view.tabs {
-            if let Some(attached) = self
-                .tabs
-                .iter_mut()
-                .filter_map(|tab| tab.shared.as_mut())
-                .find(|attached| attached.row.id == row.id)
-            {
+        let rows: HashMap<Id, &CatalogTab> = view.tabs.iter().map(|row| (row.id, row)).collect();
+        for attached in self.tabs.iter_mut().filter_map(|tab| tab.shared.as_mut()) {
+            if let Some(row) = rows.get(&attached.row.id) {
                 attached.adopt_placement(row);
             }
         }
@@ -426,12 +421,12 @@ impl Coordinator {
     /// the tab in its place. Another window may have pinned or grouped it since
     /// the last observation, and sections stay in one piece on the screen.
     pub(super) fn adopt_own_row(&mut self, tab: TabId, adopt: impl FnOnce(&mut AttachedTab)) {
-        let Some(entry) = self.tabs.iter().find(|entry| entry.id == tab) else {
+        let Some(entry) = self.tabs.with_id(tab) else {
             return;
         };
         let session = entry.scope;
         let standing = session.map(|session| self.standing(session, &[]));
-        let entry = self.tabs.iter_mut().find(|entry| entry.id == tab);
+        let entry = self.tabs.with_id_mut(tab);
         let Some(attached) = entry.and_then(|entry| entry.shared.as_mut()) else {
             return;
         };
@@ -456,8 +451,7 @@ impl Coordinator {
         // A comparison has no row, so no other window can place it.
         let row = self
             .tabs
-            .iter()
-            .find(|entry| entry.id == tab)
+            .with_id(tab)
             .and_then(|entry| entry.shared.as_ref())
             .map(|attached| attached.row.id);
         if let Some(row) = row
@@ -493,7 +487,7 @@ impl Coordinator {
 
     /// Where the catalog has the tab, or `None` for a tab without a row.
     pub(super) fn row_placement(&self, id: TabId) -> Option<Placement> {
-        let entry = self.tabs.iter().find(|tab| tab.id == id)?;
+        let entry = self.tabs.with_id(id)?;
         Some(entry.shared.as_ref()?.row.placement)
     }
 
@@ -506,6 +500,7 @@ impl Coordinator {
     /// Where the session's tabs stand, before their rows change. `staged` tabs
     /// were only just admitted, so they do not stand anywhere yet.
     pub(super) fn standing(&self, session: Id, staged: &[TabId]) -> Standing {
+        let staged: HashSet<_> = staged.iter().collect();
         self.tabs
             .iter()
             .filter(|tab| tab.scope == Some(session) && !staged.contains(&tab.id))
@@ -533,19 +528,20 @@ impl Coordinator {
             .and_then(|shared| shared.groups.get(&session))
             .map_or(&[][..], |groups| &groups.groups);
         let sequence = display_sequence(before, &now, &DisplayOrder::new(groups));
-        for (n, id) in sequence.iter().enumerate() {
-            let from = positions[n..]
-                .iter()
-                .copied()
-                .find(|index| self.tabs[*index].id == *id)
-                .expect("the sequence holds the session's tabs");
-            self.tabs.swap(positions[n], from);
+        let ids = now.iter().map(|(id, _)| *id);
+        let mut places: HashMap<TabId, usize> = ids.zip(positions.iter().copied()).collect();
+        for (&to, id) in positions.iter().zip(&sequence) {
+            let from = places[id];
+            if from != to {
+                places.insert(self.tabs[to].id, from);
+                self.tabs.swap(to, from);
+            }
         }
         // A search across tabs reports them in the order they had.
-        let old = before.iter().map(|(id, _)| id);
-        let kept = old.filter(|id| sequence.contains(id));
-        let known = |id: &&TabId| before.iter().any(|(old, _)| old == *id);
-        if !kept.eq(sequence.iter().filter(known)) {
+        let old: HashSet<_> = before.iter().map(|(id, _)| id).collect();
+        let kept = before.iter().map(|(id, _)| id);
+        let kept = kept.filter(|id| places.contains_key(id));
+        if !kept.eq(sequence.iter().filter(|id| old.contains(id))) {
             self.search.invalidate_documents();
         }
     }
@@ -762,11 +758,13 @@ fn display_sequence(
     // Tabs without a row by the tab they follow. Every one of them is in
     // `before` unless it is new, and then it stays last.
     let mut followers: HashMap<Option<TabId>, Vec<TabId>> = HashMap::new();
+    let without_row = now.iter().filter(|(_, row)| row.is_none());
+    let without_row: HashSet<TabId> = without_row.map(|(id, _)| *id).collect();
     let mut anchor = None;
     for (id, _) in before {
         if staying.contains(id) {
             anchor = Some(*id);
-        } else if now.contains(&(*id, None)) {
+        } else if without_row.contains(id) {
             followers.entry(anchor).or_default().push(*id);
         }
     }
@@ -800,11 +798,13 @@ fn put_first(
     staying: &HashSet<TabId>,
     ungrouped: &[(TabId, Placement, u64)],
 ) -> usize {
+    let known = before.iter().enumerate();
+    let known = known.filter(|(_, (_, was))| was.is_some());
+    let known: HashMap<TabId, usize> = known.map(|(old, (id, _))| (*id, old)).collect();
     // Where the tab after this one stood, once there is a staying one.
     let mut next = None;
     for (index, (id, ..)) in ungrouped.iter().enumerate().rev() {
-        let known = |(old, was): &(TabId, Option<Placement>)| old == id && was.is_some();
-        match before.iter().position(known) {
+        match known.get(id).copied() {
             None if next.is_none() => {}
             Some(old) if staying.contains(id) && next.is_none_or(|next| old < next) => {
                 next = Some(old);
@@ -1139,7 +1139,7 @@ pub(in crate::editor::shared) mod tests {
         let refused = "This tab cannot be pinned or grouped.";
         assert_eq!(toggle(&mut local, private), refused, "row not committed");
         let named = tab(&local, "a");
-        let entry = local.tabs.iter_mut().find(|tab| tab.id == private);
+        let entry = local.tabs.with_id_mut(private);
         entry.unwrap().comparison_of = Some(named);
         assert_eq!(toggle(&mut local, private), refused, "a comparison");
         local.remove_tab(private).unwrap();
@@ -1153,7 +1153,7 @@ pub(in crate::editor::shared) mod tests {
         let shared = local.shared.as_mut().unwrap();
         shared.selected = None;
         assert_eq!(toggle(&mut local, named), "Pins and groups need a session.");
-        let entry = local.tabs.iter().find(|tab| tab.id == named).unwrap();
+        let entry = local.tabs.with_id(named).unwrap();
         let row = entry.shared.as_ref().unwrap().row();
         assert_eq!(row.placement, Placement::Ungrouped);
     }
@@ -1278,10 +1278,11 @@ pub(in crate::editor::shared) mod tests {
         assert_ne!(comparison, edited);
         local.switch_tab(edited).unwrap();
         // Shown between its neighbours, as after a reorder.
-        let from = local.tabs.iter().position(|tab| tab.id == comparison);
+        let from = local.tabs.place(comparison);
         let entry = local.tabs.remove(from.unwrap());
-        let after = local.tabs.iter().position(|tab| tab.id == edited).unwrap();
-        local.tabs.insert(after + 1, entry);
+        let after = local.tabs.place(edited).unwrap();
+        local.tabs.push(entry);
+        local.tabs[after + 1..].rotate_right(1);
         local.summarize();
         let saved_version = local.tabs[after + 1].label.to_string();
         assert_eq!(shown(&mut local), format!("a b {saved_version} c d"));
@@ -1298,7 +1299,7 @@ pub(in crate::editor::shared) mod tests {
         };
         let before = documents(&local);
         let row = |local: &Coordinator, id| {
-            let entry = local.tabs.iter().find(|tab| tab.id == id).unwrap();
+            let entry = local.tabs.with_id(id).unwrap();
             let attached = entry.shared.as_ref().unwrap();
             (attached.claim, TabAuthority::from(&attached.row))
         };
@@ -2360,14 +2361,15 @@ pub(in crate::editor::shared) mod tests {
             collapse(&mut local, docs, collapsed);
             // A private comparison of `f` beside it.
             let private = local.admit_tab(None).unwrap();
-            let mut entry = local.tabs.pop().unwrap();
+            let mut entry = local.tabs.remove(local.tabs.len() - 1);
             entry.comparison_of = Some(tab(&local, "f"));
             entry.label = "=".into();
-            entry.state.as_mut().unwrap().screen.loading = false;
+            entry.state.as_deref_mut().unwrap().screen.loading = false;
             assert_eq!(entry.id, private);
             let f = tab(&local, "f");
-            let at = local.tabs.iter().position(|tab| tab.id == f).unwrap();
-            local.tabs.insert(at + 1, entry);
+            let at = local.tabs.place(f).unwrap();
+            local.tabs.push(entry);
+            local.tabs[at + 1..].rotate_right(1);
             let all = "*a Docs:b Docs:c Docs:d Text:e f = g h";
             assert_eq!(shown(&mut local), all);
 
@@ -2681,7 +2683,7 @@ pub(in crate::editor::shared) mod tests {
         let scratch = local.tab.screen.tab.unwrap();
         let guard = |local: &Coordinator| {
             let guard = local.shared.as_ref().unwrap().close_guard.unwrap();
-            let row = local.tabs.iter().find(|entry| entry.id == guard.tab);
+            let row = local.tabs.with_id(guard.tab);
             let row = row.unwrap().shared.as_ref().unwrap();
             assert!(guard.authority == row.authority());
             (guard.tab, guard.section, row.authority())

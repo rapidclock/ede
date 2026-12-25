@@ -3,7 +3,7 @@
 use super::catalog::{Tab, registry::TabChange};
 use super::{
     Id, Options,
-    catalog::registry::{Change, ChangeStatus, DeadStream, ObjectWriter, Registry},
+    catalog::registry::{Change, ChangeStatus, DeadStream, FileBatch, ObjectWriter, Registry},
 };
 use std::{
     collections::HashSet,
@@ -111,6 +111,27 @@ pub(crate) fn transact_tab_made(
     let request = Id::fresh()?;
     let (_, unconfirmed) = transact_made(registry, request, Change::Tab(change))?;
     Ok((registry.published_tab(request)?, unconfirmed))
+}
+
+/// Open files as tabs. Returns the rows of those that have one now, and which
+/// were refused and why.
+pub(crate) fn transact_files(
+    registry: &mut Registry,
+    batch: FileBatch,
+) -> io::Result<(Opened, Option<io::Error>)> {
+    let request = Id::fresh()?;
+    let (_, unconfirmed) = transact_made(registry, request, Change::Files(batch))?;
+    let opened = Opened {
+        tabs: registry.published_rows(request)?.to_vec(),
+        refused: registry.take_refused_files(request),
+    };
+    Ok((opened, unconfirmed))
+}
+
+/// What became of the files of a [`FileBatch`].
+pub(crate) struct Opened {
+    pub(crate) tabs: Vec<Tab>,
+    pub(crate) refused: Vec<(Id, io::Error)>,
 }
 
 /// Publish a new session and return its ID. One that only the disk has not

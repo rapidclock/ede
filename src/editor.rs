@@ -51,7 +51,7 @@ use recovery::{RetainedScratch, Retention};
 pub(crate) use session::DocumentCounts;
 pub(crate) use session::absolute;
 pub(crate) use session::{GroupSummary, LineEndingStatus, TabId, TabSummary};
-use session::{OpenJob, RunningSave, SaveIntent, Tab, TabState, WaitingGuard};
+use session::{OpenJob, RunningSave, SaveIntent, TabState, Tabs, WaitingGuard};
 /// Tab-local input revokes prepared refreshes while queued intentions retain their charge.
 #[derive(Default)]
 struct InputEpoch {
@@ -1291,7 +1291,7 @@ struct Coordinator {
     view_cancel: Arc<ViewControl>,
     cancel: Cancellation,
     tab: TabState,
-    tabs: Vec<Tab>,
+    tabs: Tabs,
     /// The tabs that are awake, the one used last at the end.
     awake: Vec<TabId>,
     /// How many tabs stay awake while the window is idle.
@@ -1408,7 +1408,7 @@ impl Coordinator {
             view_cancel,
             cancel: Cancellation::default(),
             tab: TabState::default(),
-            tabs: Vec::new(),
+            tabs: Tabs::default(),
             awake: Vec::new(),
             awake_limit,
             load_wait: session::LOAD_WAIT,
@@ -2753,7 +2753,7 @@ impl Coordinator {
                 self.remove_guarded_tab(tab)?;
             }
             Action::RemoveTab(id) => {
-                let open = self.tabs.iter().any(|tab| tab.id == id);
+                let open = self.tabs.with_id(id).is_some();
                 self.event(Event::RemoveSkipped(id, open));
             }
             Action::CancelOpen(tab) => self.cancel_open(tab)?,

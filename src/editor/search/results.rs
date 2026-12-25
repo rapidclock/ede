@@ -357,7 +357,7 @@ impl Results {
 
     fn ordered(&self, owner: &Coordinator) -> Vec<Index> {
         let mut ordered = Vec::new();
-        for tab in &owner.tabs {
+        for tab in owner.tabs.iter() {
             let live = self.live.iter().find(|index| index.tab == tab.id);
             let change = self.changes.iter().find(|index| index.tab == tab.id);
             if let (Some(live), Some(change)) = (live, change)

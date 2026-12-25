@@ -394,7 +394,7 @@ impl Coordinator {
         if let Some(path) = self.state(id).and_then(|state| state.screen.path.clone()) {
             return Some(path);
         }
-        let entry = self.tabs.iter().find(|tab| tab.id == id)?;
+        let entry = self.tabs.with_id(id)?;
         match &entry.shared.as_ref()?.row.kind {
             TabKind::Named { path, .. } => Some(path.clone()),
             _ => None,
@@ -437,8 +437,7 @@ impl Coordinator {
         for &(id, _) in &affected {
             let label = self
                 .tabs
-                .iter()
-                .find(|tab| tab.id == id)
+                .with_id(id)
                 .map_or_else(|| shown(old_name), |tab| tab.label.to_string());
             let state = self.state(id);
             if self.saving_for(id)
@@ -568,7 +567,7 @@ impl Coordinator {
     /// and the file monitor's state. Unsaved edits, history and caret are
     /// untouched.
     pub(in crate::editor) fn retarget_tab(&mut self, id: TabId, from: &Path, to: &Path) {
-        if let Some(entry) = self.tabs.iter_mut().find(|tab| tab.id == id)
+        if let Some(entry) = self.tabs.with_id_mut(id)
             && let Some(attached) = entry.shared.as_mut()
             && let TabKind::Named { path, .. } = &mut attached.row.kind
             && let Some(rebased) = rebase(path, from, to)
@@ -677,12 +676,7 @@ pub(in crate::editor::shared) mod tests {
         assert_eq!(local.tab.screen.path.as_deref(), Some(new.as_path()));
         assert!(local.tab.screen.modified);
         let tab = local.tab.screen.tab.unwrap();
-        let label = &local
-            .tabs
-            .iter()
-            .find(|entry| entry.id == tab)
-            .unwrap()
-            .label;
+        let label = &local.tabs.with_id(tab).unwrap().label;
         assert_eq!(&**label, "a.txt");
 
         settle(&mut peer, |peer| {
@@ -1102,7 +1096,7 @@ pub(in crate::editor::shared) mod tests {
 
     /// The catalog row path this window holds for tab `id`.
     fn row_path(local: &Coordinator, id: TabId) -> Option<PathBuf> {
-        let entry = local.tabs.iter().find(|entry| entry.id == id)?;
+        let entry = local.tabs.with_id(id)?;
         match &entry.shared.as_ref()?.row.kind {
             TabKind::Named { path, .. } => Some(path.clone()),
             _ => None,

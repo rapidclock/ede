@@ -85,8 +85,7 @@ impl Coordinator {
         let result = worker.join().unwrap_or(Err(Error::CorruptStorage));
         let loaded = self
             .tabs
-            .iter()
-            .find(|entry| entry.id == tab)
+            .with_id(tab)
             .and_then(|entry| entry.shared.as_ref());
         if loaded.is_none_or(|loaded| loaded.authority() != authority || loaded.claim)
             || self
@@ -110,8 +109,7 @@ impl Coordinator {
             Err(Error::Busy | Error::Cancelled | Error::StaleRevision) => {
                 if let Some(loaded) = self
                     .tabs
-                    .iter_mut()
-                    .find(|entry| entry.id == tab)
+                    .with_id_mut(tab)
                     .and_then(|entry| entry.shared.as_mut())
                 {
                     loaded.pending_load = true;

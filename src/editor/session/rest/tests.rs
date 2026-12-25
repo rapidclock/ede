@@ -695,7 +695,7 @@ fn a_scratch_being_refreshed_stays_awake() {
     let mut there = window_with(root.path(), OpenOptions::default());
     there.set_shared_interval(Duration::ZERO);
     let label = |tab: &&Tab| tab.label.clone();
-    let mine = worker.tabs.iter().find(|tab| tab.id == scratch);
+    let mine = worker.tabs.with_id(scratch);
     let mine = mine.as_ref().map(label).unwrap();
     let same = there.tabs.iter().find(|tab| tab.label == mine).unwrap().id;
     there.switch_tab(same).unwrap();
@@ -1600,8 +1600,8 @@ fn an_idle_tab_costs_what_it_reserves() {
         act(&mut worker, Action::Insert("typed ".into()));
         worker.switch_tab(other).unwrap();
         assert_eq!(worker.put_to_sleep(&[tab]), 1);
-        let entry = worker.tabs.iter().find(|entry| entry.id == tab).unwrap();
-        let state = entry.state.as_ref().unwrap();
+        let entry = worker.tabs.with_id(tab).unwrap();
+        let state = entry.state.as_deref().unwrap();
         let shared = entry.shared.as_ref().unwrap();
         let text = |text: &Option<Arc<str>>| text.as_ref().map_or(0, |text| text.len());
         let own =
@@ -1618,4 +1618,117 @@ fn an_idle_tab_costs_what_it_reserves() {
         assert!(used <= reserved, "{used} of {reserved}: {heap:?}");
         assert!(reserved < TAB_CHARGE);
     }
+}
+
+/// A tab is found by its ID wherever sorting, swapping and closing others have
+/// put it, and not once it is closed.
+#[test]
+fn a_tab_is_found_by_its_id_wherever_it_is() {
+    let root = tempfile::tempdir().unwrap();
+    let mut worker = with_awake(2);
+    for n in 0..8 {
+        file(&mut worker, root.path(), &format!("f{n}"), "text");
+    }
+    let mut ids: Vec<_> = worker.tabs.iter().map(|tab| tab.id).collect();
+    let check = |worker: &Coordinator, ids: &[TabId]| {
+        let listed: Vec<_> = worker.tabs.iter().map(|tab| tab.id).collect();
+        assert_eq!(listed, ids);
+        for (place, id) in ids.iter().enumerate() {
+            assert_eq!(worker.tabs.place(*id), Some(place));
+            assert_eq!(worker.tabs.with_id(*id).unwrap().id, *id);
+        }
+    };
+    check(&worker, &ids);
+    worker.tabs.swap(1, 6);
+    ids.swap(1, 6);
+    check(&worker, &ids);
+    worker.tabs.sort_by_key(|tab| tab.id.0 % 3);
+    ids.sort_by_key(|id| id.0 % 3);
+    check(&worker, &ids);
+    for place in [0, 3, 5] {
+        let closed = ids.remove(place);
+        worker.remove_tab(closed).unwrap();
+        check(&worker, &ids);
+        assert!(worker.tabs.with_id(closed).is_none());
+        assert!(worker.tabs.with_id_mut(closed).is_none());
+    }
+    ids.push(file(&mut worker, root.path(), "new", "text"));
+    check(&worker, &ids);
+}
+
+/// Quit asks only about tabs that can have something to lose, so that it does
+/// not take longer the more tabs rest.
+#[test]
+fn quit_passes_over_resting_tabs_without_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let mut worker = with_awake(2);
+    let inbox = listen(&mut worker);
+    file(&mut worker, root.path(), "first", "text");
+    let edited = edited_and_asleep(&mut worker, root.path(), "edited");
+    for n in 0..4 {
+        file(&mut worker, root.path(), &format!("f{n}"), "text");
+    }
+    let path = root.path().join("not loaded");
+    fs::write(&path, "text").unwrap();
+    worker.add_named(&path, false).unwrap();
+    until(&mut worker, "too many are awake", |worker| {
+        worker.awake.len() == 2
+    });
+    act(&mut worker, Action::Guard(After::Quit));
+    let asked = told(&inbox).into_iter().find_map(|event| match event {
+        Event::QuitTabs(_, tabs) => Some(tabs),
+        _ => None,
+    });
+    let asked: Vec<_> = asked.unwrap().into_iter().map(|(id, _)| id).collect();
+    let expected = worker.tabs.iter().map(|tab| tab.id);
+    let expected: Vec<_> = expected
+        .filter(|id| *id == edited || worker.awake.contains(id))
+        .collect();
+    assert_eq!(asked.len(), 3);
+    assert_eq!(asked, expected);
+}
+
+/// Stage 04, C1: the files of a launch enter the saved list in one change and
+/// in the order of the command line. A path that is named twice, or that is a
+/// tab already, has one tab, and a missing file keeps no other one out.
+#[test]
+fn the_files_of_a_launch_are_added_together() {
+    let root = tempfile::tempdir().unwrap();
+    let path = |name: &str| root.path().join(name);
+    for name in ["a", "b", "c", "d"] {
+        fs::write(path(name), name).unwrap();
+    }
+    let labels = |worker: &Coordinator| -> Vec<String> {
+        let files = worker.tabs.iter().filter(|tab| tab.path_hint.is_some());
+        files.map(|tab| tab.label.to_string()).collect()
+    };
+    let working = root.path().join("work");
+    fs::create_dir(&working).unwrap();
+    let mut first = window(root.path(), &working);
+    first.start(root.path().into(), vec![path("c")]);
+    assert_eq!(labels(&first), ["c"]);
+    close(first);
+
+    let mut worker = window(root.path(), &working);
+    let generation = |worker: &Coordinator| {
+        let shared = worker.shared.as_ref().unwrap();
+        let view = shared
+            .profile()
+            .call(|registry| registry.snapshot(None, None));
+        view.unwrap().unwrap().generation
+    };
+    let before = generation(&worker);
+    let named = ["d", "b", "missing", "c", "b", "a"].map(PathBuf::from);
+    worker.start(root.path().into(), named.into());
+    assert_eq!(generation(&worker), before + 1);
+    assert_eq!(labels(&worker), ["c", "d", "b", "missing", "a"]);
+    for tab in worker.tabs.iter() {
+        let state = worker.state(tab.id).unwrap();
+        let missing = &*tab.label == "missing";
+        assert_eq!(state.open_failed, missing, "{}", tab.label);
+    }
+    let missing = worker.tabs.iter().find(|tab| &*tab.label == "missing");
+    let message = &worker.state(missing.unwrap().id).unwrap().screen.message;
+    assert!(message.contains("No such file"), "{message}");
+    close(worker);
 }

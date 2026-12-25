@@ -19,7 +19,7 @@ use ratatui::{
     text::{Line, Span as StyledSpan},
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 mod folder;
@@ -30,7 +30,7 @@ mod strip;
 mod tab_menu;
 mod tabs;
 pub(crate) use strip::{
-    LabelWidths, StripAnchor, StripStart, TabScroll, anchor_at, edge, has_anchor,
+    StripAnchor, StripKeys, StripStart, TabScroll, anchor_at, edge, has_anchor,
 };
 
 /// Blank terminal cells between adjacent buttons in the header and dialogs.
@@ -504,7 +504,7 @@ pub(crate) struct Signature {
     modal: u8,
     detail: u64,
     active: Option<TabId>,
-    tabs: Vec<(TabId, u16)>,
+    tabs: Arc<[(TabId, u16)]>,
     welcome: bool,
     picker_revision: u64,
     picker_request: u64,
@@ -523,7 +523,7 @@ pub(crate) struct Signature {
     /// Where the tab strip was scrolled to; `None` follows the active tab.
     strip_first: Option<StripStart>,
     /// The strip's pinned tabs and chips; empty under help or a dialog.
-    strip_sections: strip::Sections,
+    strip_sections: Arc<strip::Sections>,
     /// The open Tabs pane's rows and buttons.
     tabs_pane: Option<tabs::Key>,
     /// The context menu of a tab or group, over what the other fields
@@ -546,8 +546,10 @@ impl Signature {
     /// Take the widths of the tab and group labels from `next`, if it has the
     /// same tabs in the same places.
     fn take_label_widths(&mut self, next: &Self) {
-        let ids = |signature: &Self| signature.tabs.iter().map(|(id, _)| *id).collect::<Vec<_>>();
-        if ids(self) == ids(next) && self.strip_sections.only_widths_differ(&next.strip_sections) {
+        let ids = self.tabs.iter().map(|(id, _)| id);
+        if ids.eq(next.tabs.iter().map(|(id, _)| id))
+            && self.strip_sections.only_widths_differ(&next.strip_sections)
+        {
             self.tabs.clone_from(&next.tabs);
             self.strip_sections.clone_from(&next.strip_sections);
         }
@@ -843,15 +845,17 @@ impl LayoutSnapshot {
             }
             _ => (0, 0),
         };
+        let strip = app.strip_keys.of(&app.screen);
+        let strip_hidden = app.help || app.surface().is_some();
         Signature {
             help: app.help,
             modal,
             detail,
             active: app.screen.tab,
-            tabs: if app.help || app.surface().is_some() {
-                app.screen.tabs.iter().map(|tab| (tab.id, 0)).collect()
+            tabs: if strip_hidden {
+                strip.tabs
             } else {
-                app.label_widths.of(&app.screen.tabs)
+                strip.widths
             },
             welcome: app.screen.tab.is_none() && !app.screen.loading,
             picker_revision,
@@ -872,10 +876,10 @@ impl LayoutSnapshot {
                 .as_ref()
                 .map(|session| session.label.clone()),
             strip_first: app.strip_first(),
-            strip_sections: if app.help || app.surface().is_some() {
-                strip::Sections::default()
+            strip_sections: if strip_hidden {
+                Arc::default()
             } else {
-                strip::Sections::new(&app.screen)
+                strip.sections
             },
             tabs_pane: match app.surface() {
                 Some(Modal::Tabs(pane)) => Some(tabs::Key::new(&app.screen, pane)),
@@ -4672,7 +4676,7 @@ mod tests {
     #[test]
     fn only_background_changed_accepts_only_background_state() {
         let mut base = LayoutSnapshot::new(WIDE, false, 1);
-        base.signature.tabs = vec![(TabId(1), 9), (TabId(2), 9)];
+        base.signature.tabs = vec![(TabId(1), 9), (TabId(2), 9)].into();
         let changed = |edit: fn(&mut LayoutSnapshot)| {
             let mut next = base.clone();
             edit(&mut next);
@@ -4687,9 +4691,13 @@ mod tests {
         assert!(!changed(|next| {
             next.signature.active = Some(crate::editor::TabId(1));
         }));
-        assert!(changed(|next| next.signature.tabs[1].1 = 7));
-        assert!(!changed(|next| next.signature.tabs.swap(0, 1)));
-        assert!(!changed(|next| next.signature.tabs.truncate(1)));
+        assert!(changed(
+            |next| Arc::make_mut(&mut next.signature.tabs)[1].1 = 7
+        ));
+        assert!(!changed(
+            |next| Arc::make_mut(&mut next.signature.tabs).swap(0, 1)
+        ));
+        assert!(!changed(|next| next.signature.tabs = [(TabId(1), 9)].into()));
         assert!(!changed(|next| next.signature.modal = 15));
         assert!(!changed(|next| next.signature.settings_starting = true));
         assert!(!changed(|next| next.signature.settings_epoch = 1));

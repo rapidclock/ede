@@ -904,16 +904,23 @@ pub(super) mod tests {
         let retained = first.tab.scratch.as_ref().unwrap().id;
         shutdown(first);
 
-        let paths = (0..3)
+        let paths = (0..43)
             .map(|index| {
                 let path = root.path().join(format!("valid-{index}"));
                 std::fs::write(&path, "file").unwrap();
                 path
             })
             .collect();
-        // Enough for two tabs in use and one that is not, but not for another.
-        let (mut worker, _events) = coordinator_with_room(root.path(), None, paths, 200 << 10);
+        // Enough for all files and one of them in use, but not for a scratch.
+        let (mut worker, _events) = coordinator_with_room(root.path(), None, paths, 400 << 10);
         assert_eq!(worker.retention.as_ref().unwrap().startup.len(), 1);
+        for tab in worker.tabs[3..]
+            .iter()
+            .map(|tab| tab.id)
+            .collect::<Vec<_>>()
+        {
+            worker.remove_tab(tab).unwrap();
+        }
         let deadline = crate::test_support::deadline();
         while worker.opening.is_some() {
             worker.receive().unwrap();

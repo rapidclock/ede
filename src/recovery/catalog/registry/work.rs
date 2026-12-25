@@ -5,9 +5,10 @@ use super::{
 };
 use crate::recovery::{Id, catalog::TabKind, private_open};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
+    ffi::OsString,
     fs,
-    io::{self, Read, Write},
+    io::{self, BufReader, Read, Write},
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
 };
@@ -371,21 +372,22 @@ impl Registry {
     /// As reserved it. A peer's save in place does not reserve its own path
     /// against opening the file elsewhere.
     pub(super) fn check_peer_path(&self, destination: &Path) -> io::Result<()> {
-        self.check_peer_claims(|claim| {
-            if claim.transition.is_some()
-                && claim
-                    .destination
-                    .as_ref()
-                    .is_some_and(|path| path.as_os_str() == destination.as_os_str())
-            {
-                Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "Another window reserved this Save As path",
-                ))
-            } else {
+        let reserved = self.reserved_by_peers()?;
+        check_reserved(&reserved, destination)
+    }
+
+    /// The paths that peers have reserved with a Save As.
+    pub(super) fn reserved_by_peers(&self) -> io::Result<HashSet<OsString>> {
+        let mut reserved = HashSet::new();
+        self.scan_peers(
+            |_| Ok(()),
+            |_, claim| {
+                let destination = claim.destination.filter(|_| claim.transition.is_some());
+                reserved.extend(destination.map(PathBuf::into_os_string));
                 Ok(())
-            }
-        })
+            },
+        )?;
+        Ok(reserved)
     }
 
     fn check_peer_claims(&self, check: impl Fn(Claim) -> io::Result<()>) -> io::Result<()> {
@@ -413,7 +415,7 @@ impl Registry {
                 continue;
             }
             let mut file = match private_open(&entry.path().join("state"), false) {
-                Ok(file) => file,
+                Ok(file) => BufReader::new(file),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
@@ -471,29 +473,42 @@ impl Registry {
 
     pub(super) fn write_state(&self, state: &State) -> io::Result<()> {
         let directory = instance_directory(&self.options.root.join("instances"), self.instance);
-        let mut file = tempfile::NamedTempFile::new_in(&directory)?;
-        file.write_all(MAGIC)?;
-        write_id(&mut file, self.instance)?;
-        write_id(&mut file, state.active.unwrap_or_default())?;
-        write_id(&mut file, state.attaching.unwrap_or_default())?;
-        file.write_all(&(state.claims.len() as u32).to_le_bytes())?;
+        let mut bytes = MAGIC.to_vec();
+        write_id(&mut bytes, self.instance);
+        write_id(&mut bytes, state.active.unwrap_or_default());
+        write_id(&mut bytes, state.attaching.unwrap_or_default());
+        bytes.extend((state.claims.len() as u32).to_le_bytes());
         for claim in state.claims.values() {
-            write_id(&mut file, claim.at.id)?;
-            write_id(&mut file, claim.at.session)?;
-            file.write_all(&claim.at.membership.to_le_bytes())?;
-            file.write_all(&[u8::from(claim.dirty)])?;
-            write_id(&mut file, claim.transition.unwrap_or_default())?;
+            write_id(&mut bytes, claim.at.id);
+            write_id(&mut bytes, claim.at.session);
+            bytes.extend(claim.at.membership.to_le_bytes());
+            bytes.push(claim.dirty.into());
+            write_id(&mut bytes, claim.transition.unwrap_or_default());
             let destination = claim
                 .destination
                 .as_ref()
                 .map_or(&[][..], |path| path.as_os_str().as_bytes());
-            file.write_all(&(destination.len() as u32).to_le_bytes())?;
-            file.write_all(destination)?;
+            bytes.extend((destination.len() as u32).to_le_bytes());
+            bytes.extend(destination);
         }
+        let mut file = tempfile::NamedTempFile::new_in(&directory)?;
+        file.write_all(&bytes)?;
         file.persist(directory.join("state"))
             .map_err(|error| error.error)?;
         Ok(())
     }
+}
+
+/// Refuse `destination` when it is one of those that [`Registry::reserved_by_peers`]
+/// has found.
+pub(super) fn check_reserved(reserved: &HashSet<OsString>, destination: &Path) -> io::Result<()> {
+    if reserved.contains(destination.as_os_str()) {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "Another window reserved this Save As path",
+        ));
+    }
+    Ok(())
 }
 
 fn read_id(file: &mut impl Read) -> io::Result<Id> {
@@ -502,8 +517,8 @@ fn read_id(file: &mut impl Read) -> io::Result<Id> {
     Ok(Id(u128::from_le_bytes(bytes)))
 }
 
-fn write_id(file: &mut impl Write, id: Id) -> io::Result<()> {
-    file.write_all(&id.0.to_le_bytes())
+fn write_id(bytes: &mut Vec<u8>, id: Id) {
+    bytes.extend(id.0.to_le_bytes());
 }
 
 impl Registry {
