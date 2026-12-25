@@ -48,13 +48,14 @@ pub(crate) fn quoted(text: &str) -> String {
 fn script(mark: &str, command: &str) -> String {
     // The braces make `sh` read all of it before it runs any of it. `cat`
     // waits until the input closes. `ps` names the programs that the command
-    // started itself.
+    // started itself. The command starts before there is a copy of the input:
+    // the `sh` of macOS, bash 3.2, crashes when it has to close such a copy.
     format!(
         r#"{{
 printf '%s\n' {mark}
-exec 3<&0
-{command} 3<&- </dev/null &
+{command} </dev/null &
 p=$!
+exec 3<&0
 ( cat <&3 >/dev/null 2>&1
   c=$(ps -A -o pid= -o ppid= 2>/dev/null |
       awk -v p="$p" '$2 == p {{ print $1 }}')

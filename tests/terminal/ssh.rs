@@ -217,7 +217,7 @@ fn ssh_leaves_nothing_behind() {
             &format!(
                 "#!/bin/sh\ncase $SSH_ORIGINAL_COMMAND in *sftp*) printf '\\0\\0\\0\\5\\2\\0\\0\\0\\3'\n\
                  exec cat >/dev/null;; esac\nwhile IFS= read -r line; do case $line in\n\
-                 'echo '*) echo '{sleep} 3<&- </dev/null &';; *) printf '%s\\n' \"$line\";; esac\n\
+                 'echo '*) echo '{sleep} </dev/null &';; *) printf '%s\\n' \"$line\";; esac\n\
                  done | sh\n"
             ),
         );

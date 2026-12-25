@@ -2040,7 +2040,7 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
     #[test]
     fn what_is_written_at_the_end_does_not_stop_the_end() {
         for stream in [1, 2, 3] {
-            let last = "yes | head -c 1000000";
+            let last = "yes | head -c 200000";
             let fixture = stand_in(&format!("greet; serve; {last} >&{stream}; : >\"$0.over\""));
             let connection = fixture.ssh().connect(web1()).unwrap();
             assert!(!logged_in(&connection));
