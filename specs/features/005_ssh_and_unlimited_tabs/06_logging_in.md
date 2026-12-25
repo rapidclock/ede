@@ -1409,8 +1409,9 @@ the code and the tests were read, not run again.
 
 After four reviews the code was changed
 ([After the reviews](#after-the-reviews)). This text was compared with
-the code again at `74c1d7d`, and for the last fixes at `c559fb5`. The tests that were added are in the table
-below. They were read for this record, not run.
+the code again at `74c1d7d`, and for the last fixes at `c559fb5`. The
+tests that were added are in the table below. They were read for this
+record, not run.
 
 ### Tests for each check
 
@@ -1484,14 +1485,14 @@ section. One entry of the first 24 no longer describes a fault: the
 name in the Changed key dialog is from `ssh -G` now.
 
 One fault of the 43 was **not** noticed by any test: leaving out the
-overwriting of the input thread's own read buffer. It is a local buffer of a thread,
-and nothing outside can look at it.
+overwriting of the input thread's own read buffer. It is a local buffer
+of a thread, and nothing outside can look at it.
 
 ### Regression
 
-On Linux all 2,005 tests pass, in a run as root and, for the ssh
-unit tests and the ssh terminal tests, in a run as an ordinary user. Clippy
-is clean for Linux and for `aarch64-apple-darwin`, where it only checks
+On Linux all 2,005 tests pass, in a run as root and, for the ssh unit
+tests and the ssh terminal tests, in a run as an ordinary user. Clippy is
+clean for Linux and for `aarch64-apple-darwin`, where it only checks
 types.
 
 With the final code, the ssh terminal tests ran 12 times and the ssh unit
