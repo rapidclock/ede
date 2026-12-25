@@ -214,6 +214,11 @@ impl Coordinator {
             self.borrowed.waiting = None;
             return true;
         }
+        if self.borrowed.waiting.is_none() {
+            // Once in each wait, so that a disk that fails is not asked without
+            // a pause.
+            self.hasten_checkpoints();
+        }
         let since = *self.borrowed.waiting.get_or_insert_with(Instant::now);
         let room = since.elapsed() > BORROW_WAIT;
         if room {

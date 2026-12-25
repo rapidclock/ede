@@ -539,3 +539,122 @@ fn replace_all_counts_the_tabs_that_it_changes() {
         assert_eq!((status.changed, status.processed), (7, 7));
     }
 }
+
+/// A file that has other matches than the search found in it is named, also
+/// when it is in a tab: one that is not loaded shows nothing of the change.
+#[test]
+fn replace_all_names_the_tabs_whose_files_changed() {
+    let mut many = Many::new(300, 12);
+    many.until("they did not sleep", |worker| worker.awake.len() <= 12);
+    many.search(Operation::First);
+    let changed = [205, 206, 207];
+    assert_eq!(changed.map(|n| many.outcomes()[n].0), [0, 0, 2]);
+    assert!(changed.iter().all(|n| many.rest(*n) == Rest::NotLoaded));
+    let file = |n: usize| many.root.path().join(format!("files/{n:04}.txt"));
+    fs::write(file(205), format!("{TEXT}\n")).unwrap();
+    fs::write(file(206), "nothing, as before\n").unwrap();
+    fs::write(file(207), format!("{TEXT} {TEXT} {TEXT}\n")).unwrap();
+    // One that could not be opened had no matches to tell of.
+    let opens_now = SPECIAL.len();
+    let name = UNOPENABLE[0];
+    let unopenable = many.root.path().join("files").join(name);
+    fs::write(unopenable, format!("{TEXT}\n")).unwrap();
+    many.search(Operation::ReplaceAll);
+
+    let status = &many.worker.search.status;
+    let said = |n: usize| {
+        let mut outcomes = status.replacement_outcomes.iter();
+        let outcome = outcomes.find(|outcome| outcome.tab == many.tabs[n]);
+        outcome.map(|outcome| (outcome.count, outcome.message.as_str()))
+    };
+    assert_eq!(changed.map(|n| said(n).unwrap().0), [1, 0, 3]);
+    let skipped = (0, "Skipped: changed since the search");
+    assert_eq!(said(opens_now), Some(skipped));
+    assert_eq!(
+        many.worker.search.status.notices,
+        [
+            "0205.txt changed since the search: replaced 1 of 0 matches",
+            "0207.txt changed since the search: replaced 3 of 2 matches",
+        ]
+    );
+    assert_eq!(many.contents(207), "thread thread thread\n");
+    assert_eq!(many.contents(opens_now), format!("{TEXT}\n"));
+    assert!(!many.modified(opens_now));
+
+    // The list has what is there now, and so nothing differs from it.
+    assert_eq!(many.outcomes()[opens_now], (1, "Complete"));
+    many.search(Operation::ReplaceAll);
+    assert_eq!(many.worker.search.status.notices, [""; 0]);
+    assert!(many.modified(opens_now));
+}
+
+/// The rows of a tab that is not loaded go when its file has another text,
+/// whether they are drawn from the file or the tab is loaded.
+#[test]
+fn rows_of_a_file_that_changed_are_dropped() {
+    for load in [false, true] {
+        let mut many = Many::new(300, 12);
+        many.until("they did not sleep", |worker| worker.awake.len() <= 12);
+        many.search(Operation::First);
+        let (count, late) = (many.worker.search.status.rows.count, 207);
+        assert_eq!(many.outcomes()[late], (2, "Complete"));
+        let path = many.root.path().join(format!("files/{late:04}.txt"));
+        fs::write(path, format!("line {late}\nno such text in it now\n")).unwrap();
+        if load {
+            many.worker.switch_tab(many.tabs[late]).unwrap();
+        } else {
+            let generation = many.worker.search.status.rows.generation;
+            let last = PageRequest {
+                generation,
+                start: count - 1,
+                jump: None,
+                navigation: None,
+            };
+            many.worker.action(Action::SearchPage(last)).unwrap();
+        }
+        many.until("its rows are still listed", |worker| {
+            worker.search.status.rows.count == count - 2
+        });
+        assert_eq!(many.outcomes()[late], (0, "Stale; search again"));
+        let label = many.worker.label_of(many.tabs[late]).to_string();
+        let rows = many.rows();
+        assert!(rows.iter().all(|row| row.0 != label), "load: {load}");
+        assert!(rows.iter().all(|row| row.3.contains("[needle]")));
+    }
+}
+
+/// Scratches sleep only when their text is stored. A Replace All does not wait
+/// for the time when that is due.
+#[test]
+fn replace_all_goes_through_many_scratches() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut worker, events) = window(root.path(), 12);
+    let count = 60;
+    let tabs = (0..count).map(|n| {
+        worker.action(Action::New).unwrap();
+        let text = format!("{TEXT} {n}\n");
+        worker.action(Action::Insert(text)).unwrap();
+        worker.poll_background();
+        worker.tab.screen.tab.unwrap()
+    });
+    let tabs = tabs.collect();
+    let mut many = Many {
+        root,
+        worker,
+        events,
+        tabs,
+        most: 0,
+    };
+    many.until("they did not sleep", |worker| worker.awake.len() <= 12);
+    let hour = Duration::from_secs(3_600);
+    many.worker.set_shared_interval(hour);
+    many.start(Operation::ReplaceAll);
+    let mut awake = 0;
+    while many.worker.search.busy() {
+        many.poll();
+        awake = awake.max(many.worker.awake.len());
+    }
+    assert_eq!(many.worker.search.status.changed, count);
+    assert!(awake <= 16, "{awake} tabs were awake");
+    assert!((0..count).all(|n| many.contents(n) == format!("thread {n}\n")));
+}

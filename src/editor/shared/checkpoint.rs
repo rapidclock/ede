@@ -191,6 +191,16 @@ impl Coordinator {
         }
     }
 
+    /// Store the scratches that have changed now and not when their time comes:
+    /// a search waits for them to sleep.
+    pub(in crate::editor) fn hasten_checkpoints(&mut self) {
+        if let Some(shared) = &mut self.shared
+            && shared.checkpoint_ack.is_none()
+        {
+            shared.checkpoint_due = Instant::now();
+        }
+    }
+
     pub(in crate::editor) fn cancel_shared_checkpoint(&mut self, id: TabId) {
         if let Some(checkpoint) = self
             .shared

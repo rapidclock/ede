@@ -116,7 +116,11 @@ impl Menu {
                 })
                 .map(Item::Button),
         );
-        if let Some(Row::Tab(tab)) = row {
+        // Beside a tab in a filtered list are other tabs than in its section.
+        let filtered = matches!(self.under(), Some(Modal::Tabs(pane)) if pane.is_filtered());
+        if let Some(Row::Tab(tab)) = row
+            && !filtered
+        {
             let sides = [(true, Item::CloseToLeft), (false, Item::CloseToRight)];
             let offered = sides.into_iter().filter(|(left, _)| {
                 groups::beside(screen, tab, *left).is_some_and(|(_, tabs)| !tabs.is_empty())
@@ -589,6 +593,19 @@ pub(crate) mod tests {
         let control = heading(&app, "a");
         right_click_on(&mut app, control);
         assert_eq!(texts(&mut app, AREA), [CLOSE]);
+    }
+
+    /// The tabs beside one in a filtered list are not those of its section, so
+    /// it does not offer to close them.
+    #[test]
+    fn a_filtered_list_has_no_tabs_beside_one() {
+        let mut app = session("Docs:a1 Docs:b Docs:a2 Docs:a3", "b");
+        app.open_tabs();
+        let shown = layout(&mut app, AREA);
+        app.input(Input::Text("a".into()), &shown);
+        let control = Control::TabsRow(row(&app, "a2"));
+        right_click_on(&mut app, control);
+        assert_eq!(texts(&mut app, AREA), [ADD_OTHER, REMOVE, CLOSE]);
     }
 
     /// C1: a chip, a group row and the Pinned row.

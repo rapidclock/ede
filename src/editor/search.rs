@@ -96,6 +96,9 @@ const READ_ONLY: &str = "Skipped: read-only retained history";
 /// What a search says of a tab whose text is not the one that was searched.
 const STALE: &str = "Stale; search again";
 
+/// The outcome of a tab that was searched whole.
+const COMPLETE: &str = "Complete";
+
 /// Independent logical lines for the Search Details dialog.
 #[derive(Clone, Debug)]
 pub(crate) struct Summary {
@@ -334,6 +337,10 @@ pub(super) struct State {
     /// Unopened files a Replace All opened: tab, label and matches found by
     /// the scan, compared with what was replaced.
     expect: Vec<(Option<TabId>, Arc<str>, u64)>,
+    /// The matches that the search before a Replace All found in each tab that
+    /// was asleep or not loaded. Nothing shows that the file of such a tab
+    /// changes, so what was replaced is compared with this.
+    found_at_rest: HashMap<TabId, u64>,
     /// Tabs that were not loaded when they were searched, with the text that
     /// was. Once such a tab is loaded, its results are of its document.
     unread: HashMap<TabId, Arc<Unread>>,
@@ -871,6 +878,7 @@ impl State {
             self.count = None;
             self.uncounted.clear();
             self.expect.clear();
+            self.found_at_rest.clear();
             self.notices.clear();
             self.status.counted = None;
             self.status.notices.clear();
@@ -1141,6 +1149,16 @@ impl State {
                 self.unread.clear();
                 self.unopenable.clear();
             }
+            self.found_at_rest.clear();
+            if same_search && run.request.operation == Operation::ReplaceAll {
+                let found = self.status.outcomes.iter().filter(|outcome| {
+                    outcome.message == COMPLETE
+                        && owner
+                            .state(outcome.tab)
+                            .is_some_and(|state| state.rest != super::session::Rest::Awake)
+                });
+                self.found_at_rest = found.map(|found| (found.tab, found.count)).collect();
+            }
             let mut rows = std::mem::take(&mut self.status.rows);
             rows.error = None;
             rows.feedback_incomplete &= !fresh;
@@ -1280,7 +1298,7 @@ impl State {
                 .status
                 .outcomes
                 .iter()
-                .any(|outcome| outcome.message != "Complete")
+                .any(|outcome| outcome.message != COMPLETE)
         {
             self.status.message = if self.status.current.is_none() {
                 "Search incomplete/stale; inspect Search summary".into()
@@ -1308,6 +1326,20 @@ impl State {
             }
         }
         if run.request.operation == Operation::ReplaceAll {
+            let found = std::mem::take(&mut self.found_at_rest);
+            for outcome in &self.status.outcomes {
+                // The others were not reached, or say themselves why they
+                // were left as they are.
+                let reached = outcome.count != 0 || outcome.message == UNCHANGED;
+                if let Some(expected) = found.get(&outcome.tab)
+                    && reached
+                    && *expected != outcome.count
+                {
+                    let label = owner.label_of(outcome.tab);
+                    self.notices
+                        .push(changed_since(&label, outcome.count, *expected));
+                }
+            }
             let expect = std::mem::take(&mut self.expect);
             let outcomes = self.status.outcomes.iter().filter(|_| !expect.is_empty());
             let counts: HashMap<TabId, u64> = outcomes
@@ -1328,10 +1360,7 @@ impl State {
                     Some(0) if !successful => self
                         .notices
                         .push(format!("{label} was not changed: Replace All stopped")),
-                    Some(count) => self.notices.push(format!(
-                        "{label} changed since the search: replaced {count} of {expected} {}",
-                        plural(expected, "match", "matches")
-                    )),
+                    Some(count) => self.notices.push(changed_since(&label, count, expected)),
                     None => self
                         .notices
                         .push(format!("{label} was not changed: it could not be opened")),
@@ -1745,7 +1774,7 @@ impl State {
                 candidate.of = of.clone();
             }
             for outcome in &mut self.status.outcomes {
-                if outcome.tab == id && outcome.message == "Complete" {
+                if outcome.tab == id && outcome.message == COMPLETE {
                     outcome.revision = Some(info.revision);
                 }
             }
@@ -1979,7 +2008,7 @@ impl State {
                         tab,
                         count: if valid { scan.tally.count } else { 0 },
                         revision: Some(scan.revision),
-                        message: if valid { "Complete" } else { STALE }.into(),
+                        message: if valid { COMPLETE } else { STALE }.into(),
                     });
                     if valid {
                         let place = run.next - 1;
@@ -2527,8 +2556,16 @@ impl State {
                 }
                 _ if run.load == Some(tab) => break,
                 super::session::Rest::Asleep => {
-                    let document = document.ok_or(Error::Closed)?;
-                    Some(LyingText::Closed(owner.closed_text(document)?))
+                    let text = document.ok_or(Error::Closed);
+                    match text.and_then(|document| owner.closed_text(document)) {
+                        Ok(text) => Some(LyingText::Closed(text)),
+                        Err(Error::Cancelled) => return Err(Error::Cancelled),
+                        // Waking it says what is wrong with this tab alone.
+                        Err(_) => {
+                            run.load.get_or_insert(tab);
+                            break;
+                        }
+                    }
                 }
                 super::session::Rest::NotLoaded => {
                     unread.push(tab);
@@ -2712,7 +2749,7 @@ impl State {
             count: if valid { seen.tally.count } else { 0 },
             revision,
             message: match (valid, &run.plan) {
-                (true, None) => "Complete",
+                (true, None) => COMPLETE,
                 (true, Some(_)) => UNCHANGED,
                 (false, _) => STALE,
             }
@@ -2978,6 +3015,14 @@ fn too_many(new: usize, room: usize) -> String {
     )
 }
 
+/// What to say when a Replace All did not find what the search before it did.
+fn changed_since(label: &str, count: u64, expected: u64) -> String {
+    format!(
+        "{label} changed since the search: replaced {count} of {expected} {}",
+        plural(expected, "match", "matches")
+    )
+}
+
 /// Case-folded matches may use the same bytes as the replacement.
 fn replacement_changes(
     snapshot: &Snapshot,
@@ -3237,7 +3282,7 @@ impl State {
             file_matches: self.results.files.iter().map(|file| file.count).sum(),
             complete: complete
                 && self.status.outcomes.iter().all(|outcome| {
-                    outcome.message == "Complete"
+                    outcome.message == COMPLETE
                         || !owner.replaceable(outcome.tab)
                         || self.unopenable.contains(&outcome.tab)
                 }),

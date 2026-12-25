@@ -267,6 +267,11 @@ impl Pane {
         &self.filter
     }
 
+    /// Whether the list shows only the tabs that match the filter.
+    pub(super) fn is_filtered(&self) -> bool {
+        !self.filter.text.is_empty()
+    }
+
     /// Edit the filter. When it hides the current row, the first tab that it
     /// shows becomes current. Returns why an edit was refused.
     fn edit_filter(&mut self, edit: Edit, screen: &Screen) -> Result<(), &'static str> {
