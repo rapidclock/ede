@@ -990,15 +990,17 @@ pub(crate) mod tests {
     /// - `ask QUESTION` asks, and leaves the answer in `$answer`;
     /// - `ask_below QUESTION` asks from one process further down, as the `ssh`
     ///   of a jump host does;
-    /// - `greet` is a login that succeeds;
+    /// - `greet` is a login that succeeds. It allows no commands;
     /// - `serve` waits until ede ends the connection.
     const STAND_IN: &str = r#"
 for argument; do
+    case $argument in ControlPath=*) socket=${argument#*=};; esac
     [ "$argument" = -G ] || continue
     printf 'user rt\nhostname h\nport 22\nuserknownhostsfile /k\n'
     [ ! -e "$0.values" ] || cat "$0.values"
     exit
 done
+case $* in *' sh') echo Welcome; exit 1;; esac
 exec 3>>"$4"
 own() { printf '%s\r\n' "$1" >&3; }
 other() { printf '%s\r\n' "$1" >&2; }
@@ -1006,7 +1008,8 @@ ask() { "$SSH_ASKPASS" "$1" >"$0.$$"; asked=$?; answer=$(cat "$0.$$"); rm "$0.$$
 below() { sh -c '"$0" "$1"; exit $?' "$SSH_ASKPASS" "$1"; }
 ask_below() { below "$1" >"$0.$$"; answer=$(cat "$0.$$"); rm "$0.$$"; }
 serve() { cat >/dev/null; }
-greet() { printf '\0\0\0\5\2\0\0\0\3'; }
+greeting() { printf '\0\0\0\5\2\0\0\0\3'; }
+greet() { : >"$socket"; greeting; }
 refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
 "#;
     pub(crate) const PASSWORD: &str = "rt@h's password: ";
@@ -1115,7 +1118,7 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
             }
             other => panic!("{other:?}"),
         }
-        assert_eq!(connection.commands().are_allowed(), Allowed::Yes);
+        assert_eq!(connection.commands().are_allowed(), Some(Allowed::Yes));
         // The configuration, the socket for commands, and that for questions.
         assert_eq!(fixture.left(), 3);
         connection.end();
@@ -1137,7 +1140,7 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
         let settings = config([server.target("web1", &known)]);
         let connection = fixture.ssh().connect(login("web1", settings)).unwrap();
         assert!(!logged_in(&connection));
-        assert_eq!(connection.commands().are_allowed(), Allowed::No);
+        assert_eq!(connection.commands().are_allowed(), Some(Allowed::No));
     }
 
     #[test]
@@ -1337,7 +1340,7 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
             Event::LoggedIn { user, .. } => assert_eq!(user, account),
             other => panic!("{other:?}"),
         }
-        assert_eq!(connection.commands().are_allowed(), Allowed::Yes);
+        assert_eq!(connection.commands().are_allowed(), Some(Allowed::Yes));
         drop(connection);
 
         assert!(!logged_in(&start()), "it is remembered");
@@ -1350,15 +1353,19 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
     }
 
     /// `ssh` ends before the question is refused. Otherwise it would go on and
-    /// try an empty password.
+    /// try an empty password. It ends at once: closing its input means nothing
+    /// to it before the login.
     #[test]
     fn cancelling_a_question_ends_ssh_first() {
         let fixture = stand_in(&format!(
             "ask \"{PASSWORD}\"; echo went on > \"$0.on\"; sleep 60"
         ));
         let connection = fixture.ssh().connect(web1()).unwrap();
-        asked(&connection).answer(Reply::Cancel);
+        let question = asked(&connection);
+        let cancelled = Instant::now();
+        question.answer(Reply::Cancel);
         assert_eq!(ended(&connection), Outcome::Cancelled);
+        assert!(cancelled.elapsed() < CLOSING);
         assert!(!fixture.root().join("ssh.on").exists());
 
         let connection = fixture.ssh().connect(web1()).unwrap();

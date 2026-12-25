@@ -106,16 +106,21 @@ impl Drop for Slot<'_> {
 
 impl Commands {
     /// Whether the login allows commands. This waits for the first command of
-    /// the connection, and answers at once afterwards.
-    pub(crate) fn are_allowed(&self) -> Allowed {
-        *self
-            .0
-            .allowed
-            .get_or_init(|| match self.run("echo", &|| false) {
+    /// the connection, and answers at once afterwards. Nothing when the
+    /// connection ended before that.
+    pub(crate) fn are_allowed(&self) -> Option<Allowed> {
+        let known = &self.0.allowed;
+        if known.get().is_none() {
+            let allowed = match self.run("echo", &|| false) {
                 Ok(Ran::Done { .. }) => Allowed::Yes,
-                Ok(Ran::NoAnswer(None)) => Allowed::NoAnswer,
-                _ => Allowed::No,
-            })
+                Ok(Ran::NoAnswer(Some(_))) => Allowed::No,
+                Ok(Ran::NoAnswer(None)) | Err(_) => Allowed::NoAnswer,
+                Ok(Ran::Stopped) => return None,
+            };
+            // Whoever asked at the same time has the same answer.
+            let _ = known.set(allowed);
+        }
+        known.get().copied()
     }
 
     /// Run `command` in `sh` on the server and wait for its end, until `stop`
@@ -386,7 +391,7 @@ mod tests {
             std::os::unix::fs::symlink(shell_path, on.programs.join("sh")).unwrap();
             assert_eq!(on.run("sh -c 'echo hi; exit 5'"), done(5, "hi\n"));
             assert_eq!(on.run("true"), done(0, ""));
-            assert_eq!(on.connection.commands().are_allowed(), Allowed::Yes);
+            assert_eq!(on.connection.commands().are_allowed(), Some(Allowed::Yes));
             assert_eq!(on.run("( printf one; exec printf two )"), done(0, "onetwo"));
             let word = quoted("a ' \" $(echo x) `echo y` \\ \n b");
             assert_eq!(
@@ -511,7 +516,7 @@ mod tests {
             return;
         };
         assert_eq!(on.run("echo"), Ran::NoAnswer(Some(255)));
-        assert_eq!(on.connection.commands().are_allowed(), Allowed::No);
+        assert_eq!(on.connection.commands().are_allowed(), Some(Allowed::No));
         thread::sleep(Duration::from_millis(300));
         assert!(on.connection.event().is_none(), "it stays logged in");
     }
@@ -590,12 +595,11 @@ mod tests {
 
     #[test]
     fn a_server_that_answers_no_command() {
-        let fixture = super::super::connect::tests::stand_in(
-            "case $* in *' sh') printf 'Welcome\\n'; exit 1;; esac; greet; serve",
-        );
+        // Its command prints a line and ends with 1.
+        let fixture = super::super::connect::tests::stand_in("greet; serve");
         let settings = config([target("web1")]);
         let connection = fixture.ssh().connect(login("web1", settings)).unwrap();
         assert!(!logged_in(&connection));
-        assert_eq!(connection.commands().are_allowed(), Allowed::No);
+        assert_eq!(connection.commands().are_allowed(), Some(Allowed::No));
     }
 }

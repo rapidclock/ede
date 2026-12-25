@@ -22,17 +22,19 @@ use support::sshd::{Server, make_program, user};
 /// login, with `$answer` empty and these commands:
 ///
 /// - `ask QUESTION` asks, and leaves the answer in `$answer`;
-/// - `greet` is a login that succeeds;
+/// - `greet` is a login that succeeds. It allows no commands;
 /// - `serve` waits until ede ends the connection.
 const STAND_IN: &str = r#"#!/bin/sh
 if [ "$1" = -V ]; then echo 'OpenSSH_9.6' >&2; exit; fi
 for argument; do
+    case $argument in ControlPath=*) socket=${argument#*=};; esac
     [ "$argument" = -G ] || continue
     printf 'user rt\nhostname h\nport 22\nuserknownhostsfile /k\n'
     exit
 done
+case $* in *' sh') exit 1;; esac
 ask() { answer=$("$SSH_ASKPASS" "$1"); }
-greet() { printf '\0\0\0\5\2\0\0\0\3'; }
+greet() { : >"$socket"; printf '\0\0\0\5\2\0\0\0\3'; }
 serve() { cat >/dev/null; }
 "#;
 
@@ -255,6 +257,7 @@ if (echo "this is on the screen" >/dev/tty) 2>/dev/null; then echo open; else ec
     let mut process = desk.open();
     process.click_label("[Test]", 1);
     process.expect("Logged in to web1 as rt.");
+    process.expect("Commands on the server: not allowed");
     process.expect(">Test<");
     assert_eq!(fs::read_to_string(&found).unwrap(), "closed\n");
     let written = b"this is on the screen";

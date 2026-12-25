@@ -17,7 +17,7 @@ use crate::{
     },
 };
 use std::{
-    sync::mpsc::{Receiver, TryRecvError, channel},
+    sync::mpsc::{Receiver, channel},
     thread,
 };
 
@@ -170,11 +170,8 @@ impl Test {
                     (None, Ok(allowed)) => {
                         Some(Next::Report(finished(name, login.clone(), allowed)))
                     }
-                    (None, Err(TryRecvError::Disconnected)) => {
-                        let allowed = Allowed::NoAnswer;
-                        Some(Next::Report(finished(name, login.clone(), allowed)))
-                    }
-                    (None, Err(TryRecvError::Empty)) => None,
+                    // Without an answer the connection is about to end.
+                    (None, Err(_)) => None,
                 }
             }
         };
@@ -246,13 +243,20 @@ fn dropped(name: &str, login: Option<String>, reason: &str) -> Report {
 }
 
 /// Ask on another thread whether the server runs commands. It ends with the
-/// connection at the latest.
+/// connection at the latest, and then without an answer.
 fn ask(connection: &Connection) -> Receiver<Allowed> {
     let commands = connection.commands();
     let (sender, answer) = channel();
+    let from_thread = sender.clone();
     let thread = thread::Builder::new().name("ede-ssh-test".into());
-    // Without a thread the channel is closed, which counts as no answer.
-    let _ = thread.spawn(move || sender.send(commands.are_allowed()));
+    let started = thread.spawn(move || {
+        if let Some(allowed) = commands.are_allowed() {
+            let _ = from_thread.send(allowed);
+        }
+    });
+    if started.is_err() {
+        let _ = sender.send(Allowed::NoAnswer);
+    }
     answer
 }
 
@@ -628,6 +632,24 @@ mod tests {
         panel.press(KeyCode::Down);
         assert_ne!(panel.draft().ssh_cursor(), Spot::Test);
         panel.screen();
+    }
+
+    /// The connection can end while ede tries whether there are commands.
+    #[test]
+    fn a_connection_that_ends_during_the_test_is_told() {
+        // A greeting without a socket for commands.
+        let fixture = stand_in("greeting\nserve");
+        let mut panel = Panel::on(&fixture, [target("web1")]);
+        panel.test();
+        assert_eq!(
+            panel.report(),
+            [
+                " Logged in to web1 as rt.",
+                " Lost the connection to web1:",
+                "   the connection ended",
+            ]
+        );
+        assert!(panel.is_red("Lost the connection"));
     }
 
     /// A host of the ssh config can be tested too, and in a session that can
