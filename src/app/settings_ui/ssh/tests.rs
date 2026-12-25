@@ -1471,6 +1471,22 @@ fn hosts_that_come_in_do_not_take_a_click() {
     }
 }
 
+/// The rows are placed anew when a text above them can take another number of
+/// lines, and not for one that has a line in any window.
+#[test]
+fn a_text_moves_the_rows_when_it_can_take_more_lines() {
+    let mut panel = Panel::new(None, TWO_TARGETS);
+    let mut places = |problem: &str| {
+        let draft = panel.app.settings_ui.as_deref_mut().unwrap();
+        draft.ssh.problem = Some(problem.into());
+        draft.ssh_places()
+    };
+    assert_eq!(places("Short"), places("Another"));
+    let long = "A text that does not fit in one line of a small window";
+    assert_ne!(places("Short"), places(long));
+    assert_ne!(places(long), places(&long.repeat(2)));
+}
+
 /// C11: Tab goes from the row with the cursor to the footer and the sidebar,
 /// and a page above is one Escape away.
 #[test]
