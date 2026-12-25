@@ -1720,6 +1720,69 @@ mod tests {
         }
     }
 
+    /// Stage 04, C9: up to 999 tabs the strip is the one for 150, digit for
+    /// digit. From 1,001 each arrow has a cell more, wherever the window is
+    /// scrolled to, and a strip of 15 cells is the narrowest with arrows.
+    #[test]
+    fn arrows_have_room_for_thousands() {
+        let many = |count: usize| {
+            let tabs: String = (1..=count).map(|n| format!("tab{n}.rs ")).collect();
+            session("Session 1", &tabs, "tab1.rs")
+        };
+        let text = |buffer: &Buffer, width: u16| -> String {
+            (0..width).map(|x| buffer[(x, 0)].symbol()).collect()
+        };
+        for width in 40..=120 {
+            let row = |count| {
+                let mut app = many(count);
+                let (layout, buffer) = draw(&mut app, width);
+                let after = format!("{}›", layout.tab_scroll.unwrap().hidden.1);
+                text(&buffer, width).replace(&after, "N›")
+            };
+            assert_eq!(row(150), row(999), "{width}");
+        }
+        let mut narrowest = u16::MAX;
+        for (count, slot, least) in [(999, 5, 13), (2_000, 6, 15), (10_002, 7, 17)] {
+            let mut app = many(count);
+            let hidden = count - 1;
+            for width in (40..=66).chain([80, 160]) {
+                let (layout, buffer) = draw(&mut app, width);
+                check(&app, &layout, &buffer);
+                let area = layout.tab_scroll.unwrap().area;
+                narrowest = narrowest.min(area.width);
+                let arrows = area.width >= least;
+                let first = text(&buffer, width);
+                // All but the tabs in view are hidden on the right.
+                let after = layout.tab_scroll.unwrap().hidden.1;
+                assert_eq!(first.contains(&format!("{after}›")), arrows, "{first}");
+                if !arrows {
+                    continue;
+                }
+                let column = |layout: &LayoutSnapshot| {
+                    let tabs = layout.targets.iter();
+                    let tabs = tabs.filter(|target| matches!(target.control, Control::Tab(_)));
+                    tabs.map(|target| target.area.x).min().unwrap() - area.x
+                };
+                let left = column(&layout);
+                // The last tab, with all the others hidden on the left.
+                app.screen.tab = app.screen.tabs.last().map(|tab| tab.id);
+                let (layout, buffer) = draw(&mut app, width);
+                check(&app, &layout, &buffer);
+                let before = layout.tab_scroll.unwrap().hidden.0;
+                let last = text(&buffer, width);
+                assert!(last.contains(&format!("‹{before}")), "{last}");
+                assert_eq!(column(&layout), left);
+                if area.width == least {
+                    assert_eq!((before, after), (hidden, hidden));
+                } else if width == 80 {
+                    assert_eq!(left, slot);
+                }
+                app.screen.tab = app.screen.tabs.first().map(|tab| tab.id);
+            }
+        }
+        assert!(narrowest < 13, "{narrowest}");
+    }
+
     fn layout_scroll(app: &mut AppState, width: u16) -> TabScroll {
         draw(app, width).0.tab_scroll.unwrap()
     }
