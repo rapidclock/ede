@@ -1993,13 +1993,18 @@ impl AppState {
                     return None;
                 }
                 let page = layout.list_rows().max(1) as isize;
+                let all = if draft.ssh_shown() {
+                    draft.ssh_spots().len() as isize
+                } else {
+                    draft.count() as isize
+                };
                 let step = match movement {
                     Movement::Up | Movement::Left => -1,
                     Movement::Down | Movement::Right => 1,
                     Movement::PageUp => -page,
                     Movement::PageDown => page,
-                    Movement::Home | Movement::Start => -(draft.count() as isize),
-                    Movement::End | Movement::Finish => draft.count() as isize,
+                    Movement::Home | Movement::Start => -all,
+                    Movement::End | Movement::Finish => all,
                 };
                 self.settings_adjacent(step);
                 return None;
