@@ -285,7 +285,47 @@ fn closed() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recovery::catalog::registry::TabAuthority;
     use std::sync::mpsc::sync_channel;
+
+    /// Stage 04, C5: retiring streams goes on with one that another window has
+    /// changed meanwhile when it is named with its new authority. It ends when
+    /// the same one is refused again and again.
+    #[test]
+    fn retiring_streams_ends_when_one_is_never_found() {
+        let dead = |id: u128, membership| DeadStream {
+            at: TabAuthority {
+                session: Id(1),
+                id: Id(id),
+                membership,
+            },
+            owner: Id(2),
+            restorable: false,
+        };
+        // The streams that are there, by membership, and what was tried.
+        let mut peers = (vec![(7, 3), (8, 1), (9, 1)], Vec::new());
+        type Peers = (Vec<(u128, u64)>, Vec<(u128, u64)>);
+        let next = |peers: &Peers| Ok(peers.0.first().map(|(id, at)| dead(*id, *at)));
+        let retire = |peers: &mut Peers, change| {
+            let TabChange::Reap(at, _) = change else {
+                panic!("it cannot be restored");
+            };
+            peers.1.push((at.id.0, at.membership));
+            match &mut peers.0[0] {
+                // It has got another place in the meantime.
+                (7, membership @ 3) => *membership = 4,
+                (9, _) => {}
+                _ => {
+                    peers.0.remove(0);
+                    return Ok(());
+                }
+            }
+            Err(io::ErrorKind::NotFound.into())
+        };
+        reap_each(&mut peers, next, retire).unwrap();
+        assert_eq!(peers.0, [(9, 1)]);
+        assert_eq!(peers.1, [(7, 3), (7, 4), (8, 1), (9, 1)]);
+    }
 
     /// F12: the profile worker queues a bounded number of jobs behind the
     /// running one; more are refused at once as busy rather than blocking

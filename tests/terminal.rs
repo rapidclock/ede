@@ -9589,6 +9589,12 @@ fn placement_benchmark(
     other.check_followed();
     other.report("… until the second window shows it");
 
+    let every = match tabs {
+        1_000.. => format!("{},{:03} tabs", tabs / 1_000, tabs % 1_000),
+        _ => format!("{tabs} tabs"),
+    };
+    let (pinned, unpinned) = (format!("Pinned {every}"), format!("Unpinned {every}"));
+    let every = format!(" Selected: {every} ");
     let click = click_on(editor, "[Tabs]");
     editor.send(click.as_bytes());
     editor.expect("[Multi Select: Off]");
@@ -9600,7 +9606,7 @@ fn placement_benchmark(
             .0
             .extend(time_until([editor], click.as_bytes(), [&on]));
         let click = click_on(editor, "[Select All]");
-        let all = contains(&format!(" Selected: {tabs} tabs "));
+        let all = contains(&every);
         select
             .0
             .extend(time_until([editor], click.as_bytes(), [&all]));
@@ -9640,9 +9646,9 @@ fn placement_benchmark(
     let [mut own, mut other] = <[Latency; 2]>::default();
     let click = click_on(editor, "[Select All]");
     editor.send(click.as_bytes());
-    editor.expect(&format!(" Selected: {tabs} tabs "));
+    editor.expect(&every);
     for index in 0..10 {
-        let (button, done) = [("[Pin]", "Pinned 1"), ("[Unpin]", "Unpinned 1")][index % 2];
+        let (button, done) = [("[Pin]", &pinned), ("[Unpin]", &unpinned)][index % 2];
         let click = click_on(editor, button);
         change(editor, peer, click.as_bytes(), done, [&mut own, &mut other]);
     }

@@ -1144,6 +1144,42 @@ fn ede_0_4_refuses_the_catalog_of_a_running_ede() {
     assert!(files() == before);
 }
 
+/// Stage 04, C8: ede 0.4 takes back a catalog whose sessions have at most as
+/// many tabs as it allowed, and refuses one with more. When the last tabs too
+/// many are closed, it takes it back again.
+#[test]
+fn ede_0_4_refuses_a_session_with_too_many_tabs() {
+    let lab = Lab::new();
+    let path = catalog(&lab.options);
+    let session = many::add_session(&lab.options, "Full", (0..ede_0_4::TABS).map(many::file));
+    let restart = |add: usize, close: usize| {
+        let mut registry = Registry::open(lab.options.clone()).unwrap();
+        for n in 0..add {
+            named(&mut registry, session, &PathBuf::from(format!("/{n}.txt")));
+        }
+        let view = registry.snapshot(Some(session), None).unwrap().unwrap();
+        for tab in &view.tabs[..close] {
+            let (at, content) = (tab.into(), None);
+            let remove = Change::Tab(TabChange::Remove { at, content });
+            transact(&mut registry, remove).unwrap();
+        }
+        let tabs = view.tabs.len() - close;
+        drop(registry);
+        assert_eq!(&fs::read(&path).unwrap()[..8], b"EDECAT02");
+        (tabs, ede_0_4::check_tab_count(&path))
+    };
+    let (tabs, checked) = restart(0, 0);
+    assert_eq!((tabs, checked.unwrap()), (150, ()));
+    let (tabs, checked) = restart(2, 0);
+    let refused = checked.unwrap_err().to_string();
+    assert_eq!(
+        (tabs, &*refused),
+        (152, "Session has too many ordinary tabs")
+    );
+    let (tabs, checked) = restart(0, 2);
+    assert_eq!((tabs, checked.unwrap()), (150, ()));
+}
+
 /// The last Instance waits for the lock when it quits, but not for long.
 #[test]
 fn a_quit_waits_for_the_lock() {

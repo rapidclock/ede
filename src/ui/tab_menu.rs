@@ -81,7 +81,9 @@ fn label(item: Item, menu: &Menu, screen: &Screen) -> String {
         (Button::Ungroup, _) => "Remove from Group",
         (Button::Move, _) => "Move to Session…",
         (Button::Close, Some(1)) => "Close 1 Tab",
-        (Button::Close, Some(count)) => return format!("Close {count} Tabs"),
+        (Button::Close, Some(count)) => {
+            return format!("Close {} Tabs", crate::text::grouped(count as u64));
+        }
         (Button::Close, None) => "Close Tab",
         (Button::RenameGroup, _) => "Rename Group…",
         (Button::UngroupAll, _) => "Ungroup All",

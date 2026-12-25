@@ -215,10 +215,13 @@ fn kept_text(kept: &[(TabId, String)]) -> Option<String> {
         (0, _) => return None,
         (1, _) => format!("Another window keeps {named} open. Save or close it in that window."),
         (count, 0) => format!(
-            "Another window keeps {count} tabs open: {named}. Save or close them in that window."
+            "Another window keeps {} tabs open: {named}. Save or close them in that window.",
+            crate::text::grouped(count as u64)
         ),
         (count, more) => format!(
-            "Another window keeps {count} tabs open: {named} and {more} more. Save or close them in that window."
+            "Another window keeps {} tabs open: {named} and {} more. Save or close them in that window.",
+            crate::text::grouped(count as u64),
+            crate::text::grouped(more as u64)
         ),
     })
 }
@@ -1608,7 +1611,10 @@ impl AppState {
             0 => {}
             _ if batch.beside.is_none() => {}
             1 => self.message("Closed 1 tab"),
-            closed => self.message(&format!("Closed {closed} tabs")),
+            closed => self.message(&format!(
+                "Closed {} tabs",
+                crate::text::grouped(closed as u64)
+            )),
         }
         let kept = std::mem::take(&mut batch.kept);
         if self.has_moved_on() {

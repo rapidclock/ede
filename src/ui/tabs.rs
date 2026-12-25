@@ -21,7 +21,7 @@ use crate::{
     editor::Screen,
     recovery::catalog::Placement,
     settings::Context,
-    text::{safe, thousands},
+    text::{grouped, safe},
 };
 use ratatui::{
     Frame,
@@ -88,7 +88,9 @@ fn label(button: Button, pane: &Pane) -> String {
         Button::AddToGroup => "Add to Group".into(),
         Button::Ungroup => "Ungroup".into(),
         Button::Move => "Move to Session".into(),
-        Button::Close if pane.multi_select() => format!("Close {}", pane.checked_count()),
+        Button::Close if pane.multi_select() => {
+            format!("Close {}", grouped(pane.checked_count() as u64))
+        }
         Button::Close => "Close".into(),
         Button::RenameGroup => "Rename Group".into(),
         Button::UngroupAll => "Ungroup All".into(),
@@ -195,7 +197,7 @@ impl Top {
 
 /// The tab count beside a filter with text.
 fn shown_of(shown: usize, tabs: usize) -> String {
-    format!("{} of {}", thousands(shown), tab_count(tabs))
+    format!("{} of {}", grouped(shown as u64), tab_count(tabs))
 }
 
 impl LayoutSnapshot {
@@ -398,7 +400,7 @@ fn target_line(screen: &Screen, pane: &Pane, cells: u16) -> String {
         (None, checked) => {
             let hidden = match list.hidden {
                 0 => String::new(),
-                hidden => format!(" · {} not shown", thousands(hidden)),
+                hidden => format!(" · {} not shown", grouped(hidden as u64)),
             };
             format!("Selected: {}{hidden}", tab_count(checked))
         }

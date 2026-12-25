@@ -1212,6 +1212,41 @@ fn an_action_that_cannot_wake_its_tab_keeps_the_current_match() {
     assert!(worker.search.status.current.is_none());
 }
 
+/// Stage 04, C6: the memory for tabs is what bounds how many there can be. The
+/// one that does not fit is refused, the others work, and closing some makes
+/// room for others.
+#[test]
+fn tabs_are_refused_when_their_memory_is_used_up() {
+    let root = tempfile::tempdir().unwrap();
+    let mut options = OpenOptions::default();
+    options.limits.tab_bytes = 2 << 20;
+    let mut worker = window_with(root.path(), options);
+    let path = |n: usize| root.path().join(format!("f{n}"));
+    let add = |worker: &mut Coordinator, n: usize| {
+        fs::write(path(n), format!("text {n}")).unwrap();
+        worker.add_named(&path(n), false)
+    };
+    let (full, refused) = (0..)
+        .find_map(|n| Some((n, add(&mut worker, n).err()?)))
+        .unwrap();
+    let limit = "Storage resource limit: memory for open tabs";
+    assert_eq!(refused.to_string(), limit);
+    assert!(full > 150, "{full}");
+    assert_eq!(worker.session_tab_at(&path(full)), None);
+    for n in [0, full / 2, full - 1] {
+        let tab = worker.session_tab_at(&path(n)).unwrap();
+        worker.switch_tab(tab).unwrap();
+        assert_eq!(contents(&mut worker), format!("text {n}"));
+    }
+    for n in 1..=20 {
+        let tab = worker.session_tab_at(&path(n)).unwrap();
+        worker.remove_tab(tab).unwrap();
+    }
+    for n in full..full + 10 {
+        add(&mut worker, n).unwrap();
+    }
+}
+
 /// C10: when there is no room for another tab in use, or too many files are
 /// open, the tabs that are not on screen go to sleep, and what was asked for
 /// works.

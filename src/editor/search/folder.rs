@@ -42,6 +42,8 @@ use std::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+pub(crate) use crate::text::grouped;
+
 /// Bytes at the start of a file checked for a NUL byte, which marks it as binary.
 const SNIFF: usize = 8 << 10;
 
@@ -304,19 +306,6 @@ pub(crate) fn root_message(root: &Path, error: &str) -> String {
     } else {
         format!("{error}: {root}")
     }
-}
-
-/// `1234567` as `1,234,567`.
-pub(crate) fn grouped(value: u64) -> String {
-    let digits = value.to_string();
-    let mut result = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, digit) in digits.chars().enumerate() {
-        if index != 0 && (digits.len() - index).is_multiple_of(3) {
-            result.push(',');
-        }
-        result.push(digit);
-    }
-    result
 }
 
 /// `one` when `count` is 1, otherwise `many`.
@@ -969,15 +958,6 @@ mod tests {
         assert_eq!(progress.files[1].count, 1);
         assert!(progress.files[1].hits.is_empty());
         assert!(progress.truncated);
-    }
-
-    #[test]
-    fn grouped_numbers() {
-        assert_eq!(grouped(0), "0");
-        assert_eq!(grouped(999), "999");
-        assert_eq!(grouped(1_240), "1,240");
-        assert_eq!(grouped(100_000), "100,000");
-        assert_eq!(grouped(1_234_567), "1,234,567");
     }
 
     /// A `.git` file (the pointer of a linked worktree or a submodule) is

@@ -13,7 +13,7 @@ use crate::{
     command::Command,
     recovery::catalog::groups::COLORS,
     settings::Context,
-    text::{safe, thousands},
+    text::{grouped, safe},
 };
 use ratatui::{
     Frame,
@@ -49,7 +49,7 @@ pub(super) fn group_color(color: u8) -> Color {
 pub(super) fn tab_count(tabs: usize) -> String {
     match tabs {
         1 => "1 tab".to_owned(),
-        tabs => format!("{} tabs", thousands(tabs)),
+        tabs => format!("{} tabs", grouped(tabs as u64)),
     }
 }
 
@@ -305,7 +305,7 @@ fn title(app: &AppState, dialog: &Chooser, cells: u16) -> String {
             let name = fit_cells(&safe(&tab.label), cells.saturating_sub(around));
             format!(" Add {name} to a group ")
         }
-        None => format!(" Add {} tabs to a group ", dialog.tabs.len()),
+        None => format!(" Add {} to a group ", tab_count(dialog.tabs.len())),
     }
 }
 

@@ -727,7 +727,7 @@ fn tabs_text<'a>(names: impl Iterator<Item = &'a str>) -> String {
     let names: Vec<_> = names.collect();
     match names[..] {
         [name] => name.to_owned(),
-        _ => format!("{} tabs", names.len()),
+        _ => format!("{} tabs", crate::text::grouped(names.len() as u64)),
     }
 }
 

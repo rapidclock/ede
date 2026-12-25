@@ -93,7 +93,7 @@ impl Coordinator {
         let one = hidden.clone().all(|tab| self.collapsed_group(tab) == group);
         let count = match 1 + hidden.count() {
             1 => "1 tab".into(),
-            count => format!("{count} tabs"),
+            count => format!("{} tabs", crate::text::grouped(count as u64)),
         };
         match (group, scope) {
             (Some(group), Some(session)) if one => {

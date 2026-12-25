@@ -16,6 +16,7 @@ use crate::recovery::{
         self, COLORS, DisplayOrder, NameError, arriving_name, check_name, pick_color,
     },
 };
+use crate::text::grouped;
 use std::{collections::HashMap, error, fmt, io};
 
 /// Tabs of one session to place together, all or none.
@@ -108,14 +109,19 @@ impl fmt::Display for PlacementError {
                 write!(f, "Unpin {name} before adding it to a group.")
             }
             Self::Pinned(Tabs::Many(count)) => {
-                write!(f, "Unpin {count} tabs before adding them to a group.")
+                write!(
+                    f,
+                    "Unpin {} tabs before adding them to a group.",
+                    grouped(*count as u64)
+                )
             }
             Self::Grouped(Tabs::One(name)) => {
                 write!(f, "Remove {name} from its group before pinning it.")
             }
             Self::Grouped(Tabs::Many(count)) => write!(
                 f,
-                "Remove {count} tabs from their groups before pinning them."
+                "Remove {} tabs from their groups before pinning them.",
+                grouped(*count as u64)
             ),
             Self::Private => f.write_str("This tab cannot be pinned or grouped."),
             Self::Name(error) => error.fmt(f),

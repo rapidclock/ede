@@ -828,10 +828,10 @@ while ede 0.4.x or older has the same profile open, and says so. While the new v
 runs, older ones do not open the profile: they report `Unsupported recovery catalog`
 and leave the data in place. They can open it again once every window of the new
 version has quit. After a crash, start the new version and quit it once more first.
-ede 0.4.x accepts at most 150 tabs in a session, not counting followed and web tabs.
-If a session has more, it reports `Session has too many ordinary tabs` and leaves the
-data in place: start the new version again, close tabs or move some to another
-session until no session has more than 150, and quit it.
+ede 0.4.x accepts at most 150 tabs in a session. If one has more, it reports `Session
+has too many ordinary tabs` and leaves the data in place. To go back to it, start the
+new version again, close tabs or move some to other sessions until none has more than
+150, and quit.
 
 ede 0.3.x cannot open a profile that has pinned tabs, groups or a session with more
 than 64 tabs: it reports `Unknown session record kind` or `Session has too many
