@@ -337,9 +337,9 @@ pub(super) struct State {
     /// Unopened files a Replace All opened: tab, label and matches found by
     /// the scan, compared with what was replaced.
     expect: Vec<(Option<TabId>, Arc<str>, u64)>,
-    /// The matches that the search before a Replace All found in each tab that
-    /// was asleep or not loaded. Nothing shows that the file of such a tab
-    /// changes, so what was replaced is compared with this.
+    /// The matches that the last Find found in each tab that was asleep or not
+    /// loaded, until they are replaced. Nothing shows that the file of such a
+    /// tab changes, so what a Replace All replaced is compared with this.
     found_at_rest: HashMap<TabId, u64>,
     /// Tabs that were not loaded when they were searched, with the text that
     /// was. Once such a tab is loaded, its results are of its document.
@@ -1148,16 +1148,11 @@ impl State {
                 self.results.live.clear();
                 self.unread.clear();
                 self.unopenable.clear();
+                self.found_at_rest.clear();
             }
-            self.found_at_rest.clear();
-            if same_search && run.request.operation == Operation::ReplaceAll {
-                let found = self.status.outcomes.iter().filter(|outcome| {
-                    outcome.message == COMPLETE
-                        && owner
-                            .state(outcome.tab)
-                            .is_some_and(|state| state.rest != super::session::Rest::Awake)
-                });
-                self.found_at_rest = found.map(|found| (found.tab, found.count)).collect();
+            if same_search && replacing {
+                // Others may have gone to sleep since the Find.
+                self.remember_found(owner);
             }
             let mut rows = std::mem::take(&mut self.status.rows);
             rows.error = None;
@@ -1325,13 +1320,15 @@ impl State {
                 self.status.counted = Some((token, Counts::default()));
             }
         }
+        if !replaced && !decorating {
+            self.remember_found(owner);
+        }
         if run.request.operation == Operation::ReplaceAll {
-            let found = std::mem::take(&mut self.found_at_rest);
             for outcome in &self.status.outcomes {
                 // The others were not reached, or say themselves why they
                 // were left as they are.
                 let reached = outcome.count != 0 || outcome.message == UNCHANGED;
-                if let Some(expected) = found.get(&outcome.tab)
+                if let Some(expected) = self.found_at_rest.get(&outcome.tab)
                     && reached
                     && *expected != outcome.count
                 {
@@ -1340,6 +1337,14 @@ impl State {
                         .push(changed_since(&label, outcome.count, *expected));
                 }
             }
+        }
+        if replaced {
+            // These have another text now.
+            for outcome in self.status.outcomes.iter().filter(|done| done.count != 0) {
+                self.found_at_rest.remove(&outcome.tab);
+            }
+        }
+        if run.request.operation == Operation::ReplaceAll {
             let expect = std::mem::take(&mut self.expect);
             let outcomes = self.status.outcomes.iter().filter(|_| !expect.is_empty());
             let counts: HashMap<TabId, u64> = outcomes
@@ -1780,6 +1785,18 @@ impl State {
             }
         }
         lost
+    }
+
+    /// Keep how many matches were found in the tabs that are asleep or not
+    /// loaded now, for [`Self::found_at_rest`].
+    fn remember_found(&mut self, owner: &Coordinator) {
+        let found = self.status.outcomes.iter().filter(|outcome| {
+            let state = owner.state(outcome.tab);
+            outcome.message == COMPLETE
+                && state.is_some_and(|state| state.rest != super::session::Rest::Awake)
+        });
+        self.found_at_rest
+            .extend(found.map(|found| (found.tab, found.count)));
     }
 
     /// What was found in tab `id` is of a text that is gone.

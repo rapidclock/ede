@@ -213,6 +213,8 @@ pub(super) struct Shared {
     quitting: Option<u64>,
     checkpoint_due: Instant,
     checkpoint_interval: Duration,
+    /// The last checkpoint failed, and the next one waits for its time.
+    checkpoint_waits: bool,
     checkpoint: Option<Checkpoint>,
     checkpoint_ack: Option<checkpoint::PendingAcknowledgement>,
     /// The scratch whose checkpoint started last. The tabs after it are next, so
@@ -275,6 +277,7 @@ impl Shared {
             quitting: None,
             checkpoint_due: Instant::now() + checkpoint_interval,
             checkpoint_interval,
+            checkpoint_waits: false,
             checkpoint: None,
             checkpoint_ack: None,
             checkpoint_turn: None,

@@ -192,10 +192,11 @@ impl Coordinator {
     }
 
     /// Store the scratches that have changed now and not when their time comes:
-    /// a search waits for them to sleep.
+    /// a search waits for them to sleep. After a failure the time stays.
     pub(in crate::editor) fn hasten_checkpoints(&mut self) {
         if let Some(shared) = &mut self.shared
             && shared.checkpoint_ack.is_none()
+            && !shared.checkpoint_waits
         {
             shared.checkpoint_due = Instant::now();
         }
@@ -273,6 +274,9 @@ impl Coordinator {
             return Ok(false);
         }
         let quitting = shared.quitting;
+        if let Some(shared) = &mut self.shared {
+            shared.checkpoint_waits = false;
+        }
         // From here on every tab is looked at, which is not done on every turn.
         // One that is no longer in use can have a claim: its text was lost.
         let all: Vec<_> = self.tabs.iter().map(|tab| tab.id).collect();
@@ -492,6 +496,7 @@ impl Coordinator {
     ) {
         let shared = self.shared.as_mut().expect("shared profile");
         shared.checkpoint_due = Instant::now() + shared.checkpoint_interval;
+        shared.checkpoint_waits = true;
         let quitting = shared.quitting.take();
         let message = if uncertain {
             format!("Scratch checkpoint acknowledgement pending: {error}")
@@ -1140,6 +1145,11 @@ mod tests {
                 message(local).starts_with("Scratch checkpoint failed: ")
             });
         }
+        // A search that waits for it has it tried again no sooner.
+        let due = |local: &Coordinator| local.shared.as_ref().unwrap().checkpoint_due;
+        let next = due(&local);
+        local.hasten_checkpoints();
+        assert_eq!(due(&local), next);
     }
 
     /// Hold scratch checkpoints far in the future so the test decides when they run.

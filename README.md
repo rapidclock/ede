@@ -408,7 +408,8 @@ apply are shown:
 
 A right-click on a row, or Shift+F10 in the list for the highlighted one, opens a
 menu. It has these actions, but for a tab neither **Details** nor **Move to
-Session**. Instead it can also close the tabs to the left or right of the tab.
+Session**. Instead it can also close the tabs to the left or right of the tab,
+unless a filter is set.
 Where Shift+F10 does not arrive, as in GNOME Terminal, Ptyxis, Xfce Terminal and
 in tmux in macOS's Terminal.app, bind another key to `tab_context_menu` in the
 `dialog` context.

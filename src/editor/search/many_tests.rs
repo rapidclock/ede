@@ -588,6 +588,43 @@ fn replace_all_names_the_tabs_whose_files_changed() {
     assert!(many.modified(opens_now));
 }
 
+/// What the search found stays known when its rows are dropped, and over a
+/// Replace All that was canceled.
+#[test]
+fn a_changed_file_is_named_after_a_look_or_a_cancel() {
+    let mut many = Many::new(300, 12);
+    many.until("they did not sleep", |worker| worker.awake.len() <= 12);
+    many.search(Operation::First);
+    let count = many.worker.search.status.rows.count;
+    let path = many.root.path().join("files/0207.txt");
+    fs::write(path, format!("{TEXT} {TEXT} {TEXT}\n")).unwrap();
+    let generation = many.worker.search.status.rows.generation;
+    let last = PageRequest {
+        generation,
+        start: count - 1,
+        jump: None,
+        navigation: None,
+    };
+    many.worker.action(Action::SearchPage(last)).unwrap();
+    many.until("its rows are still listed", |worker| {
+        worker.search.status.rows.count == count - 2
+    });
+    for cancel in ["before", "after"] {
+        many.start(Operation::ReplaceAll);
+        many.until("nothing was replaced", |worker| {
+            cancel == "before" || worker.search.status.changed >= 2
+        });
+        many.worker.action(Action::CancelSearch).unwrap();
+        many.settle();
+        assert_eq!(many.worker.search.status.notices, [""; 0], "{cancel}");
+    }
+    many.search(Operation::ReplaceAll);
+    assert_eq!(
+        many.worker.search.status.notices,
+        ["0207.txt changed since the search: replaced 3 of 2 matches"]
+    );
+}
+
 /// The rows of a tab that is not loaded go when its file has another text,
 /// whether they are drawn from the file or the tab is loaded.
 #[test]
