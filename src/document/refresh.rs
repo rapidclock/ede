@@ -206,6 +206,8 @@ impl RefreshTask {
             )?;
             store.original_longest = input
                 .store
+                .as_ref()
+                .ok_or(Error::CorruptStorage)?
                 .lock()
                 .map_err(|_| Error::CorruptStorage)?
                 .original_longest;
@@ -467,7 +469,7 @@ impl Document {
         if !prepared.verified
             || prepared.before.document() != self.id
             || prepared.before.revision() != self.revision()
-            || !Arc::ptr_eq(&prepared.before.store, &self.store)
+            || !prepared.before.is_of(&self.store)
             || (prepared.baseline.is_some() && self.is_dirty())
             || self.baseline != prepared.baseline
         {

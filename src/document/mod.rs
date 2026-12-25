@@ -7,6 +7,7 @@
 mod bitmap;
 mod cache;
 mod cleanup;
+mod closed;
 mod compact;
 mod history;
 mod index;
@@ -25,6 +26,7 @@ mod transaction;
 mod tree;
 mod types;
 
+pub use closed::{ClosedText, KeptText};
 #[doc(hidden)]
 pub use live::CaptureAdoption;
 pub(crate) use live::{Capture, CaptureFactory};

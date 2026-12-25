@@ -14,7 +14,6 @@ use std::{
     io::{self, Write},
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
 /// Explicit destination intent; no unconditional force-overwrite operation exists.
@@ -75,7 +74,7 @@ impl Document {
         snapshot: &Snapshot,
         target: SaveTarget,
     ) -> Result<SaveTask, Error> {
-        if snapshot.document() != self.id() || !Arc::ptr_eq(&snapshot.store, &self.store) {
+        if snapshot.document() != self.id() || !snapshot.is_of(&self.store) {
             return Err(Error::Closed);
         }
         Ok(SaveTask {
@@ -447,6 +446,7 @@ mod tests {
     use crate::document::{
         Edit, FaultInjector, OpenOptions, TextRange, platform::free_space_override,
     };
+    use std::sync::Arc;
 
     #[derive(Debug)]
     struct RetargetAtPublish {
