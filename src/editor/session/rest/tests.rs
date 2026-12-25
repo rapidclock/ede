@@ -422,6 +422,12 @@ fn run(kind: Kind, sleeping: bool) -> Vec<(String, Seen)> {
     } else if kind == Kind::Stdin {
         let (tab, mut writer) = stream(&mut worker);
         writer.write_all(sample().as_bytes()).unwrap();
+        // The view follows the text that arrives, but not text that arrives
+        // together with the end of the input.
+        let all = ("live".len() + sample().len()) as u64;
+        until(&mut worker, "the input did not arrive", |worker| {
+            worker.state(tab).unwrap().info.as_ref().unwrap().len == all
+        });
         drop(writer);
         until(&mut worker, "the input did not end", |worker| {
             worker.state(tab).unwrap().live.is_none()
@@ -1577,7 +1583,9 @@ fn an_idle_tab_costs_what_it_reserves() {
     let root = tempfile::tempdir().unwrap();
     let working = tempfile::tempdir().unwrap();
     let mut folder = root.path().to_owned();
-    while folder.as_os_str().len() < 3_500 {
+    // Leave room for one more folder and the name of the file.
+    let longest = usize::try_from(libc::PATH_MAX).unwrap() - 600;
+    while folder.as_os_str().len() < longest {
         folder.push("d".repeat(200));
     }
     fs::create_dir_all(&folder).unwrap();
