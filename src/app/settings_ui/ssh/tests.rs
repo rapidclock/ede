@@ -1006,6 +1006,30 @@ fn values_that_ssh_did_not_give_are_explained() {
     panel.until(|_| nix::sys::signal::kill(pid, None).is_err());
 }
 
+/// C7, C11: an `ssh` that never answers. The page says so by itself, and the
+/// settings are saved with a message.
+#[test]
+fn an_ssh_that_does_not_answer_stops_nothing() {
+    let fixture = Fixture::script("OpenSSH_9.6p1", "exec sleep 60\n");
+    let mut panel = Panel::new(Some(fixture.ssh()), TWO_TARGETS);
+    panel.enter(Spot::Target(0));
+    panel.enter(Spot::Effect);
+    panel.until(|panel| panel.draft().ssh.effect.is_some());
+    let page = panel.page().join("\n");
+    assert!(page.contains("ssh did not answer in 5 seconds"), "{page}");
+    panel.press(KeyCode::Esc);
+    panel.enter(Spot::Field(Field::Host));
+    panel.replace("first.lan");
+    panel.press(KeyCode::Enter);
+    panel.save();
+    let name = panel.draft().revision.ssh.targets[0].name.clone();
+    assert_eq!(
+        panel.message(),
+        format!("SSH options of {name} were not checked: ssh did not answer in 5 seconds")
+    );
+    assert!(panel.file().contains("host = \"first.lan\""));
+}
+
 /// The summary of what `ssh -G` prints, where its words need a translation.
 #[test]
 fn the_summary_puts_the_answer_of_ssh_in_words() {

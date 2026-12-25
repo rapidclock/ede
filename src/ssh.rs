@@ -54,6 +54,9 @@ use std::{
 /// How many targets are checked at the same time before a save.
 const CHECKS: usize = 4;
 
+/// How many targets without an answer a message names.
+const NAMED: usize = 3;
+
 /// The host name that Global options are checked with when no target is
 /// changed. The top-level domain `invalid` never exists.
 const NO_HOST: &str = "ede-check.invalid";
@@ -63,8 +66,8 @@ const NO_HOST: &str = "ede-check.invalid";
 pub(crate) struct Sources {
     /// The program, looked up on `PATH` when it holds no `/`.
     pub program: OsString,
-    /// The user's ssh config.
-    pub user: PathBuf,
+    /// The user's ssh config. A user without an account record has none.
+    pub user: Option<PathBuf>,
     /// The system's ssh config.
     pub system: PathBuf,
     /// The home folder that `~` and relative paths in an `Include` line are
@@ -80,14 +83,15 @@ impl Sources {
             .ok()
             .flatten()
             .map(|user| user.dir)
-            .unwrap_or_default();
+            .filter(|home| home.is_absolute());
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .filter(|home| !home.as_os_str().is_empty())
-            .unwrap_or_else(|| account.clone());
+            .or_else(|| account.clone())
+            .unwrap_or_default();
         Self {
             program: "ssh".into(),
-            user: account.join(".ssh/config"),
+            user: account.map(|home| home.join(".ssh/config")),
             system: "/etc/ssh/ssh_config".into(),
             home,
         }
@@ -169,12 +173,23 @@ impl Ssh {
     /// The hosts of the user's ssh config, in the order `ssh` reads them.
     pub(crate) fn hosts(&self) -> Vec<Host> {
         let sources = self.sources();
-        hosts::read(&sources.user, &sources.home)
+        let user = sources.user.as_deref();
+        user.map_or_else(Vec::new, |user| hosts::read(user, &sources.home))
     }
 
     /// Ask `ssh` what it would use for `name`, until `stop` says that nobody
     /// waits for the answer. Nothing connects.
     pub(crate) fn ask(&self, name: &str, config: &Config, stop: &dyn Fn() -> bool) -> Answer {
+        self.ask_until(name, config, Instant::now() + LIMIT, stop)
+    }
+
+    fn ask_until(
+        &self,
+        name: &str,
+        config: &Config,
+        until: Instant,
+        stop: &dyn Fn() -> bool,
+    ) -> Answer {
         let version = match self.found() {
             Found::Usable(version) => version,
             other => return Answer::Unavailable(other.problem().unwrap_or_default()),
@@ -184,7 +199,6 @@ impl Ssh {
         if let Err(reason) = options::check_name(name) {
             return Answer::Unavailable(reason);
         }
-        let until = Instant::now() + LIMIT;
         let mut place = Place::First;
         loop {
             let generated = match self.generate(config, place) {
@@ -229,12 +243,9 @@ impl Ssh {
     /// Write the configuration file for `config`.
     fn generate(&self, config: &Config, place: Place) -> Result<Generated, String> {
         let sources = self.sources();
-        let existing = |path: &Path| path.exists().then(|| path.to_owned());
-        let text = config.generate(
-            existing(&sources.user).as_deref(),
-            existing(&sources.system).as_deref(),
-            place,
-        )?;
+        let user = sources.user.as_deref().filter(|path| path.exists());
+        let system = Some(&*sources.system).filter(|path| path.exists());
+        let text = config.generate(user, system, place)?;
         let file = self
             .0
             .folder
@@ -248,7 +259,7 @@ impl Ssh {
 
     /// Let `ssh` check what `after` changes against `before`, ahead of saving
     /// it. Each new or changed target is checked, and the Global options when
-    /// they or the general drop time changed.
+    /// they or the general drop time changed. All of it ends within [`LIMIT`].
     ///
     /// Returns what the user should know although the change can be saved: that
     /// options were not checked, and why. An error is the first refusal.
@@ -272,6 +283,7 @@ impl Ssh {
         if names.is_empty() {
             return Ok(Vec::new());
         }
+        let until = Instant::now() + LIMIT;
         if let Some(problem) = self.found().problem() {
             return Ok(vec![format!("SSH options were not checked: {problem}")]);
         }
@@ -286,7 +298,11 @@ impl Ssh {
                         let Some((name, _)) = names.get(index) else {
                             break;
                         };
-                        let answer = self.ask(name, after, stop);
+                        let answer = if Instant::now() < until {
+                            self.ask_until(name, after, until, stop)
+                        } else {
+                            Answer::Late
+                        };
                         if matches!(answer, Answer::Refused(_)) {
                             refused.store(true, Ordering::Release);
                         }
@@ -321,9 +337,14 @@ impl Ssh {
             }
         }
         if !late.is_empty() {
+            let more = late.len().saturating_sub(NAMED);
+            late.truncate(NAMED);
+            let mut names = late.join(", ");
+            if more > 0 {
+                names.push_str(&format!(" and {more} more"));
+            }
             notes.push(format!(
-                "SSH options of {} were not checked: {}",
-                late.join(", "),
+                "SSH options of {names} were not checked: {}",
                 probe::NO_ANSWER
             ));
         }

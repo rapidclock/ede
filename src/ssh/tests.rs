@@ -85,7 +85,7 @@ impl Fixture {
             ),
             Sources {
                 program: self.program.clone(),
-                user: self.home.join(".ssh/config"),
+                user: Some(self.home.join(".ssh/config")),
                 system: self.root.path().join("system"),
                 home: self.home.clone(),
             },
@@ -670,6 +670,49 @@ fn an_ssh_that_does_not_answer_is_ended() {
     assert_eq!(fixture.left(), 0);
 }
 
+/// The limit is for a whole check, however many targets changed.
+#[test]
+fn many_targets_share_one_limit() {
+    let fixture = Fixture::script("OpenSSH_9.6", "echo $$ >> \"$0.runs\"\nsleep 60\n");
+    let many: Vec<_> = (0..12).map(|n| target(&format!("t{n}"))).collect();
+    let before = config([], &[]);
+    let started = Instant::now();
+    assert_eq!(
+        fixture.ssh().check(&before, &config(many, &[]), &|| false),
+        Ok(vec![
+            "SSH options of t0, t1, t2 and 9 more were not checked: \
+             ssh did not answer in 5 seconds"
+                .into()
+        ])
+    );
+    let took = started.elapsed();
+    assert!(took >= LIMIT && took < LIMIT * 2, "{took:?}");
+    assert_eq!(runs(&fixture).len(), 4);
+}
+
+/// A user without an account record has no ssh config, and least of all one in
+/// the folder that ede was started in.
+#[test]
+fn there_can_be_no_ssh_config() {
+    let fixture = Fixture::script("OpenSSH_9.6", "cp \"$2\" \"$0.file\"\n");
+    fixture.user("Host web1\n");
+    let mut sources = fixture.ssh().sources().clone();
+    sources.user = None;
+    let folder = Folder::within(
+        WorkingFolder::at(fixture.root.path().join("i/work")),
+        None,
+        &fixture.home,
+    );
+    let ssh = Ssh::with_sources(folder, sources);
+    assert_eq!(ssh.hosts(), []);
+    ssh.ask("nas", &config([target("nas")], &[]), &|| false);
+    let file = fs::read_to_string(fixture.root.path().join("ssh.file")).unwrap();
+    assert!(
+        file.contains("Host nas") && !file.contains("Include"),
+        "{file}"
+    );
+}
+
 fn runs(fixture: &Fixture) -> Vec<nix::unistd::Pid> {
     fs::read_to_string(fixture.root.path().join("ssh.runs"))
         .unwrap_or_default()
@@ -698,8 +741,13 @@ fn quitting_ends_what_runs() {
     assert!(nix::sys::signal::kill(runs(&fixture)[0], None).is_err());
     assert_eq!(asking.join().unwrap(), Answer::Late);
     assert_eq!(fixture.left(), 0);
-    ssh.ask("web1", &config([], &[]), &|| false);
+    // The registry removes the folder now. Nothing makes a new one.
+    let instance = fixture.root.path().join("i");
+    folder::remove(&instance).unwrap();
+    let answer = ssh.ask("web1", &config([], &[]), &|| false);
+    assert!(matches!(answer, Answer::Unavailable(_)), "{answer:?}");
     assert_eq!(runs(&fixture).len(), 1);
+    assert!(!instance.join("s").exists());
 }
 
 /// At most four run at the same time, and the first refusal ends the check.

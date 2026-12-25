@@ -1018,6 +1018,8 @@ that your ssh config adds, and **All values (N) ›** the complete answer of
 `ssh`.
 
 ede reads your ssh config and the files that it includes, and never writes them.
+As for `ssh`, it is the one in the home folder of your account, also when `$HOME`
+names another folder. `~` on an `Include` line follows `$HOME`.
 **[Add ede options for this host]** on the page of a host from your ssh config
 makes a target of the same name. The host's own entry stays in effect after it.
 
@@ -1043,11 +1045,16 @@ terminal: `RemoteCommand`, `RequestTTY`, `EscapeChar`, `ClearAllForwardings`,
 `ForkAfterAuthentication`, `ControlMaster`, `ControlPath` and `ControlPersist`.
 Settings refuses them, as it does `LocalForward`, `RemoteForward`,
 `DynamicForward`, `Tunnel`, `TunnelDevice`, `LocalCommand` and `SessionType`.
+It also refuses `ServerAliveInterval` and `ServerAliveCountMax`, for which there
+is the drop time, `Host`, `Match` and `Include`, which are no options, and in a
+target `HostName`, `Port` and `User`, which have rows of their own.
 
 **Save** asks `ssh` about the options that you changed, without connecting.
 When `ssh` refuses one, nothing is saved, and its message is shown under that
 row. When `ssh` is missing or does not answer in 5 seconds, the settings are
-saved, and a message says that they were not checked.
+saved, and a message says that they were not checked. For this check, and for
+**Values in effect**, `ssh` reads your ssh config as it always does, so a
+command on a `Match exec` line there runs.
 
 In `config.toml`:
 

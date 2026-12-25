@@ -196,8 +196,7 @@ impl Reader<'_> {
     }
 }
 
-/// The files that fit `pattern`, sorted. `ssh` uses the same function of the
-/// system, so both find the same files.
+/// The files that fit `pattern`, sorted, as `ssh` reads them.
 fn expand(pattern: &Path) -> Vec<PathBuf> {
     let Ok(pattern) = CString::new(pattern.as_os_str().as_bytes()) else {
         return Vec::new();
