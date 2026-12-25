@@ -306,12 +306,12 @@ impl AppState {
         if key.kind == KeyEventKind::Release {
             return;
         }
-        // A key that is still held from before is no answer.
-        let is_held = key.kind == KeyEventKind::Repeat;
         let is_shown = !layout.too_small();
         if let Some(ch) = text(key) {
+            // A Space that is still held from before is no answer. Commands
+            // such as those of Enter and Escape do not repeat either.
             let is_typed = self.question().map(|dialog| dialog.focus) == Some(Spot::Field);
-            if is_shown && (is_typed || !is_held) {
+            if is_shown && (is_typed || key.kind == KeyEventKind::Press) {
                 let mut bytes = [0; 4];
                 self.question_type(ch.encode_utf8(&mut bytes));
                 wipe(&mut bytes);
@@ -327,14 +327,7 @@ impl AppState {
             });
             return;
         }
-        let answers = |command: &Command| {
-            matches!(
-                command,
-                Command::Cancel | Command::Newline | Command::Activate
-            )
-        };
-        let command = self.settings.applied.map.command(Context::Dialog, key);
-        if let Some(command) = command.filter(|command| !is_held || !answers(command)) {
+        if let Some(command) = self.settings.applied.map.command(Context::Dialog, key) {
             self.question_command(command, layout);
         }
     }
@@ -1233,6 +1226,11 @@ mod tests {
             chars.all(|ch| !ch.is_control() && !crate::text::is_bidi_format(ch))
         };
         assert!(buffer.content.iter().all(is_plain));
+        let screen = window.screen().join("\n");
+        assert!(
+            screen.contains("<U+001B>[2J<U+202E>code<U+0007>:"),
+            "{screen}"
+        );
         assert!(
             window
                 .dialog()
