@@ -410,6 +410,9 @@ pub(crate) enum RowState {
 /// Below this width, a field's buttons are on a line of their own.
 pub(crate) const WIDE: u16 = 70;
 
+/// A text up to this width takes one line on every page.
+const ONE_LINE: usize = 32;
+
 /// The questions that are being answered on other threads.
 #[derive(Debug, Default)]
 struct Asked {
@@ -594,6 +597,17 @@ impl Pane {
     }
 }
 
+/// The options on the page `view`: the Global ones, or those of its target.
+fn options_of(revision: &Revision, view: View) -> Option<&Options> {
+    match view {
+        View::Global => Some(&revision.ssh.options),
+        view => match view.of()? {
+            Of::Target(index) => Some(&revision.ssh.targets.get(index)?.options),
+            Of::Host(_) => None,
+        },
+    }
+}
+
 /// Run `ask` on a thread of its own. Nothing waits for it, also not at the end
 /// of ede.
 fn spawn(ask: impl FnOnce() + Send + 'static) -> bool {
@@ -756,7 +770,7 @@ impl Draft {
     }
 
     /// Carry the SSH pages over to the settings that were just loaded, saved or
-    /// discarded. `names` are those of the targets before.
+    /// discarded. `before` holds the settings that were shown until now.
     pub(super) fn renew_ssh(&mut self, mut pane: Pane, before: &Revision) {
         let place = |index: usize| {
             let name = &before.ssh.targets.get(index)?.name;
@@ -769,7 +783,18 @@ impl Draft {
             View::All(Of::Target(index)) => place(index).map(|at| View::All(Of::Target(at))),
             view => Some(view),
         };
-        let cursor = pane.cursor;
+        // The cursor stays on its target or option too.
+        let cursor = match pane.cursor {
+            Spot::Target(index) => place(index).map(Spot::Target),
+            Spot::Option(slot) => view.and_then(|view| {
+                let value = options_of(before, pane.view)?.at(slot)?;
+                let mut values = options_of(&self.revision, view)?.values();
+                let same = values.find(|(_, key, text)| (*key, *text) == value);
+                same.map(|(slot, ..)| Spot::Option(slot))
+            }),
+            _ => None,
+        };
+        pane.cursor = cursor.unwrap_or(pane.cursor);
         // The values in effect are asked for again.
         pane.effect = None;
         pane.asked.values = None;
@@ -777,8 +802,7 @@ impl Draft {
         pane.stale = true;
         pane.view = view.unwrap_or_default();
         self.ssh = pane;
-        let index = self.ssh_spots().iter().position(|spot| *spot == cursor);
-        self.settle_ssh(index.unwrap_or(0));
+        self.settle_ssh(0);
     }
 
     fn target(&self) -> Option<(usize, &Target)> {
@@ -790,13 +814,11 @@ impl Draft {
 
     /// The options on the page: the Global ones, or those of the target.
     fn ssh_options(&self) -> (Scope, Option<&Options>) {
-        match self.ssh.view {
-            View::Global => (Scope::Global, Some(&self.revision.ssh.options)),
-            _ => (
-                Scope::Target,
-                self.target().map(|(_, target)| &target.options),
-            ),
-        }
+        let scope = match self.ssh.view {
+            View::Global => Scope::Global,
+            _ => Scope::Target,
+        };
+        (scope, options_of(&self.revision, self.ssh.view))
     }
 
     /// The values in the list of options, without those that have a row of
@@ -833,12 +855,23 @@ impl Draft {
             .collect()
     }
 
-    /// Which lines of the page are rows for the cursor, and where it is.
-    fn ssh_places(&self) -> (Vec<Option<Spot>>, Spot) {
+    /// What decides where the rows of the page are and what a click on them
+    /// is about: the rows, the names of the hosts, the texts that can need
+    /// more than one line, and the cursor.
+    fn ssh_places(&self) -> (Vec<(Option<Spot>, String)>, Spot) {
         let rows = self.ssh_content().into_iter();
         let places = rows.map(|row| match row {
-            Row::Spot(spot) => Some(spot),
-            _ => None,
+            Row::Spot(spot @ Spot::Host(index)) => {
+                let name = self.ssh.name(Of::Host(index), &self.revision);
+                (Some(spot), name.unwrap_or_default().to_owned())
+            }
+            Row::Spot(spot) => (Some(spot), String::new()),
+            Row::Heading(text) | Row::Note(text) | Row::Problem(text) | Row::Error(text)
+                if text.width() > ONE_LINE =>
+            {
+                (None, text)
+            }
+            _ => (None, String::new()),
         });
         (places.collect(), self.ssh.cursor)
     }
@@ -974,13 +1007,19 @@ impl Draft {
         (at + more + 1).saturating_sub(usize::from(height)).min(at)
     }
 
+    /// What is wrong with the text in the open field.
+    pub(crate) fn ssh_error(&self) -> Option<&str> {
+        let open = matches!(self.page, Page::Edit(Operation::Ssh(_)));
+        self.feedback.as_deref().filter(|_| open)
+    }
+
     /// What is wrong with a row: with what was just typed there, or with what
     /// `ssh` refused.
     fn row_error(&self, spot: Spot) -> Option<&str> {
         if let Page::Edit(Operation::Ssh(edit)) = self.page
             && edit.spot() == spot
         {
-            return self.feedback.as_deref();
+            return self.ssh_error();
         }
         let refusal = self.ssh.refusal.as_ref()?;
         let refused = self.refused_row(refusal.origin.as_ref()?)?;

@@ -19,7 +19,11 @@ use ratatui::{
     text::{Line, Span as StyledSpan},
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
-use std::{ops::Range, sync::Arc};
+use std::{
+    hash::{DefaultHasher, Hash, Hasher},
+    ops::Range,
+    sync::Arc,
+};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 mod folder;
@@ -849,11 +853,14 @@ impl LayoutSnapshot {
             ),
             Some(Modal::Recovery(dialog)) => (8, dialog.revision),
             Some(Modal::DiscardRecovery(dialog, _)) => (9, dialog.revision),
-            Some(Modal::Settings) => (
-                15,
-                app.settings_feedback()
-                    .map_or(0, |text| text.width() as u64),
-            ),
+            Some(Modal::Settings) => {
+                let footer = app.settings_feedback().map_or(0, UnicodeWidthStr::width);
+                // The lines of the text push the rows below them down.
+                let mut row = DefaultHasher::new();
+                let draft = app.settings_ui.as_deref();
+                draft.and_then(|draft| draft.ssh_error()).hash(&mut row);
+                (15, row.finish().rotate_left(16) ^ footer as u64)
+            }
         };
         let (picker_revision, picker_request) = match app.surface() {
             Some(Modal::Open(dialog)) => (dialog.revision, dialog.generation),

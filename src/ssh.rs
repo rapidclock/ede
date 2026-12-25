@@ -76,15 +76,18 @@ pub(crate) struct Sources {
 }
 
 impl Sources {
-    /// The sources of the user who runs ede. The home folder is the one of
-    /// the account record, as for `ssh` itself.
+    /// The sources of the user who runs ede.
     fn of_user() -> Self {
-        let account = User::from_uid(getuid())
-            .ok()
-            .flatten()
-            .map(|user| user.dir)
-            .filter(|home| home.is_absolute());
-        let home = std::env::var_os("HOME")
+        let account = User::from_uid(getuid()).ok().flatten();
+        Self::of(account.map(|user| user.dir), std::env::var_os("HOME"))
+    }
+
+    /// The sources for a user with the home folder `account` in the account
+    /// record, where `ssh` too looks for the config, and `home` in `HOME`.
+    fn of(account: Option<PathBuf>, home: Option<OsString>) -> Self {
+        // `ssh` would take a relative one from the folder ede runs in.
+        let account = account.filter(|home| home.is_absolute());
+        let home = home
             .map(PathBuf::from)
             .filter(|home| !home.as_os_str().is_empty())
             .or_else(|| account.clone())

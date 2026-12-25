@@ -518,7 +518,7 @@ fn deliver_clipboard(
 }
 
 /// Keep displayed controls and focus consistent after asynchronous or timer-driven transitions.
-fn reconcile_layout(area: Rect, app: &mut AppState, layout: &mut LayoutSnapshot) {
+pub(crate) fn reconcile_layout(area: Rect, app: &mut AppState, layout: &mut LayoutSnapshot) {
     if layout.area != area || layout.signature != LayoutSnapshot::signature(app) {
         let mut next = LayoutSnapshot::for_app(area, app, layout.generation.wrapping_add(1));
         next.keep_document(layout);

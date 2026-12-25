@@ -2,7 +2,10 @@
 //! page and the settings file are looked at.
 
 use super::*;
-use crate::{command::Command, input::Input, settings::Location, ssh::tests::Fixture};
+use crate::{
+    command::Command, input::Input, runtime::reconcile_layout, settings::Location,
+    ssh::tests::Fixture,
+};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, layout::Rect, style::Color};
 use std::{
@@ -18,6 +21,9 @@ const SMALL_AREA: Rect = Rect::new(0, 0, 40, 8);
 struct Panel {
     app: AppState,
     area: Rect,
+    /// The layout on the screen. As in the program, a new one is made only
+    /// when the state says that it changed.
+    shown: LayoutSnapshot,
     config: tempfile::TempDir,
 }
 
@@ -31,6 +37,7 @@ impl Panel {
         app.settings.startup(&app.config_location);
         app.ssh = ssh;
         let mut panel = Self {
+            shown: LayoutSnapshot::for_app(WIDE_AREA, &app, 1),
             app,
             area: WIDE_AREA,
             config,
@@ -67,9 +74,8 @@ impl Panel {
     }
 
     fn layout(&mut self) -> LayoutSnapshot {
-        let layout = LayoutSnapshot::for_app(self.area, &self.app, 1);
-        self.app.sync_layout(&layout);
-        layout
+        reconcile_layout(self.area, &mut self.app, &mut self.shown);
+        self.shown.clone()
     }
 
     fn draw(&mut self) -> Buffer {
@@ -172,15 +178,19 @@ impl Panel {
             MouseEventKind::Down(MouseButton::Left),
             MouseEventKind::Up(MouseButton::Left),
         ] {
-            let layout = self.layout();
-            let mouse = MouseEvent {
-                kind,
-                column,
-                row,
-                modifiers: KeyModifiers::NONE,
-            };
-            self.app.input(Input::Pointer(mouse), &layout);
+            self.mouse(kind, (column, row));
         }
+    }
+
+    fn mouse(&mut self, kind: MouseEventKind, (column, row): (u16, u16)) {
+        let layout = self.layout();
+        let mouse = MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        self.app.input(Input::Pointer(mouse), &layout);
     }
 
     /// Put the cursor on `spot` and press Enter.
@@ -188,6 +198,7 @@ impl Panel {
         let draft = self.app.settings_ui.as_deref_mut().unwrap();
         draft.ssh.cursor = spot;
         draft.ssh.removing = false;
+        draft.generation += 1;
         self.app.focus = Some(draft.focus());
         self.press(KeyCode::Enter);
     }
@@ -615,7 +626,14 @@ fn a_target_is_deleted_after_a_question() {
         "Cancel is chosen"
     );
 
+    // A click on the page in the sidebar is no answer. The question goes.
     panel.press(KeyCode::Delete);
+    panel.click(Control::SettingsGroup(Group::Ssh(SshPage::Targets)));
+    assert_eq!(panel.draft().page, Page::List);
+    assert_eq!(panel.draft().revision.ssh.targets.len(), 2);
+
+    panel.enter(Spot::AddTarget);
+    panel.keys(&[KeyCode::Esc, KeyCode::Down, KeyCode::Delete]);
     assert_eq!(panel.draft().page, Page::SshDelete(Spot::Target(0)));
     panel.click(Control::SettingsButton(Button::RowDelete));
     assert_eq!(
@@ -1363,6 +1381,21 @@ fn a_page_stays_open_while_its_target_exists() {
     panel.until(|panel| panel.draft().revision.ssh.targets.len() == 1);
     assert!(panel.title().contains("nas › More options"));
     assert_eq!(panel.page()[1], "[ - ] Compression               yes");
+    // So does the cursor, on its option and on its target.
+    panel.press(KeyCode::Down);
+    let more = nas_only.to_owned() + "AddKeysToAgent = \"yes\"\n";
+    let more = format!("[[ssh.targets]]\nname = \"first\"\n\n{more}");
+    fs::write(panel.config.path().join("config.toml"), more).unwrap();
+    panel.command(Command::ReloadSettings);
+    panel.until(|panel| panel.draft().revision.ssh.targets.len() == 2);
+    assert_eq!(panel.page()[2], "[ - ]>Compression               yes");
+    panel.keys(&[KeyCode::Esc, KeyCode::Esc]);
+    fs::write(panel.config.path().join("config.toml"), nas_only).unwrap();
+    panel.command(Command::ReloadSettings);
+    panel.until(|panel| panel.draft().revision.ssh.targets.len() == 1);
+    let nas = Control::SettingsSsh(Spot::Target(0));
+    assert_eq!(panel.app.focus, Some(nas));
+    panel.press(KeyCode::Enter);
     fs::write(panel.config.path().join("config.toml"), "").unwrap();
     panel.command(Command::ReloadSettings);
     panel.until(|panel| panel.draft().revision.ssh.targets.is_empty());
@@ -1402,6 +1435,34 @@ fn hosts_that_come_in_keep_the_cursor_on_its_host() {
     assert_eq!(pane.cursor, Spot::Value(3));
     pane.take_hosts(vec![host("a")]);
     assert_eq!((pane.view, pane.cursor), (View::Targets, Spot::AddTarget));
+}
+
+/// A click that is being made while other hosts come in opens none of them,
+/// also when there are as many as before. One on a button is not lost.
+#[test]
+fn hosts_that_come_in_do_not_take_a_click() {
+    let Some(fixture) = Fixture::real() else {
+        return;
+    };
+    fixture.user("Host a\nHost b\n");
+    let mut panel = Panel::new(Some(fixture.ssh()), "");
+    let host = Control::SettingsSsh(Spot::Host(0));
+    for (text, control, opens) in [
+        ("Host b\nHost a\n", host, false),
+        ("Host b\nHost a\n", host, true),
+    ] {
+        fixture.user(text);
+        let area = panel.layout().target_area(control).unwrap();
+        let place = (area.x + 1, area.y);
+        panel.mouse(MouseEventKind::Down(MouseButton::Left), place);
+        panel.app.settings_ui.as_deref_mut().unwrap().ssh.stale = true;
+        panel.until(|panel| {
+            let pane = &panel.draft().ssh;
+            !pane.stale && pane.asked.computer.is_none()
+        });
+        panel.mouse(MouseEventKind::Up(MouseButton::Left), place);
+        assert_eq!(panel.draft().ssh.view == View::Host(0), opens);
+    }
 }
 
 /// C11: Tab goes from the row with the cursor to the footer and the sidebar,

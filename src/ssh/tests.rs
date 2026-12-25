@@ -697,6 +697,20 @@ fn many_targets_share_one_limit() {
 /// the folder that ede was started in.
 #[test]
 fn there_can_be_no_ssh_config() {
+    let of = |account: Option<&str>, home: Option<&str>| {
+        let sources = Sources::of(account.map(Into::into), home.map(Into::into));
+        (sources.user, sources.home)
+    };
+    let file = || Some(PathBuf::from("/home/a/.ssh/config"));
+    assert_eq!(of(Some("/home/a"), Some("/b")), (file(), "/b".into()));
+    for home in [None, Some("")] {
+        assert_eq!(of(Some("/home/a"), home), (file(), "/home/a".into()));
+    }
+    for account in [None, Some(""), Some("a")] {
+        assert_eq!(of(account, Some("/b")), (None, "/b".into()));
+        assert_eq!(of(account, None), (None, "".into()));
+    }
+
     let fixture = Fixture::script("OpenSSH_9.6", "cp \"$2\" \"$0.file\"\n");
     fixture.user("Host web1\n");
     let mut sources = fixture.ssh().sources().clone();
