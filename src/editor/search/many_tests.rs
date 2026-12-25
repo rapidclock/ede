@@ -242,6 +242,23 @@ impl Many {
         })
     }
 
+    /// Whether tab `n` has unsaved changes.
+    fn modified(&self, n: usize) -> bool {
+        let state = self.worker.state(self.tabs[n]).unwrap();
+        state.info.as_ref().is_some_and(|info| info.dirty)
+    }
+
+    /// The text of tab `n`, which is shown for it.
+    fn contents(&mut self, n: usize) -> String {
+        self.worker.switch_tab(self.tabs[n]).unwrap();
+        contents(&mut self.worker)
+    }
+
+    fn undo(&mut self) {
+        let undo = Action::Command(Command::Undo);
+        self.worker.action(undo).unwrap();
+    }
+
     fn failures(&self) -> Vec<Event> {
         let events = self.events.try_iter();
         events
@@ -330,4 +347,192 @@ fn a_search_goes_through_thousands_of_tabs() {
     });
     assert_eq!(many.count(Rest::Asleep), CHANGED.len() + 1);
     assert!(many.most < 100, "{} files were open", many.most);
+}
+
+/// Replace All loads and wakes only the tabs that have a match. It changes each
+/// in one step of undo, and lets them sleep, also while the result list is open.
+#[test]
+fn replace_all_changes_only_tabs_with_a_match() {
+    let mut many = Many::new(2_000, 12);
+    many.until("they did not sleep", |worker| worker.awake.len() <= 12);
+    let matching: Vec<_> = many.matching().collect();
+    assert_eq!(matching.len(), 30);
+    let unread = many.count(Rest::NotLoaded);
+    let loaded = matching
+        .iter()
+        .filter(|n| many.rest(**n) == Rest::NotLoaded);
+    let loaded = loaded.count();
+    many.search(Operation::First);
+    // The first match, in a tab of its own, is on the screen now.
+    many.most = 0;
+    many.search(Operation::ReplaceAll);
+
+    let status = &many.worker.search.status;
+    assert_eq!(status.changed, 30);
+    assert_eq!(status.rows.count, status.processed);
+    assert_eq!(many.count(Rest::NotLoaded), unread - loaded);
+    for n in 0..2_000 {
+        let changed = matching.contains(&n) || CHANGED.contains(&n);
+        assert_eq!(many.modified(n), changed, "tab {n}");
+    }
+    many.until("the changed tabs stay awake", |worker| {
+        worker.awake.len() <= 12
+    });
+    let rows = many.rows();
+    assert!(rows.iter().all(|row| row.3.contains("[needle]")));
+    let page = &many.worker.search.status.rows.page;
+    assert!(page.iter().all(|row| row.change == Some("Replaced")));
+    assert!(many.worker.awake.len() <= 12, "drawing the list woke tabs");
+    assert!(many.most < 100, "{} files were open", many.most);
+
+    for n in matching {
+        let after = many.contents(n);
+        many.undo();
+        let before = contents(&mut many.worker);
+        let label = many.worker.label_of(many.tabs[n]);
+        let listed = rows.iter().filter(|row| *row.0 == *label);
+        assert_eq!(before.matches(TEXT).count(), listed.count());
+        assert!(after == before.replace(TEXT, "thread"), "tab {n}");
+        assert_eq!(many.modified(n), CHANGED.contains(&n), "tab {n}");
+    }
+    assert!(many.failures().is_empty());
+}
+
+/// A canceled Replace All says what it has done, and does no more.
+#[test]
+fn a_canceled_replace_all_leaves_the_other_tabs() {
+    let mut many = Many::new(600, 12);
+    many.start(Operation::ReplaceAll);
+    many.until("nothing was replaced", |worker| {
+        worker.search.status.changed >= 3
+    });
+    many.worker.action(Action::CancelSearch).unwrap();
+    many.settle();
+    let status = &many.worker.search.status;
+    let (changed, processed) = (status.changed, status.processed);
+    let message = format!("Cancelled; {processed} processed; {changed} changed documents");
+    assert_eq!(status.message, message);
+    let matching: Vec<_> = many.matching().collect();
+    assert!((3..=4).contains(&changed) && matching.len() > 10);
+    let outcomes = many.outcomes();
+    let of = |n: &usize| outcomes[*n].1.starts_with("Replaced");
+    let done: Vec<_> = matching.iter().copied().filter(of).collect();
+    assert_eq!(done, matching[..changed]);
+    for n in &matching[changed..] {
+        assert_eq!(outcomes[*n], (0, "Unprocessed"));
+        assert_eq!(many.modified(*n), CHANGED.contains(n), "tab {n}");
+    }
+}
+
+/// The session of a folder with `open` files open and `closed` that are not,
+/// which all have a match.
+fn folder(open: usize, closed: usize) -> Many {
+    let root = tempfile::tempdir().unwrap();
+    let files = root.path().join("files");
+    fs::create_dir(&files).unwrap();
+    let paths = (0..open + closed).map(|n| {
+        let path = files.join(format!("{n:04}.txt"));
+        fs::write(&path, format!("{TEXT} {n}\n")).unwrap();
+        path
+    });
+    let paths: Vec<_> = paths.collect();
+    let (mut worker, events) = window(root.path(), 12);
+    worker.add_files(paths[..open].to_vec());
+    let named = worker.session_files();
+    let tabs = paths[..open].iter().map(|path| named[path.as_path()]);
+    Many {
+        tabs: tabs.collect(),
+        root,
+        worker,
+        events,
+        most: 0,
+    }
+}
+
+impl Many {
+    /// Replace all in the tabs and the other files of the folder.
+    fn replace_folder(&mut self) {
+        let folder = Scope {
+            root: self.root.path().join("files"),
+            show_hidden: false,
+        };
+        for (operation, count) in [(Operation::List, Some(1)), (Operation::ReplaceAll, None)] {
+            let request = SearchRequest {
+                folder: Some(folder.clone()),
+                count,
+                ..request(operation)
+            };
+            self.worker.action(Action::Search(request)).unwrap();
+            self.settle();
+        }
+    }
+
+    /// Leave room for only `left` more tabs with unsaved changes.
+    fn fill_claims(&mut self, left: usize) {
+        self.worker.fill_claims(self.tabs[0], left);
+    }
+}
+
+/// Files that are not open become tabs, as many as there are.
+#[test]
+fn replace_all_opens_hundreds_of_files() {
+    let mut many = folder(100, 400);
+    many.replace_folder();
+    let status = &many.worker.search.status;
+    assert_eq!(status.rows.error, None);
+    assert_eq!((status.changed, status.processed), (500, 500));
+    assert!(status.notices.is_empty(), "{:?}", status.notices);
+    let mut files: Vec<_> = many.worker.session_files().into_iter().collect();
+    files.sort_unstable_by_key(|(path, _)| *path);
+    assert_eq!(files.len(), 500);
+    many.tabs = files.into_iter().map(|(_, tab)| tab).collect();
+    assert!((0..500).all(|n| many.modified(n)));
+    many.until("the changed tabs stay awake", |worker| {
+        worker.awake.len() <= 12
+    });
+    assert_eq!(many.count(Rest::NotLoaded), 0);
+    many.most = many.open_files();
+    let rows = many.rows();
+    for n in [0, 99, 100, 499] {
+        let label = many.worker.label_of(many.tabs[n]);
+        let row = rows.iter().find(|row| *row.0 == *label).unwrap();
+        assert_eq!(row.3, format!("[needle] {n}"));
+        assert_eq!(many.contents(n), format!("thread {n}\n"));
+    }
+    assert!(many.most < 100, "{} files were open", many.most);
+}
+
+/// A Replace All that would leave more tabs with unsaved changes than one
+/// window can have changes nothing.
+#[test]
+fn replace_all_counts_the_tabs_that_it_changes() {
+    let refusal = "Too many files: 10 would be changed, 8 more can hold unsaved changes. \
+                   Save tabs or narrow the search.";
+    for closed in [0, 6] {
+        // One tab more has unsaved changes already, so it does not count.
+        let mut many = folder(11 - closed, closed);
+        many.worker.switch_tab(many.tabs[0]).unwrap();
+        let insert = Action::Insert("more ".into());
+        many.worker.action(insert).unwrap();
+        many.fill_claims(8);
+        let tabs = many.worker.tabs.len();
+        many.replace_folder();
+        let status = &many.worker.search.status;
+        assert_eq!(status.message, refusal);
+        assert_eq!(status.rows.error.as_deref(), Some(refusal));
+        assert_eq!((status.changed, status.processed), (0, 0));
+        assert_eq!(many.worker.tabs.len(), tabs, "no file was opened");
+        assert!((1..many.tabs.len()).all(|n| !many.modified(n)));
+        assert_eq!(many.contents(0), format!("more {TEXT} 0\n"));
+
+        // Four have no match any more, so it would change six of them.
+        for n in 7..11 {
+            let file = many.root.path().join(format!("files/{n:04}.txt"));
+            fs::write(file, "nothing\n").unwrap();
+        }
+        many.replace_folder();
+        let status = &many.worker.search.status;
+        assert_eq!(status.rows.error, None);
+        assert_eq!((status.changed, status.processed), (7, 7));
+    }
 }

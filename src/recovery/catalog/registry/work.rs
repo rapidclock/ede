@@ -205,6 +205,24 @@ impl Registry {
         MAX_CLAIMS.saturating_sub(self.state.claims.len())
     }
 
+    /// Protect as many tabs beside `at` as leave room for `left` more, in memory
+    /// only, for tests of the limit.
+    #[cfg(test)]
+    pub(crate) fn fill_claims(&mut self, at: TabAuthority, left: usize) {
+        while self.claims_left() > left {
+            let id = Id::fresh().unwrap();
+            self.state.claims.insert(
+                id,
+                Claim {
+                    at: TabAuthority { id, ..at },
+                    dirty: true,
+                    transition: None,
+                    destination: None,
+                },
+            );
+        }
+    }
+
     fn claim_work(
         &mut self,
         at: TabAuthority,
@@ -653,19 +671,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (mut registry, at) = fixture(directory.path());
         registry.claim(at, None, Work::Dirty).unwrap();
-        // Fill the rest of the table in memory; only the limit is under test.
-        while registry.state.claims.len() < MAX_CLAIMS {
-            let id = Id::fresh().unwrap();
-            registry.state.claims.insert(
-                id,
-                Claim {
-                    at: TabAuthority { id, ..at },
-                    dirty: true,
-                    transition: None,
-                    destination: None,
-                },
-            );
-        }
+        registry.fill_claims(at, 0);
         let session = at.session;
         let other = transact_tab(
             &mut registry,

@@ -1035,6 +1035,18 @@ impl Coordinator {
         Ok(Some(left))
     }
 
+    /// Leave room for only `left` more tabs with unsaved changes, next to `id`.
+    #[cfg(test)]
+    pub(super) fn fill_claims(&self, id: TabId, left: usize) {
+        let tab = self.tabs.with_id(id).and_then(|tab| tab.shared.as_ref());
+        let at = TabAuthority::from(&tab.unwrap().row);
+        let fill = move |registry: &mut crate::recovery::catalog::registry::Registry| {
+            registry.fill_claims(at, left);
+            Ok(())
+        };
+        self.shared.as_ref().unwrap().profile.call(fill).unwrap();
+    }
+
     /// The number of the stored text that tab `id` has been loaded from.
     pub(super) fn loaded_content(&self, id: TabId) -> Option<u64> {
         let tab = self.tabs.with_id(id)?.shared.as_ref()?;
