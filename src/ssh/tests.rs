@@ -4,7 +4,10 @@
 use super::options::{Options, Scope, Slot, Target};
 use super::*;
 use crate::working_folder::WorkingFolder;
-use std::{fs, os::unix::ffi::OsStrExt, os::unix::fs::MetadataExt, os::unix::fs::PermissionsExt};
+use std::{
+    fs, os::unix::ffi::OsStrExt, os::unix::fs::MetadataExt, os::unix::fs::PermissionsExt,
+    path::Path,
+};
 
 /// A profile, a home folder and a system's ssh config, all of this test's own.
 pub(crate) struct Fixture {

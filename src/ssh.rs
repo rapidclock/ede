@@ -41,7 +41,7 @@ use probe::{Ended, Found, LIMIT, Refusal};
 use std::{
     ffi::OsString,
     fmt, io,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::Command,
     sync::{
         Arc, Mutex, OnceLock,
