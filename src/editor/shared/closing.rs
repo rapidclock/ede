@@ -1006,7 +1006,11 @@ pub(in crate::editor) mod tests {
         }
     }
 
-    fn survey(local: &mut Coordinator, inbox: &Receiver<Event>, id: Id) -> Arc<CloseSummary> {
+    pub(in crate::editor::shared) fn survey(
+        local: &mut Coordinator,
+        inbox: &Receiver<Event>,
+        id: Id,
+    ) -> Arc<CloseSummary> {
         local.close_command(CloseCommand::Survey(id));
         wait(local, inbox, |event| match event {
             Event::CloseSurvey(summary) => Some(summary),
@@ -1015,7 +1019,10 @@ pub(in crate::editor) mod tests {
         })
     }
 
-    fn closed(local: &mut Coordinator, inbox: &Receiver<Event>) -> Result<String, String> {
+    pub(in crate::editor::shared) fn closed(
+        local: &mut Coordinator,
+        inbox: &Receiver<Event>,
+    ) -> Result<String, String> {
         wait(local, inbox, |event| match event {
             Event::Closed(_, result) => Some(result.map_err(|error| error.message)),
             _ => None,
@@ -1032,7 +1039,7 @@ pub(in crate::editor) mod tests {
         notices.collect()
     }
 
-    fn sessions(local: &Coordinator) -> Vec<Session> {
+    pub(in crate::editor::shared) fn sessions(local: &Coordinator) -> Vec<Session> {
         let profile = &local.shared.as_ref().unwrap().profile;
         profile.call(|registry| registry.page(None)).unwrap()
     }

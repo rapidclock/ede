@@ -1920,6 +1920,8 @@ fn content_of(tab: &CatalogTab) -> Option<u64> {
 
 #[cfg(test)]
 mod discard_tests;
+#[cfg(test)]
+mod many_tests;
 
 #[cfg(test)]
 mod resting_tests;

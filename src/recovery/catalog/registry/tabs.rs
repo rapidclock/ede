@@ -3,7 +3,6 @@
 use super::{
     Group, KeptElsewhere, Placement, Records, Registry, Session, Tab, TabUpdate, Update,
     closing::read_elsewhere, instance_is_live, invalid, placement::session_groups,
-    work::check_reserved,
 };
 use crate::{
     document::{ByteOffset, Cancellation, IoPoint, Snapshot},
@@ -395,7 +394,7 @@ impl Registry {
         batch: FileBatch,
     ) -> io::Result<Update> {
         let mut session = require_session(rows, batch.session)?;
-        let reserved = self.reserved_by_peers()?;
+        let peers = self.peers()?;
         let mut open: HashSet<OsString> = rows
             .tabs()
             .filter(|tab| tab.session == session.id)
@@ -423,7 +422,7 @@ impl Registry {
                 if rows.is_taken(id) {
                     return Err(taken());
                 }
-                check_reserved(&reserved, &path)?;
+                peers.check_path(&path)?;
                 if open.contains(path.as_os_str()) {
                     return Err(duplicate());
                 }

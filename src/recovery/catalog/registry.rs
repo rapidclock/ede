@@ -808,4 +808,6 @@ pub(super) fn instance_is_live(instances: &Path, instance: Id) -> io::Result<boo
 #[cfg(test)]
 mod ede_0_4;
 #[cfg(test)]
+pub(crate) mod many;
+#[cfg(test)]
 mod store_tests;

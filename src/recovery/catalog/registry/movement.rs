@@ -116,6 +116,7 @@ impl Registry {
             .focus
             .or_else(|| first(&present))
             .or(Some(batch.items[0].at.id));
+        let peers = self.peers()?;
         let mut previous = None;
         let mut accepted = Vec::with_capacity(batch.items.len());
         for item in batch.items {
@@ -124,10 +125,10 @@ impl Registry {
                 return Err(invalid("Source order changed. Retry Move."));
             }
             previous = Some(tab.order);
-            self.check_move_claims(item.at)?;
+            self.check_move_claims(&peers, item.at)?;
             match &tab.kind {
                 TabKind::Named { path, .. } if item.base.is_none() && item.checkpoint.is_none() => {
-                    self.check_peer_path(path)?;
+                    peers.check_path(path)?;
                     if !paths.insert(path.as_os_str()) {
                         return Err(io::Error::other("Path already open in destination"));
                     }

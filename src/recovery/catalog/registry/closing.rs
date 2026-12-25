@@ -17,7 +17,10 @@ use crate::recovery::{
     Id, View,
     catalog::{TabKind, groups::DisplayOrder},
 };
-use std::{collections::HashMap, error, fmt, io};
+use std::{
+    collections::{HashMap, HashSet},
+    error, fmt, io,
+};
 
 /// A Move All refusal that choosing a destination again can fix.
 ///
@@ -119,6 +122,7 @@ impl Registry {
         let mut attaching = false;
         let mut dirty = 0usize;
         let mut saving = 0usize;
+        let here: HashSet<Id> = rows.iter().map(|row| row.id).collect();
         self.scan_peers(
             |presence| {
                 if presence.attaching == Some(id) {
@@ -129,7 +133,7 @@ impl Registry {
                 Ok(())
             },
             |_, claim| {
-                if rows.iter().any(|row| row.id == claim.at.id) {
+                if here.contains(&claim.at.id) {
                     dirty += usize::from(claim.dirty);
                     saving += usize::from(claim.transition.is_some());
                 }
@@ -196,6 +200,7 @@ impl Registry {
             return Err(changed());
         }
         let instances = self.options.root.join("instances");
+        let peers = self.peers()?;
         for row in &rows {
             if self
                 .state
@@ -205,7 +210,7 @@ impl Registry {
             {
                 return Err(io::Error::other("Finish saving before closing the session"));
             }
-            self.check_peer_work(row.id, true)?;
+            peers.check_work(row.id, true)?;
             if let TabKind::Stream { owner, label, .. } = &row.kind
                 && *owner != self.instance
                 && instance_is_live(&instances, *owner)?
@@ -236,7 +241,10 @@ impl Registry {
         )?;
         let mut tabs_update: Vec<TabUpdate> = Vec::with_capacity(rows.len());
         let mut sessions = Vec::new();
-        let mut checkpoints = batch.checkpoints;
+        let checkpoints = batch.checkpoints.into_iter();
+        let mut checkpoints: HashMap<Id, _> = checkpoints
+            .map(|(tab, object, view)| (tab, (object, view)))
+            .collect();
         // Scratches arrive in the order the user saw them in.
         let mut moving: Vec<_> = rows
             .iter()
@@ -244,10 +252,8 @@ impl Registry {
             .collect();
         let display = DisplayOrder::new(&session_groups(records, id));
         moving.sort_by_key(|row| display.key(row.placement, row.order));
-        if checkpoints
-            .iter()
-            .any(|(tab, ..)| !moving.iter().any(|row| row.id == *tab))
-        {
+        let scratches: HashSet<Id> = moving.iter().map(|row| row.id).collect();
+        if !checkpoints.keys().all(|tab| scratches.contains(tab)) {
             return Err(invalid("Checkpoint does not belong to a moving scratch"));
         }
         if let Some((destination, expected)) = batch.destination {
@@ -275,8 +281,7 @@ impl Registry {
             let mut first = first.map(|(_, id)| id);
             for (index, row) in moving.iter().enumerate() {
                 let mut tab = (*row).clone();
-                if let Some(position) = checkpoints.iter().position(|(id, ..)| *id == tab.id) {
-                    let (_, object, view) = checkpoints.swap_remove(position);
+                if let Some((object, view)) = checkpoints.remove(&tab.id) {
                     let TabKind::Scratch {
                         recovery,
                         diagnostic,
@@ -328,13 +333,11 @@ impl Registry {
         } else if !checkpoints.is_empty() {
             return Err(invalid("Discarded scratches need no checkpoint"));
         }
-        for row in &rows {
-            if !tabs_update
-                .iter()
-                .any(|update| update.replaces == Some(row.id))
-            {
+        let moved: HashSet<_> = tabs_update.iter().map(|update| update.replaces).collect();
+        for row in rows.iter().map(|row| Some(row.id)) {
+            if !moved.contains(&row) {
                 tabs_update.push(TabUpdate {
-                    replaces: Some(row.id),
+                    replaces: row,
                     replacement: None,
                 });
             }

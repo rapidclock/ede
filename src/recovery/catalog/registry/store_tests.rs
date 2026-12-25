@@ -1413,37 +1413,10 @@ fn changes_cost_the_same_with_many_tabs() {
     for (sessions, tabs) in [(1, 150), (1, 2_000), (5, 10_000)] {
         let lab = Lab::new();
         let options = &lab.options;
-        let (generation, mut rows) = saved(options);
-        for session in 0..sessions as u64 {
-            let row = Session {
-                id: Id::fresh().unwrap(),
-                ordinal: session + 1,
-                created: generation,
-                name: Some(format!("Work {session}")),
-                membership: generation,
-                focus: None,
-                folder: None,
-            };
-            let id = row.id;
-            rows.push(Record::Session(row));
-            for order in 0..(tabs / sessions) as u64 {
-                rows.push(Record::Tab(Tab {
-                    id: Id::fresh().unwrap(),
-                    session: id,
-                    order,
-                    membership: generation,
-                    placement: Placement::Ungrouped,
-                    kind: TabKind::Named {
-                        path: format!("/home/user/project/src/a/folder/file_{order}.rs").into(),
-                        diagnostic: String::new(),
-                    },
-                    view: None,
-                }));
-            }
+        for session in 0..sessions {
+            let files = (0..tabs / sessions).map(many::file);
+            many::add_session(options, &format!("Work {session}"), files);
         }
-        let records = rows.into_iter().map(Ok);
-        let written = crate::recovery::catalog::publish(options, generation, records).unwrap();
-        written.confirmed().unwrap();
         let length = bytes(options).len();
 
         let start = Instant::now();

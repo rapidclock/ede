@@ -48,6 +48,39 @@ impl Claim {
     }
 }
 
+/// What live peers have under way. A change that looks at many tabs reads it
+/// once: it stays true for as long as this Instance holds the registry lock.
+#[derive(Default)]
+pub(super) struct Peers {
+    /// Tabs with unsaved changes.
+    dirty: HashSet<Id>,
+    /// Tabs that are being saved.
+    saving: HashSet<Id>,
+    /// The paths that these saves have reserved for themselves.
+    reserved: HashSet<OsString>,
+}
+
+impl Peers {
+    /// See [`Registry::check_peer_work`].
+    pub(super) fn check_work(&self, id: Id, exclusive: bool) -> io::Result<()> {
+        if self.saving.contains(&id) || (exclusive && self.dirty.contains(&id)) {
+            return Err(KeptElsewhere::error("Another window has work in this tab"));
+        }
+        Ok(())
+    }
+
+    /// See [`Registry::check_peer_path`].
+    pub(super) fn check_path(&self, destination: &Path) -> io::Result<()> {
+        if self.reserved.contains(destination.as_os_str()) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Another window reserved this Save As path",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct State {
     pub(super) active: Option<Id>,
@@ -318,13 +351,7 @@ impl Registry {
 
     /// A live process with unfinished work keeps its authority even if suspended.
     pub(super) fn check_peer_work(&self, id: Id, exclusive: bool) -> io::Result<()> {
-        self.check_peer_claims(|claim| {
-            if claim.at.id == id && (claim.transition.is_some() || (exclusive && claim.dirty)) {
-                Err(KeptElsewhere::error("Another window has work in this tab"))
-            } else {
-                Ok(())
-            }
-        })
+        self.peers()?.check_work(id, exclusive)
     }
 
     /// Refuse a rename while another window is saving one of the `tabs`
@@ -372,22 +399,27 @@ impl Registry {
     /// As reserved it. A peer's save in place does not reserve its own path
     /// against opening the file elsewhere.
     pub(super) fn check_peer_path(&self, destination: &Path) -> io::Result<()> {
-        let reserved = self.reserved_by_peers()?;
-        check_reserved(&reserved, destination)
+        self.peers()?.check_path(destination)
     }
 
-    /// The paths that peers have reserved with a Save As.
-    pub(super) fn reserved_by_peers(&self) -> io::Result<HashSet<OsString>> {
-        let mut reserved = HashSet::new();
+    /// What the live peers have under way.
+    pub(super) fn peers(&self) -> io::Result<Peers> {
+        let mut peers = Peers::default();
         self.scan_peers(
             |_| Ok(()),
             |_, claim| {
-                let destination = claim.destination.filter(|_| claim.transition.is_some());
-                reserved.extend(destination.map(PathBuf::into_os_string));
+                if claim.transition.is_some() {
+                    peers.saving.insert(claim.at.id);
+                    let destination = claim.destination.map(PathBuf::into_os_string);
+                    peers.reserved.extend(destination);
+                }
+                if claim.dirty {
+                    peers.dirty.insert(claim.at.id);
+                }
                 Ok(())
             },
         )?;
-        Ok(reserved)
+        Ok(peers)
     }
 
     fn check_peer_claims(&self, check: impl Fn(Claim) -> io::Result<()>) -> io::Result<()> {
@@ -499,18 +531,6 @@ impl Registry {
     }
 }
 
-/// Refuse `destination` when it is one of those that [`Registry::reserved_by_peers`]
-/// has found.
-pub(super) fn check_reserved(reserved: &HashSet<OsString>, destination: &Path) -> io::Result<()> {
-    if reserved.contains(destination.as_os_str()) {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "Another window reserved this Save As path",
-        ));
-    }
-    Ok(())
-}
-
 fn read_id(file: &mut impl Read) -> io::Result<Id> {
     let mut bytes = [0; 16];
     file.read_exact(&mut bytes)?;
@@ -523,7 +543,7 @@ fn write_id(bytes: &mut Vec<u8>, id: Id) {
 
 impl Registry {
     /// A local dirty claim can follow its tab. An in-flight transition cannot.
-    pub(super) fn check_move_claims(&self, at: TabAuthority) -> io::Result<()> {
+    pub(super) fn check_move_claims(&self, peers: &Peers, at: TabAuthority) -> io::Result<()> {
         if self
             .state
             .claims
@@ -532,7 +552,7 @@ impl Registry {
         {
             return Err(io::Error::other("Finish saving before moving tabs"));
         }
-        self.check_peer_work(at.id, true)
+        peers.check_work(at.id, true)
     }
 
     /// Replace all local claims together. Until this succeeds, peers still check the stable ID.

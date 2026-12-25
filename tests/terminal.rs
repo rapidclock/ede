@@ -6019,10 +6019,12 @@ fn two_windows_add_tabs_to_a_session_that_has_many() {
     peer.send(b"\x0e");
     peer.expect_active_tab("Untitled 161");
     peer.expect_status("Ready");
+    first.expect("1›"); // One tab more after the active one.
     first.send(b"\x1b[19~"); // Next tab (F8).
     first.expect_active_tab("Untitled 161");
     first.send(b"\x0e");
     first.expect_active_tab("Untitled 162");
+    peer.expect("1›");
     peer.send(b"\x1b[19~");
     peer.expect_active_tab("Untitled 162");
     for editor in [&mut first, &mut peer] {
@@ -11724,7 +11726,7 @@ fn library_entry_points_run_a_session() {
     process.expect_body("first text", support::timeout());
     process.expect_ready();
     process.send(b"\x1b[18~"); // Previous tab (F7).
-    process.expect_active_tab("missing-200.txt");
+    process.expect_active_tab("more-200.txt");
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
@@ -11766,10 +11768,13 @@ fn library_entry_point_child() {
         "path" => ede::run_with_path(paths.into_iter().next()),
         "paths" => ede::run_with_paths(paths),
         "many" => {
-            // The files need not exist: a tab is loaded when it is shown.
             let folder = paths[0].parent().unwrap();
-            let missing = (1..=200).map(|n| folder.join(format!("missing-{n}.txt")));
-            ede::run_with_paths([paths[0].clone()].into_iter().chain(missing).collect())
+            let more = (1..=200).map(|n| folder.join(format!("more-{n}.txt")));
+            let more: Vec<_> = more.collect();
+            for path in &more {
+                std::fs::write(path, b"more text").unwrap();
+            }
+            ede::run_with_paths([paths[0].clone()].into_iter().chain(more).collect())
         }
         other => panic!("unknown mode {other}"),
     };
