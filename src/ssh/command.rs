@@ -233,6 +233,7 @@ mod tests {
     //! Commands on a real server, which is this computer.
 
     use super::super::{
+        Ssh,
         connect::{
             Connection, Event,
             tests::{logged_in, login, next, target},
@@ -253,6 +254,7 @@ mod tests {
     /// a folder of the test first.
     struct Shell {
         fixture: Fixture,
+        ssh: Ssh,
         server: Server,
         programs: PathBuf,
         connection: Connection,
@@ -281,10 +283,12 @@ mod tests {
             let known = fixture.home.join("known");
             server.make_known(&known, &server.host());
             let settings = config([server.target("web1", &known)]);
-            let connection = fixture.ssh().connect(login("web1", settings)).unwrap();
+            let ssh = fixture.ssh();
+            let connection = ssh.connect(login("web1", settings)).unwrap();
             assert!(!logged_in(&connection));
             Some(Self {
                 fixture,
+                ssh,
                 server,
                 programs,
                 connection,
@@ -547,21 +551,31 @@ mod tests {
         assert_eq!(on.server.logins(), 1);
     }
 
+    /// The end can be the user's wish, or the end of ede.
     #[test]
     fn the_end_of_the_connection_ends_its_commands() {
-        let Some(on) = Shell::new("", "") else {
-            return;
-        };
-        let sleep = format!("sleep {}", seconds());
-        let commands = on.connection.commands();
-        thread::scope(|scope| {
-            let running = scope.spawn(|| commands.run(&sleep, &|| false).unwrap());
-            wait_until(|| runs(&sleep));
-            on.connection.end();
-            assert_eq!(running.join().unwrap(), Ran::Stopped);
-        });
-        assert!(matches!(next(&on.connection), Event::Ended(_)));
-        wait_until(|| !runs(&sleep));
+        for ede_ends in [false, true] {
+            let Some(on) = Shell::new("", "") else {
+                return;
+            };
+            let sleep = format!("sleep {}", seconds());
+            let commands = on.connection.commands();
+            thread::scope(|scope| {
+                let running = scope.spawn(|| commands.run(&sleep, &|| false).unwrap());
+                wait_until(|| runs(&sleep));
+                if ede_ends {
+                    on.ssh.close();
+                    // Nothing waits for the threads of ede any more.
+                    assert_eq!(on.fixture.left(), 0);
+                } else {
+                    on.connection.end();
+                }
+                assert_eq!(running.join().unwrap(), Ran::Stopped);
+            });
+            assert!(matches!(next(&on.connection), Event::Ended(_)));
+            wait_until(|| !runs(&sleep));
+            on.server.wait_until_idle();
+        }
     }
 
     /// Text that a start-up file prints is not taken for output.

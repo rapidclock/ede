@@ -14,6 +14,10 @@
 //! happen within a window, and timeouts that are product behavior under test,
 //! keep their own explicit durations.
 
+/// A real server for `ssh`, which the tests of the whole program use too.
+#[path = "../tests/support/sshd.rs"]
+pub(crate) mod sshd;
+
 use crate::document::{FaultInjector, IoPoint};
 use std::{
     fs, io,

@@ -16,6 +16,8 @@
 //! may use only part of it.
 #![allow(dead_code, reason = "each test crate uses a different subset")]
 
+pub mod sshd;
+
 use std::{
     sync::OnceLock,
     time::{Duration, Instant},

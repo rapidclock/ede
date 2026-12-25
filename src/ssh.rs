@@ -534,15 +534,7 @@ pub(crate) mod tests {
         /// Make a shell script, and return its path.
         pub(crate) fn program(&self, name: &str, text: &str) -> PathBuf {
             let program = self.root.path().join(name);
-            // Another process writes it: a file that this one has open for writing
-            // can not be run, and any test's new process would hold it open.
-            let written = Command::new("sh")
-                .args(["-c", "printf %s \"$2\" > \"$1\" && chmod 700 \"$1\"", "sh"])
-                .arg(&program)
-                .arg(text)
-                .status()
-                .unwrap();
-            assert!(written.success());
+            test_server::make_program(&program, text);
             program
         }
 
