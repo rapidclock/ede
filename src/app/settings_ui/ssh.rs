@@ -1796,7 +1796,7 @@ impl AppState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     //! The SSH pages as a user meets them: keys and clicks go in, and the drawn
     //! page and the settings file are looked at.
 
@@ -1814,14 +1814,14 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    const WIDE_AREA: Rect = Rect::new(0, 0, 100, 30);
-    const USUAL_AREA: Rect = Rect::new(0, 0, 80, 24);
-    const SMALL_AREA: Rect = Rect::new(0, 0, 40, 8);
+    pub(crate) const WIDE_AREA: Rect = Rect::new(0, 0, 100, 30);
+    pub(crate) const USUAL_AREA: Rect = Rect::new(0, 0, 80, 24);
+    pub(crate) const SMALL_AREA: Rect = Rect::new(0, 0, 40, 8);
 
     /// Settings with the SSH section open.
-    struct Panel {
-        app: AppState,
-        area: Rect,
+    pub(crate) struct Panel {
+        pub app: AppState,
+        pub area: Rect,
         /// The layout on the screen. As in the program, a new one is made only
         /// when the state says that it changed.
         shown: LayoutSnapshot,
@@ -1830,7 +1830,7 @@ mod tests {
 
     impl Panel {
         /// With `text` in the settings file.
-        fn new(ssh: Option<Ssh>, text: &str) -> Self {
+        pub(crate) fn new(ssh: Option<Ssh>, text: &str) -> Self {
             let config = tempfile::tempdir().unwrap();
             fs::write(config.path().join("config.toml"), text).unwrap();
             let mut app = AppState::new();
@@ -1860,11 +1860,11 @@ mod tests {
             });
         }
 
-        fn draft(&self) -> &Draft {
+        pub(crate) fn draft(&self) -> &Draft {
             self.app.settings_ui.as_deref().expect("Settings is open")
         }
 
-        fn until(&mut self, done: impl Fn(&Self) -> bool) {
+        pub(crate) fn until(&mut self, done: impl Fn(&Self) -> bool) {
             let end = Instant::now() + crate::test_support::timeout();
             loop {
                 self.app.poll_settings(None);
@@ -1876,14 +1876,16 @@ mod tests {
             }
         }
 
-        fn layout(&mut self) -> LayoutSnapshot {
+        pub(crate) fn layout(&mut self) -> LayoutSnapshot {
             reconcile_layout(self.area, &mut self.app, &mut self.shown);
             self.shown.clone()
         }
 
-        fn draw(&mut self) -> Buffer {
+        pub(crate) fn draw(&mut self) -> Buffer {
             let layout = self.layout();
-            let focus = self.app.focus.expect("a focus");
+            let dialog = self.app.question();
+            let focus = dialog.map(|dialog| Control::Question(dialog.focus));
+            let focus = focus.or(self.app.focus).expect("a focus");
             assert!(layout.contains(focus), "{focus:?} is not on the screen");
             let backend = TestBackend::new(self.area.width, self.area.height);
             let mut terminal = Terminal::new(backend).unwrap();
@@ -1893,7 +1895,7 @@ mod tests {
             terminal.backend().buffer().clone()
         }
 
-        fn screen(&mut self) -> Vec<String> {
+        pub(crate) fn screen(&mut self) -> Vec<String> {
             let buffer = self.draw();
             let line = |y| (0..buffer.area.width).map(move |x| (x, y));
             (0..buffer.area.height)
@@ -1902,7 +1904,7 @@ mod tests {
         }
 
         /// The lines of the page, without the ones after its last text.
-        fn page(&mut self) -> Vec<String> {
+        pub(crate) fn page(&mut self) -> Vec<String> {
             let screen = self.screen();
             let layout = self.layout();
             let pane = layout.overlay.unwrap();
@@ -1922,7 +1924,7 @@ mod tests {
             page
         }
 
-        fn title(&mut self) -> String {
+        pub(crate) fn title(&mut self) -> String {
             let title = self
                 .screen()
                 .remove(self.layout().overlay.unwrap().y.into());
@@ -1930,46 +1932,46 @@ mod tests {
         }
 
         /// The last line of the pane, where messages are.
-        fn message(&mut self) -> String {
+        pub(crate) fn message(&mut self) -> String {
             let bottom = self.layout().overlay.unwrap().bottom() - 1;
             let line = self.screen().remove(bottom.into());
             line.trim_matches(['└', '─', '┘', ' ']).to_owned()
         }
 
-        fn footer(&mut self) -> String {
+        pub(crate) fn footer(&mut self) -> String {
             let bottom = self.layout().overlay.unwrap().bottom() - 2;
             let line = self.screen().remove(bottom.into());
             line.trim_matches(['│', ' ']).to_owned()
         }
 
-        fn press(&mut self, code: KeyCode) {
+        pub(crate) fn press(&mut self, code: KeyCode) {
             let layout = self.layout();
             let key = KeyEvent::new(code, KeyModifiers::NONE);
             self.app.input(Input::Key(key), &layout);
             self.layout();
         }
 
-        fn keys(&mut self, codes: &[KeyCode]) {
+        pub(crate) fn keys(&mut self, codes: &[KeyCode]) {
             for code in codes {
                 self.press(*code);
             }
         }
 
-        fn text(&mut self, text: &str) {
+        pub(crate) fn text(&mut self, text: &str) {
             for ch in text.chars() {
                 self.press(KeyCode::Char(ch));
             }
         }
 
         /// Replace what the open field holds.
-        fn replace(&mut self, text: &str) {
+        pub(crate) fn replace(&mut self, text: &str) {
             while !self.draft().field.is_empty() {
                 self.press(KeyCode::Backspace);
             }
             self.text(text);
         }
 
-        fn click(&mut self, control: Control) {
+        pub(crate) fn click(&mut self, control: Control) {
             let layout = self.layout();
             let area = layout
                 .target_area(control)
@@ -1998,7 +2000,7 @@ mod tests {
         }
 
         /// Put the cursor on `spot` and press Enter.
-        fn enter(&mut self, spot: Spot) {
+        pub(crate) fn enter(&mut self, spot: Spot) {
             let draft = self.app.settings_ui.as_deref_mut().unwrap();
             draft.ssh.cursor = spot;
             draft.ssh.removing = false;
@@ -2014,7 +2016,7 @@ mod tests {
         }
 
         /// Save, and wait for what comes of it.
-        fn save(&mut self) {
+        pub(crate) fn save(&mut self) {
             self.command(Command::SaveSettings);
             self.until(|panel| {
                 let draft = panel.app.settings_ui.as_deref();
@@ -2032,7 +2034,7 @@ mod tests {
         }
 
         /// Whether `text` is on the page in red.
-        fn is_red(&mut self, text: &str) -> bool {
+        pub(crate) fn is_red(&mut self, text: &str) -> bool {
             let lines = self.screen();
             let row = lines.iter().position(|line| line.contains(text));
             let row = row.unwrap_or_else(|| panic!("no {text}: {}", lines.join("\n")));

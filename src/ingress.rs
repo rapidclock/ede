@@ -1245,7 +1245,10 @@ mod tests {
         assert!(feed(&mut parser, b"\x1b[200~late").is_empty());
         drop(typing);
         let events = feed(&mut parser, b"r\x1b[201~");
-        assert!(matches!(events.as_slice(), [Input::Secret(_)]), "{events:?}");
+        assert!(
+            matches!(events.as_slice(), [Input::Secret(_)]),
+            "{events:?}"
+        );
         drop(events);
         let events = feed(&mut parser, b"\x1b[200~plain\x1b[201~");
         assert!(matches!(
@@ -1267,7 +1270,10 @@ mod tests {
         for _ in 0..2 * SecretPaste::LIMIT {
             paste.push(b'x');
         }
-        assert_eq!((paste.text.as_ptr(), paste.text.capacity()), (start, capacity));
+        assert_eq!(
+            (paste.text.as_ptr(), paste.text.capacity()),
+            (start, capacity)
+        );
         // As on dropping it, but with the memory still there to look at.
         wipe(&mut paste.text);
         assert!(paste.text.iter().all(|byte| *byte == 0));

@@ -255,3 +255,400 @@ fn ask(connection: &Connection) -> Receiver<Allowed> {
     let _ = thread.spawn(move || sender.send(commands.are_allowed()));
     answer
 }
+
+#[cfg(test)]
+mod tests {
+    //! Test as a user meets it: buttons are pressed, and the page and the
+    //! dialogs are looked at.
+
+    use super::super::{
+        Button, Control, Draft,
+        ssh::{
+            Spot,
+            tests::{Panel, SMALL_AREA, USUAL_AREA},
+        },
+    };
+    use crate::app::question::About;
+    use crate::{
+        app::{
+            Modal,
+            question::{Answer, Spot as Part},
+        },
+        ssh::{
+            ask::Class,
+            connect::tests::{PASSWORD, stand_in, target},
+            options::{Scope, Target},
+            outcome::ChangedKey,
+            test_server::{self, Server},
+            tests::Fixture,
+        },
+    };
+    use crossterm::event::KeyCode;
+    use std::{fs, path::Path};
+
+    const TEST: Control = Control::SettingsButton(Button::Test);
+    const STOP: Control = Control::SettingsButton(Button::StopTest);
+
+    impl Panel {
+        /// Settings with these targets, on the page of the first.
+        fn on(fixture: &Fixture, targets: impl Into<Vec<Target>>) -> Self {
+            let mut panel = Self::new(Some(fixture.ssh()), "");
+            panel.draft_mut().revision.ssh.targets = targets.into();
+            panel.area = USUAL_AREA;
+            panel.enter(Spot::Target(0));
+            panel
+        }
+
+        fn draft_mut(&mut self) -> &mut Draft {
+            self.app
+                .settings_ui
+                .as_deref_mut()
+                .expect("Settings is open")
+        }
+
+        /// Press Test and wait for its end or for a question.
+        fn test(&mut self) {
+            self.click(TEST);
+            self.until(|panel| !panel.is_testing() || panel.app.question().is_some());
+        }
+
+        fn is_testing(&self) -> bool {
+            self.draft().ssh_test_button() == Some(Button::StopTest)
+        }
+
+        fn class(&self) -> Option<Class> {
+            match &self.app.question()?.about {
+                About::Question(question) => Some(question.class),
+                About::KeyChanged { .. } => None,
+            }
+        }
+
+        /// Answer the question on the screen, and wait for what comes next.
+        fn answer(&mut self, answer: Answer) {
+            let id = self.app.question().expect("a question").id;
+            self.app.forget_click();
+            self.click(Control::Question(Part::Button(answer)));
+            self.until(|panel| match panel.app.question() {
+                Some(dialog) => dialog.id != id,
+                None => !panel.is_testing(),
+            });
+        }
+
+        /// The lines of the page before its first heading.
+        fn report(&mut self) -> Vec<String> {
+            let mut page = self.page();
+            let end = page.iter().position(|line| line.starts_with("Server"));
+            page.truncate(end.expect("the heading of a target's page"));
+            page
+        }
+    }
+
+    /// Check C1: a login with a key, and what the page says of it.
+    #[test]
+    fn a_test_tells_who_logged_in_and_whether_commands_run() {
+        let options = "Subsystem sftp internal-sftp\nForceCommand internal-sftp\n";
+        for (options, commands) in [
+            (
+                "Subsystem sftp internal-sftp\n",
+                &[" Commands on the server: allowed."][..],
+            ),
+            (
+                options,
+                &[
+                    " Commands on the server: not allowed (file transfer",
+                    " only). Folder search will read files instead.",
+                ],
+            ),
+        ] {
+            let (Some(fixture), Some(server)) = (Fixture::real(), Server::start(options)) else {
+                return;
+            };
+            let known = fixture.root().join("known");
+            server.make_known(&known, &server.host());
+            let mut panel = Panel::on(&fixture, [server.target("web1", &known)]);
+            assert_eq!(
+                panel.footer(),
+                "[Back] [Test]                                          [Save] [Discard] [Exit]"
+            );
+            panel.click(TEST);
+            assert_eq!(panel.page()[0], " Testing web1…");
+            assert!(
+                panel.footer().starts_with("[Back] >Stop<"),
+                "{}",
+                panel.footer()
+            );
+            panel.until(|panel| !panel.is_testing());
+            let user = test_server::user();
+            let report = panel.report();
+            assert_eq!(report[0], format!(" Logged in to web1 as {user}."));
+            assert_eq!(report[1..], *commands);
+            assert!(!panel.is_red("Logged in"));
+            assert!(
+                panel.footer().starts_with("[Back] >Test<"),
+                "{}",
+                panel.footer()
+            );
+            // The connection ends by itself.
+            server.wait_until_idle();
+            assert_eq!(server.logins(), 1);
+            panel.app.ssh.as_ref().unwrap().close();
+            assert_eq!(fixture.left(), 0);
+        }
+    }
+
+    /// Check C2: a new server is asked about until the user accepts it.
+    #[test]
+    fn a_test_asks_about_a_new_server() {
+        let (Some(fixture), Some(server)) = (Fixture::real(), Server::plain()) else {
+            return;
+        };
+        let known = fixture.root().join("known");
+        let mut panel = Panel::on(&fixture, [server.target("web1", &known)]);
+        panel.test();
+        assert_eq!(panel.class(), Some(Class::NewServer));
+        let screen = panel.screen().join("\n");
+        assert!(screen.contains("SSH: web1 · New server"), "{screen}");
+        assert!(screen.contains("The authenticity of host"), "{screen}");
+        panel.answer(Answer::Cancel);
+        assert_eq!(panel.report(), [" Login to web1 cancelled"]);
+        assert!(!panel.is_red("cancelled"));
+        assert_eq!(panel.app.focus, Some(TEST));
+        assert!(!known.exists());
+
+        panel.test();
+        panel.answer(Answer::Accept);
+        assert!(panel.report()[0].starts_with(" Logged in to web1 as "));
+        assert!(fs::read_to_string(&known).unwrap().contains(&server.host()));
+        panel.test();
+        assert_eq!(panel.class(), None);
+        assert!(panel.report()[0].starts_with(" Logged in to web1 as "));
+
+        let mut panel = Panel::on(&fixture, [server.target("web1", Path::new("/dev/null"))]);
+        for _ in 0..2 {
+            panel.test();
+            assert_eq!(panel.class(), Some(Class::NewServer));
+            panel.answer(Answer::Accept);
+            assert!(panel.report()[0].starts_with(" Logged in to web1 as "));
+        }
+    }
+
+    /// Checks C4 and C5: a wrong and a right password, and Forget.
+    #[test]
+    fn a_remembered_password_can_be_forgotten() {
+        let fixture = stand_in(&format!(
+            "ask \"{PASSWORD}\"\nwhile [ \"$answer\" != right ]; do\n\
+             other 'Permission denied, please try again.'\nask \"{PASSWORD}\"\ndone\ngreet\nserve"
+        ));
+        let mut panel = Panel::on(&fixture, [target("web1"), target("web2")]);
+        let type_in = |panel: &mut Panel, text: &str| {
+            assert_eq!(panel.class(), Some(Class::Password));
+            for ch in text.chars() {
+                panel.press(KeyCode::Char(ch));
+            }
+            panel.answer(Answer::Ok);
+        };
+        panel.test();
+        type_in(&mut panel, "wrong");
+        let screen = panel.screen().join("\n");
+        assert!(
+            screen.contains("  Permission denied, please try again."),
+            "{screen}"
+        );
+        type_in(&mut panel, "right");
+        let row = " Remembered until ede closes: password  [Forget]";
+        let report = panel.report();
+        assert_eq!(report[0], " Logged in to web1 as rt.");
+        assert_eq!(report.last().unwrap(), row);
+        panel.test();
+        assert_eq!(panel.class(), None, "it is remembered");
+
+        // It is about this target only.
+        panel.click(Control::SettingsButton(Button::Back));
+        panel.enter(Spot::Target(1));
+        panel.until(|_| true);
+        assert!(panel.report().is_empty());
+        panel.click(Control::SettingsButton(Button::Back));
+        panel.enter(Spot::Target(0));
+        panel.until(|panel| panel.draft().ssh_spots().contains(&Spot::Forget));
+        assert_eq!(panel.report(), [row], "the result went with the page");
+        panel.area = SMALL_AREA;
+        panel.enter(Spot::Forget);
+        assert!(!panel.draft().ssh_spots().contains(&Spot::Forget));
+        panel.area = USUAL_AREA;
+        assert!(panel.report().is_empty());
+        panel.test();
+        assert_eq!(panel.class(), Some(Class::Password));
+        panel.answer(Answer::Cancel);
+        assert_eq!(panel.report(), [" Login to web1 cancelled"]);
+    }
+
+    /// Stop, leaving the page and a change of what is tested end a test, and
+    /// its question with it.
+    #[test]
+    fn a_test_ends_with_what_it_is_about() {
+        let fixture = stand_in(&format!("ask \"{PASSWORD}\"\nsleep 600"));
+        let mut panel = Panel::on(&fixture, [target("web1")]);
+        // A question is open and closes with the test.
+        panel.test();
+        assert!(panel.app.question().is_some());
+        panel.draft_mut().revision.ssh.targets[0].host = Some("other".into());
+        panel.until(|panel| panel.app.question().is_none());
+        assert!(panel.report().is_empty());
+        assert_eq!(panel.app.focus, Some(TEST));
+
+        let slow = stand_in("sleep 600");
+        let mut panel = Panel::on(&slow, [target("web1")]);
+        panel.click(TEST);
+        panel.app.forget_click();
+        panel.click(STOP);
+        assert_eq!(panel.report(), [" Login to web1 cancelled"]);
+        assert_eq!(panel.app.focus, Some(TEST));
+        panel.press(KeyCode::Enter);
+        assert!(panel.is_testing());
+        panel.click(Control::SettingsButton(Button::Back));
+        panel.enter(Spot::Target(0));
+        assert!(!panel.is_testing());
+        assert!(panel.report().is_empty());
+
+        // The second click of a double-click does not stop it.
+        panel.app.forget_click();
+        panel.click(TEST);
+        panel.click(STOP);
+        assert!(panel.is_testing());
+        panel.app.settings_ui = None;
+        for ssh in [&slow, &fixture] {
+            ssh.ssh().close();
+        }
+        panel.app.ssh.as_ref().unwrap().close();
+        assert_eq!(slow.left(), 0);
+    }
+
+    /// An option that `ssh` refuses is shown where a save shows it.
+    #[test]
+    fn a_refused_option_is_shown_under_its_row() {
+        let Some(fixture) = Fixture::real() else {
+            return;
+        };
+        let mut broken = target("web1");
+        broken
+            .options
+            .add("Ciphers", "nonsense", Scope::Target)
+            .unwrap();
+        let mut panel = Panel::on(&fixture, [broken]);
+        panel.test();
+        let page = panel.page().join("\n");
+        assert!(page.contains("Ciphers"), "{page}");
+        assert!(page.contains("Bad SSH2 cipher spec"), "{page}");
+        assert!(panel.is_red("Bad SSH2"));
+        assert!(!panel.is_testing());
+        assert_eq!(panel.app.focus, Some(panel.draft().focus()));
+    }
+
+    /// Check C7: the dialog, and a line on the page that stays.
+    #[test]
+    fn a_changed_key_is_shown_in_a_dialog() {
+        let fixture = stand_in(
+            "own 'Offending ED25519 key in /k:3'\n\
+             own 'Host key for h has changed and you have requested strict checking.'\n\
+             own 'Host key verification failed.'\nexit 255",
+        );
+        let mut panel = Panel::on(&fixture, [target("web1")]);
+        panel.click(TEST);
+        panel.until(|panel| panel.app.question().is_some());
+        let Some(About::KeyChanged { name, changed }) =
+            panel.app.question().map(|dialog| &dialog.about)
+        else {
+            panic!("another dialog");
+        };
+        assert_eq!(name, "web1");
+        assert_eq!(
+            *changed,
+            ChangedKey {
+                host: "h".into(),
+                command: Some("ssh-keygen -f '/k' -R 'h'".into()),
+                offending: Some("Offending ED25519 key in /k:3".into()),
+            }
+        );
+        assert!(
+            panel
+                .screen()
+                .join("\n")
+                .contains("SSH: web1 · Server key changed")
+        );
+        panel.press(KeyCode::Enter);
+        assert_eq!(
+            panel.report(),
+            [
+                " The key that identifies h is not the one ssh saved",
+                " earlier, so ssh refused to connect."
+            ]
+        );
+        assert!(panel.is_red("The key that identifies"));
+        assert_eq!(panel.app.focus, Some(TEST));
+    }
+
+    /// Check C8: why a login failed, with the words of `ssh` under it. In a
+    /// small window the start of it is on the page, and all of it in a window
+    /// of its own.
+    #[test]
+    fn a_failure_is_readable_in_a_small_window() {
+        let fixture = stand_in("refuse");
+        let mut panel = Panel::on(&fixture, [target("web1")]);
+        panel.area = SMALL_AREA;
+        panel.test();
+        assert_eq!(
+            panel.page()[..2],
+            [
+                " web1 refused the login:",
+                "   rt@h: Permission denied (password).",
+            ]
+        );
+        assert!(panel.is_red("Permission denied"));
+        assert!(panel.footer().starts_with("[Back] >Test<") || panel.footer().contains("Save"));
+        panel.enter(Spot::Test);
+        assert!(matches!(
+            &panel.app.modal,
+            Some(Modal::SettingsDiagnostic { text, .. })
+                if text == "web1 refused the login:\n  rt@h: Permission denied (password)."
+        ));
+        panel.press(KeyCode::Esc);
+        assert_eq!(panel.app.focus, Some(Control::SettingsSsh(Spot::Test)));
+        // The rows of the page can still be reached.
+        panel.press(KeyCode::Down);
+        assert_ne!(panel.draft().ssh_cursor(), Spot::Test);
+        panel.screen();
+    }
+
+    /// A host of the ssh config can be tested too, and in a session that can
+    /// not change settings.
+    #[test]
+    fn a_host_of_the_ssh_config_can_be_tested() {
+        let fixture = stand_in("greet\nserve");
+        fixture.user("Host web1\n  HostName h\n");
+        let mut panel = Panel::new(Some(fixture.ssh()), "");
+        panel.enter(Spot::Host(0));
+        panel.test();
+        let page = panel.page();
+        assert_eq!(page[0], " Logged in to web1 as rt.");
+        // The stand-in runs no commands.
+        assert!(
+            page[1].starts_with(" Commands on the server: not allowed"),
+            "{page:?}"
+        );
+    }
+
+    /// What a test found stays when the settings are saved.
+    #[test]
+    fn a_result_survives_a_save() {
+        let fixture = stand_in("refuse");
+        let mut panel = Panel::on(&fixture, [target("web1")]);
+        panel.test();
+        assert_eq!(panel.report()[0], " web1 refused the login:");
+        panel.save();
+        assert_eq!(panel.report()[0], ">web1 refused the login:");
+        // Another option can change how it goes.
+        panel.draft_mut().revision.ssh.targets[0].user = Some("rt".into());
+        panel.until(|panel| !panel.draft().ssh_spots().contains(&Spot::Test));
+        assert!(panel.report().is_empty());
+    }
+}

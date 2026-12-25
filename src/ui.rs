@@ -29,10 +29,10 @@ use unicode_width::UnicodeWidthStr;
 mod folder;
 pub(crate) use folder::FolderLayout;
 mod groups;
+mod question;
 mod search;
 mod ssh;
 mod strip;
-mod question;
 mod tab_menu;
 mod tabs;
 pub(crate) use strip::{

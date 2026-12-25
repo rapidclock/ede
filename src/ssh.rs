@@ -52,7 +52,7 @@ mod process;
 pub(crate) mod secret;
 mod sftp;
 #[cfg(test)]
-mod test_server;
+pub(crate) mod test_server;
 
 use folder::Folder;
 use hosts::Host;

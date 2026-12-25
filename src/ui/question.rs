@@ -334,10 +334,7 @@ pub(super) fn render(
         .width
         .saturating_sub(format!("  SSH:  · {kind} ").width() as u16 + 1);
     let title = format!(" SSH: {} · {kind} ", fit_cells(&safe(name), room));
-    frame.render_widget(
-        Block::default().borders(Borders::ALL).title(title),
-        overlay,
-    );
+    frame.render_widget(Block::default().borders(Borders::ALL).title(title), overlay);
     render_text(frame, dialog, place);
     for (area, note) in &place.notes {
         let note = fit_cells(note, area.width);

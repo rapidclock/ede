@@ -721,8 +721,8 @@ mod tests {
             window.inside()[..7],
             [
                 "",
-                "   Authorized users only. Everything that happens here",
-                "   is written down.",
+                "   Authorized users only. Everything that happens",
+                "   here is written down.",
                 "   Permission denied, please try again.",
                 "",
                 " rt@web1.example.com's password:",
@@ -798,7 +798,10 @@ mod tests {
         window.text("y");
         assert_eq!(window.typed(), most);
         let status = window.screen().remove(23);
-        assert!(status.contains("An answer has at most 1,024 bytes"), "{status}");
+        assert!(
+            status.contains("An answer has at most 1,024 bytes"),
+            "{status}"
+        );
         // The field shows its end, where the cursor is.
         let (_, cursor) = window.draw();
         let layout = window.layout();
@@ -963,12 +966,7 @@ mod tests {
         let mut window = Window::asked(USUAL, Class::Confirm, text, |_| {});
         assert_eq!(
             window.inside(),
-            [
-                "",
-                " Allow use of key id_ed25519?",
-                "",
-                " [Yes]  >No<"
-            ]
+            ["", " Allow use of key id_ed25519?", "", " [Yes]  >No<"]
         );
         window.press(KeyCode::Esc);
         assert_eq!(window.answer().as_deref(), Some("No"));
@@ -1000,9 +998,7 @@ mod tests {
         let mut window = Window::new(USUAL);
         let mut changed = ChangedKey {
             host: "web1".into(),
-            command: Some(
-                "ssh-keygen -f '/home/rt/.ssh/known_hosts' -R 'web1.example.com'".into(),
-            ),
+            command: Some("ssh-keygen -f '/home/rt/.ssh/known_hosts' -R 'web1.example.com'".into()),
             offending: Some("Offending ED25519 key in /home/rt/.ssh/known_hosts:12".into()),
         };
         let show = |window: &mut Window, changed: &ChangedKey| {
@@ -1038,7 +1034,10 @@ mod tests {
         changed.offending = None;
         show(&mut window, &changed);
         let text = window.inside().join("\n");
-        assert!(!text.contains("terminal") && !text.contains("ssh:"), "{text}");
+        assert!(
+            !text.contains("terminal") && !text.contains("ssh:"),
+            "{text}"
+        );
         assert!(text.contains("remove the old"), "{text}");
         window.press(KeyCode::Enter);
         assert!(window.app.question().is_none());
@@ -1128,7 +1127,12 @@ mod tests {
             chars.all(|ch| !ch.is_control() && !crate::text::is_bidi_format(ch))
         };
         assert!(buffer.content.iter().all(is_plain));
-        assert!(window.dialog().iter().all(|line| line.ends_with(['│', '┐', '┘'])));
+        assert!(
+            window
+                .dialog()
+                .iter()
+                .all(|line| line.ends_with(['│', '┐', '┘']))
+        );
     }
 
     /// The dialog is on top of whatever is open, and leaves it as it was.
@@ -1290,9 +1294,17 @@ mod tests {
         let asked = window.layout();
         assert_eq!(asked.content(), before.content());
         assert_ne!(asked.generation, before.generation);
-        assert_eq!(asked.surface().document_generation, asked.document_generation);
+        assert_eq!(
+            asked.surface().document_generation,
+            asked.document_generation
+        );
         assert!(asked.surface().overlay.is_none());
         assert_eq!(asked.document_generation, before.document_generation);
-        assert!(window.screen().iter().any(|line| line.contains("text below")));
+        assert!(
+            window
+                .screen()
+                .iter()
+                .any(|line| line.contains("text below"))
+        );
     }
 }

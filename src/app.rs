@@ -33,11 +33,11 @@ pub(crate) mod groups;
 mod line_numbers;
 pub(crate) mod menu;
 mod notice;
+pub(crate) mod question;
 pub(crate) mod recovery;
 pub(crate) mod search;
 pub(crate) mod sessions;
 pub(crate) mod settings_ui;
-pub(crate) mod question;
 pub(crate) mod tab_menu;
 pub(crate) mod tabs;
 
