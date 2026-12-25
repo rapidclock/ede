@@ -468,7 +468,7 @@ mod tests {
             fs::write(&path, "b\n").unwrap();
             local.open_and_switch(&path).unwrap();
         }
-        settle(&mut local, crate::editor::shared::placement::tests::loaded);
+        crate::editor::shared::placement::tests::load_all(&mut local);
         pin(&mut local, "e");
         let docs = new_group(&mut local, "bd", "Docs");
         assert_eq!(shown(&mut local), "*e Docs:b Docs:d a c");

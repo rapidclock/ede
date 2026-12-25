@@ -34,8 +34,8 @@ pub(super) struct Watch {
     pub(super) uncertain: Option<String>,
 }
 
-struct Target {
-    tab: TabId,
+pub(super) struct Target {
+    pub(super) tab: TabId,
     document: DocumentId,
     path: PathBuf,
     /// The version of the file that the tab had when it asked.
@@ -43,6 +43,20 @@ struct Target {
 }
 
 impl TabState {
+    /// Forget what the monitor saw of the file, as it looks anew when the tab
+    /// wakes. The mark of a tab that needs the user stays.
+    pub(super) fn forget_observation(&mut self) {
+        let Watch {
+            warning, uncertain, ..
+        } = std::mem::take(&mut self.watch);
+        self.watch.uncertain = uncertain;
+        if warning.as_deref() != Some(REFRESHING) {
+            self.watch.warning = warning;
+        } else if self.screen.message == REFRESHING {
+            self.screen.message = READY.into();
+        }
+    }
+
     /// The version of its file that the tab last read or saved.
     fn known_file(&self) -> Option<document::FileObservation> {
         self.info.as_ref()?.file_observation.clone()
@@ -94,7 +108,7 @@ pub(super) struct Monitor {
     inbox: Receiver<Vec<Observation>>,
     worker: Option<JoinHandle<()>>,
     probing: bool,
-    due: Instant,
+    pub(super) due: Instant,
     preparing: Option<Preparing>,
     cursor: usize,
     _permit: document::Permit,
@@ -192,6 +206,41 @@ pub(super) fn map_view(
 }
 
 impl Coordinator {
+    /// Look at the files of the tabs without waiting for the next turn.
+    pub(super) fn look_at_file_now(&mut self) {
+        if let Some(monitor) = &mut self.monitor {
+            monitor.due = Instant::now();
+        }
+    }
+
+    /// The files to look for changes in. Those of tabs that rest are looked at
+    /// when the tabs are needed again.
+    pub(super) fn watched_files(&self) -> Vec<Target> {
+        let watched = self.tabs.iter().filter_map(|tab| {
+            let state = self.state_of(tab)?;
+            if state.rest != super::session::Rest::Awake
+                || state.screen.loading
+                || state.live.is_some()
+                || state.capability == crate::search::Capability::ReadOnly
+            {
+                return None;
+            }
+            Some(Target {
+                tab: tab.id,
+                document: state.screen.document?,
+                path: state.screen.path.clone()?,
+                known: state.known_file(),
+            })
+        });
+        watched.collect()
+    }
+
+    /// Whether the new contents of the tab's file are being prepared.
+    pub(super) fn refreshing(&self, tab: TabId) -> bool {
+        let preparing = self.monitor.as_ref().and_then(|m| m.preparing.as_ref());
+        preparing.is_some_and(|preparing| preparing.tab == tab)
+    }
+
     /// Background readers own old immutable generations, so cancellation never waits on their I/O.
     pub(super) fn yield_refresh_for_edit(&mut self, tab: TabId) -> Result<(), Error> {
         if let Some(preparing) = self
@@ -492,25 +541,7 @@ impl Coordinator {
                 changed = true;
             }
             if !monitor.probing && Instant::now() >= monitor.due {
-                let targets = self
-                    .tabs
-                    .iter()
-                    .filter_map(|tab| {
-                        let state = self.state(tab.id)?;
-                        if state.screen.loading
-                            || state.live.is_some()
-                            || state.capability == crate::search::Capability::ReadOnly
-                        {
-                            return None;
-                        }
-                        Some(Target {
-                            tab: tab.id,
-                            document: state.screen.document?,
-                            path: state.screen.path.clone()?,
-                            known: state.known_file(),
-                        })
-                    })
-                    .collect::<Vec<_>>();
+                let targets = self.watched_files();
                 if !targets.is_empty() {
                     monitor
                         .sender
@@ -527,15 +558,17 @@ impl Coordinator {
                 && !self
                     .tabs
                     .iter()
-                    .any(|tab| self.state(tab.id).is_some_and(|state| state.screen.loading))
+                    .any(|tab| self.state_of(tab).is_some_and(|state| state.screen.loading))
             {
                 for step in 0..self.tabs.len() {
                     let index = (monitor.cursor + step) % self.tabs.len();
-                    let tab = self.tabs[index].id;
-                    let Some(state) = self.state(tab) else {
+                    let entry = &self.tabs[index];
+                    let Some(state) = self.state_of(entry) else {
                         continue;
                     };
-                    if !state.watch.confirmed
+                    let tab = entry.id;
+                    if state.rest != super::session::Rest::Awake
+                        || !state.watch.confirmed
                         || state.input.pending.load(Ordering::Acquire) != 0
                         || self.view_cancel.receiving_for(tab)
                         || state.screen.modified

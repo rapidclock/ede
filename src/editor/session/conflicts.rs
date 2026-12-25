@@ -43,7 +43,7 @@ impl Coordinator {
             .filter(|tab| {
                 tab.scope != scope
                     || self
-                        .state(tab.id)
+                        .state_of(tab)
                         .and_then(|state| state.screen.path.as_deref())
                         != Some(path.as_path())
             })

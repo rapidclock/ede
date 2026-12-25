@@ -38,6 +38,8 @@ pub use save::{SaveOutcome, SaveReport, SaveTarget};
 pub use service::{
     Completion, DocumentInfo, Job, Request, Response, Shutdown, StorageService, SubmissionError,
 };
+#[cfg(test)]
+pub(crate) use sleep::RECORD_BYTES;
 pub use snapshot::{Snapshot, Window};
 pub use transaction::StagedTransaction;
 pub use types::{

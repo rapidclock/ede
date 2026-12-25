@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 /// [`Self::record`] forgets the views of the edits it prunes, so the queue's
 /// capacity never passes the next power of two. That bound is part of
 /// [`TAB_CHARGE`](super::TAB_CHARGE).
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(in crate::editor) struct UndoViews {
     /// Every retained edit, oldest first: applied ones, then undone ones.
     steps: VecDeque<(Selections, Selections)>,
@@ -48,6 +48,20 @@ impl UndoViews {
     /// Forget every edit, as when the tab's document is replaced.
     pub(in crate::editor) fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    /// Every step, and how many of them are applied, for storing them.
+    pub(super) fn parts(&self) -> (&VecDeque<(Selections, Selections)>, usize) {
+        (&self.steps, self.done)
+    }
+
+    /// The views that [`Self::parts`] gave, or `None` when more steps are said
+    /// to be applied than there are.
+    pub(super) fn from_parts(
+        steps: VecDeque<(Selections, Selections)>,
+        done: usize,
+    ) -> Option<Self> {
+        (done <= steps.len()).then_some(Self { steps, done })
     }
 
     /// How many edits can be undone with their selections.

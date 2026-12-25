@@ -4,12 +4,16 @@ use super::shared::{PendingSave, SaveReservation, SaveSettlement};
 use super::*;
 use crate::recovery::catalog::{Placement, registry::TabAuthority};
 mod conflicts;
+mod rest;
 mod undo_views;
+mod view_file;
 use conflicts::Reopen;
+pub(super) use rest::{LOAD_WAIT, Rest};
 use undo_views::UndoViews;
 
-/// What one open tab reserves from [`document::StorageLimits::tab_bytes`],
-/// whether it is active or parked.
+/// What a tab in use reserves from [`document::StorageLimits::tab_bytes`],
+/// whether it is active or parked. One that rests needs far less (see
+/// [`rest`]).
 ///
 /// It bounds what the editor keeps for the tab itself: the queue of undo
 /// views at its largest (1,024 steps of 80 bytes), and 16 KiB for the tab's
@@ -127,6 +131,10 @@ impl TabSummary {
 /// The active or a parked document's editor state. Only the active tab has a layout.
 #[derive(Default)]
 pub(super) struct TabState {
+    /// Whether the content is at hand.
+    pub(super) rest: Rest,
+    /// When the storage worker last refused to put the tab to sleep.
+    pub(super) refused: Option<Instant>,
     pub(super) live: Option<super::streams::LiveTab>,
     pub(super) syntax_attempt: u64,
     pub(super) syntax_failure: Option<syntax_state::Failure>,
@@ -217,14 +225,29 @@ pub(super) struct Tab {
     pub(super) id: TabId,
     pub(super) label: Arc<str>,
     pub(super) path_hint: Option<Arc<str>>,
-    startup: bool,
+    /// Named on the command line, while none of those files has been shown yet.
+    pub(super) startup: bool,
+    /// This window's user opened the file, and it was no tab before.
+    opened_here: bool,
     pub(super) comparison_of: Option<TabId>,
     pub(super) scope: Option<crate::recovery::Id>,
     pub(super) shared: Option<super::shared::AttachedTab>,
     pub(super) state: Option<TabState>,
+    /// For the copies of the path that a tab in use keeps.
     path_charge: Option<document::Permit>,
-    _metadata: document::Permit,
+    charge: document::Permit,
 }
+
+/// What to open next: for which tab, from which path, and which of the three
+/// special cases it is, if any: a backup to restore, a file to open again, or a
+/// tab of the shared session to load.
+type NextOpen = (
+    TabId,
+    PathBuf,
+    Option<crate::recovery::Entry>,
+    Option<Reopen>,
+    Option<super::shared::LoadAuthority>,
+);
 
 pub(super) struct OpenJob {
     tab: TabId,
@@ -233,6 +256,8 @@ pub(super) struct OpenJob {
     released: Option<Tab>,
     reopen: Option<Reopen>,
     shared: Option<super::shared::LoadAuthority>,
+    /// The user canceled the loading: whatever comes of it is dropped.
+    abandoned: bool,
 }
 
 /// How often a save waiting for the profile's file-save lock tries again.
@@ -247,6 +272,9 @@ pub(super) struct SaveIntent {
     /// The text captured when the save was first admitted but had to wait
     /// for the profile's file-save lock; the save writes this revision.
     captured: Option<Snapshot>,
+    /// The tab's content was not at hand when the save was asked for: it waits
+    /// until the tab has loaded.
+    loads: bool,
 }
 
 pub(super) struct RunningSave {
@@ -327,6 +355,9 @@ impl Coordinator {
     pub(super) fn open_and_switch(&mut self, path: &Path) -> Result<(), Error> {
         self.begin();
         self.add_named(path, false)?;
+        if let Some(id) = self.session_tab_at(path) {
+            self.need(id)?;
+        }
         self.poll_opens()?;
         let deadline = crate::test_support::deadline();
         while self.opening.is_some() {
@@ -341,7 +372,7 @@ impl Coordinator {
             .tabs
             .iter()
             .find(|tab| {
-                self.state(tab.id)
+                self.state_of(tab)
                     .and_then(|state| state.screen.path.as_deref())
                     .is_some_and(|p| same_path(p, path))
             })
@@ -361,10 +392,17 @@ impl Coordinator {
         for tab in &mut self.tabs {
             tab.startup = true;
         }
+        self.check_startup_files();
+        let opens = |tab: &&Tab| {
+            let state = self.state_of(tab);
+            self.visible(tab) && state.is_some_and(|state| !state.open_failed)
+        };
+        let first = self.tabs.iter().find(opens).map(|tab| tab.id);
         if self.tab.screen.tab.is_none()
-            && let Some(first) = self.first_visible()
+            && let Some(first) = first.or_else(|| self.first_visible())
+            && let Err(error) = self.switch_tab(first)
         {
-            self.activate(first);
+            self.event(Event::Failure(error.to_string()));
         }
         if let Err(error) = self.restore_startup() {
             self.event(Event::OpenFailed(format!("Scratch recovery: {error}")));
@@ -383,6 +421,16 @@ impl Coordinator {
         }
     }
 
+    /// The state of an entry of the tab list: [`Self::state`] for loops over all
+    /// tabs, without looking for the entry again.
+    pub(super) fn state_of<'a>(&'a self, entry: &'a Tab) -> Option<&'a TabState> {
+        if self.tab.screen.tab == Some(entry.id) {
+            Some(&self.tab)
+        } else {
+            entry.state.as_ref()
+        }
+    }
+
     pub(super) fn state_mut(&mut self, id: TabId) -> Option<&mut TabState> {
         if self.tab.screen.tab == Some(id) {
             Some(&mut self.tab)
@@ -397,6 +445,9 @@ impl Coordinator {
 
     /// Inspect the requested tab's current revision without activating it.
     pub(super) fn inspect_line_ending(&mut self, id: TabId) {
+        if let Err(error) = self.need(id) {
+            return self.event(Event::Notice(error.to_string()));
+        }
         let Some(state) = self.state(id) else {
             return;
         };
@@ -459,6 +510,7 @@ impl Coordinator {
         ) {
             return Ok(());
         }
+        self.need(id)?;
         let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
             return Ok(());
         };
@@ -595,11 +647,24 @@ impl Coordinator {
         self.tabs.iter().filter(|tab| tab.scope == scope).count() + usize::from(cancelling)
     }
 
-    /// Charge retained path copies and the bounded Stage 02 history positions up front.
+    /// Add a tab that is used at once: what it needs for that is reserved up
+    /// front.
     pub(super) fn admit_tab(&mut self, path: Option<PathBuf>) -> Result<TabId, Error> {
-        self.admit_tab_in_scope(path, self.session_scope())
+        let id = self.admit_tab_in_scope(path, self.session_scope())?;
+        if let Err(error) = self.charge_in_use(id) {
+            self.remove_tab(id)?;
+            return Err(error);
+        }
+        if let Some(state) = self.state_mut(id) {
+            state.rest = Rest::Awake;
+            state.screen.loading = true;
+        }
+        self.used(id);
+        Ok(id)
     }
 
+    /// Add a tab to `scope` whose content is loaded when somebody
+    /// [needs](Self::need) it.
     pub(super) fn admit_tab_in_scope(
         &mut self,
         path: Option<PathBuf>,
@@ -610,7 +675,7 @@ impl Coordinator {
         if scope.is_none() && self.stranded() {
             return Err(Error::Busy);
         }
-        let (metadata, path_charge) = self.reserve_room(path.as_deref(), scope)?;
+        let charge = self.reserve_room(path.as_deref(), scope)?;
         self.next_tab += 1;
         let id = TabId(self.next_tab);
         let label = path.as_ref().map_or_else(
@@ -622,9 +687,11 @@ impl Coordinator {
         );
         let path_hint = path.as_deref().map(tab_path_hint);
         let state = TabState {
+            rest: Rest::NotLoaded,
             screen: Screen {
                 tab: Some(id),
                 path,
+                loading: false,
                 message: "Waiting to load".into(),
                 ..Screen::default()
             },
@@ -640,12 +707,13 @@ impl Coordinator {
             label,
             path_hint,
             startup: false,
+            opened_here: false,
             comparison_of: None,
             scope,
             shared: None,
             state: Some(state),
-            path_charge,
-            _metadata: metadata,
+            path_charge: None,
+            charge,
         });
         Ok(id)
     }
@@ -697,19 +765,17 @@ impl Coordinator {
         Ok(())
     }
 
-    /// Memory for one more tab in `scope` and for its path, or why there is no
-    /// room for it.
+    /// Memory for one more tab in `scope` that is not loaded yet, or why there
+    /// is no room for it.
     pub(super) fn reserve_room(
         &self,
         path: Option<&Path>,
         scope: Option<crate::recovery::Id>,
-    ) -> Result<(document::Permit, Option<document::Permit>), Error> {
+    ) -> Result<document::Permit, Error> {
         if self.tab_slots_in_scope(scope) >= crate::TAB_LIMIT {
             return Err(Error::ResourceLimit(crate::OPEN_TAB_LIMIT.as_str()));
         }
-        let tab = self.service.reserve_tab(TAB_CHARGE)?;
-        let path = path.map(|path| self.reserve_path(path)).transpose()?;
-        Ok((tab, path))
+        self.service.reserve_tab(Self::idle_charge(path))
     }
 
     pub(super) fn reserve_path(&self, path: &Path) -> Result<document::Permit, Error> {
@@ -722,7 +788,11 @@ impl Coordinator {
     /// charge cannot be reserved, the old charge is kept: the tab still works
     /// and only the accounting is approximate until it is reopened.
     pub(super) fn rename_tab_path(&mut self, id: TabId, path: &Path) {
-        let charge = self.reserve_path(path).ok();
+        let resting = self.state(id).is_some_and(|state| !state.in_use());
+        if resting {
+            self.charge_at_rest(id);
+        }
+        let charge = (!resting).then(|| self.reserve_path(path).ok()).flatten();
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
             tab.label = path_label(path);
             tab.path_hint = Some(tab_path_hint(path));
@@ -775,6 +845,19 @@ impl Coordinator {
         self.add_named_in_scope(path, focus, self.session_scope())
     }
 
+    /// Open `path` for the user and show it. Escape right after it takes the new
+    /// tab away again, also when the file has loaded before Escape arrives.
+    pub(super) fn open_and_show(&mut self, path: &Path) -> Result<(), Error> {
+        let next = self.next_tab;
+        self.add_named(path, true)?;
+        if (self.tab.screen.loading || self.next_tab != next)
+            && let Some(tab) = self.tab.screen.tab
+        {
+            self.active_open_admission = Some((tab, self.active_sequence));
+        }
+        Ok(())
+    }
+
     fn add_named_in_scope(
         &mut self,
         path: &Path,
@@ -792,10 +875,10 @@ impl Coordinator {
                 tab.scope == scope
                     && tab.comparison_of.is_none()
                     && self
-                        .state(tab.id)
+                        .state_of(tab)
                         .and_then(|s| s.screen.path.as_deref())
                         .is_some_and(|p| same_path(p, &path))
-                    && self.state(tab.id).is_some_and(|state| state.live.is_none())
+                    && self.state_of(tab).is_some_and(|state| state.live.is_none())
             })
             .map(|tab| tab.id);
         let id = match existing {
@@ -805,6 +888,7 @@ impl Coordinator {
             }
             None => {
                 let id = self.admit_tab_in_scope(Some(path.clone()), scope)?;
+                self.tabs.last_mut().expect("admitted tab").opened_here = true;
                 if let Err(error) =
                     self.publish_shared_tab(id, super::shared::NewMembership::Named(path))
                 {
@@ -818,6 +902,29 @@ impl Coordinator {
             self.switch_tab(id)?;
         }
         Ok(())
+    }
+
+    /// Say at launch which of the files named on the command line cannot be
+    /// opened, without loading them.
+    fn check_startup_files(&mut self) {
+        let named: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.startup)
+            .filter_map(|tab| Some((tab.id, tab.state.as_ref()?)))
+            .filter(|(_, state)| state.rest == Rest::NotLoaded)
+            .filter_map(|(id, state)| Some((id, state.screen.path.clone()?)))
+            .collect();
+        for (id, path) in named {
+            let Err(error) = document::open_regular(&path) else {
+                continue;
+            };
+            if self.shared.is_some() {
+                self.shared_open_failed(id, &error);
+            } else if self.remove_tab(id).is_ok() {
+                self.open_error(&path, &error);
+            }
+        }
     }
 
     /// Drop the outgoing layout, preserving the exact viewport coordinates and selection.
@@ -856,6 +963,7 @@ impl Coordinator {
             retention.active = Some(scratch.id);
         }
         old.parked_cursor = cursor;
+        old.screen.session = None;
         old.screen.view = None;
         old.screen.syntax_projection = None;
         old.screen.syntax_config = Arc::default();
@@ -874,6 +982,9 @@ impl Coordinator {
         if let Some(entry) = self.tabs.iter_mut().find(|t| Some(t.id) == old.screen.tab) {
             entry.state = Some(old);
         }
+        if let Some(id) = id {
+            self.used(id);
+        }
     }
 
     pub(super) fn switch_tab(&mut self, id: TabId) -> Result<(), Error> {
@@ -885,8 +996,8 @@ impl Coordinator {
         {
             return Ok(());
         }
-        if self.activate(id) && self.tab.screen.document.is_some() {
-            self.layout(false)?;
+        if self.activate(id) || self.tab.rest != Rest::Awake {
+            self.show_content()?;
         }
         Ok(())
     }
@@ -935,6 +1046,7 @@ impl Coordinator {
             self.service.close(document);
         }
         let removed = self.tabs.remove(index);
+        self.awake.retain(|tab| *tab != id);
         self.view_cancel
             .targets
             .lock()
@@ -965,6 +1077,19 @@ impl Coordinator {
     }
 
     pub(super) fn cancel_open(&mut self, id: TabId) -> Result<(), Error> {
+        // A tab that the session had before is not dropped: it waits until it
+        // is needed again.
+        if self
+            .tabs
+            .iter()
+            .any(|tab| tab.id == id && tab.shared.is_some() && !tab.opened_here)
+        {
+            let state = self.state(id).filter(|state| state.live.is_none());
+            if state.is_some_and(|state| state.screen.loading) {
+                self.unload(id);
+            }
+            return Ok(());
+        }
         if self.state(id).is_some_and(|state| {
             state.live.is_none()
                 && (state.screen.loading
@@ -996,31 +1121,18 @@ impl Coordinator {
         Ok(())
     }
 
-    /// Run one named preparation. New and ready-document requests stay independent.
-    pub(super) fn poll_opens(&mut self) -> Result<bool, Error> {
-        let mut changed = false;
-        if let Some(opening) = self.opening.as_ref() {
-            let tab = opening.tab;
-            while let Some(progress) = self
-                .opening
-                .as_ref()
-                .and_then(|open| open.job.take_progress())
-            {
-                if let Some(state) = self.state_mut(tab) {
-                    let message = match progress {
-                        OpenProgress::Preview { text, raw_bytes } => {
-                            state.screen.preview = Some(text);
-                            format!("Loading {raw_bytes} bytes (read-only preview)")
-                        }
-                        OpenProgress::Preparing { completed, total } => {
-                            format!("Preparing {completed}/{total} bytes")
-                        }
-                    };
-                    state.screen.report_routine(message);
-                    changed = true;
-                }
-            }
-        } else if let Some((tab, path, restore, reopen, shared)) = self.tabs.iter().find_map(|t| {
+    /// The tabs whose content somebody has needed, the one on screen first.
+    fn wanted(&self) -> impl Iterator<Item = &Tab> {
+        let shown = self.tabs.iter().filter(|tab| tab.state.is_none());
+        let parked = self.tabs.iter().filter(|tab| tab.state.is_some());
+        shown
+            .chain(parked)
+            .filter(|tab| tab.state.as_ref().unwrap_or(&self.tab).rest == Rest::Awake)
+    }
+
+    /// The next tab whose content is needed and not being opened yet.
+    fn next_open(&self) -> Option<NextOpen> {
+        self.wanted().find_map(|t| {
             let state = t.state.as_ref().unwrap_or(&self.tab);
             if let Some(reopen) = state.reopen.clone() {
                 return state
@@ -1047,7 +1159,34 @@ impl Coordinator {
             } else {
                 None
             }
-        }) {
+        })
+    }
+
+    /// Run one named preparation. New and ready-document requests stay independent.
+    pub(super) fn poll_opens(&mut self) -> Result<bool, Error> {
+        let mut changed = false;
+        if let Some(opening) = self.opening.as_ref() {
+            let tab = opening.tab;
+            while let Some(progress) = self
+                .opening
+                .as_ref()
+                .and_then(|open| open.job.take_progress())
+            {
+                if let Some(state) = self.state_mut(tab) {
+                    let message = match progress {
+                        OpenProgress::Preview { text, raw_bytes } => {
+                            state.screen.preview = Some(text);
+                            format!("Loading {raw_bytes} bytes (read-only preview)")
+                        }
+                        OpenProgress::Preparing { completed, total } => {
+                            format!("Preparing {completed}/{total} bytes")
+                        }
+                    };
+                    state.screen.report_routine(message);
+                    changed = true;
+                }
+            }
+        } else if let Some((tab, path, restore, reopen, shared)) = self.next_open() {
             if let Some(state) = self.state_mut(tab) {
                 state.reopen = None;
             }
@@ -1082,6 +1221,7 @@ impl Coordinator {
                         released: None,
                         reopen,
                         shared,
+                        abandoned: false,
                     });
                     if let Some(state) = self.state_mut(tab) {
                         state.screen.report_routine("Preparing document");
@@ -1111,6 +1251,10 @@ impl Coordinator {
     pub(super) fn open_completed(&mut self, completion: document::Completion) -> Result<(), Error> {
         let opening = self.opening.take().expect("matching open job");
         let id = opening.tab;
+        if opening.abandoned {
+            self.service.close(completion.document);
+            return Ok(());
+        }
         if let Some(reopen) = opening.reopen {
             return self.finish_reopen(id, reopen, completion);
         }
@@ -1161,6 +1305,7 @@ impl Coordinator {
                 state.info = Some(info);
                 state.open_failed = false;
                 state.parked_cursor = Some((0, 0));
+                self.used(id);
                 let restored = self.restore_view(id)?;
                 self.acknowledge_shared_open(id);
                 if self.tab.screen.tab == Some(id) {
@@ -1284,9 +1429,11 @@ impl Coordinator {
         if state.capability == crate::search::Capability::ReadOnly {
             return Err(Error::ReadOnly);
         }
-        if state.screen.loading {
-            return Err(Error::Busy);
+        if state.rest != Rest::Awake {
+            self.need(id)?;
         }
+        let loads = self.settling(id);
+        let state = self.state(id).ok_or(Error::Closed)?;
         let pending = self.saves.iter().any(|save| save.tab == id);
         let running_as = self.running_save_as(id);
         let destination = if let Some(path) = path {
@@ -1300,7 +1447,7 @@ impl Coordinator {
                 || self.tabs.iter().any(|tab| {
                     tab.id != id
                         && self
-                            .state(tab.id)
+                            .state_of(tab)
                             .and_then(|s| s.screen.path.as_deref())
                             .is_some_and(|p| same_path(p, &path))
                 })
@@ -1343,6 +1490,7 @@ impl Coordinator {
             copy,
             close_membership,
             captured: None,
+            loads,
         });
         self.start_next_save()
     }
@@ -1413,6 +1561,9 @@ impl Coordinator {
         if state.capability == crate::search::Capability::ReadOnly {
             return Err(Error::ReadOnly);
         }
+        // The user picks a path meanwhile.
+        self.need(id)?;
+        let state = self.state(id).ok_or(Error::Closed)?;
         if path.is_none()
             && state.screen.path.is_none()
             && !self.running_save_as(id)
@@ -1475,6 +1626,11 @@ impl Coordinator {
             {
                 self.resume_guard_after_skipped_save(intent.tab)?;
                 continue;
+            }
+            if intent.loads && self.settling(intent.tab) {
+                self.saves.push_front(intent);
+                self.save_retry = Some(Instant::now() + SAVE_RETRY);
+                break;
             }
             let Some(document) = self
                 .state(intent.tab)
@@ -1885,7 +2041,7 @@ impl Coordinator {
             .filter(|tab| {
                 (after == After::Quit || after.target() == Some(tab.id))
                     && self
-                        .state(tab.id)
+                        .state_of(tab)
                         .and_then(|state| state.screen.stream.as_ref())
                         .is_some_and(|status| !status.stopped || status.retained > 0)
                     // Quit keeps a remote tab whose body is cached: it comes back.
@@ -2403,6 +2559,7 @@ mod tests {
     #[test]
     fn capacity_reuse_and_exact_native_spelling() {
         let (mut worker, _, _) = gated(document::IoPoint::Publish);
+        worker.load_wait = Duration::ZERO;
         let temp = tempfile::tempdir().unwrap();
         worker.start(temp.path().to_owned(), vec![]);
         worker.add_named(Path::new("file"), true).unwrap();

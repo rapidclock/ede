@@ -636,6 +636,10 @@ impl StorageService {
     pub(crate) fn reserve_interaction(&self, bytes: usize) -> Result<Permit, Error> {
         self.resources.buffers.acquire(bytes)
     }
+    /// How many tabs the editor keeps awake.
+    pub(crate) fn awake_tabs(&self) -> usize {
+        self.limits.awake_tabs
+    }
     /// Charge one open tab's editor state to the tab allowance, which document
     /// work never draws on.
     pub(crate) fn reserve_tab(&self, bytes: usize) -> Result<Permit, Error> {

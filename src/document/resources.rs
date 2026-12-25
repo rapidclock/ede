@@ -61,6 +61,18 @@ impl Permit {
             .fetch_sub(self.bytes - bytes, Ordering::AcqRel);
         self.bytes = bytes;
     }
+    /// How much is reserved.
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+    /// Reserve more, up to `bytes` in all. Nothing changes when there is no
+    /// room for it.
+    pub(crate) fn grow(&mut self, bytes: usize) -> Result<(), Error> {
+        let mut more = self.budget.acquire(bytes.saturating_sub(self.bytes))?;
+        self.bytes += std::mem::take(&mut more.bytes);
+        Ok(())
+    }
 }
 impl Drop for Permit {
     /// Release exactly the successfully admitted allocation charge.

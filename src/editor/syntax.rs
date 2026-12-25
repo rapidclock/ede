@@ -209,7 +209,11 @@ impl State {
         let screen = &mut editor.tab.screen;
         let desired = (|| {
             let info = editor.tab.info.as_ref()?;
-            if screen.loading || control.paused() || !control.enabled() {
+            if screen.loading
+                || editor.tab.rest != super::session::Rest::Awake
+                || control.paused()
+                || !control.enabled()
+            {
                 return None;
             }
             Some(Identity {

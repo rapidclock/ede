@@ -63,6 +63,11 @@ pub(super) struct Sleeping {
     compaction_pending: bool,
 }
 
+/// What the record of one sleeping document takes in memory, with the name of
+/// its folder.
+#[cfg(test)]
+pub(crate) const RECORD_BYTES: usize = size_of::<Sleeping>() + 256;
+
 /// An open document, and the state that the editor gave with it, or `None`
 /// when that cannot be read any more.
 pub(super) type Awake = (Document, Option<Vec<u8>>);
@@ -85,6 +90,9 @@ impl Document {
             Ok(store) => store.into_inner().unwrap_or_else(|e| e.into_inner()),
             Err(store) => {
                 self.store = store;
+                if let Ok(store) = self.store.lock() {
+                    let _ = fs::remove_file(store.directory.path().join(VIEW));
+                }
                 return Err((Box::new(self), Error::Busy));
             }
         };
@@ -876,5 +884,35 @@ mod tests {
         let Owner { service, root } = owner;
         service.shutdown().wait().unwrap();
         assert_eq!(fs::read_dir(root.path().join("work")).unwrap().count(), 0);
+    }
+
+    /// C13: how long a large document takes to fall asleep and to wake does not
+    /// depend on its size, and asleep it reserves nothing.
+    #[test]
+    #[ignore = "time probe of a 200 MiB file for a release build"]
+    fn a_large_document_sleeps_and_wakes_quickly() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("work")).unwrap();
+        let service = StorageService::new(OpenOptions {
+            working_directory: Some(root.path().join("work")),
+            ..OpenOptions::default()
+        });
+        let service = service.unwrap();
+        let mut owner = Owner { service, root };
+        let (free, _) = owner.service.headroom();
+        let document = owner.open(&"0123456789abcde\n".repeat(200 << 16));
+        let mut slowest = [Duration::ZERO; 2];
+        for _ in 0..10 {
+            let start = Instant::now();
+            owner.sleep(document).unwrap();
+            slowest[0] = slowest[0].max(start.elapsed());
+            assert_eq!(owner.service.headroom().0, free, "it reserves something");
+            let start = Instant::now();
+            owner.ask(Request::Wake(document)).unwrap();
+            slowest[1] = slowest[1].max(start.elapsed());
+            assert_eq!(owner.info(document).len, 200 << 20);
+        }
+        println!("asleep in {:?}, awake in {:?}", slowest[0], slowest[1]);
+        assert!(slowest.iter().all(|time| *time < Duration::from_millis(20)));
     }
 }

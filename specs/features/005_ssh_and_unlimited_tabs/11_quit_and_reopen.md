@@ -228,10 +228,16 @@ closes it, or discards the kept edits. From then on the Tab is like any
 other server Tab.
 
 **The warned version** is the server's file as the user was last told
-about it: its bytes, held in a working file of the Instance (stage 01),
-its path as `REALPATH` answered, and its size, time, permissions, owner
-and group. Step 2 sets it, and each opening of the dialog below sets it
-again. It is removed with the mark. Both stay with a Tab that sleeps.
+about it: its bytes, its path as `REALPATH` answered, and its size, time,
+permissions, owner and group. The bytes are in a file of their own in the
+Instance's `work` folder (stage 01), outside the folder of the Tab's
+document. ede opens that file only to write it and to compare with it,
+and closes it again. The rest is kept in memory with the mark. Step 2
+sets the warned version, and each opening of the dialog below sets it
+again. It is removed with the mark. Both stay with a Tab that sleeps: the
+folder of a sleeping Tab's document still holds exactly the five files of
+[stage 03](03_sleeping_tabs.md#every-working-file-keeps-a-name), and no
+descriptor is open for the Tab.
 
 While the mark is set:
 
@@ -275,9 +281,10 @@ still leads where it led, and ede has read the file in full:
   Delete.
 - There is no second question after Overwrite: this dialog is the
   question.
-- A dialog too narrow for the four in one row (under 59 columns) uses the
-  two rows of 0.4.0's narrow form: Keep Editing above, the other three
-  below in this order.
+- The row of four as drawn above needs 61 cells inside the border. A
+  dialog narrower than 63 columns, its border included, uses the two rows
+  of 0.4.0's narrow form: Keep Editing above, the other three below in
+  this order.
 - **Keep Editing** closes the dialog and changes nothing. **Open Saved
   Version** and **Save As** are those of
   [stage 07](07_server_files.md#conflicts).
@@ -316,7 +323,8 @@ other.
 - Step 5 gives the new file the permissions, owner and group of the file
   it replaces, which are the warned version's and not the base's.
 - Steps 3, 4, 6, 8 and 9 are unchanged: room, a new `.ede-save-` file
-  beside the old one, the lock, one swap, the confirmation.
+  beside the old one, the sync and the close, one swap, the confirmation.
+  Step 7 takes its lock as in stage 07 and keeps it through step 9.
 - The text written is the Tab's text as it stands when Overwrite is
   pressed: the kept text with every edit made since.
 
@@ -423,7 +431,7 @@ edits that were never kept.
 | C15 | **Two Instances.** A second Instance opened while the first is connected shows the Session not connected until its own Reconnect. Both restore the same kept edits; after one saves, the other's save meets the conflict dialog. **A window that never had them:** Instances A and B have the Tab loaded, the connection is cut, A edits, quits and keeps; B reconnects and saves its own text: the row still has the kept edits and the stored files; A's relaunch and Reconnect restores them and reports that the file changed meanwhile; A's Save offers Overwrite. |
 | C16 | **Nothing secret stored.** After a run with a remembered password and kept edits, the profile holds the kept text and no trace of the password (the search of stage 06). |
 | C17 | Terminal tests: quit while cut with Keep Edits, relaunch, Reconnect from the Sessions pane, see the text, save. The same with the file changed on the server meanwhile: the status line, Save, the dialog, Enter (nothing replaced), Save again, the focus moved to Overwrite, Enter, and the server's file has the text. |
-| C18 | **The dialog.** Interface tests with the file changed meanwhile: the three lines of text with the size and time of the server's file, the four buttons in their order, Overwrite in red, at 100 and at 60 columns. Keep Editing has the focus when the dialog opens and when it opens again. Enter, Escape and every other single key pressed on the fresh dialog (a table of all keys ede reads) leave the server's file untouched: the test proxy sees no request that writes. A Save key held down from the editor, repeating 50 times, replaces nothing. Overwrite acts on a click and on Enter or Space with the focus on it. At Quit, Save for the Tab opens the dialog and ede keeps running. The three-button form with each of its four first lines. |
+| C18 | **The dialog.** Interface tests with the file changed meanwhile: the three lines of text with the size and time of the server's file, the four buttons in their order, Overwrite in red, in one row in a terminal of 100 columns and in two rows (Keep Editing above the other three) in one of 60 columns. Keep Editing has the focus when the dialog opens and when it opens again. Enter, Escape and every other single key pressed on the fresh dialog (a table of all keys ede reads) leave the server's file untouched: the test proxy sees no request that writes. A Save key held down from the editor, repeating 50 times, replaces nothing. Overwrite acts on a click and on Enter or Space with the focus on it. At Quit, Save for the Tab opens the dialog and ede keeps running. The three-button form with each of its four first lines. |
 | C19 | **Overwrite replaces.** The other party changed the content and the permissions (0640 where the base had 0644). Restore, type one more line, Save, Overwrite: the server's file is the Tab's text byte for byte (kept text and the new line), with mode 0640 and the other party's owner and group, no `.ede-save-` file is left, the status text is shown, the Tab is clean, Undo steps back to the base's text and sets the unsaved mark, the stored files are gone and the row is plain, and a relaunch with Reconnect restores nothing. Then the other party changes the file again and the Tab is edited: Save gives three buttons. |
 | C20 | **Only the warned version.** With fault hooks, the other party changes the file between the dialog's opening and the press: new content with a new time; new content with the same size and the same whole-second time; permissions only; and between steps 4 and 7. Each time nothing is replaced, the server's file is the other party's newest, no `.ede-save-` file is left, and the dialog opens again with `changed again`, the new size and time, and the focus on Keep Editing; Overwrite there replaces that version. A change between the restore and the first Save gives `changed again` in the first dialog. File removed, replaced by a folder, link redirected, `chmod 000` between the opening and the press: three buttons with the reason, nothing replaced and nothing created; with the file put back, the next Save offers Overwrite. |
 | C21 | **The steps of a save, and drops.** The connection is cut at each step of an Overwrite (fault hook of stage 07): the server's file is byte for byte the warned version or the Tab's text, never anything else. For every cut before the swap was sent: the status text, and after restore no request that writes is sent for 2 minutes of controlled clock, the file is still the other party's, the Tab has its edits and the mark, the stored files are there, the leftover file is gone after the login, and Save asks again. Overwrite pressed while the proxy refuses: the same. For a cut after the swap was sent, each row of the table (the stand-in server decides whether the swap happened; in the third the other party writes during the cut). Then Quit with Keep Edits in the uncertain state, relaunch, Reconnect: clean when the swap had happened, restored with the warning when not. With a second hard link, a set-group-ID bit or an ACL on the changed file, and against a server without `posix-rename@openssh.com`, Overwrite refuses with the text of stage 07 and the file is untouched. |

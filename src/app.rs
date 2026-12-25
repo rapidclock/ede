@@ -453,6 +453,8 @@ pub(crate) struct AppState {
     pub(crate) startup_urls: Vec<String>,
     pub dirty: bool,
     pub screen: Screen,
+    /// The widths of `screen`'s tab labels.
+    pub(crate) label_widths: crate::ui::LabelWidths,
     pub(crate) syntax_epoch: u64,
     pub(crate) config_location: crate::settings::Location,
     pub(crate) settings: settings::Service,
@@ -577,6 +579,7 @@ impl AppState {
             startup_urls: Vec::new(),
             dirty: true,
             screen: Screen::default(),
+            label_widths: crate::ui::LabelWidths::default(),
             syntax_epoch: 0,
             config_location: crate::settings::Location::default(),
             settings: settings::Service::default(),

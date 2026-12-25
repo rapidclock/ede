@@ -4,7 +4,7 @@ use super::*;
 use crate::editor::refresh::{RefreshView, map_view};
 
 pub(super) struct ScratchRefresh {
-    tab: TabId,
+    pub(super) tab: TabId,
     authority: LoadAuthority,
     document: DocumentId,
     cancel: Cancellation,

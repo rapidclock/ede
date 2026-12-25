@@ -297,8 +297,12 @@ happened, and keeps saying it at least until your next key or click, unless the
 tab has something new to report. Otherwise it shows the state of the tab, such as
 `Ready`.
 
-A session holds up to 150 tabs. Each tab uses four of the files a process may have
-open; when the system's hard limit is too low for another tab, that tab reports
+A session holds up to 150 tabs. ede loads a tab when you first show it, and keeps files
+open, about four each, only for the 12 tabs you used last and for those with something
+under way, such as a followed file or a save. The others sleep until you show them
+again: unsaved edits, undo history, carets, selection, and scrolling stay as they
+were. A file that changed on disk meanwhile is noticed when you show its tab.
+When the system allows no more open files for the tab you show, that tab reports
 `Too many open files` and the others keep working.
 
 New and Open add tabs, and switching restores each tab's caret, selection,

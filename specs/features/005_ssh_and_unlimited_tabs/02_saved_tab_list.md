@@ -888,5 +888,7 @@ Linux container: `cargo fmt --all -- --check`, `cargo clippy --workspace
 tests, none failed. The ignored tmux and X11 clipboard tests, 7 and 6,
 passed before the review's fixes, which do not touch what they test.
 
-macOS and memory-capped benchmarks: pending, both run in CI on the pull
-request.
+macOS and memory-capped benchmarks: passed in CI on pull request 74,
+commit `6ea22c7`. Each of the 20 checks passed in one of its two runs; two
+macOS jobs of one run were cancelled because GitHub had no macOS machine.
+Pull request 74 is merged as `bf4f328` (2026-12-24).

@@ -325,7 +325,7 @@ impl Coordinator {
             .tabs
             .iter()
             .find(|tab| {
-                self.state(tab.id).is_some_and(|state| {
+                self.state_of(tab).is_some_and(|state| {
                     state
                         .scratch
                         .as_ref()
@@ -377,7 +377,7 @@ impl Coordinator {
             return Err(Error::Cancelled);
         }
         if self.tabs.iter().any(|tab| {
-            self.state(tab.id).is_some_and(|state| {
+            self.state_of(tab).is_some_and(|state| {
                 state
                     .scratch
                     .as_ref()
@@ -541,7 +541,7 @@ impl Coordinator {
                                 .iter()
                                 .filter(|(entry, _)| {
                                     !self.tabs.iter().any(|tab| {
-                                        self.state(tab.id).is_some_and(|state| {
+                                        self.state_of(tab).is_some_and(|state| {
                                             state
                                                 .scratch
                                                 .as_ref()
@@ -770,8 +770,9 @@ impl Coordinator {
                 if operation.is_none() {
                     for step in 0..self.tabs.len() {
                         let index = (retention.cursor + step) % self.tabs.len();
-                        let tab = self.tabs[index].id;
-                        let Some(state) = self.state(tab) else {
+                        let entry = &self.tabs[index];
+                        let tab = entry.id;
+                        let Some(state) = self.state_of(entry) else {
                             continue;
                         };
                         let Some(scratch) = &state.scratch else {
@@ -856,7 +857,7 @@ impl Coordinator {
                     changed = true;
                 } else if retention.sweep {
                     let unretained = self.tabs.iter().any(|tab| {
-                        self.state(tab.id).is_some_and(|state| {
+                        self.state_of(tab).is_some_and(|state| {
                             state.scratch.as_ref().is_some_and(|scratch| {
                                 state.screen.path.is_none()
                                     && !scratch.retiring
@@ -918,6 +919,7 @@ pub(super) mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         assert!(worker.tab.screen.document.is_some());
+        worker.load_wait = Duration::ZERO;
         worker
             .action(Action::RemoveTab(worker.tab.screen.tab.unwrap()))
             .unwrap();
