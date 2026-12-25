@@ -951,6 +951,23 @@ fn values_in_effect_include_what_is_not_saved_yet() {
     assert_eq!(panel.file(), TWO_TARGETS);
 }
 
+/// Nobody waits for the values once their page is left: `ssh` is ended.
+#[test]
+fn a_question_ends_with_its_page() {
+    let fixture = Fixture::script("OpenSSH_9.6", "sleep 60\n");
+    let mut panel = Panel::new(Some(fixture.ssh()), TWO_TARGETS);
+    panel.enter(Spot::Target(0));
+    panel.enter(Spot::Effect);
+    panel.until(|panel| panel.draft().ssh.asked.values.is_some());
+    let asked = panel.draft().ssh.asked.values.as_ref();
+    let stop = Arc::clone(&asked.expect("a question").1.0);
+    assert!(!stop.load(Ordering::Acquire));
+    // There is no row yet: the focus is on [Back].
+    panel.press(KeyCode::Enter);
+    assert_eq!(panel.app.focus, Some(Control::SettingsSsh(Spot::Effect)));
+    assert!(stop.load(Ordering::Acquire));
+}
+
 /// C11: in place of the values, why there are none.
 #[test]
 fn values_that_ssh_did_not_give_are_explained() {

@@ -328,6 +328,19 @@ fn a_jump_host_can_be_a_target() {
     assert_eq!(values.get("user"), "jump");
 }
 
+/// C2: the file for one target has the others too, since one of them can be
+/// its jump host.
+#[test]
+fn the_file_for_a_target_has_all_targets() {
+    let fixture = Fixture::script("OpenSSH_9.6", "cp \"$2\" \"$0.file\"\n");
+    let config = config([target("inner"), target("bastion")], &[]);
+    let answer = fixture.ssh().ask("inner", &config, &|| false);
+    assert!(matches!(answer, Answer::Values(_)), "{answer:?}");
+    let file = fs::read_to_string(fixture.root.path().join("ssh.file")).unwrap();
+    let hosts: Vec<_> = file.lines().filter(|line| line.contains("Host ")).collect();
+    assert_eq!(hosts[..2], ["Host inner", "Host bastion"]);
+}
+
 /// C2: a home folder with a blank in its name is no obstacle. One with a
 /// character that `ssh` gives a meaning is refused, not misread.
 #[test]
