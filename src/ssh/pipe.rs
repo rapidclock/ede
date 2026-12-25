@@ -150,7 +150,11 @@ mod tests {
         assert!(read(&mut from, |bytes| taken += bytes.len()).unwrap());
         assert_eq!(taken, held);
         drop(to);
-        assert!(!read(&mut from, |_| panic!("nothing is there")).unwrap());
+        // As below, another program can hold the other end for a moment.
+        let until = deadline();
+        while read(&mut from, |_| panic!("nothing is there")).unwrap() {
+            assert!(Instant::now() < until);
+        }
 
         let mut taken = 0;
         let mut more = io::repeat(b'x').take(8 * HELD as u64);

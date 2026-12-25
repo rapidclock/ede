@@ -48,7 +48,8 @@ pub(crate) fn quoted(text: &str) -> String {
 fn script(mark: &str, command: &str) -> String {
     // The braces make `sh` read all of it before it runs any of it. `cat`
     // waits until the input closes. `ps` names the programs that the command
-    // started itself. The command starts before there is a copy of the input:
+    // started itself, which is stopped so that it starts no other one
+    // meanwhile. The command starts before there is a copy of the input:
     // the `sh` of macOS, bash 3.2, crashes when it has to close such a copy.
     format!(
         r#"{{
@@ -57,9 +58,11 @@ printf '%s\n' {mark}
 p=$!
 exec 3<&0
 ( cat <&3 >/dev/null 2>&1
+  kill -s STOP "$p" 2>/dev/null
   c=$(ps -A -o pid= -o ppid= 2>/dev/null |
       awk -v p="$p" '$2 == p {{ print $1 }}')
-  kill "$p" $c 2>/dev/null ) &
+  kill "$p" $c 2>/dev/null
+  kill -s CONT "$p" 2>/dev/null ) &
 w=$!
 wait "$p"; s=$?
 kill "$w" 2>/dev/null
@@ -113,7 +116,9 @@ impl Commands {
         let known = &self.0.allowed;
         if known.get().is_none() {
             let allowed = match self.run("echo", &|| false) {
-                Ok(Ran::Done { .. }) => Allowed::Yes,
+                Ok(Ran::Done { status: 0, .. }) => Allowed::Yes,
+                // A shell that can not even do this is of no use.
+                Ok(Ran::Done { .. }) => Allowed::NoAnswer,
                 Ok(Ran::NoAnswer(Some(_))) => Allowed::No,
                 Ok(Ran::NoAnswer(None)) | Err(_) => Allowed::NoAnswer,
                 Ok(Ran::Stopped) => return None,
@@ -425,6 +430,35 @@ mod tests {
         }
     }
 
+    /// A command that is about to start a program when it is cancelled.
+    #[test]
+    fn a_cancelled_command_starts_nothing_more() {
+        let Some(on) = Shell::new("", "") else {
+            return;
+        };
+        let sleep = format!("sleep {}", seconds());
+        let path = |name| on.fixture.root().join(name).display().to_string();
+        let (started, listed) = (path("started"), path("listed"));
+        on.fixture.program(
+            "programs/late",
+            &format!("#!/bin/sh\n: >'{started}'\nwhile [ ! -e '{listed}' ]; do :; done\n{sleep}\n"),
+        );
+        on.fixture.program(
+            "programs/ps",
+            &format!(
+                "#!/bin/sh\nlist=$(PATH=/bin:/usr/bin ps \"$@\")\n: >'{listed}'\nsleep 0.5\n\
+                 printf '%s\\n' \"$list\"\n"
+            ),
+        );
+        let stop = || fs::exists(&started).unwrap();
+        let commands = on.connection.commands();
+        assert_eq!(commands.run("late", &stop).unwrap(), Ran::Stopped);
+        wait_until(|| fs::exists(&listed).unwrap());
+        assert!(!runs(&sleep));
+        wait_until(|| !runs(&format!("/bin/sh {}", path("programs/late"))));
+        assert!(!runs(&sleep));
+    }
+
     /// `sh` runs nothing before it has read the whole script, so that no part
     /// of it is taken for input.
     #[test]
@@ -595,6 +629,21 @@ mod tests {
         assert_eq!(after_mark(b"no MARK\nMARK\n", b"MARK\n"), Some(13));
         assert_eq!(after_mark(b"no MARK\n", b"MARK\n"), None);
         assert_eq!(after_mark(b"MARK", b"MARK\n"), None);
+    }
+
+    #[test]
+    fn a_shell_that_fails_is_of_no_use() {
+        let Some(on) = Shell::new("", "") else {
+            return;
+        };
+        // It gives the line with the mark and does nothing after it.
+        let shell = "#!/bin/sh\nread -r line; read -r line; eval \"$line\"; exit 134\n";
+        on.fixture.program("programs/sh", shell);
+        assert_eq!(on.run("echo"), done(134, ""));
+        assert_eq!(
+            on.connection.commands().are_allowed(),
+            Some(Allowed::NoAnswer)
+        );
     }
 
     #[test]

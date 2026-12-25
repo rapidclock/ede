@@ -985,7 +985,7 @@ pub(crate) mod tests {
     };
     use super::*;
     use crate::test_support::deadline;
-    use std::{fs, io::Write, path::Path};
+    use std::{fs, io::Write, os::unix::net::UnixStream, path::Path};
 
     /// The start of a script that stands in for `ssh`. It has these commands:
     ///
@@ -1296,7 +1296,8 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
             .spawn()
             .unwrap();
         let until = deadline();
-        while !socket.exists() {
+        // The socket is there a moment before the agent listens on it.
+        while UnixStream::connect(&socket).is_err() {
             assert!(Instant::now() < until);
             thread::sleep(TICK / 10);
         }
@@ -1719,15 +1720,18 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
         };
         let known = fixture.home.join("known");
         server.make_known(&known, &server.host());
-        fixture.patience = Duration::from_millis(500);
         let ssh = fixture.ssh();
-        let outcome = |change: &dyn Fn(&mut Target)| {
+        // Too little for a server that answers on a busy machine.
+        fixture.patience = Duration::from_millis(500);
+        let hasty = fixture.ssh();
+        let outcome_with = |ssh: &Ssh, change: &dyn Fn(&mut Target)| {
             let mut target = server.target("web1", &known);
             change(&mut target);
             let connection = ssh.connect(login("web1", config([target]))).unwrap();
             let outcome = ended(&connection);
             outcome.lines("web1").join("\n")
         };
+        let outcome = |change: &dyn Fn(&mut Target)| outcome_with(&ssh, change);
         let option = |target: &mut Target, key: &str, value: &str| {
             target.options.set_first(key, Some(value)).unwrap();
         };
@@ -1752,7 +1756,7 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
         );
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = silent.local_addr().unwrap().port();
-        let text = outcome(&|target| target.port = Some(port));
+        let text = outcome_with(&hasty, &|target| target.port = Some(port));
         assert_eq!(text, "Could not reach web1:\n  No progress in 0 seconds");
         let text = outcome(&|target| {
             target.port = Some(port);

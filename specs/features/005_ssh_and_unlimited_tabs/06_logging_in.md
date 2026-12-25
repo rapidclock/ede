@@ -168,9 +168,9 @@ ssh -F GENERATED
   ```sh
   {
   printf '%s\n' MARK
-  exec 3<&0
-  COMMAND 3<&- </dev/null &
+  COMMAND </dev/null &
   p=$!
+  exec 3<&0
   ( cat <&3 >/dev/null 2>&1
     c=$(ps -A -o pid= -o ppid= 2>/dev/null |
         awk -v p="$p" '$2 == p { print $1 }')
@@ -184,6 +184,10 @@ ssh -F GENERATED
 
   - The braces make `sh` read the whole script before it runs any of it,
     so nothing of the script is left in the input for `cat`.
+  - The command starts before `exec 3<&0` makes a copy of the input, so
+    it never has descriptor 3 and nothing has to close it. The `sh` of
+    macOS is bash 3.2, which crashes when a copy of its input has to be
+    closed for the command.
   - `cat` waits for the input to end. That happens when ede closes it,
     when ede dies and when the connection is lost. The command is then
     ended with `SIGTERM`, and with it the programs it started itself (a
@@ -205,9 +209,10 @@ ssh -F GENERATED
   only, `MaxSessions 1`, where file transfer has it, and status 1 from
   `ForceCommand internal-sftp`.) No mark within 10 seconds, or a command
   that could not be started, means the same, with the diagnostic `NAME:
-  commands give no usable answer`. When the Connection ends during that
-  first command, nothing is decided and whoever asked gets no answer. A
-  later command that gives no mark in 10 seconds is ended and has
+  commands give no usable answer`. So does a mark with another status
+  than 0: a shell that fails at `echo` is of no use. When the Connection
+  ends during that first command, nothing is decided and whoever asked
+  gets no answer. A later command that gives no mark in 10 seconds is ended and has
   failed, by itself: it changes nothing about the Connection, and
   whoever asked for it treats it as no answer. The same holds for a
   later command that ends with status 255 (the server had no free
@@ -1224,8 +1229,8 @@ they name, and are named here for the user:
   is no mark. Other statuses are possible, so the status is not looked
   at.
 - **`NAME: commands give no usable answer`** is also shown when the
-  command could not be started. The first text had it for the 10
-  seconds only.
+  command could not be started, or printed the mark and then failed. The
+  first text had it for the 10 seconds only.
 - **A Connection that ends during the first command** is told as `Lost
   the connection to NAME:` with the reason, in ede's words. The first
   text did not have the case.
@@ -1384,6 +1389,19 @@ last fixes at `c559fb5`.
   fingerprint, so only a test changed: it expected the words of 9.6,
   and now looks for the fingerprint that `ssh-keygen -lf` prints for
   the server's key.
+- **The command starts before the copy of the input.** The text had
+  `exec 3<&0` first and then `COMMAND 3<&- </dev/null &`. On a server
+  whose `sh` is bash 3.2, which is every Mac, no command worked: each
+  ended with status 134 and no output. bash 3.2 reads the script
+  through a buffer, and the copy of the input shares it. The child
+  that closes the copy and takes `/dev/null` as input frees the buffer
+  twice and is ended with `SIGABRT`. `are_allowed` did not show it. Its
+  command `echo` crashed too, but the mark was printed before, so the
+  answer was `Yes`; such an answer is `NoAnswer` now. The command now
+  starts first and never has descriptor 3. Found by GitHub's Mac job, the first run of this stage
+  on a Mac, where five tests of `ssh::command` failed. Seen again on
+  Linux with bash 3.2.57 built from the source: the same five tests
+  failed before the change and pass now. The user has not seen it.
 
 ### Code
 
@@ -1475,7 +1493,7 @@ ports.
 | C14 | terminal: the syntax helper at the end of `ssh_password_is_in_memory_only`. `the_clipboard_is_found_from_a_protected_ede` (`src/clipboard/linux.rs`). **Not run:** the X11 clipboard of the whole program (below). |
 | C15 | dialogs: `a_password_is_asked_for`, `lines_before_a_question_are_above_it`, `the_keys_of_a_password_dialog`, `an_answer_has_a_limit`, `a_password_that_can_not_be_remembered_says_why`, `a_passphrase_is_never_remembered`, `a_code_can_be_shown_while_it_is_typed`, `a_new_server_is_shown_with_its_fingerprint`, `a_question_with_two_answers_and_a_notice`, `a_small_window_scrolls_the_text`, `a_window_that_is_too_small_only_cancels`, `a_key_that_is_held_answers_nothing`, `control_characters_do_nothing`, `what_is_below_a_question_takes_no_input`, `questions_wait_for_each_other`, `the_mouse_answers`, `a_paste_goes_to_the_answer`, `the_document_stays_where_it_is`. connect: `yes_and_no_are_answers_and_a_notice_goes_away`. |
 | C16 | terminal: `ssh_test_logs_in`. |
-| C17 | command: `a_command_gives_its_output_and_status` (with `dash` and `bash`, the cancels, also of `yes`, the stand-in `ps`), `a_script_in_two_pieces_runs_once_and_whole`, `four_commands_run_at_a_time`, `a_command_never_logs_in_by_itself`, `a_killed_connection_logs_in_no_more`, `one_channel_is_for_file_transfer`, `a_command_that_is_ended_on_the_server_ends_nothing_else`, `a_missing_socket_ends_the_connection`, `output_starts_after_the_line_with_the_mark`, `a_server_that_answers_no_command`, `a_word_is_quoted_for_the_shell`. **Without a test:** a first command that gives no mark in 10 seconds or can not be started, and the line `NAME: commands give no usable answer`. |
+| C17 | command: `a_command_gives_its_output_and_status` (with `dash` and `bash`, the cancels, also of `yes`, the stand-in `ps`), `a_script_in_two_pieces_runs_once_and_whole`, `four_commands_run_at_a_time`, `a_command_never_logs_in_by_itself`, `a_killed_connection_logs_in_no_more`, `one_channel_is_for_file_transfer`, `a_command_that_is_ended_on_the_server_ends_nothing_else`, `a_missing_socket_ends_the_connection`, `output_starts_after_the_line_with_the_mark`, `a_server_that_answers_no_command`, `a_shell_that_fails_is_of_no_use`, `a_word_is_quoted_for_the_shell`. **Without a test:** a first command that gives no mark in 10 seconds or can not be started, and the line `NAME: commands give no usable answer`. |
 | Test | Beside the checks: `a_test_ends_with_what_it_is_about` (Stop, leaving the page, a change of the settings, the double click, a key that is held, the line `Testing NAME…`), `a_result_survives_a_save`. |
 | Regression | connect: `the_ssh_config_does_not_change_a_connection`. Stage 05's checks run in the same suite. |
 
@@ -1526,11 +1544,11 @@ Run by the implementer on this Linux machine with the final code.
 OpenSSH was built from the signed source packages and put in the place
 of the system's `ssh`, `sshd` and `ssh-keygen`.
 
-- **10.2p1.** The 257 unit tests for ssh, questions, clipboard and
+- **10.2p1.** The 258 unit tests for ssh, questions, clipboard and
   ingress pass, as root and as an ordinary user. So do the ssh terminal
   tests, and `ssh_password_login` with a real account.
 - **8.5p1**, the oldest version that ede accepts. It was built without
-  OpenSSL, so it has fewer ciphers. 255 of the same 257 tests pass, as
+  OpenSSL, so it has fewer ciphers. 256 of the same 258 tests pass, as
   root and as an ordinary user. So do the ssh terminal tests, and
   `ssh_password_login`. Two tests fail:
   - `the_first_place_that_sets_a_value_wins` uses a cipher
@@ -1542,9 +1560,16 @@ of the system's `ssh`, `sshd` and `ssh-keygen`.
     is:** it needs a home folder with `#` in its name together with
     `ssh` 8.5.
 
+### Another shell on the server
+
+Run by the implementer on this Linux machine, as root.
+
+- **bash 3.2.57** as the server's `sh`, built from the signed source.
+  It is the `sh` of macOS. All 13 tests of `ssh::command` pass.
+
 ### Regression
 
-On Linux all 2,008 tests pass, in a run as root and, for the ssh unit
+On Linux all 2,009 tests pass, in a run as root and, for the ssh unit
 tests and the ssh terminal tests, in a run as an ordinary user. Clippy is
 clean for Linux and for `aarch64-apple-darwin`, where it only checks
 types.
