@@ -113,11 +113,12 @@ mod tests {
 
     #[test]
     fn a_long_text_is_sent_whole_or_the_limit_passes() {
-        let (one, mut other) = UnixStream::pair().unwrap();
+        let (one, _other) = UnixStream::pair().unwrap();
         never_wait(&one).unwrap();
         let text = vec![b'x'; 4 * 1024 * 1024];
         let error = send(&one, &text, Duration::from_millis(20)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(!is_closed(&one));
         let (one, mut second) = UnixStream::pair().unwrap();
         never_wait(&one).unwrap();
         let length = text.len();
@@ -128,8 +129,7 @@ mod tests {
         });
         send(&one, &text, Duration::from_secs(20)).unwrap();
         assert!(reader.join().unwrap() == text);
-        assert!(!is_closed(&one) || cfg!(target_os = "macos"));
-        assert!(other.read(&mut [0; 1]).is_ok());
+        assert!(is_closed(&one));
     }
 
     #[test]

@@ -547,3 +547,283 @@ fn ask(socket: &Path, token: &OsStr, question: &OsStr) -> io::Result<()> {
     secret::wipe(answer);
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        pipe::Woken,
+        secret::Vault,
+        tests::Fixture,
+    };
+    use super::*;
+    use crate::test_support::{deadline, timeout};
+    use nix::unistd::Pid;
+    use std::{
+        fs,
+        process::{Output, Stdio},
+        sync::mpsc::{Receiver, channel},
+    };
+
+    /// Not a test by itself. The script of [`Fixture::helper`] starts the test
+    /// program with this one test, to be ede's helper.
+    #[test]
+    fn be_the_helper() {
+        let Some(question) = env::var_os("EDE_TEST_QUESTION") else {
+            return;
+        };
+        // SAFETY: the script opened it for the answer.
+        let answer = unsafe { std::os::fd::BorrowedFd::borrow_raw(3) };
+        nix::unistd::dup2_stdout(answer).unwrap();
+        std::process::exit(helper(&[question]).map_or(9, i32::from));
+    }
+
+    /// A desk, and one login on it whose `ssh` is a shell script.
+    struct Asking {
+        fixture: Fixture,
+        folder: Folder,
+        desk: Desk,
+        questions: Receiver<Asked>,
+        _woken: Woken,
+        ssh: Process,
+        ticket: Ticket,
+    }
+
+    impl Asking {
+        /// `script` finds the test's folder in `$1`.
+        fn start(script: &str) -> Self {
+            let fixture = Fixture::with("ssh");
+            let folder = fixture.ssh().0.folder.clone();
+            let desk = Desk::default();
+            let (to, questions) = channel();
+            let (wake, woken) = Wake::new().unwrap();
+            let mut ssh = Command::new("sh");
+            ssh.args(["-c", script, "sh"]).arg(fixture.root());
+            let (ssh, ticket) = desk
+                .start(ssh, &fixture.helper(), &folder, to, wake)
+                .unwrap();
+            Self {
+                fixture,
+                folder,
+                desk,
+                questions,
+                _woken: woken,
+                ssh,
+                ticket,
+            }
+        }
+
+        fn next(&self) -> Asked {
+            self.questions.recv_timeout(timeout()).expect("a question")
+        }
+
+        /// What the script has written to this file at its end.
+        fn read(&mut self, name: &str) -> String {
+            self.ssh.end(timeout(), || {});
+            fs::read_to_string(self.fixture.root().join(name)).unwrap()
+        }
+
+        fn socket(&self) -> std::path::PathBuf {
+            let state = self.desk.state();
+            state.socket.as_ref().unwrap().name.path().to_owned()
+        }
+
+        /// The helper, started by this test and not by the script.
+        fn run(&self, token: &str, question: &str) -> Output {
+            Command::new(self.fixture.helper())
+                .arg(question)
+                .env(SOCKET, self.socket())
+                .env(TOKEN, token)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn an_answer_is_one_line_and_a_refusal_is_a_status() {
+        let mut asking = Asking::start(
+            "for n in 1 2 3; do \"$SSH_ASKPASS\" \"question $n\" >\"$1/$n\"; echo $? >>\"$1/$n\"; done",
+        );
+        let first = asking.next();
+        assert_eq!((first.prompt, first.text.as_str()), (Prompt::Text, "question 1"));
+        assert_eq!(first.from, asking.ssh.child.id());
+        assert!(!first.is_gone());
+        let vault = Vault::for_tests(true);
+        let mut secret = vault.secret().unwrap();
+        assert!(secret.push(&"ü".repeat(secret::BYTES / 2)));
+        first.answer_secret(&secret).unwrap();
+        asking.next().refuse();
+        drop(asking.next());
+        let expected = format!("{}\n0\n", "ü".repeat(secret::BYTES / 2));
+        assert!(asking.read("1") == expected);
+        assert_eq!(asking.read("2"), "1\n");
+        assert_eq!(asking.read("3"), "1\n");
+    }
+
+    #[test]
+    fn the_kind_of_question_comes_with_it() {
+        let asking = Asking::start(
+            "for SSH_ASKPASS_PROMPT in confirm none other; do\n\
+             export SSH_ASKPASS_PROMPT; \"$SSH_ASKPASS\" q; done",
+        );
+        for prompt in [Prompt::Confirm, Prompt::Notice, Prompt::Text] {
+            assert_eq!(asking.next().prompt, prompt);
+        }
+    }
+
+    #[test]
+    fn a_helper_that_ends_is_noticed() {
+        let asking = Asking::start(
+            "\"$SSH_ASKPASS\" q & echo $! >\"$1/part\"; mv \"$1/part\" \"$1/helper\"; wait",
+        );
+        let asked = asking.next();
+        assert!(!asked.is_gone());
+        let file = asking.fixture.root().join("helper");
+        let until = deadline();
+        while !file.exists() {
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(1));
+        }
+        let helper = fs::read_to_string(file).unwrap();
+        let helper = Pid::from_raw(helper.trim().parse().unwrap());
+        nix::sys::signal::kill(helper, nix::sys::signal::Signal::SIGTERM).unwrap();
+        while !asked.is_gone() {
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn only_a_descendant_of_the_login_is_heard() {
+        let mut asking = Asking::start(
+            "sh -c '\"$SSH_ASKPASS\" below >\"$1/below\"; exit $?' sh \"$1\"; exec sleep 60",
+        );
+        let below = asking.next();
+        assert_eq!(below.text, "below");
+        assert_ne!(below.from, asking.ssh.child.id());
+        below.answer("two down").unwrap();
+
+        // Not started by the login's `ssh`, with the right token.
+        let token = asking.ticket.token.clone();
+        let output = asking.run(&token, "rt@h's password: ");
+        assert_eq!((output.status.code(), output.stdout), (Some(1), vec![]));
+        let output = asking.run(&random().unwrap(), "q");
+        assert_eq!((output.status.code(), output.stdout), (Some(1), vec![]));
+        assert!(asking.questions.try_recv().is_err());
+
+        // The login is over, and then the socket is gone.
+        asking.ssh.end(Duration::ZERO, || {});
+        let socket = asking.socket();
+        let Asking { desk, ticket, fixture, .. } = asking;
+        drop(ticket);
+        assert!(desk.state().logins.is_empty());
+        desk.close();
+        assert!(!socket.exists());
+        let output = Command::new(fixture.helper())
+            .arg("q")
+            .env(SOCKET, socket)
+            .env(TOKEN, token)
+            .output()
+            .unwrap();
+        assert_eq!((output.status.code(), output.stdout), (Some(1), vec![]));
+    }
+
+    #[test]
+    fn a_wrong_token_is_not_heard() {
+        let mut asking = Asking::start(
+            "EDE_SSH_ASK_TOKEN=00000000000000000000000000000000 \"$SSH_ASKPASS\" q >\"$1/a\"\n\
+             echo $? >>\"$1/a\"\n\
+             EDE_SSH_ASK_TOKEN=0 \"$SSH_ASKPASS\" q >\"$1/b\"; echo $? >>\"$1/b\"",
+        );
+        assert_eq!(asking.read("a"), "1\n");
+        assert_eq!(asking.read("b"), "1\n");
+        assert!(asking.questions.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_frame_has_a_limit() {
+        // 16 KiB with the token and the kind.
+        let mut asking = Asking::start(
+            "long=$(printf '%*s' 16351 '')\n\
+             \"$SSH_ASKPASS\" \"$long\" >\"$1/a\"; echo $? >>\"$1/a\"\n\
+             \"$SSH_ASKPASS\" \"$long.\" >\"$1/b\"; echo $? >>\"$1/b\"",
+        );
+        let long = asking.next();
+        assert_eq!(long.text.len(), 16351);
+        long.answer("yes").unwrap();
+        assert_eq!(asking.read("a"), "yes\n0\n");
+        assert_eq!(asking.read("b"), "1\n");
+        assert!(asking.questions.try_recv().is_err());
+    }
+
+    /// One that sends nothing, or not all of it, keeps nobody else waiting.
+    #[test]
+    fn a_silent_program_is_no_obstacle() {
+        let asking = Asking::start("exit");
+        let _silent = UnixStream::connect(asking.socket()).unwrap();
+        let slow = UnixStream::connect(asking.socket()).unwrap();
+        pipe::send(&slow, &[0, 0, 0, 40, b'0'], LIMIT).unwrap();
+        let (to, questions) = channel();
+        let (wake, _woken) = Wake::new().unwrap();
+        let mut ssh = Command::new("sh");
+        ssh.args(["-c", "\"$SSH_ASKPASS\" q; exit"]);
+        let helper = asking.fixture.helper();
+        let (_ssh, _ticket) = asking
+            .desk
+            .start(ssh, &helper, &asking.folder, to, wake)
+            .unwrap();
+        assert!(questions.recv_timeout(LIMIT / 2).is_ok());
+    }
+
+    #[test]
+    fn a_socket_that_was_lost_is_made_anew() {
+        let asking = Asking::start("exit");
+        let first = asking.socket();
+        fs::remove_file(&first).unwrap();
+        let (to, questions) = channel();
+        let (wake, _woken) = Wake::new().unwrap();
+        let mut ssh = Command::new("sh");
+        ssh.args(["-c", "\"$SSH_ASKPASS\" q; exit"]);
+        let helper = asking.fixture.helper();
+        let (_ssh, _ticket) = asking
+            .desk
+            .start(ssh, &helper, &asking.folder, to, wake)
+            .unwrap();
+        assert_ne!(asking.socket(), first);
+        assert!(questions.recv_timeout(timeout()).is_ok());
+    }
+
+    #[test]
+    fn questions_are_told_apart_by_their_text() {
+        use Class::{NewServer, Other, Passphrase, Password};
+        for (text, expected) in [
+            ("(rt@web1) Password: ", Password),
+            ("(rt@web1) Password:", Password),
+            ("(rt@web1) Verification code: ", Other),
+            ("(rt@web1) Enter passphrase for key '/x': ", Other),
+            (
+                "(rt@web1) The authenticity of host 'a' can't be established. (yes/no)? ",
+                Other,
+            ),
+            ("(rt@web1) rt@web1's password: ", Other),
+            ("(rt@web1) Please type 'yes' or 'no': ", Other),
+            ("(rt web1) Password: ", Other),
+            ("(rt web1) rt@web1's password: ", Other),
+            ("(web1) Password: ", Other),
+            ("The authenticity of host 'a (::1)' can't be established.\nyes? ", NewServer),
+            ("Please type 'yes', 'no' or the fingerprint: ", NewServer),
+            ("Please type 'yes' or 'no': ", NewServer),
+            ("Please type 'yes' or 'no': no", Other),
+            ("Enter passphrase for key '/x': ", Passphrase),
+            ("rt@web1's password: ", Password),
+            ("rt@web1's old password: ", Other),
+            ("Enter password: ", Other),
+            ("password: ", Other),
+            ("", Other),
+        ] {
+            assert_eq!(class(Prompt::Text, text), expected, "{text}");
+            assert_eq!(class(Prompt::Confirm, text), Class::Confirm);
+            assert_eq!(class(Prompt::Notice, text), Class::Notice);
+        }
+    }
+}

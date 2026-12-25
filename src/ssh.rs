@@ -51,6 +51,8 @@ pub(crate) mod probe;
 mod process;
 pub(crate) mod secret;
 mod sftp;
+#[cfg(test)]
+mod test_server;
 
 use folder::Folder;
 use hosts::Host;
@@ -191,20 +193,26 @@ impl Ssh {
 
     /// Use other programs and files than the user's, for tests.
     #[cfg(test)]
-    pub(crate) fn with_sources(
+    pub(crate) fn with_sources(folder: Folder, sources: Sources) -> Self {
+        Self::for_tests(folder, None, sources, Vault::for_tests(true))
+    }
+
+    /// The same, with a program that asks the questions of `ssh`.
+    #[cfg(test)]
+    fn for_tests(
         folder: Folder,
         program: Option<PathBuf>,
         sources: Sources,
         vault: Vault,
     ) -> Self {
-        let ssh = Self(Arc::new(State {
+        let state = State {
             folder,
             program,
             vault,
             ..State::default()
-        }));
-        ssh.0.sources.set(sources).expect("a new value");
-        ssh
+        };
+        state.sources.set(sources).expect("a new value");
+        Self(Arc::new(state))
     }
 
     fn sources(&self) -> &Sources {
@@ -499,6 +507,10 @@ pub(crate) mod tests {
         /// The home folder.
         pub home: PathBuf,
         program: OsString,
+        /// Whether the system lets ede lock memory.
+        pub can_lock: bool,
+        pub patience: Duration,
+        pub reads_late: bool,
     }
 
     impl Fixture {
@@ -520,20 +532,30 @@ pub(crate) mod tests {
         /// With a shell script in the place of `ssh`. `version` answers `-V`.
         pub(crate) fn script(version: &str, rest: &str) -> Self {
             let mut fixture = Self::with("");
-            let program = fixture.root.path().join("ssh");
             let text =
                 format!("#!/bin/sh\nif [ \"$1\" = -V ]; then echo '{version}' >&2; exit; fi\n");
+            fixture.program = fixture.program("ssh", &(text + rest)).into();
+            fixture
+        }
+
+        /// Make a shell script, and return its path.
+        pub(crate) fn program(&self, name: &str, text: &str) -> PathBuf {
+            let program = self.root.path().join(name);
             // Another process writes it: a file that this one has open for writing
             // can not be run, and any test's new process would hold it open.
             let written = Command::new("sh")
                 .args(["-c", "printf %s \"$2\" > \"$1\" && chmod 700 \"$1\"", "sh"])
                 .arg(&program)
-                .arg(text + rest)
+                .arg(text)
                 .status()
                 .unwrap();
             assert!(written.success());
-            fixture.program = program.into();
-            fixture
+            program
+        }
+
+        /// The folder of this test.
+        pub(crate) fn root(&self) -> &Path {
+            self.root.path()
         }
 
         /// With this program in the place of `ssh`.
@@ -551,6 +573,9 @@ pub(crate) mod tests {
                 root,
                 home,
                 program: program.into(),
+                can_lock: true,
+                patience: PATIENCE,
+                reads_late: false,
             }
         }
 
@@ -565,23 +590,44 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn ssh(&self) -> Ssh {
-            Ssh::with_sources(
+            Ssh::for_tests(
                 Folder::within(
                     WorkingFolder::at(self.root.path().join("i/work")),
                     None,
                     &self.home,
                 ),
+                Some(self.helper()),
                 Sources {
                     program: self.program.clone(),
                     user: Some(self.home.join(".ssh/config")),
                     system: self.root.path().join("system"),
                     home: self.home.clone(),
+                    patience: self.patience,
+                    reads_late: self.reads_late,
                 },
+                Vault::for_tests(self.can_lock),
             )
         }
 
+        /// ede as the program that asks the questions of `ssh`. Only the test
+        /// program is there, which is told to be it. What the helper prints
+        /// leaves by another way than what the test program prints.
+        pub(crate) fn helper(&self) -> PathBuf {
+            let path = self.root.path().join("helper");
+            if path.exists() {
+                return path;
+            }
+            let program = std::env::current_exe().unwrap();
+            let text = format!(
+                "#!/bin/sh\nEDE_TEST_QUESTION=$1 exec '{}' --exact --nocapture \
+                 ssh::ask::tests::be_the_helper 3>&1 >/dev/null 2>&1\n",
+                program.display()
+            );
+            self.program("helper", &text)
+        }
+
         /// The files that are left in ede's ssh folder.
-        fn left(&self) -> usize {
+        pub(crate) fn left(&self) -> usize {
             fs::read_dir(self.root.path().join("i/s")).map_or(0, Iterator::count)
         }
 

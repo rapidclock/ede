@@ -20,7 +20,7 @@ use std::{
     io::{self, Read},
     os::fd::AsFd,
     process::Stdio,
-    sync::{Arc, atomic::Ordering},
+    sync::Arc,
     time::{Duration, Instant},
 };
 

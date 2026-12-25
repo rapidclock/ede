@@ -319,11 +319,6 @@ impl Ssh {
         })
     }
 
-    /// Take a connection that has ended from the list.
-    fn gone(&self, shared: &Arc<Shared>) {
-        lock(&self.0.connections).retain(|other| !Arc::ptr_eq(other, shared));
-    }
-
     /// End all connections and wait for that.
     pub(super) fn end_connections(&self) {
         for shared in lock(&self.0.connections).iter() {
@@ -743,6 +738,9 @@ impl<'a> Attempt<'a> {
     }
 
     fn logged_in(&mut self) {
+        // Nothing is asked after the login.
+        self.open = None;
+        self.waiting.clear();
         if let Some((key, secret)) = self.candidate.take() {
             self.vault.remember(key, secret);
         }
@@ -925,6 +923,946 @@ fn read(pipe: &mut impl Read, mut take: impl FnMut(&[u8])) -> bool {
             Ok(count) => take(&buffer[..count]),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return error.kind() == io::ErrorKind::WouldBlock,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    //! Logins against a real `sshd`, and against a script in the place of
+    //! `ssh` for what a server can not be made to do.
+
+    use super::super::{
+        options::{Scope, Target},
+        outcome::ChangedKey,
+        test_server::{self, Server, config, make_key},
+        tests::Fixture,
+    };
+    use super::*;
+    use crate::test_support::deadline;
+    use std::{fs, path::Path};
+
+    /// The start of a script that stands in for `ssh`. It has these commands:
+    ///
+    /// - `own LINE` and `other LINE` print on one of the two streams;
+    /// - `ask QUESTION` asks, and leaves the answer in `$answer`;
+    /// - `ask_below QUESTION` asks from one process further down, as the `ssh`
+    ///   of a jump host does;
+    /// - `greet` is a login that succeeds;
+    /// - `serve` waits until ede ends the connection.
+    const STAND_IN: &str = r#"
+for argument; do
+    [ "$argument" = -G ] || continue
+    printf 'user rt\nhostname h\nport 22\nuserknownhostsfile /k\n'
+    [ ! -e "$0.values" ] || cat "$0.values"
+    exit
+done
+exec 3>>"$4"
+own() { printf '%s\r\n' "$1" >&3; }
+other() { printf '%s\r\n' "$1" >&2; }
+ask() { "$SSH_ASKPASS" "$1" >"$0.$$"; asked=$?; answer=$(cat "$0.$$"); rm "$0.$$"; return $asked; }
+ask_below() {
+    sh -c '"$0" "$1"; exit $?' "$SSH_ASKPASS" "$1" >"$0.$$"; answer=$(cat "$0.$$"); rm "$0.$$"
+}
+serve() { cat >/dev/null; }
+greet() { printf '\0\0\0\5\2\0\0\0\3'; }
+refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
+"#;
+    pub(crate) const PASSWORD: &str = "rt@h's password: ";
+
+    pub(crate) fn stand_in(script: &str) -> Fixture {
+        Fixture::script("OpenSSH_9.6", &format!("{STAND_IN}{script}\n"))
+    }
+
+    pub(crate) fn login(name: &str, config: Config) -> Login {
+        Login {
+            owner: Owner {
+                name: name.into(),
+                is_target: true,
+            },
+            config,
+            user: None,
+            port: None,
+            by_user: true,
+        }
+    }
+
+    pub(crate) fn target(name: &str) -> Target {
+        Target {
+            name: name.into(),
+            ..Target::default()
+        }
+    }
+
+    /// A login with the stand-in, which does not look at the target.
+    fn web1() -> Login {
+        login("web1", config([target("web1")]))
+    }
+
+    pub(crate) fn next(connection: &Connection) -> Event {
+        let left = deadline().saturating_duration_since(Instant::now());
+        connection.events.recv_timeout(left).expect("an event")
+    }
+
+    #[track_caller]
+    fn asked(connection: &Connection) -> Question {
+        match next(connection) {
+            Event::Asked(question) => question,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn logged_in(connection: &Connection) -> bool {
+        match next(connection) {
+            Event::LoggedIn { key_changed, .. } => key_changed,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[track_caller]
+    fn ended(connection: &Connection) -> Outcome {
+        match next(connection) {
+            Event::Ended(outcome) => outcome,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn type_in(mut question: Question, text: &str, remember: bool) {
+        let mut field = question.field.take().expect("a field");
+        assert!(field.push(text));
+        question.answer(Reply::Text(field, remember));
+    }
+
+    /// Log in once, answer the password question if there is one, and end the
+    /// connection. Tells whether there was one.
+    #[track_caller]
+    fn log_in_with(ssh: &Ssh, login: Login, password: &str) -> bool {
+        let connection = ssh.connect(login).unwrap();
+        let mut was_asked = false;
+        loop {
+            match next(&connection) {
+                Event::Asked(question) => {
+                    assert_eq!(question.remember, Remember::Offered);
+                    assert!(!was_asked);
+                    was_asked = true;
+                    type_in(question, password, true);
+                }
+                Event::LoggedIn { .. } => break,
+                other => panic!("{other:?}"),
+            }
+        }
+        connection.end();
+        assert_eq!(ended(&connection), Outcome::Cancelled);
+        was_asked
+    }
+
+    /// The lines that the user sees when a script stands in for `ssh`.
+    fn lines(script: &str) -> Vec<String> {
+        let fixture = stand_in(script);
+        let outcome = ended(&fixture.ssh().connect(web1()).unwrap());
+        outcome.lines("web1")
+    }
+
+    #[test]
+    fn a_key_logs_in_and_nothing_is_left() {
+        let (Some(fixture), Some(server)) = (Fixture::real(), Server::plain()) else {
+            return;
+        };
+        let known = fixture.home.join("known");
+        server.make_known(&known, &server.host());
+        let settings = config([server.target("web1", &known)]);
+        let ssh = fixture.ssh();
+        let connection = ssh.connect(login("web1", settings)).unwrap();
+        match next(&connection) {
+            Event::LoggedIn { user, key_changed } => {
+                assert_eq!(user, test_server::user());
+                assert!(!key_changed);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(connection.commands().are_allowed(), Allowed::Yes);
+        // The configuration, the socket for commands, and that for questions.
+        assert_eq!(fixture.left(), 3);
+        connection.end();
+        assert_eq!(ended(&connection), Outcome::Cancelled);
+        assert_eq!(fixture.left(), 1);
+        ssh.close();
+        assert_eq!(fixture.left(), 0);
+        assert_eq!(server.logins(), 1);
+    }
+
+    #[test]
+    fn a_login_for_file_transfer_only_allows_no_commands() {
+        let options = "Subsystem sftp internal-sftp\nForceCommand internal-sftp\n";
+        let (Some(fixture), Some(server)) = (Fixture::real(), Server::start(options)) else {
+            return;
+        };
+        let known = fixture.home.join("known");
+        server.make_known(&known, &server.host());
+        let settings = config([server.target("web1", &known)]);
+        let connection = fixture.ssh().connect(login("web1", settings)).unwrap();
+        assert!(!logged_in(&connection));
+        assert_eq!(connection.commands().are_allowed(), Allowed::No);
+    }
+
+    #[test]
+    fn a_new_server_is_trusted_by_the_user_only() {
+        let (Some(fixture), Some(server)) = (Fixture::real(), Server::plain()) else {
+            return;
+        };
+        let known = fixture.home.join("known");
+        let settings = config([server.target("web1", &known)]);
+        let ssh = fixture.ssh();
+        let start = || ssh.connect(login("web1", settings.clone())).unwrap();
+
+        let connection = start();
+        let question = asked(&connection);
+        assert_eq!(question.class, Class::NewServer);
+        assert_eq!(question.name, "web1");
+        assert!(question.text.starts_with("The authenticity of host "));
+        assert!(question.text.contains("key fingerprint is SHA256:"));
+        assert!(question.field.is_none());
+        question.answer(Reply::Cancel);
+        assert_eq!(ended(&connection), Outcome::Cancelled);
+        assert!(!known.exists());
+
+        let connection = start();
+        asked(&connection).answer(Reply::Yes);
+        assert!(!logged_in(&connection));
+        assert!(fs::read_to_string(&known).unwrap().contains(&server.host()));
+
+        let connection = start();
+        assert!(!logged_in(&connection));
+
+        let settings = config([server.target("web1", Path::new("/dev/null"))]);
+        for _ in 0..2 {
+            let connection = ssh.connect(login("web1", settings.clone())).unwrap();
+            asked(&connection).answer(Reply::Yes);
+            assert!(!logged_in(&connection));
+        }
+    }
+
+    #[test]
+    fn a_passphrase_is_asked_for_every_time() {
+        let (Some(fixture), Some(server)) = (Fixture::real(), Server::plain()) else {
+            return;
+        };
+        let known = fixture.home.join("known");
+        let key = server.path("locked");
+        make_key(&key, "open sesame");
+        fs::copy(server.path("locked.pub"), server.path("accepted")).unwrap();
+        fs::write(
+            &known,
+            format!(
+                "[127.0.0.1]:{} {}",
+                server.port(),
+                fs::read_to_string(server.path("host.pub")).unwrap()
+            ),
+        )
+        .unwrap();
+        let with_key = |name: &str| {
+            let mut target = server.target(name, &known);
+            target
+                .options
+                .set_first("IdentityFile", Some(&key.display().to_string()))
+                .unwrap();
+            target
+        };
+        let mut behind = with_key("web1");
+        let direct = config([behind.clone()]);
+        let ssh = fixture.ssh();
+        for _ in 0..2 {
+            let connection = ssh.connect(login("web1", direct.clone())).unwrap();
+            let question = asked(&connection);
+            assert_eq!(question.class, Class::Passphrase);
+            assert_eq!(question.remember, Remember::Never);
+            assert!(!question.again);
+            type_in(question, "wrong", true);
+            let question = asked(&connection);
+            assert!(question.again);
+            type_in(question, "open sesame", true);
+            assert!(!logged_in(&connection));
+        }
+        assert!(ssh.vault().is_wiped());
+
+        // The jump host's `ssh` asks for the same key, and so does the login's.
+        behind
+            .options
+            .add("ProxyJump", "jump", Scope::Target)
+            .unwrap();
+        let jump = config([behind, with_key("jump")]);
+        let connection = ssh.connect(login("web1", jump)).unwrap();
+        for _ in 0..2 {
+            let question = asked(&connection);
+            assert_eq!(question.class, Class::Passphrase);
+            assert!(!question.again, "{:?}", question.before);
+            type_in(question, "open sesame", true);
+        }
+        assert!(!logged_in(&connection));
+        drop(connection);
+
+        // An agent that has the key.
+        let socket = fixture.root().join("agent");
+        let mut agent = Command::new("ssh-agent")
+            .arg("-D")
+            .arg("-a")
+            .arg(&socket)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let until = deadline();
+        while !socket.exists() {
+            assert!(Instant::now() < until);
+            thread::sleep(TICK / 10);
+        }
+        let ask = fixture.program("passphrase", "#!/bin/sh\necho open sesame\n");
+        let added = Command::new("ssh-add")
+            .arg(&key)
+            .env("SSH_AUTH_SOCK", &socket)
+            .env("SSH_ASKPASS", ask)
+            .env("SSH_ASKPASS_REQUIRE", "force")
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(added.success());
+        let mut settings = direct;
+        settings.targets[0]
+            .options
+            .set_first("IdentityAgent", Some(&socket.display().to_string()))
+            .unwrap();
+        let connection = ssh.connect(login("web1", settings)).unwrap();
+        assert!(!logged_in(&connection));
+        agent.kill().unwrap();
+        agent.wait().unwrap();
+    }
+
+    #[test]
+    fn a_password_is_asked_for_until_it_is_right() {
+        let fixture = stand_in(&format!(
+            "for try in 1 2 3; do ask \"{PASSWORD}\"\n\
+             [ \"$answer\" != right ] || {{ greet; serve; exit; }}\n\
+             other 'Permission denied, please try again.'; done; refuse"
+        ));
+        let ssh = fixture.ssh();
+        let connection = ssh.connect(web1()).unwrap();
+        let question = asked(&connection);
+        assert_eq!(question.class, Class::Password);
+        assert_eq!(question.text, PASSWORD);
+        assert_eq!(question.remember, Remember::Offered);
+        assert_eq!(question.before, [""; 0]);
+        type_in(question, "wrong", true);
+        let question = asked(&connection);
+        assert_eq!(question.before, ["Permission denied, please try again."]);
+        type_in(question, "right", false);
+        assert!(!logged_in(&connection));
+        drop(connection);
+        assert!(!ssh.vault().remembers(&web1().owner));
+
+        let connection = ssh.connect(web1()).unwrap();
+        let question = asked(&connection);
+        assert!(question.is_open());
+        drop(question);
+        assert_eq!(ended(&connection), Outcome::Cancelled);
+        ssh.close();
+        assert!(ssh.vault().is_wiped());
+    }
+
+    /// `ssh` ends before the question is refused. Otherwise it would go on and
+    /// try an empty password.
+    #[test]
+    fn cancelling_a_question_ends_ssh_first() {
+        let fixture = stand_in(&format!(
+            "ask \"{PASSWORD}\"; echo went on > \"$0.on\"; sleep 60"
+        ));
+        let connection = fixture.ssh().connect(web1()).unwrap();
+        asked(&connection).answer(Reply::Cancel);
+        assert_eq!(ended(&connection), Outcome::Cancelled);
+        assert!(!fixture.root().join("ssh.on").exists());
+
+        let connection = fixture.ssh().connect(web1()).unwrap();
+        let question = asked(&connection);
+        connection.end();
+        assert_eq!(ended(&connection), Outcome::Cancelled);
+        assert!(!question.is_open());
+        assert!(!fixture.root().join("ssh.on").exists());
+    }
+
+    #[test]
+    fn yes_and_no_are_answers_and_a_notice_goes_away() {
+        let fixture = stand_in(
+            "SSH_ASKPASS_PROMPT=confirm; export SSH_ASKPASS_PROMPT\n\
+             ask 'Add key?'; echo \"$asked $answer\" >> \"$0.answers\"\n\
+             ask 'Add key?'; echo \"$asked $answer\" >> \"$0.answers\"\n\
+             SSH_ASKPASS_PROMPT=none \"$SSH_ASKPASS\" 'Touch the key' & notice=$!\n\
+             read -r line <\"$0.go\"; kill $notice; greet; serve",
+        );
+        let go = fixture.root().join("ssh.go");
+        let made = Command::new("mkfifo").arg(&go).status().unwrap();
+        assert!(made.success());
+        let connection = fixture.ssh().connect(web1()).unwrap();
+        for reply in [Reply::Yes, Reply::No] {
+            let question = asked(&connection);
+            assert_eq!(question.class, Class::Confirm);
+            question.answer(reply);
+        }
+        let notice = asked(&connection);
+        assert_eq!(notice.class, Class::Notice);
+        assert_eq!(notice.text, "Touch the key");
+        assert!(notice.is_open());
+        fs::write(go, "go\n").unwrap();
+        assert!(!logged_in(&connection));
+        assert!(!notice.is_open());
+        let answers = fs::read_to_string(fixture.root().join("ssh.answers")).unwrap();
+        assert_eq!(answers, "0 yes\n1 \n");
+    }
+
+    #[test]
+    fn a_remembered_password_is_given_to_its_own_server_only() {
+        let fixture = stand_in(&format!(
+            "[ ! -e \"$0.question\" ] || {{ ask \"$(cat \"$0.question\")\"; greet; serve; exit; }}\n\
+             ask \"{PASSWORD}\"; greet; serve"
+        ));
+        let ssh = fixture.ssh();
+        assert!(log_in_with(&ssh, web1(), "right"));
+        assert!(ssh.vault().remembers(&web1().owner));
+        assert!(!log_in_with(&ssh, web1(), ""));
+        assert!(!log_in_with(&ssh, web1(), ""));
+
+        // Another target with the same server, and a host of the same name.
+        assert!(log_in_with(&ssh, login("web2", config([target("web2")])), "x"));
+        let mut host = web1();
+        host.owner.is_target = false;
+        assert!(log_in_with(&ssh, host, "x"));
+        for values in ["user other", "hostname other", "port 2222"] {
+            // The first value counts, as with the real `ssh -G`.
+            let before = "user rt\nhostname h\nport 22\nuserknownhostsfile /k\n";
+            let key = values.split_once(' ').unwrap().0;
+            let rest: String = before
+                .split_inclusive('\n')
+                .filter(|line| !line.starts_with(&format!("{key} ")))
+                .collect();
+            let script = fs::read_to_string(fixture.root().join("ssh")).unwrap();
+            let start = script.find("    printf 'user rt").unwrap();
+            let end = start + script[start..].find('\n').unwrap() + 1;
+            let changed = format!("{}{}", &script[..start], &script[end..]);
+            fixture.program("ssh", &changed);
+            fs::write(fixture.root().join("ssh.values"), format!("{values}\n{rest}")).unwrap();
+            assert!(log_in_with(&ssh, web1(), "x"), "{values}");
+            fixture.program("ssh", &script);
+            fs::remove_file(fixture.root().join("ssh.values")).unwrap();
+        }
+        fs::write(fixture.root().join("ssh.question"), "(rt@h) Password: ").unwrap();
+        assert!(log_in_with(&ssh, web1(), "x"));
+        fs::remove_file(fixture.root().join("ssh.question")).unwrap();
+
+        assert!(!log_in_with(&ssh, web1(), ""));
+        ssh.vault().forget_owner(&web1().owner);
+        assert!(log_in_with(&ssh, web1(), "right"));
+        ssh.close();
+        assert!(ssh.vault().is_wiped());
+        let connection = ssh.connect(web1()).unwrap();
+        assert_eq!(ended(&connection), Outcome::Cancelled);
+    }
+
+    #[test]
+    fn a_remembered_password_is_given_once() {
+        let fixture = stand_in(&format!(
+            "ask \"{PASSWORD}\"; echo \"$answer\" >> \"$0.answers\"\n\
+             if [ -e \"$0.twice\" ]; then ask \"{PASSWORD}\"; echo \"$answer\" >> \"$0.answers\"; fi\n\
+             [ ! -e \"$0.refuse\" ] || refuse\n\
+             greet; serve"
+        ));
+        let ssh = fixture.ssh();
+        let file = |name: &str| fixture.root().join(name);
+        assert!(log_in_with(&ssh, web1(), "old"));
+        fs::write(file("ssh.twice"), "").unwrap();
+        let connection = ssh.connect(web1()).unwrap();
+        let question = asked(&connection);
+        assert!(!ssh.vault().remembers(&web1().owner), "it was wrong");
+        type_in(question, "new", true);
+        assert!(!logged_in(&connection));
+        drop(connection);
+        let answers = fs::read_to_string(file("ssh.answers")).unwrap();
+        assert_eq!(answers, "old\nold\nnew\n");
+
+        fs::remove_file(file("ssh.twice")).unwrap();
+        assert!(ssh.vault().remembers(&web1().owner));
+        fs::write(file("ssh.refuse"), "").unwrap();
+        let connection = ssh.connect(web1()).unwrap();
+        assert!(matches!(ended(&connection), Outcome::Refused(_)));
+        assert!(!ssh.vault().remembers(&web1().owner), "it was refused");
+    }
+
+    /// A server whose key `ssh` did not know before gets no remembered
+    /// password, also when the messages of `ssh` are read late.
+    #[test]
+    fn a_server_that_was_just_accepted_gets_no_remembered_password() {
+        for line in [
+            "Warning: Permanently added 'h' (ED25519) to the list of known hosts.",
+            "Failed to add the host to the list of known hosts (/k).",
+        ] {
+            let mut fixture = stand_in(&format!(
+                "[ ! -e \"$0.new\" ] || own \"{line}\"\nask \"{PASSWORD}\"; greet; serve"
+            ));
+            for reads_late in [false, true] {
+                fixture.reads_late = reads_late;
+                let ssh = fixture.ssh();
+                let new = fixture.root().join("ssh.new");
+                assert!(log_in_with(&ssh, web1(), "right"));
+                fs::write(&new, "").unwrap();
+                assert!(log_in_with(&ssh, web1(), "right"), "{line} {reads_late}");
+                let mut automatic = web1();
+                automatic.by_user = false;
+                let connection = ssh.connect(automatic.clone()).unwrap();
+                assert_eq!(ended(&connection), Outcome::NeedsUser);
+                fs::remove_file(&new).unwrap();
+                assert!(!log_in_with(&ssh, automatic, ""));
+            }
+        }
+    }
+
+    #[test]
+    fn a_question_from_a_jump_host_is_never_remembered() {
+        let fixture = stand_in(&format!(
+            "[ ! -e \"$0.jump\" ] || ask_below \"{PASSWORD}\"\nask \"{PASSWORD}\"; greet; serve"
+        ));
+        let ssh = fixture.ssh();
+        assert!(log_in_with(&ssh, web1(), "right"));
+        fs::write(fixture.root().join("ssh.jump"), "").unwrap();
+        let connection = ssh.connect(web1()).unwrap();
+        let question = asked(&connection);
+        assert_eq!(question.remember, Remember::Never);
+        type_in(question, "of the jump host", true);
+        assert!(!logged_in(&connection), "the other one is remembered");
+        drop(connection);
+        ssh.vault().forget_owner(&web1().owner);
+        let connection = ssh.connect(web1()).unwrap();
+        type_in(asked(&connection), "of the jump host", true);
+        type_in(asked(&connection), "right", false);
+        assert!(!logged_in(&connection));
+        assert!(!ssh.vault().remembers(&web1().owner));
+    }
+
+    #[test]
+    fn the_password_of_an_unchecked_server_is_not_remembered() {
+        let script = format!("[ ! -e \"$0.line\" ] || own \"$(cat \"$0.line\")\"\nask \"{PASSWORD}\"; greet; serve");
+        let mut fixture = stand_in(&script);
+        let ask = |fixture: &Fixture| {
+            let ssh = fixture.ssh();
+            let connection = ssh.connect(web1()).unwrap();
+            let question = asked(&connection);
+            let remember = question.remember;
+            type_in(question, "x", true);
+            assert!(!logged_in(&connection));
+            assert_eq!(
+                ssh.vault().remembers(&web1().owner),
+                remember == Remember::Offered
+            );
+            remember
+        };
+        assert_eq!(ask(&fixture), Remember::Offered);
+        let line = "debug1: Forcing accepting of host key for loopback/localhost.";
+        fs::write(fixture.root().join("ssh.line"), line).unwrap();
+        assert_eq!(ask(&fixture), Remember::UnknownServer);
+        fs::remove_file(fixture.root().join("ssh.line")).unwrap();
+        fixture.can_lock = false;
+        assert_eq!(ask(&fixture), Remember::NoLockedMemory);
+        fixture.can_lock = true;
+        let script = fs::read_to_string(fixture.root().join("ssh")).unwrap();
+        for (files, remember) in [
+            ("/dev/null", Remember::UnknownServer),
+            ("/dev/null /dev/null", Remember::UnknownServer),
+            ("none", Remember::UnknownServer),
+            ("/dev/null /k", Remember::Offered),
+        ] {
+            let changed = script.replace("userknownhostsfile /k", &format!("userknownhostsfile {files}"));
+            fixture.program("ssh", &changed);
+            assert_eq!(ask(&fixture), remember, "{files}");
+        }
+    }
+
+    #[test]
+    fn a_login_that_the_user_did_not_start_asks_nothing() {
+        let fixture = stand_in(
+            "ask \"$(cat \"$0.question\")\"; echo went on > \"$0.on\"; greet; serve",
+        );
+        let ssh = fixture.ssh();
+        let automatic = || {
+            let mut login = web1();
+            login.by_user = false;
+            ssh.connect(login).unwrap()
+        };
+        for question in [
+            PASSWORD,
+            "The authenticity of host 'h' can't be established.",
+            "Enter passphrase for key '/k': ",
+            "Code: ",
+        ] {
+            fs::write(fixture.root().join("ssh.question"), question).unwrap();
+            assert_eq!(ended(&automatic()), Outcome::NeedsUser, "{question}");
+            assert!(!fixture.root().join("ssh.on").exists());
+        }
+        fs::write(fixture.root().join("ssh.question"), PASSWORD).unwrap();
+        assert!(log_in_with(&ssh, web1(), "right"));
+        assert!(!logged_in(&automatic()));
+    }
+
+    /// The real `ssh` and its server write each line on the stream that ede
+    /// takes it from.
+    #[test]
+    fn a_changed_key_is_told_with_the_words_of_ssh() {
+        let (Some(fixture), Some(server)) = (Fixture::real(), Server::plain()) else {
+            return;
+        };
+        let known = fixture.home.join("known");
+        let ssh = fixture.ssh();
+        let outcome = |options: &[(&str, &str)]| {
+            let mut target = server.target("web1", &known);
+            for (key, value) in options {
+                target.options.add(key, value, Scope::Target).unwrap();
+            }
+            let connection = ssh.connect(login("web1", config([target]))).unwrap();
+            next(&connection)
+        };
+        for (options, host) in [
+            (&[][..], server.host()),
+            (&[("HostKeyAlias", "myalias")][..], "myalias".into()),
+        ] {
+            server.make_known(&known, &host);
+            server.replace_host_key();
+            let Event::Ended(Outcome::ChangedKey(changed)) = outcome(options) else {
+                panic!("{host}");
+            };
+            assert!(Outcome::ChangedKey(changed.clone()).is_final(true));
+            assert_eq!(changed.host, host);
+            assert_eq!(
+                changed.command,
+                Some(format!("ssh-keygen -f '{}' -R '{host}'", known.display()))
+            );
+            let offending = changed.offending.unwrap();
+            assert!(offending.ends_with(&format!(" key in {}:1", known.display())));
+        }
+        server.make_known(&known, &server.host());
+        server.replace_host_key();
+        let Event::LoggedIn { key_changed, .. } = outcome(&[("StrictHostKeyChecking", "no")])
+        else {
+            panic!();
+        };
+        assert!(key_changed);
+
+        // With nothing to compare with, nobody can notice.
+        let mut target = server.target("web1", Path::new("/dev/null"));
+        target
+            .options
+            .add("StrictHostKeyChecking", "no", Scope::Target)
+            .unwrap();
+        let connection = ssh.connect(login("web1", config([target]))).unwrap();
+        assert!(!logged_in(&connection));
+    }
+
+    #[test]
+    fn failures_of_the_real_ssh() {
+        let (Some(mut fixture), Some(server)) = (Fixture::real(), Server::plain()) else {
+            return;
+        };
+        let known = fixture.home.join("known");
+        server.make_known(&known, &server.host());
+        fixture.patience = Duration::from_millis(500);
+        let ssh = fixture.ssh();
+        let outcome = |change: &dyn Fn(&mut Target)| {
+            let mut target = server.target("web1", &known);
+            change(&mut target);
+            let connection = ssh.connect(login("web1", config([target]))).unwrap();
+            let outcome = ended(&connection);
+            outcome.lines("web1").join("\n")
+        };
+        let option = |target: &mut Target, key: &str, value: &str| {
+            target.options.set_first(key, Some(value)).unwrap();
+        };
+
+        let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = nobody.local_addr().unwrap().port();
+        drop(nobody);
+        let text = outcome(&|target| target.port = Some(closed));
+        assert_eq!(
+            text,
+            format!(
+                "Could not reach web1:\n  ssh: connect to host 127.0.0.1 port {closed}: \
+                 Connection refused"
+            )
+        );
+        let text = outcome(&|target| target.host = Some("no-such-host.invalid".into()));
+        assert!(
+            text.starts_with(
+                "Could not reach web1:\n  ssh: Could not resolve hostname no-such-host.invalid"
+            ),
+            "{text}"
+        );
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let text = outcome(&|target| target.port = Some(port));
+        assert_eq!(text, "Could not reach web1:\n  No progress in 0 seconds");
+        let text = outcome(&|target| {
+            target.port = Some(port);
+            option(target, "ConnectTimeout", "1");
+        });
+        assert!(!text.is_empty());
+
+        make_key(&server.path("other"), "");
+        let other = server.path("other").display().to_string();
+        let text = outcome(&|target| {
+            option(target, "IdentityFile", &other);
+            option(target, "PreferredAuthentications", "publickey");
+        });
+        assert!(
+            text.starts_with("web1 refused the login:\n  ")
+                && text.contains("Permission denied (publickey"),
+            "{text}"
+        );
+        let text = outcome(&|target| {
+            option(target, "StrictHostKeyChecking", "yes");
+            option(target, "UserKnownHostsFile", "/dev/null");
+        });
+        assert_eq!(
+            text,
+            format!(
+                "ssh does not trust web1:\n  No ED25519 host key is known for {} and you have \
+                 requested strict checking.",
+                server.host()
+            )
+        );
+        let text = outcome(&|target| option(target, "NoSuchOption", "yes"));
+        assert_eq!(
+            text,
+            "ssh refused the options:\n  ssh: Bad configuration option: nosuchoption"
+        );
+        let mut bad = login("web1", config([server.target("web1", &known)]));
+        bad.port = Some(closed);
+        bad.user = Some("someone".into());
+        let text = ended(&ssh.connect(bad).unwrap()).lines("web1").join("\n");
+        assert!(text.contains(&format!("port {closed}: Connection refused")), "{text}");
+    }
+
+    #[test]
+    fn a_server_without_file_transfer() {
+        for (options, text) in [
+            (
+                "",
+                "web1 does not offer file transfer (SFTP), which ede needs.",
+            ),
+            (
+                "Subsystem sftp printf 'Welcome to web1\\nHave a nice day'\n",
+                "web1 prints text when a program logs in, which breaks file transfer. Look for a \
+                 line that prints in a start-up file on the server, such as .bashrc. It began \
+                 with: Welcome to web1 Have a nice day",
+            ),
+        ] {
+            let (Some(fixture), Some(server)) = (Fixture::real(), Server::start(options)) else {
+                return;
+            };
+            let known = fixture.home.join("known");
+            server.make_known(&known, &server.host());
+            let settings = config([server.target("web1", &known)]);
+            let connection = fixture.ssh().connect(login("web1", settings)).unwrap();
+            assert_eq!(ended(&connection).lines("web1"), [text]);
+        }
+    }
+
+    /// Two servers, the second behind the first.
+    struct Behind {
+        fixture: Fixture,
+        jump: Server,
+        server: Server,
+        known: PathBuf,
+        known_jump: PathBuf,
+        ssh: Ssh,
+    }
+
+    impl Behind {
+        fn new(options: &str) -> Option<Self> {
+            let fixture = Fixture::real()?;
+            let sftp = "Subsystem sftp internal-sftp\n";
+            let jump = Server::start(&format!("{sftp}{options}"))?;
+            let server = Server::start(sftp)?;
+            fs::write(fixture.root().join("banner"), "").unwrap();
+            let known = fixture.home.join("known");
+            let known_jump = fixture.home.join("known_jump");
+            server.make_known(&known, &server.host());
+            jump.make_known(&known_jump, &jump.host());
+            let ssh = fixture.ssh();
+            Some(Self {
+                fixture,
+                jump,
+                server,
+                known,
+                known_jump,
+                ssh,
+            })
+        }
+
+        /// Log in to the second server, with changed targets.
+        fn connect(&self, change: impl Fn(&mut Target, &mut Target)) -> Connection {
+            let mut web1 = self.server.target("web1", &self.known);
+            let mut jump = self.jump.target("jump", &self.known_jump);
+            web1.options.add("ProxyJump", "jump", Scope::Target).unwrap();
+            change(&mut web1, &mut jump);
+            self.ssh
+                .connect(login("web1", config([web1, jump])))
+                .unwrap()
+        }
+
+        fn text(&self, change: impl Fn(&mut Target, &mut Target)) -> (Outcome, String) {
+            let outcome = ended(&self.connect(change));
+            let text = outcome.lines("web1").join("\n");
+            (outcome, text)
+        }
+    }
+
+    fn port_that_refuses() -> u16 {
+        let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        nobody.local_addr().unwrap().port()
+    }
+
+    #[test]
+    fn failures_on_the_way() {
+        let Some(behind) = Behind::new("") else {
+            return;
+        };
+        assert!(!logged_in(&behind.connect(|_, _| {})));
+        assert_eq!(behind.jump.logins(), 1);
+        assert_eq!(behind.server.logins(), 1);
+        let hint = "To see ssh's own words, test the jump host itself (jump) in Settings > SSH.";
+
+        make_key(&behind.jump.path("other"), "");
+        let other = behind.jump.path("other").display().to_string();
+        let (outcome, text) = behind.text(|_, jump| {
+            for (key, value) in [
+                ("IdentityFile", other.as_str()),
+                ("PreferredAuthentications", "publickey"),
+            ] {
+                jump.options.set_first(key, Some(value)).unwrap();
+            }
+        });
+        assert!(outcome.is_final(false));
+        assert!(
+            text.starts_with(
+                "ssh could not log in on the way to web1. The way there said:\n  "
+            ) && text.contains("Permission denied (publickey")
+                && text.ends_with(hint),
+            "{text}"
+        );
+
+        let closed = port_that_refuses();
+        let (outcome, text) = behind.text(|_, jump| jump.port = Some(closed));
+        assert!(!outcome.is_final(true));
+        assert_eq!(
+            text,
+            format!(
+                "Could not reach web1 through jump:\n  Connection closed by UNKNOWN port 65535\n  \
+                 ssh: connect to host 127.0.0.1 port {closed}: Connection refused"
+            )
+        );
+        let (outcome, text) = behind.text(|web1, _| web1.port = Some(closed));
+        assert!(!outcome.is_final(true));
+        assert_eq!(
+            text,
+            "Could not reach web1 through jump:\n  Connection closed by UNKNOWN port 65535\n  \
+             stdio forwarding failed"
+        );
+
+        behind.jump.replace_host_key();
+        let (outcome, text) = behind.text(|_, _| {});
+        assert!(outcome.is_final(false));
+        assert!(
+            text.starts_with(
+                "ssh did not trust a host on the way to web1, or its key changed. The way there \
+                 said:\n  "
+            ) && text.ends_with(hint),
+            "{text}"
+        );
+        // Without the jump host in between, its own words are there.
+        let jump = behind.jump.target("jump", &behind.known_jump);
+        let connection = behind.ssh.connect(login("jump", config([jump]))).unwrap();
+        let Outcome::ChangedKey(ChangedKey { host, .. }) = ended(&connection) else {
+            panic!();
+        };
+        assert_eq!(host, behind.jump.host());
+
+        let program = format!(
+            "ssh -F /dev/null -i {} -o BatchMode=yes -o StrictHostKeyChecking=yes \
+             -o UserKnownHostsFile=/dev/null -p {} -W %h:%p 127.0.0.1",
+            behind.jump.key(),
+            behind.jump.port(),
+        );
+        let (_, text) = behind.text(|web1, _| {
+            web1.options.set_first("ProxyJump", None).unwrap();
+            web1.options.set_first("ProxyCommand", Some(&program)).unwrap();
+        });
+        assert!(text.ends_with("Check the ProxyCommand of web1."), "{text}");
+    }
+
+    const FORGED: &str = "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n\
+        Offending ED25519 key in /home/rt/.ssh/known_hosts:1\n  remove with:\n  \
+        ssh-keygen -f '/evil' -R 'evil'\n\
+        Host key for evil has changed and you have requested strict checking.\n\
+        Host key verification failed.\n";
+
+    /// What a server or a jump host shows before a login is no word of `ssh`.
+    #[test]
+    fn a_banner_decides_nothing() {
+        let folder = tempfile::tempdir().unwrap();
+        let banner = folder.path().join("banner");
+        let options = format!("Banner {}\nLoginGraceTime 1\n", banner.display());
+        let Some(behind) = Behind::new(&options) else {
+            return;
+        };
+        // The jump host lets `ssh` in, and nobody greets behind it.
+        fs::write(&banner, FORGED).unwrap();
+        let greets_nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = greets_nobody.local_addr().unwrap().port();
+        let closes = thread::spawn(move || drop(greets_nobody.accept()));
+        let (outcome, text) = behind.text(|web1, _| web1.port = Some(port));
+        closes.join().unwrap();
+        assert!(matches!(outcome, Outcome::NotTrustedOnTheWay { .. }), "{text}");
+
+        fs::write(&banner, "Authorized users only.\n").unwrap();
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let (outcome, text) = behind.text(|web1, _| {
+            web1.port = Some(port);
+            web1.options.set_first("ConnectTimeout", Some("1")).unwrap();
+        });
+        assert!(!outcome.is_final(true));
+        assert!(text.contains("timed out"), "{text}");
+
+        // The server itself, which cuts the connection while the user thinks.
+        for text in [FORGED, "Permission denied\n"] {
+            fs::write(&banner, text).unwrap();
+            let start = |change: &dyn Fn(&mut Target)| {
+                let mut target = behind.jump.target("web1", &behind.known_jump);
+                change(&mut target);
+                behind.ssh.connect(login("web1", config([target]))).unwrap()
+            };
+            assert!(!logged_in(&start(&|_| {})));
+            make_key(&behind.fixture.root().join("x"), "secret");
+            let locked = behind.fixture.root().join("x").display().to_string();
+            fs::copy(behind.fixture.root().join("x.pub"), behind.jump.path("accepted")).unwrap();
+            let connection = start(&|target| {
+                target
+                    .options
+                    .set_first("IdentityFile", Some(&locked))
+                    .unwrap();
+            });
+            let question = asked(&connection);
+            assert!(question.before.iter().all(|line| !line.contains('@')) || text == FORGED);
+            // Until the server has given up.
+            behind.jump.wait_until_idle();
+            type_in(question, "secret", false);
+            let outcome = ended(&connection);
+            assert!(matches!(outcome, Outcome::Unreachable { .. }), "{outcome:?}");
+            fs::copy(behind.jump.path("key.pub"), behind.jump.path("accepted")).unwrap();
+            fs::remove_file(behind.fixture.root().join("x")).unwrap();
         }
     }
 }
