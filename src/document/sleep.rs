@@ -291,9 +291,10 @@ mod tests {
         SaveOutcome, SaveTarget, StorageLimits, StorageService, TextRange,
     };
     use nix::libc;
+    #[cfg(target_os = "linux")]
+    use std::path::PathBuf;
     use std::{
         os::unix::fs::MetadataExt,
-        path::PathBuf,
         sync::atomic::AtomicBool,
         time::{Duration, Instant},
     };
