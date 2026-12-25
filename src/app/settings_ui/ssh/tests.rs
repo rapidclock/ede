@@ -1388,7 +1388,13 @@ fn a_page_stays_open_while_its_target_exists() {
     fs::write(panel.config.path().join("config.toml"), more).unwrap();
     panel.command(Command::ReloadSettings);
     panel.until(|panel| panel.draft().revision.ssh.targets.len() == 2);
-    assert_eq!(panel.page()[2], "[ - ]>Compression               yes");
+    let Spot::Option(slot) = panel.draft().ssh.cursor else {
+        panic!("no option");
+    };
+    let (_, options) = panel.draft().ssh_options();
+    assert_eq!(options.unwrap().at(slot), Some(("Compression", "yes")));
+    let focus = Control::SettingsSsh(Spot::Option(slot));
+    assert_eq!(panel.app.focus, Some(focus));
     panel.keys(&[KeyCode::Esc, KeyCode::Esc]);
     fs::write(panel.config.path().join("config.toml"), nas_only).unwrap();
     panel.command(Command::ReloadSettings);
