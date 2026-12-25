@@ -237,7 +237,7 @@ impl Field {
             }
             // Kept as typed; what blanks mean is for `ssh` to say.
             Self::Option(key) => {
-                let value = Some(text).filter(|_| !word.is_empty());
+                let value = (!word.is_empty()).then_some(text);
                 target.options.set_first(key, value)?;
             }
         }
@@ -496,13 +496,10 @@ impl Pane {
         let mut changed = false;
         while let Some(computer) = &self.asked.computer {
             match computer.try_recv() {
-                // The same hosts as before change nothing on the page: a new
-                // layout would drop a click that is being made.
-                Ok(Computer::Hosts(hosts)) if !self.read || hosts != self.hosts => {
-                    changed = true;
+                Ok(Computer::Hosts(hosts)) => {
+                    changed |= !self.read || self.hosts != hosts;
                     self.take_hosts(hosts);
                 }
-                Ok(Computer::Hosts(_)) => {}
                 Ok(Computer::Problem(problem)) => {
                     changed |= self.problem != problem;
                     self.problem = problem;
@@ -834,6 +831,16 @@ impl Draft {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Which lines of the page are rows for the cursor, and where it is.
+    fn ssh_places(&self) -> (Vec<Option<Spot>>, Spot) {
+        let rows = self.ssh_content().into_iter();
+        let places = rows.map(|row| match row {
+            Row::Spot(spot) => Some(spot),
+            _ => None,
+        });
+        (places.collect(), self.ssh.cursor)
     }
 
     /// The page without what depends on the width or on an open field.
@@ -1461,8 +1468,13 @@ impl AppState {
             return;
         }
         let focus = draft.focus();
+        let before = draft.ssh_places();
         if draft.ssh.poll(self.ssh.as_ref(), &draft.revision) {
-            draft.settle_ssh(0);
+            // A click that is being made ends on the layout it began on, or
+            // does nothing. It must not get lost to a line of text.
+            if draft.ssh_places() != before {
+                draft.settle_ssh(0);
+            }
             // The focus was on the row with the cursor, or on Back because
             // there was no row yet.
             if self.focus == Some(focus) && draft.page == Page::List {

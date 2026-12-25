@@ -996,8 +996,10 @@ fn settings_sections_and_menu_about_at_minimum_size() {
     process.click_label("[Syntax]", 1);
     process.expect("Document limit");
     process.expect_absent("Checkpoint interval");
-    // The compact header scrolls: step past Clip, Rec, and Remote to Keys.
+    // The compact header scrolls: step past Clip, Rec, Remote, and SSH to Keys.
     process.click_label("›", 4);
+    process.expect(">SSH<");
+    process.click_label_until("[Keys]", "App commands");
     process.expect("Command");
     process.expect("Shortcut");
     process.expect("App commands");
@@ -1017,7 +1019,7 @@ fn settings_sections_and_menu_about_at_minimum_size() {
     assert!(config.contains("[keybindings.controls]") && config.contains("activate = [\"F10\"]"));
     process.send(b"\x1b\x1bOQ\x1b[F\x1b[C\x1b[B\r");
     process.expect(concat!("ede ", env!("CARGO_PKG_VERSION")));
-    process.resize(100, 18);
+    process.resize(100, 19);
     process.expect("ede/config.toml");
     process.send(b"\x1b");
     process.expect_absent("About");
@@ -1075,7 +1077,8 @@ fn settings_diagnostic_opens_and_returns_to_settings() {
     process.send(b"\x1b");
     process.expect("Show line numbers");
     process.click_label("›", 5);
-    process.expect(">Keys<");
+    process.expect(">SSH<");
+    process.click_label_until("[Keys]", "App commands");
     process.click_label("[›]", 2);
     process.expect("Focused buttons");
     process.click_label("Activate button", 1);
@@ -4599,7 +4602,8 @@ fn settings_capture_and_dirty_confirmation_at_minimum_size() {
     process.send(b"\x1b[20~");
     process.expect("Show line numbers");
     process.click_label("›", 5);
-    process.expect(">Keys<");
+    process.expect(">SSH<");
+    process.click_label_until("[Keys]", "App commands");
     process.send(b"\t\x1b[C\x1b[C\x1b[B");
     process.click_label("Activate button", 1);
     process.expect("1/1 Enter (Default)");
@@ -7332,8 +7336,8 @@ fn default_line_ending_applies_to_open_documents_without_endings() {
             .unwrap()
             .contains("[editor]\ndefault_line_ending = \"crlf\"")
     );
-    // The sidebar needs a row per section, so 64x9 is its smallest size.
-    process.resize(64, 9);
+    // The sidebar needs a row per section, so 64x10 is its smallest size.
+    process.resize(64, 10);
     process.click_label("[Keyboard Shortcuts]", 1);
     process.expect(">Keyboard Shortcuts<");
     process.expect("App commands");
