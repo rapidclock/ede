@@ -181,10 +181,28 @@ impl Many {
         self.worker.action(Action::Search(request)).unwrap();
     }
 
+    /// Run the editor until the search has ended. How long hundreds of files
+    /// take depends on the machine, so this gives up only when no match is
+    /// processed within the time for a wait.
     fn settle(&mut self) {
-        self.until("the search did not end", |worker| {
-            !worker.search.busy() && !worker.search.scanning()
-        });
+        let mut done = (0, 0);
+        let mut deadline = crate::test_support::deadline();
+        while self.worker.search.busy() || self.worker.search.scanning() {
+            let status = &self.worker.search.status;
+            let now = (status.processed, status.changed);
+            if now != done {
+                done = now;
+                deadline = crate::test_support::deadline();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the search did not go on after {} matches and {} changed tabs",
+                done.0,
+                done.1,
+            );
+            self.poll();
+            thread::yield_now();
+        }
         self.poll();
     }
 
