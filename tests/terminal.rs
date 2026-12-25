@@ -10488,17 +10488,18 @@ fn move_tabs_duplicate_keeps_checks_across_resize_and_dismissal() {
     editor.resize(40, 8);
     editor.click_label("[Tabs]", 1);
     editor.expect("[Multi Select: Off]");
-    // Shift+Tab goes from the list to Multi Select, and Tab from there to
-    // Select All and Clear Selection, which exists once a tab is checked.
-    editor.send(b"\x1b[Z\r");
-    editor.expect(">Multi Select: On<");
+    // Shift+Tab goes from the list to the filter and to Multi Select, and Tab
+    // from there to Select All and Clear Selection, which exists once a tab is
+    // checked. The buttons have short labels in this narrow window.
+    editor.send(b"\x1b[Z\x1b[Z\r");
+    editor.expect(">Multi: On<");
     editor.expect(" Nothing selected ");
     editor.send(b"\t\r");
     editor.expect(" Selected: 5 tabs ");
     editor.send(b"\t\r");
     editor.expect(" Nothing selected ");
     // Clear Selection is gone again, so Select All has the focus.
-    editor.click_label(">Select All<", 1);
+    editor.click_label(">All<", 1);
     editor.expect(" Selected: 5 tabs ");
     editor.click_label("[Move]", 1);
     editor.expect("[Move Here]");
