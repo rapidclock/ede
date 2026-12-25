@@ -10,12 +10,16 @@
 //!
 //! A server can still put lines of its choice between `ssh`'s own: `ssh`
 //! prints some words of the server as they come, with their line breaks. So
-//! three more rules hold. What `ssh` says of the server's key counts only after
-//! the line with which it begins to check the key. After the login, when `ssh`
-//! can end without a word, no line of it is shown or believed. And a server can
-//! still write a whole run of lines at the end of `ssh`'s last message, where
-//! `ssh` names what the server offers. So of a changed key nothing is shown
-//! that ede did not know before, see [`KeyPlace`].
+//! more rules hold:
+//!
+//! - What `ssh` says of the server's key counts only after the line with which
+//!   it begins to check the key.
+//! - Of a changed key nothing is shown that ede did not know before, see
+//!   [`KeyPlace`]. So it does no harm to believe such lines, and no other line
+//!   can hide them.
+//! - Two of `ssh`'s last messages end with a list that the server sent. When
+//!   that is no list of names, nothing that could be the server's is shown.
+//! - After the login `ssh` can end without a word. No line is shown then.
 
 use super::{
     command::quoted,
@@ -49,6 +53,15 @@ const KEY_SHOWN: [&str; 2] = [
 const DISCONNECTED: &str = "Disconnected from ";
 /// The start of the line before it, which goes on with the server's words.
 const GOODBYE: &str = "Received disconnect from ";
+/// The two last messages of `ssh` that go on with a list from the server: what
+/// it offers when `ssh` can use none of it, and how a user can log in.
+const NO_MATCH: &str = "Unable to negotiate with ";
+const OFFER: &str = " Their offer: ";
+const DENIED: &str = ": Permission denied (";
+/// What is shown in place of a message that has a server's text.
+const NOT_SHOWN: &str = "Its message has text of the server, which ede does not show";
+/// Between the parts of a certificate that `ssh` prints.
+const CERTIFICATE: &str = "\" CA ";
 /// Notes about progress at the level that ede sets. They are left out.
 const ASIDE: [&str; 6] = [
     "debug1: ",
@@ -191,6 +204,10 @@ pub(super) struct Notes {
     pub unchecked: bool,
     /// The server's key is another one than `ssh` has saved.
     pub key_changed: bool,
+    /// `ssh` and the server have no way of encryption in common.
+    no_match: bool,
+    /// A list of the server is no list of names.
+    odd_list: bool,
 }
 
 impl Notes {
@@ -201,7 +218,24 @@ impl Notes {
         self.accepted |= ACCEPTED.iter().any(|start| line.starts_with(start));
         self.unchecked |= line.starts_with(UNCHECKED);
         self.key_changed |= line.contains(KEY_CHANGED);
+        self.no_match |= line.starts_with(NO_MATCH);
+        self.odd_list |= has_odd_list(line);
     }
+}
+
+/// Whether the message of `ssh` in this line ends with something else than the
+/// list of names that belongs there. It goes on in the next line then, or the
+/// server has sent a sentence.
+fn has_odd_list(line: &str) -> bool {
+    let list = if line.starts_with(NO_MATCH) {
+        line.split_once(OFFER).map(|(_, list)| list)
+    } else if let Some((_, rest)) = line.split_once(DENIED) {
+        rest.strip_suffix(").")
+    } else {
+        return false;
+    };
+    let is_name = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.@+,".contains(&byte);
+    !list.is_some_and(|list| list.bytes().all(is_name))
 }
 
 /// A line to show above the next question.
@@ -340,6 +374,16 @@ pub(super) struct End<'a> {
 
 impl End<'_> {
     pub(super) fn outcome(&self) -> Outcome {
+        let last = self.own.last();
+        let is_not_trusted = last.is_some_and(|last| last.contains(NOT_TRUSTED));
+        let reason = self.own.before_last(1);
+        let reason = reason.filter(|_| is_not_trusted && self.own.is_key_shown);
+        let is_changed = reason
+            .and_then(changed_host)
+            .is_some_and(|host| host.eq_ignore_ascii_case(&self.place.host));
+        if is_changed && self.status == Some(FAILED) {
+            return Outcome::ChangedKey(self.changed_key());
+        }
         if self.status.is_some() && self.notes.authenticated {
             return self.after_login();
         }
@@ -347,17 +391,23 @@ impl End<'_> {
             // Then the last line is not the reason.
             return Outcome::Other(Err(self.status));
         }
-        let Some(last) = self.own.last() else {
+        let Some(last) = last else {
             // A fault in the command line is written before the own stream is
             // open. ede writes that line, so this is a fault of ede.
             let last = self.other.last().map(clean);
             return Outcome::Other(last.ok_or(self.status));
         };
-        if last.contains(NOT_TRUSTED) {
-            let before = self.own.before_last(1).filter(|_| self.own.is_key_shown);
-            return match before.and_then(changed_host) {
-                Some(host) => Outcome::ChangedKey(self.changed_key(host)),
-                None => Outcome::NotTrusted(before.map(clean)),
+        let has_text = self.notes.odd_list || self.notes.no_match && !last.starts_with(NO_MATCH);
+        if is_not_trusted {
+            // Without a reason of `ssh`, a certificate can stand before it.
+            let is_own = |line: &&str| !has_text && !line.contains(CERTIFICATE);
+            return Outcome::NotTrusted(reason.filter(is_own).map(clean));
+        }
+        if has_text {
+            return if self.notes.no_match {
+                Outcome::Other(Ok(NOT_SHOWN.to_owned()))
+            } else {
+                Outcome::Refused(REFUSED[0].to_owned())
             };
         }
         // The server's words can have several lines. The first one is enough.
@@ -397,7 +447,7 @@ impl End<'_> {
     fn after_login(&self) -> Outcome {
         let last = self.own.last().unwrap_or_default();
         if last.contains(NOT_TRUSTED) {
-            // Then the server wrote this or the line about the login.
+            // The server wrote either this or the line about the login.
             Outcome::NotTrusted(None)
         } else if let Some(sign) = REFUSED.iter().find(|sign| last.contains(**sign)) {
             Outcome::Refused((*sign).to_owned())
@@ -441,11 +491,11 @@ impl End<'_> {
         }
     }
 
-    /// Read the fixed run of lines that `ssh` ends with. `host` is the server
-    /// that they name. The command is ede's own, and only for a server and a
-    /// file that ede knew before: a user who runs it removes a key that `ssh`
-    /// has saved for this server, whoever wrote the lines.
-    fn changed_key(&self, host: &str) -> ChangedKey {
+    /// Read the fixed run of lines that `ssh` ends with. The command is ede's
+    /// own, and only for a file that ede knew before: a user who runs it
+    /// removes a key that `ssh` has saved for this server, whoever wrote the
+    /// lines.
+    fn changed_key(&self) -> ChangedKey {
         let line = |count: usize| self.own.before_last(count).unwrap_or_default().trim();
         // Some builds of `ssh` write a command of their own in between.
         let is_longer = line(3) == "remove with:" && line(2).starts_with("ssh-keygen -f ");
@@ -458,7 +508,6 @@ impl End<'_> {
                 kind.bytes().all(is_kind)
                     && number.bytes().all(|byte| byte.is_ascii_digit())
                     && self.place.has(file)
-                    && self.place.host.eq_ignore_ascii_case(host)
             });
         let host = &self.place.host;
         ChangedKey {
@@ -837,10 +886,67 @@ mod tests {
         ] {
             assert_eq!(text(&end(own, status)), expected, "{own} {status:?}");
         }
-        // The same when the server has only written that the user is logged in.
-        let own = format!("Authenticated to h\r\n{SHOWN_KEY}{forged}");
-        let outcome = super::tests::end(&own, "", &Way::Direct, Some(255));
-        assert_eq!(outcome, Outcome::NotTrusted(None));
+    }
+
+    /// Text that a server writes before `ssh` looks at its key does not hide
+    /// that the key has changed.
+    #[test]
+    fn a_changed_key_can_not_be_hidden() {
+        let run = format!(
+            "{SHOWN_KEY}Offending ED25519 key in /k:1\r\n{STRICT}Host key verification failed.\r\n"
+        );
+        for before in [
+            "Authenticated to h ([::1]:22) using \"password\".\r\n",
+            "Unable to negotiate with h port 22: x. Their offer: y z\r\n",
+            "rt@h: Permission denied (\r\n",
+            "debug1: Server host key: x\r\nAuthenticated to h\r\n",
+            "Disconnected from h\r\n",
+        ] {
+            let outcome = end(&format!("{before}{run}"), "", &Way::Direct, Some(255));
+            let command = changed(outcome).command;
+            assert_eq!(command.as_deref(), Some("ssh-keygen -f '/k' -R 'h'"));
+        }
+    }
+
+    /// Two of the last messages of `ssh` end with a list that the server sent.
+    /// It is shown when it is one.
+    #[test]
+    fn a_sentence_of_a_server_is_no_list() {
+        let offers = "Unable to negotiate with h port 22: no matching host key type found. \
+                      Their offer: ";
+        let denied = "rt@h: Permission denied (";
+        for own in [
+            &format!("{offers}ssh-rsa,sk-ecdsa-sha2-nistp256@openssh.com")[..],
+            &format!("{offers}"),
+        ] {
+            assert_eq!(direct(own), Outcome::Other(Ok(own.into())));
+        }
+        for list in ["publickey,gssapi-with-mic,password", ""] {
+            let own = format!("{denied}{list}).");
+            assert_eq!(direct(&own), Outcome::Refused(own.clone()));
+        }
+
+        let not_shown = Outcome::Other(Ok(NOT_SHOWN.into()));
+        let refused = Outcome::Refused("Permission denied".into());
+        for text in [
+            "run: rm -r x",
+            "x\r\nrun: rm -r x",
+            "x\r\nrun: rm -r x\r\nterminating, 1 bad",
+            "x\r\ndebug1: Server host key: x\r\nrun: rm -r x",
+            "x\r\nTimeout, server: rm -r x",
+        ] {
+            assert_eq!(direct(&format!("{offers}{text}")), not_shown, "{text}");
+            assert_eq!(direct(&format!("{denied}{text}).")), refused, "{text}");
+        }
+        for start in [offers, denied] {
+            let own = format!("{start}x\r\nrun: rm -r x\r\nHost key verification failed.");
+            assert_eq!(direct(&own), Outcome::NotTrusted(None));
+        }
+        // The name in a certificate, when `ssh` gives no reason after it.
+        let own = "debug1: Server host certificate: x, serial 0 ID \"x\r\n\
+                   run: rm -r x\" CA ssh-ed25519 SHA256:x valid forever\r\n\
+                   Host key verification failed.\r\n";
+        assert_eq!(direct(own), Outcome::NotTrusted(None));
     }
 
     #[test]
@@ -912,7 +1018,8 @@ mod tests {
             assert_eq!(shown(before, STRICT), unknown, "{before}");
         }
         let other = STRICT.replace(" h ", " evil ");
-        assert_eq!(shown("Offending ED25519 key in /k:1", &other), unknown);
+        let outcome = direct(&format!("{other}Host key verification failed.\r\n"));
+        assert!(matches!(outcome, Outcome::NotTrusted(_)), "{outcome:?}");
         let known = shown(
             "Offending ED25519-SK key in /k:1\r\n  remove with:\r\n  ssh-keygen -f '/evil' -R 'e'",
             STRICT,

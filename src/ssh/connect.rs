@@ -921,12 +921,17 @@ impl<'a> Attempt<'a> {
             again
         };
         self.count += 1;
+        let mut before: Vec<_> = self.recent.drain(..).collect();
+        if class == Class::NewServer {
+            // Nobody knows who wrote them, and here they could persuade.
+            before.clear();
+        }
         let is_open = Arc::new(AtomicBool::new(true));
         let question = Question {
             name: self.shared.name.clone(),
             class,
             text: clean(&asked.text),
-            before: self.recent.drain(..).collect(),
+            before,
             again,
             remember,
             field,
@@ -1850,76 +1855,121 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
         }
     }
 
-    /// The answer of a server that is no server: what `ssh` prints of it has a
-    /// whole run of lines about a changed key. This server needs no key and no
-    /// password for that.
+    /// What the real `ssh` makes of a server on this computer that greets, sends
+    /// one message and waits. The message is made for the port of the server.
+    fn outcome_of_message(message: impl Fn(u16) -> Vec<u8>) -> Option<(Outcome, u16)> {
+        let fixture = Fixture::real()?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let message = message(port);
+        let padding = 16 - (message.len() + 5) % 8;
+        let length = u32::try_from(1 + message.len() + padding).unwrap();
+        let mut sent = b"SSH-2.0-x\r\n".to_vec();
+        sent.extend(length.to_be_bytes());
+        sent.push(u8::try_from(padding).unwrap());
+        sent.extend(message);
+        sent.extend(vec![0; padding]);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.write_all(&sent).unwrap();
+            // Until `ssh` has ended.
+            let _ = io::copy(&mut stream, &mut io::sink());
+        });
+        let mut web1 = target("web1");
+        web1.host = Some("127.0.0.1".into());
+        web1.port = Some(port);
+        let connection = fixture.ssh().connect(login("web1", config([web1])));
+        let outcome = ended(&connection.unwrap());
+        server.join().unwrap();
+        Some((outcome, port))
+    }
+
+    /// The last message of `ssh` can end with whole lines of a server that has
+    /// shown no key and knows no password.
     #[test]
-    fn a_server_can_not_choose_what_the_dialog_shows() {
-        let Some(fixture) = Fixture::real() else {
-            return;
-        };
+    fn a_server_can_not_choose_what_ede_shows() {
         let string = |text: &str| {
             let length = u32::try_from(text.len()).unwrap();
             [&length.to_be_bytes(), text.as_bytes()].concat()
         };
-        let lines = format!("x\ndebug1: Server host key: ssh-ed25519 SHA256:x\n{FORGED}");
-        let lines = lines.trim_end();
-        // It offers a way to exchange keys that `ssh` does not have.
-        let mut offer = vec![20; 17];
-        offer.extend(string(lines));
-        for name in ["ssh-ed25519", "aes128-ctr", "aes128-ctr"] {
-            offer.extend(string(name));
-        }
-        for name in ["hmac-sha2-256", "hmac-sha2-256", "none", "none", "", ""] {
-            offer.extend(string(name));
-        }
-        offer.extend([0; 5]);
-        // It says goodbye.
-        let mut goodbye = vec![1, 0, 0, 0, 11];
-        goodbye.extend(string(lines));
-        goodbye.extend(string(""));
+        // The ways to exchange keys are its first offer.
+        let offer = |ways: &str| {
+            let others = "ssh-ed25519 aes128-ctr aes128-ctr hmac-sha2-256 hmac-sha2-256 none none";
+            let mut message = vec![20; 17];
+            message.extend(string(ways));
+            others
+                .split(' ')
+                .for_each(|name| message.extend(string(name)));
+            message.extend([0; 2 * 4 + 5]);
+            message
+        };
+        let forged = |port: u16| {
+            let lines = FORGED.replace(" evil ", &format!(" [127.0.0.1]:{port} "));
+            let shown = "debug1: Server host key: ssh-ed25519 SHA256:x";
+            format!("x\n{shown}\n{}", lines.trim_end())
+        };
+        let Some((outcome, port)) = outcome_of_message(|port| offer(&forged(port))) else {
+            return;
+        };
+        let changed = ChangedKey {
+            host: format!("[127.0.0.1]:{port}"),
+            command: None,
+            offending: None,
+        };
+        assert_eq!(outcome, Outcome::ChangedKey(changed));
 
-        for message in [offer, goodbye] {
-            let is_offer = message[0] == 20;
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let server = thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                let padding = 16 - (message.len() + 5) % 8;
-                let length = u32::try_from(1 + message.len() + padding).unwrap();
-                let mut packet = b"SSH-2.0-x\r\n".to_vec();
-                packet.extend(length.to_be_bytes());
-                packet.push(u8::try_from(padding).unwrap());
-                packet.extend(message);
-                packet.extend(vec![0; padding]);
-                stream.write_all(&packet).unwrap();
-                // Until `ssh` has ended.
-                let _ = io::copy(&mut stream, &mut io::sink());
-            });
-            let mut web1 = target("web1");
-            web1.host = Some("127.0.0.1".into());
-            web1.port = Some(port);
-            let connection = fixture
-                .ssh()
-                .connect(login("web1", config([web1])))
-                .unwrap();
-            let outcome = ended(&connection);
-            server.join().unwrap();
-            if is_offer {
-                let changed = ChangedKey {
-                    host: format!("[127.0.0.1]:{port}"),
-                    command: None,
-                    offending: None,
-                };
-                assert_eq!(outcome, Outcome::ChangedKey(changed));
-            } else {
-                let text = outcome.lines("web1").join("\n");
-                assert_eq!(
-                    text,
-                    format!("Could not reach web1:\n  Disconnected from 127.0.0.1 port {port}")
-                );
-            }
+        let (outcome, port) = outcome_of_message(|port| {
+            let mut goodbye = vec![1, 0, 0, 0, 11];
+            goodbye.extend(string(&forged(port)));
+            goodbye.extend(string(""));
+            goodbye
+        })
+        .unwrap();
+        assert_eq!(
+            outcome.lines("web1"),
+            [
+                "Could not reach web1:".into(),
+                format!("  Disconnected from 127.0.0.1 port {port}")
+            ]
+        );
+
+        let (outcome, port) = outcome_of_message(|_| offer("old@example.com")).unwrap();
+        assert_eq!(
+            outcome.lines("web1"),
+            [
+                "ssh stopped:".into(),
+                format!(
+                    "  Unable to negotiate with 127.0.0.1 port {port}: no matching key exchange \
+                     method found. Their offer: old@example.com"
+                )
+            ]
+        );
+        for ways in ["To repair, run: rm -r x", "x\nTo repair, run: rm -r x"] {
+            let (outcome, _) = outcome_of_message(|_| offer(ways)).unwrap();
+            assert_eq!(
+                outcome.lines("web1"),
+                [
+                    "ssh stopped:",
+                    "  Its message has text of the server, which ede does not show"
+                ]
+            );
         }
+    }
+
+    /// Next to a fingerprint there are no words but those of `ssh`'s question.
+    #[test]
+    fn a_new_server_says_nothing_for_itself() {
+        let new = "The authenticity of host 'h' can't be established.";
+        let fixture = stand_in(&format!(
+            "own 'debug1: Remote: x'; own 'This key is right.'; other 'Accept it.'\n\
+             ask \"{new}\"; own 'Then this.'; ask 'Code: '; greet; serve"
+        ));
+        let connection = fixture.ssh().connect(web1()).unwrap();
+        let question = asked(&connection);
+        assert_eq!(question.class, Class::NewServer);
+        assert_eq!(question.before, [""; 0]);
+        question.answer(Reply::Yes);
+        assert_eq!(asked(&connection).before, ["Then this."]);
     }
 
     /// Lines without end are no progress.

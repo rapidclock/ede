@@ -551,6 +551,32 @@ mod tests {
         assert!(vault.is_wiped());
     }
 
+    /// No other process has the area, not even for the moment before a program
+    /// that ede starts takes its place, and no crash dump.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_area_stays_with_ede() {
+        let vault = Vault::for_tests(true);
+        let _secret = typed(&vault, "one");
+        let start = vault.state().area.as_ref().unwrap().start.as_ptr() as usize;
+        let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut is_here = false;
+        let flags = maps.lines().find_map(|line| {
+            let range = line
+                .split(' ')
+                .next()
+                .and_then(|range| range.split_once('-'));
+            let address = |text: &str| usize::from_str_radix(text, 16).ok();
+            if let Some((from, to)) = range.and_then(|(from, to)| address(from).zip(address(to))) {
+                is_here = (from..to).contains(&start);
+            }
+            line.strip_prefix("VmFlags:").filter(|_| is_here)
+        });
+        let flags: Vec<_> = flags.unwrap().split_ascii_whitespace().collect();
+        assert!(flags.contains(&"dc"), "copied: {flags:?}");
+        assert!(flags.contains(&"dd"), "dumped: {flags:?}");
+    }
+
     #[test]
     fn a_paste_goes_behind_what_is_typed() {
         let vault = Vault::for_tests(true);

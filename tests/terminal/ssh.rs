@@ -147,7 +147,7 @@ impl Desk {
 }
 
 #[track_caller]
-fn wait_until(what: &str, is_so: impl Fn() -> bool) {
+fn wait_until(what: &str, mut is_so: impl FnMut() -> bool) {
     let deadline = support::deadline();
     while !is_so() {
         assert!(Instant::now() < deadline, "{what}");
@@ -258,7 +258,13 @@ fn ssh_ends_with_an_ede_that_is_killed_during_a_login() {
     let desk = Desk::with_real_ssh(&format!("host = \"127.0.0.1\"\nport = {port}\n"));
     let mut process = desk.open();
     process.click_label("[Test]", 1);
-    let (mut connection, _) = silent.accept().unwrap();
+    silent.set_nonblocking(true).unwrap();
+    let mut connection = None;
+    wait_until("ssh never came", || {
+        connection = connection.take().or(silent.accept().ok());
+        connection.is_some()
+    });
+    let (mut connection, _) = connection.unwrap();
     connection.write_all(b"SSH-2.0-silent\r\n").unwrap();
     process.expect("Testing web1…");
     kill(process.editor_pid(), Signal::SIGKILL).unwrap();
