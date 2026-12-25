@@ -301,11 +301,10 @@ mod tests {
         }
 
         fn run(&self, command: &str) -> Ran {
-            self.connection.commands().run(command, &|| false).unwrap()
+            run_to_its_end(&self.connection.commands(), command)
+                .unwrap_or_else(|| panic!("{command} did not end\n{}", self.server.log()))
         }
 
-        /// Run `command` until `is_running` holds, stop it, and wait until it
-        /// does not hold any more.
         /// Stop `command`, which then ends within `limit`. A machine that is
         /// busy gets more than one try.
         fn cancel(&self, command: &str, limit: Duration, is_running: impl Fn() -> bool) {
@@ -313,6 +312,8 @@ mod tests {
             assert!(times.any(|time| time < limit), "{command}");
         }
 
+        /// Run `command` until `is_running` holds, stop it, and wait until it
+        /// does not hold any more.
         fn time_to_cancel(&self, command: &str, is_running: impl Fn() -> bool) -> Duration {
             let stop = AtomicBool::new(false);
             let commands = self.connection.commands();
@@ -321,14 +322,65 @@ mod tests {
                     let stop = || stop.load(Ordering::Acquire);
                     commands.run(command, &stop).unwrap()
                 });
+                // Also when the wait fails: the scope ends after the command.
+                let stops = Stops(&stop);
                 wait_until(&is_running);
-                stop.store(true, Ordering::Release);
+                drop(stops);
                 let stopped = Instant::now();
                 assert_eq!(running.join().unwrap(), Ran::Stopped);
                 let time = stopped.elapsed();
                 wait_until(|| !is_running());
                 time
             })
+        }
+    }
+
+    /// Run `command` as long as a test waits for anything. Nothing, and a list
+    /// of what still runs, when it does not end by then.
+    fn run_to_its_end(commands: &Commands, command: &str) -> Option<Ran> {
+        let until = deadline();
+        let is_late = AtomicBool::new(false);
+        let stop = || {
+            let now_late = Instant::now() >= until;
+            if now_late && !is_late.swap(true, Ordering::AcqRel) {
+                eprintln!("{}", what_runs());
+            }
+            now_late
+        };
+        let ran = commands.run(command, &stop).unwrap();
+        (!is_late.into_inner()).then_some(ran)
+    }
+
+    /// The processes below this test program, and every `ssh`.
+    fn what_runs() -> String {
+        let list = std::process::Command::new("ps")
+            .args(["-A", "-o", "pid=,ppid=,stat=,args="])
+            .output()
+            .unwrap();
+        let list = String::from_utf8_lossy(&list.stdout).into_owned();
+        let mut known = vec![std::process::id().to_string()];
+        let mut shown = String::new();
+        for line in list.lines() {
+            let words: Vec<_> = line.split_whitespace().collect();
+            let [id, parent, _, program, ..] = words[..] else {
+                continue;
+            };
+            let is_ssh = program.rsplit('/').next().unwrap().starts_with("ssh");
+            if is_ssh || known.iter().any(|known| known == parent) {
+                known.push(id.into());
+                shown += line;
+                shown.push('\n');
+            }
+        }
+        shown
+    }
+
+    /// Stops a command when this is dropped.
+    struct Stops<'a>(&'a AtomicBool);
+
+    impl Drop for Stops<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
         }
     }
 
@@ -502,7 +554,7 @@ mod tests {
                         folder.display(),
                         go.display()
                     );
-                    assert_eq!(commands.run(&command, &|| false).unwrap(), done(0, ""));
+                    assert_eq!(run_to_its_end(commands, &command), Some(done(0, "")));
                 });
             }
             wait_until(|| started() == 4);
@@ -604,7 +656,7 @@ mod tests {
             let sleep = format!("sleep {}", seconds());
             let commands = on.connection.commands();
             thread::scope(|scope| {
-                let running = scope.spawn(|| commands.run(&sleep, &|| false).unwrap());
+                let running = scope.spawn(|| run_to_its_end(&commands, &sleep));
                 wait_until(|| runs(&sleep));
                 if ede_ends {
                     on.ssh.close();
@@ -613,7 +665,7 @@ mod tests {
                 } else {
                     on.connection.end();
                 }
-                assert_eq!(running.join().unwrap(), Ran::Stopped);
+                assert_eq!(running.join().unwrap(), Some(Ran::Stopped));
             });
             assert!(matches!(next(&on.connection), Event::Ended(_)));
             wait_until(|| !runs(&sleep));
