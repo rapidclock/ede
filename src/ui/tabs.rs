@@ -485,9 +485,10 @@ fn render_row(
 mod tests {
     use super::*;
     use crate::app::{
-        groups::tests::{dialog_rows, draw, follow, id, layout, session, update},
+        groups::tests::{dialog_rows, draw, follow, id, key, layout, session, update},
         tabs::tests::{check, open_at, pane, row},
     };
+    use crossterm::event::KeyCode;
 
     /// The tabs of the spec's pictures.
     const TABS: &str = "*main.rs *lib.rs Docs:README.md Docs:notes.txt app.rs ui.rs";
@@ -517,7 +518,7 @@ mod tests {
             dialog_rows(&mut app, window(16)),
             [
                 "┌ Tabs — Enter or double-click switches ───────────────────────────────┐",
-                "│[Multi Select: Off]                                             6 tabs│",
+                "│[Multi Select: Off] Filter [____________________________]       6 tabs│",
                 "│                                                                      │",
                 "│ ▪ Pinned · 2 tabs                                                    │",
                 "│   ├─ main.rs · active                                                │",
@@ -539,7 +540,7 @@ mod tests {
             dialog_rows(&mut app, window(16)),
             [
                 "┌ Tabs — Space or click checks a tab ──────────────────────────────────┐",
-                "│[Multi Select: On] [Select All] [Clear Selection]               6 tabs│",
+                "│[Multi Select: On] [Select All] [Clear Selection] [Filter____________]│",
                 "│                                                                      │",
                 "│[ ]  ▪ Pinned · 2 tabs                                                │",
                 "│[ ]    ├─ main.rs · active                                            │",
@@ -563,7 +564,7 @@ mod tests {
             dialog_rows(&mut app, Rect::new(0, 0, 40, 8)),
             [
                 "┌ Tabs ────────────────────────────┐",
-                "│[Multi: On] [All] [Clear]   6 tabs│",
+                "│[Multi: On] [All] [Clear] [Filter]│",
                 "│[x]    ├─ README.md               │",
                 "│[x]    └─ notes.txt               │",
                 "│[Back] [Group] [Ungroup] [Close 2]│",
@@ -686,16 +687,127 @@ mod tests {
         }
     }
 
-    /// C1: the tab count goes when it would come within two cells of the
-    /// buttons.
+    fn type_filter(app: &mut AppState, text: &str) {
+        app.focus = Some(Control::TabsFilter);
+        for ch in text.chars() {
+            assert!(key(app, KeyCode::Char(ch)).is_none());
+        }
+    }
+
+    /// Stage 04, C10: the spec's picture, and what the pane shows of tabs that
+    /// the filter hides. The pane keeps its height, and the filter its place.
     #[test]
-    fn the_tab_count_needs_room() {
+    fn the_filter_looks_as_specified() {
+        let mut tabs =
+            "Build:build.rs Build:main.rs Build:lib.rs rebuild.sh build-plan.md".to_owned();
+        for n in 0..1_995 {
+            tabs += &format!(" t{n}");
+        }
+        let mut app = session(&tabs, "t7");
+        collapse(&mut app, "Build");
+        app.open_tabs();
+        // A tab matches, and not its group.
+        let mut groups = app.screen.groups.to_vec();
+        groups[0].name = "Server".into();
+        app.screen.groups = groups.into();
+        let before = dialog_rows(&mut app, window(16));
+        assert_eq!(
+            before[1],
+            "│[Multi Select: Off] Filter [____________________]           2,000 tabs│"
+        );
+        type_filter(&mut app, "build");
+        assert_eq!(
+            dialog_rows(&mut app, window(16)),
+            [
+                "┌ Tabs — Enter or double-click switches ───────────────────────────────┐",
+                "│[Multi Select: Off] Filter [build_______________]      3 of 2,000 tabs│",
+                "│                                                                      │",
+                "│  Server  · 3 tabs · collapsed                                        │",
+                "│   └─ build.rs                                                        │",
+                "│                                                                      │",
+                "│ rebuild.sh                                                           │",
+                "│ build-plan.md                                                        │",
+                "│                                                                      │",
+                "│                                                                      │",
+                "│                                                                      │",
+                "│                                                                      │",
+                "│                                                                      │",
+                "│                                                                      │",
+                "│[Back]                      [Details] [Add to Group] [Ungroup] [Close]│",
+                "└ Selected: build.rs ──────────────────────────────────────────────────┘",
+            ]
+        );
+        // The caret is behind the text.
+        let (buffer, layout, caret) = draw(&mut app, window(16));
+        let field = layout.target_area(Control::TabsFilter).unwrap();
+        assert_eq!(caret, (field.x + 5, field.y));
+        assert_eq!(buffer[(field.x, field.y)].symbol(), "b");
+        // Nothing matches.
+        type_filter(&mut app, " zz");
+        let rows = dialog_rows(&mut app, window(16));
+        assert!(rows[1].contains("[build zz____") && rows[1].ends_with(" 0 of 2,000 tabs│"));
+        let line = "│No tab matches \"build zz\"";
+        assert!(rows[3].starts_with(line), "{}", rows[3]);
+        assert!(rows[4].trim_matches('│').trim().is_empty());
+        assert_eq!(rows[14].trim_matches('│').trim(), "[Back]");
+        assert!(rows[15].starts_with("└ Nothing selected ─"));
+        // A long text is cut, and its end is in the field.
+        type_filter(&mut app, &"x".repeat(90));
+        let rows = dialog_rows(&mut app, window(16));
+        assert!(rows[1].contains(&format!("[{}_]", "x".repeat(19))));
+        assert!(rows[3].ends_with("xxx…\"│"), "{}", rows[3]);
+    }
+
+    /// Stage 04, C10: with a filter the pane is as tall as without one, and the
+    /// bottom border tells how many checked tabs are not shown.
+    #[test]
+    fn a_filter_hides_rows_and_keeps_the_size() {
+        let area = Rect::new(0, 0, 80, 40);
+        let names: Vec<_> = (0..24).map(|n| format!("t{n}")).collect();
+        let mut app = session(&format!("*p Docs:a {}", names.join(" ")), "t3");
+        app.open_tabs();
+        let before = layout(&mut app, area);
+        assert_eq!(before.overlay.unwrap().height, 36);
+        check_tabs(&mut app, "p a t1 t11");
+        let bottom = |app: &mut AppState| dialog_rows(app, area).pop().unwrap();
+        assert!(bottom(&mut app).starts_with("└ Selected: 4 tabs ─"));
+        type_filter(&mut app, "t1");
+        let after = layout(&mut app, area);
+        assert_eq!(after.overlay, before.overlay);
+        assert_eq!(after.list_rows(), before.list_rows());
+        assert!(bottom(&mut app).starts_with("└ Selected: 4 tabs · 2 not shown ─"));
+        type_filter(&mut app, "1");
+        assert!(bottom(&mut app).starts_with("└ Selected: 4 tabs · 3 not shown ─"));
+        type_filter(&mut app, "x");
+        let bottom = bottom(&mut app);
+        assert!(bottom.starts_with("└ Selected: 4 tabs · 4 not shown ─"));
+        assert_eq!(layout(&mut app, area).overlay, before.overlay);
+    }
+
+    /// Stage 04, C10: a row that is too narrow for the buttons, 12 cells of
+    /// the filter and the longest tab count loses the count first, then the
+    /// filter's label, and then the full labels of the buttons.
+    #[test]
+    fn the_filter_takes_the_room_beside_the_buttons() {
         let mut app = session("a", "a");
         app.open_tabs();
-        let top = |app: &mut AppState, width: u16| {
-            dialog_rows(app, Rect::new(0, 0, width + 4, 24)).remove(1)
+        let top = |app: &mut AppState, inner: u16| {
+            let row = dialog_rows(app, Rect::new(0, 0, inner + 6, 24)).remove(1);
+            row.trim_matches('│').to_owned()
         };
-        assert!(top(&mut app, 60).ends_with(" 1 tab│"));
+        let cells = |count| "_".repeat(count);
+        let off = "[Multi Select: Off]";
+        for (inner, expected) in [
+            (70, format!("{off} Filter [{}]       1 tab", cells(29))),
+            // The count could be `1 of 1 tab`.
+            (53, format!("{off} Filter [{}]       1 tab", cells(12))),
+            (52, format!("{off} Filter [{}]", cells(23))),
+            (41, format!("{off} Filter [{}]", cells(12))),
+            (40, format!("{off} [Filter{}]", cells(12))),
+            (34, format!("{off} [Filter{}]", cells(6))),
+        ] {
+            assert_eq!(top(&mut app, inner), expected, "{inner}");
+        }
         let (buffer, layout, _) = draw(&mut app, window(20));
         let overlay = layout.overlay.unwrap();
         assert_eq!(
@@ -703,15 +815,19 @@ mod tests {
             Modifier::DIM
         );
         check_tabs(&mut app, "a");
-        // The three buttons take 49 cells and the count 5.
-        assert!(top(&mut app, 2 + 49 + 2 + 5).ends_with("[Clear Selection]  1 tab│"));
-        assert!(top(&mut app, 2 + 49 + 1 + 5).ends_with("[Clear Selection]      │"));
-        let tabs: Vec<_> = (0..100).map(|n| format!("t{n}")).collect();
-        let mut app = session(&tabs.join(" "), "t0");
-        app.open_tabs();
-        check_tabs(&mut app, "t0");
-        assert_eq!(top(&mut app, 36), "│[Multi: On] [All] [Clear]         │");
-        assert_eq!(top(&mut app, 37), "│[Multi: On] [All] [Clear]  100 tabs│");
+        let long = "[Multi Select: On] [Select All] [Clear Selection]";
+        let short = "[Multi: On] [All] [Clear]";
+        for (inner, expected) in [
+            (70, format!("{long} [Filter{}]", cells(12))),
+            (64, format!("{long} [Filter{}]", cells(6))),
+            (63, format!("{short} Filter [{}]       1 tab", cells(16))),
+            (58, format!("{short} Filter [{}]", cells(23))),
+            (40, format!("{short} [Filter{}]", cells(6))),
+            // The smallest window.
+            (34, format!("{short} [Filter]")),
+        ] {
+            assert_eq!(top(&mut app, inner), expected, "{inner}");
+        }
     }
 
     /// C1: without tabs there is only the way back.
@@ -735,11 +851,10 @@ mod tests {
             }
             let multi_select = Control::TabsButton(Button::MultiSelect);
             let select_all = Control::TabsButton(Button::SelectAll);
-            assert_eq!(
-                stops[..3],
-                [Control::TabList, Control::TabListBack, multi_select]
-            );
-            assert_eq!(stops[3..], if on { vec![select_all] } else { vec![] });
+            let mut expected = vec![Control::TabList, Control::TabListBack, multi_select];
+            expected.extend(on.then_some(select_all));
+            expected.push(Control::TabsFilter);
+            assert_eq!(stops, expected);
             let rows = dialog_rows(&mut app, window(14));
             assert!(rows[1].ends_with(" 0 tabs│"), "{}", rows[1]);
             for row in &rows[2..12] {
@@ -980,6 +1095,7 @@ mod tests {
             let inner = |row: &String| row.trim_matches('│').to_owned();
             let bottom = inner(&rows[end - 2]) + "/" + &inner(&rows[end - 1]);
             let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let words = |text: &str| words(&text.replace('_', ""));
             (words(&inner(&rows[1])), words(&bottom))
         };
         for (width, name, checked, top, bottom) in [
@@ -987,77 +1103,77 @@ mod tests {
                 60,
                 "x",
                 None,
-                "[Multi Select: Off] 5 tabs",
+                "[Multi Select: Off] Filter [] 5 tabs",
                 "/[Back] [Details] [Pin] [Group] [Move] [Close]",
             ),
             (
                 44,
                 "x",
                 None,
-                "[Multi Select: Off] 5 tabs",
+                "[Multi Select: Off] Filter []",
                 "[Details] [Pin] [Group] [Move] [Close]/[Back]",
             ),
             (
                 36,
                 "x",
                 None,
-                "[Multi Select: Off] 5 tabs",
+                "[Multi Select: Off] [Filter]",
                 "[Details] [Pin]/[Back] [Group] [Move] [Close]",
             ),
             (
                 60,
                 "Docs",
                 None,
-                "[Multi Select: Off] 5 tabs",
+                "[Multi Select: Off] Filter [] 5 tabs",
                 "/[Back] [Rename] [Ungroup] [Move] [Close]",
             ),
             (
                 44,
                 "Docs",
                 None,
-                "[Multi Select: Off] 5 tabs",
+                "[Multi Select: Off] Filter []",
                 "/[Back] [Rename] [Ungroup] [Move] [Close]",
             ),
             (
                 36,
                 "Docs",
                 None,
-                "[Multi Select: Off] 5 tabs",
+                "[Multi Select: Off] [Filter]",
                 "[Rename] [Ungroup] [Move] [Close]/[Back]",
             ),
             (
                 36,
                 "Pinned",
                 None,
-                "[Multi Select: Off] 5 tabs",
+                "[Multi Select: Off] [Filter]",
                 "/[Back] [Unpin All] [Close Pinned]",
             ),
             (
                 60,
                 "x",
                 Some("x y"),
-                "[Multi Select: On] [Select All] [Clear Selection] 5 tabs",
+                "[Multi: On] [All] [Clear] Filter []",
                 "/[Back] [Pin] [Add to Group] [Move to Session] [Close 2]",
             ),
             (
                 44,
                 "x",
                 Some("x y"),
-                "[Multi: On] [All] [Clear] 5 tabs",
+                "[Multi: On] [All] [Clear] [Filter]",
                 "/[Back] [Pin] [Group] [Move] [Close 2]",
             ),
             (
                 36,
                 "x",
                 Some("x y"),
-                "[Multi: On] [All] [Clear] 5 tabs",
+                "[Multi: On] [All] [Clear] [Filter]",
                 "[Pin] [Group] [Move] [Close 2]/[Back]",
             ),
             (
                 36,
                 "x",
                 Some("a b"),
-                "[Multi: On] [All] [Clear] 5 tabs",
+                "[Multi: On] [All] [Clear] [Filter]",
                 "/[Back] [Group] [Ungroup] [Close 2]",
             ),
         ] {
@@ -1149,6 +1265,7 @@ mod tests {
             Control::TabsButton(Button::MultiSelect),
             Control::TabsButton(Button::SelectAll),
             Control::TabsButton(Button::ClearSelection),
+            Control::TabsFilter,
             Control::TabList,
             Control::TabListBack,
             Control::TabsButton(Button::Pin),

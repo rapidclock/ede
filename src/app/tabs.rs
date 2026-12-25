@@ -1292,7 +1292,7 @@ pub(crate) mod tests {
             Some(Intent::Editor(Action::Switch(_)))
         ));
         // Select All is followed by Clear Selection in the same place.
-        let area = Rect::new(0, 0, 40, 8);
+        let area = Rect::new(0, 0, 52, 8);
         let mut app = session("x y z", "x");
         app.open_tabs();
         check_only(&mut app, "");
