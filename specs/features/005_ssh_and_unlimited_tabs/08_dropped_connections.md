@@ -153,7 +153,7 @@ Status line, once per change of state, whichever Session is on screen:
 
 | Moment | Text |
 | --- | --- |
-| Drop | `Connection to web1 lost: REASON. Reconnecting…` with [stage 06's reason of a drop](06_logging_in.md#results-on-the-way), or `no answer for 45 s` |
+| Drop | `Connection to web1 lost: REASON. Reconnecting…` with [stage 06's reason of a drop](06_logging_in.md#results-on-the-way), which has only ede's words (for example `the server stopped answering`), or `no answer for 45 s` |
 | Success | `Reconnected to web1 after 42 s` |
 | Paused | `No connection to web1 for 1 hour. ede stopped trying; use Reconnect.` |
 | Needs you | `web1 needs you: REASON. Use Reconnect.` |
