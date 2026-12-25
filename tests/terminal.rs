@@ -12911,6 +12911,9 @@ fn a_killed_instance_is_cleared_by_the_next_start() {
             process.click_label("[Replace All]", 1);
             process.expect("Replace all — confirm scope");
             process.send(b"\x1b[D\r");
+            // Now ede has read the keys and replaces. On macOS the shell gets
+            // keys that ede left unread, and an Enter among them would end it.
+            process.expect_absent("confirm scope");
         }
         kill(process.editor_pid(), Signal::SIGKILL).unwrap();
         process.expect_raw("EDE_EXIT:137");
