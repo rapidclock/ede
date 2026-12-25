@@ -218,6 +218,8 @@ impl Coordinator {
         let room = since.elapsed() > BORROW_WAIT;
         if room {
             self.borrowed.waiting = None;
+        } else {
+            self.rest_due = None;
         }
         room
     }

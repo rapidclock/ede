@@ -1233,10 +1233,12 @@ fn worker(
             }
         }
         documents.dispose_closed(saving.as_ref().map(|save| save.envelope.document));
+        // Nothing but this loop notices that a file has been read.
+        let wait = Duration::from_millis(if opening.is_empty() { 10 } else { 1 });
         let mut envelope = match ready
             .pop_front()
             .map(Ok)
-            .unwrap_or_else(|| inbox.recv_timeout(Duration::from_millis(10)))
+            .unwrap_or_else(|| inbox.recv_timeout(wait))
         {
             Ok(message) => message,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,

@@ -340,6 +340,9 @@ pub(super) struct State {
     /// Tabs whose files the last search found that ede cannot open. They are
     /// not loaded, so nothing else tells.
     unopenable: HashSet<TabId>,
+    /// When all results were compared with their tabs, and what the tabs that
+    /// are awake were like ([`Coordinator::awake_state`]).
+    checked: Option<(Instant, u64)>,
     /// The selected row of an unopened file's match and the match it
     /// revealed, kept across result pages.
     file_selection: Option<(u64, Option<u64>, Found)>,
@@ -561,6 +564,11 @@ enum Unseen {
 /// are shown.
 const LOOK_AT: usize = 64;
 const LOOK_FOR: Duration = Duration::from_millis(50);
+
+/// How often all results are compared with their tabs when nothing seems to have
+/// happened to these. A change by another window to a tab that rests is only
+/// noticed then. No result is used without a check of its own.
+const CHECK_AGAIN: Duration = Duration::from_millis(250);
 
 /// How many documents that are awake one worker looks at. Each takes three more
 /// open files.
@@ -1760,7 +1768,22 @@ impl State {
         }
     }
 
+    /// Whether to compare all results with the tabs that they are of now. There
+    /// can be thousands, and most polls find that nothing has happened.
+    fn is_check_due(&mut self, owner: &Coordinator) -> bool {
+        let state = owner.awake_state();
+        let same = self
+            .checked
+            .is_some_and(|(at, checked)| checked == state && at.elapsed() < CHECK_AGAIN);
+        if same && self.run.is_none() {
+            return false;
+        }
+        self.checked = Some((Instant::now(), state));
+        true
+    }
+
     fn poll_run(&mut self, owner: &mut Coordinator) -> Result<bool, Error> {
+        let all = self.is_check_due(owner);
         let different_target = self
             .result_scope
             .is_some_and(|(all, tab)| !all && tab != owner.tab.screen.tab);
@@ -1773,9 +1796,11 @@ impl State {
             self.status.rows.feedback_incomplete = false;
             self.status.message = "Current tab changed; press Find".into();
             true
-        } else {
+        } else if all {
             let lost = self.settle_unread(owner);
             self.results.prune(owner) | lost
+        } else {
+            false
         };
         if results_changed {
             self.results.reset_page(&mut self.status.rows);
@@ -1842,7 +1867,7 @@ impl State {
         }
         // Refresh/undo/edit invalidate counts without ever applying old ranges.
         let mut invalidated = results_changed;
-        for outcome in &mut self.status.outcomes {
+        for outcome in self.status.outcomes.iter_mut().filter(|_| all) {
             if outcome.revision.is_some_and(|revision| {
                 owner
                     .state(outcome.tab)
@@ -3416,6 +3441,19 @@ impl Coordinator {
             Response::Snapshot(snapshot) => Ok(snapshot),
             _ => Err(Error::CorruptStorage),
         }
+    }
+
+    /// A number that is another one when tabs were opened or closed, or a tab that
+    /// is awake has changed.
+    fn awake_state(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut state = DefaultHasher::new();
+        (self.next_tab, self.tabs.len()).hash(&mut state);
+        for id in self.awake_tabs() {
+            let info = self.state(id).and_then(|state| state.info.as_ref());
+            (id.0, info.map(|info| info.revision.0)).hash(&mut state);
+        }
+        state.finish()
     }
 
     /// Where a document that sleeps has its text.
