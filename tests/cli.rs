@@ -42,7 +42,6 @@ fn informational_flags_and_argument_errors() {
     for args in [
         vec!["--unknown"],
         vec!["--help", "extra"],
-        vec!["file"; ede::TAB_LIMIT + 1],
         vec!["--follow"],
         vec!["--follow", "first", "second"],
         vec!["first", "--follow", "second"],
@@ -102,82 +101,60 @@ fn folder_arguments_must_stand_alone() {
     }
 }
 
-/// A pipe takes one startup slot and cannot be combined with direct following.
+/// Standard input that is piped cannot be combined with direct following.
 #[test]
 fn incompatible_stream_startup_leaves_input_unread() {
-    let mut safe_paths = vec!["--safe-config"];
-    safe_paths.extend(["file"; ede::TAB_LIMIT]);
     for args in [
-        vec!["file"; ede::TAB_LIMIT],
         vec!["--follow", "file"],
-        safe_paths,
         vec!["--safe-config", "--follow", "file"],
     ] {
-        let (read, write_end) = pipe().unwrap();
-        write(&write_end, b"retain me").unwrap();
-        drop(write_end);
-        let output = command()
-            .args(args)
-            .stdin(Stdio::from(read.try_clone().unwrap()))
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(2));
-        assert!(output.stdout.is_empty());
-        assert_plain(&output.stderr);
-        let mut retained = String::new();
-        std::fs::File::from(read)
-            .read_to_string(&mut retained)
-            .unwrap();
-        assert_eq!(retained, "retain me");
+        let (code, stderr) = run_with_unread_pipe(&args);
+        assert_eq!(code, Some(2), "{stderr}");
     }
 }
 
-/// F12: a pipe takes one of the 150 startup slots. 149 files with a pipe
-/// pass the startup limit (and stop later, at the redirected stdout); 150
-/// are a usage error. Neither reads the pipe.
+/// Any number of files can be named, with a pipe or without: ede stops later,
+/// at the redirected standard output.
 #[test]
-fn pipe_takes_one_of_the_startup_slots() {
-    for (count, code, message) in [
-        (149, 1, "requires terminal"),
-        (150, 2, "Maximum 150 startup tabs, including Stdin"),
-    ] {
-        let (read, write_end) = pipe().unwrap();
-        write(&write_end, b"retain me").unwrap();
-        drop(write_end);
-        let output = command()
-            .args(vec!["file"; count])
-            .stdin(Stdio::from(read.try_clone().unwrap()))
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(code), "{count} files");
-        assert!(output.stdout.is_empty());
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains(message), "{count} files: {stderr}");
-        assert_plain(&output.stderr);
-        let mut retained = String::new();
-        std::fs::File::from(read)
-            .read_to_string(&mut retained)
-            .unwrap();
-        assert_eq!(retained, "retain me");
+fn thousands_of_file_arguments_are_accepted() {
+    for count in [149, 150, 5_000] {
+        let (code, stderr) = run_with_unread_pipe(&vec!["file"; count]);
+        assert_eq!(code, Some(1), "{count} files: {stderr}");
+        assert!(stderr.contains("requires terminal"), "{stderr}");
     }
 }
 
-/// C1: more files than a session holds are a usage error that names the
-/// limit, before the terminal or the profile is touched.
+/// A path that starts with a dash needs `--` before it, and the message says so.
 #[test]
-fn too_many_file_arguments_name_the_limit() {
+fn dash_prefixed_paths_need_a_separator() {
+    let (code, stderr) = run_with_unread_pipe(&["file", "-other"]);
+    assert_eq!(code, Some(2));
+    assert_eq!(stderr, "ede: use -- before dash-prefixed paths\n");
+    let (code, stderr) = run_with_unread_pipe(&["--", "file", "-other"]);
+    assert_eq!(code, Some(1), "{stderr}");
+}
+
+/// Run ede with `args` and a pipe that has text in it, and check that it reads
+/// none of it and prints nothing but plain diagnostics. Returns its exit code
+/// and those.
+fn run_with_unread_pipe(args: &[&str]) -> (Option<i32>, String) {
+    let (read, write_end) = pipe().unwrap();
+    write(&write_end, b"retain me").unwrap();
+    drop(write_end);
     let output = command()
-        .args(vec!["file"; ede::TAB_LIMIT + 1])
+        .args(args)
+        .stdin(Stdio::from(read.try_clone().unwrap()))
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("expected at most 150 file paths"),
-        "{stderr}"
-    );
     assert_plain(&output.stderr);
+    let mut retained = String::new();
+    std::fs::File::from(read)
+        .read_to_string(&mut retained)
+        .unwrap();
+    assert_eq!(retained, "retain me");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    (output.status.code(), stderr.into_owned())
 }
 
 /// Reject a pipe before consuming any bytes; retain a duplicate reader to prove this.

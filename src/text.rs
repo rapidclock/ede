@@ -1112,6 +1112,20 @@ impl Checkpoints {
         self.entries.push_back((line, byte, column));
     }
 }
+
+/// `1234567` as `1,234,567`.
+pub(crate) fn grouped(value: u64) -> String {
+    let digits = value.to_string();
+    let mut result = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index != 0 && (digits.len() - index).is_multiple_of(3) {
+            result.push(',');
+        }
+        result.push(digit);
+    }
+    result
+}
+
 /// Escape terminal controls and bidi formatting without modifying underlying bytes.
 pub(crate) fn safe(text: &str) -> String {
     let mut result = String::new();
@@ -1133,6 +1147,15 @@ pub(crate) fn is_bidi_format(ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_numbers() {
+        assert_eq!(grouped(0), "0");
+        assert_eq!(grouped(999), "999");
+        assert_eq!(grouped(1_240), "1,240");
+        assert_eq!(grouped(100_000), "100,000");
+        assert_eq!(grouped(1_234_567), "1,234,567");
+    }
 
     fn at(anchor: u64, caret: u64) -> Position {
         Position { anchor, caret }

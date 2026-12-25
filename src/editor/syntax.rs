@@ -198,7 +198,7 @@ impl State {
             let _ = handle.join();
         }
         if self.poll_config(&control) {
-            for tab in &mut editor.tabs {
+            for tab in editor.tabs.iter_mut() {
                 if let Some(state) = &mut tab.state {
                     state.resolve_syntax(&self.config);
                 }

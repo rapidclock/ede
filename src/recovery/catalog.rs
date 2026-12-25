@@ -366,27 +366,20 @@ fn migrate(options: &Options, path: &Path) -> io::Result<()> {
     // The legacy format chooses the newest group, then ascending order/ID.
     // Keep the newest eligible focus; attachment falls back when none survives.
     let mut focus = None;
-    let mut eligible = 0;
     for entry in LegacyOrder::new(path) {
         let entry = entry?;
-        if eligible == crate::TAB_LIMIT {
-            break;
-        }
         if !legacy_diagnostic(options, &entry).is_empty() {
             continue;
         }
-        eligible += 1;
         if entry.view.active {
             focus = Some(entry.id);
             break;
         }
     }
-    let mut ordinary = 0;
     let records = LegacyOrder::new(path).zip(0u64..).map(|(entry, order)| {
         let entry = entry?;
         let diagnostic = legacy_diagnostic(options, &entry);
-        let recovery = ordinary == crate::TAB_LIMIT || !diagnostic.is_empty();
-        ordinary += usize::from(!recovery);
+        let recovery = !diagnostic.is_empty();
         Ok(Record::Tab(Tab {
             id: entry.id,
             session: id,

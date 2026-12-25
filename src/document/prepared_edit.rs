@@ -1,6 +1,7 @@
 //! Off-owner batch application with a short revision-guarded generation swap.
 use super::{
-    Cancellation, Document, DocumentInfo, Error, OpenOptions, Snapshot, StagedTransaction,
+    Cancellation, Document, DocumentInfo, Error, KeptText, OpenOptions, Snapshot,
+    StagedTransaction,
     history::History,
     model::Baseline,
     source::{HISTORY, Store, private_file},
@@ -40,6 +41,7 @@ struct Candidate {
     publish: bool,
     compacted: bool,
     baseline: Option<Baseline>,
+    keep_before: bool,
 }
 impl super::cleanup::Garbage for Candidate {
     fn observe(&self) {
@@ -62,6 +64,9 @@ pub struct EditReport {
     pub changed: bool,
     /// Whole old history transactions pruned to preserve the newest edit.
     pub history_pruned: u64,
+    /// The text from before the edit, when the edit changed it and
+    /// [`PreparedEdit::keep_before`] asked for it.
+    pub before: Option<KeptText>,
 }
 
 impl EditTask {
@@ -107,6 +112,7 @@ impl EditTask {
                 publish: true,
                 compacted: true,
                 baseline: self.baseline,
+                keep_before: false,
             }),
         })
     }
@@ -144,6 +150,7 @@ impl EditTask {
                 publish: changed,
                 compacted: false,
                 baseline: None,
+                keep_before: false,
             }),
         })
     }
@@ -153,6 +160,11 @@ impl PreparedEdit {
     /// Original captured revision for validation and mapping the old viewport.
     pub fn before(&self) -> &Snapshot {
         &self.data.as_ref().expect("live candidate").before
+    }
+    /// Have the report of this edit bring the text from before it, instead of
+    /// removing that once the edit is made.
+    pub fn keep_before(&mut self) {
+        self.data.as_mut().expect("live candidate").keep_before = true;
     }
     /// Candidate revision for fallible view mapping, never a publication authority.
     pub fn snapshot(&self) -> Result<Snapshot, Error> {
@@ -224,15 +236,15 @@ impl Document {
     /// Publish only if the live identity, generation and revision still match.
     pub fn finish_edit(
         &mut self,
-        mut prepared: PreparedEdit,
+        mut edit: PreparedEdit,
         cancel: &Cancellation,
     ) -> Result<EditReport, Error> {
-        let prepared = prepared.data.as_mut().expect("live candidate");
+        let prepared = edit.data.as_mut().expect("live candidate");
         cancel.check()?;
         prepared.cancel.check()?;
         if prepared.before.document() != self.id
             || prepared.before.revision() != self.revision()
-            || !Arc::ptr_eq(&prepared.before.store, &self.store)
+            || !prepared.before.is_of(&self.store)
         {
             return Err(Error::StaleRevision);
         }
@@ -258,10 +270,11 @@ impl Document {
         } else {
             self.info()?
         };
-        let report = EditReport {
+        let mut report = EditReport {
             info,
             changed: prepared.changed,
             history_pruned: prepared.pruned,
+            before: None,
         };
         if prepared.publish {
             prepared.candidate.leases = self.leases.clone();
@@ -286,6 +299,16 @@ impl Document {
                 .reader
                 .source
                 .check(super::IoPoint::EditCommitted);
+            if prepared.keep_before
+                && prepared.changed
+                && let Some(Candidate {
+                    before, candidate, ..
+                }) = edit.data.take()
+            {
+                // What was the document until now holds the old files too.
+                drop(candidate);
+                report.before = Some(KeptText::new(before));
+            }
         }
         Ok(report)
     }

@@ -7,6 +7,7 @@
 mod bitmap;
 mod cache;
 mod cleanup;
+mod closed;
 mod compact;
 mod history;
 mod index;
@@ -25,14 +26,15 @@ mod transaction;
 mod tree;
 mod types;
 
+pub use closed::{ClosedText, KeptText};
 #[doc(hidden)]
 pub use live::CaptureAdoption;
 pub(crate) use live::{Capture, CaptureFactory};
 pub use model::Document;
 pub(crate) use platform::{Version as FileVersion, open_regular};
 pub use prepared_edit::{EditReport, EditTask, PreparedEdit};
-pub(crate) use refresh::observe;
 pub use refresh::{FileObservation, PreparedRefresh, RefreshProgress, RefreshReport, RefreshTask};
+pub(crate) use refresh::{observe, open_observed};
 pub(crate) use resources::Permit;
 pub use save::{SaveOutcome, SaveReport, SaveTarget};
 pub use service::{

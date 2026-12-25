@@ -110,7 +110,8 @@ pub(super) struct Monitor {
     probing: bool,
     pub(super) due: Instant,
     preparing: Option<Preparing>,
-    cursor: usize,
+    /// The tab whose new contents were prepared last.
+    turn: Option<TabId>,
     _permit: document::Permit,
 }
 
@@ -142,7 +143,7 @@ impl Monitor {
             probing: false,
             due: Instant::now(),
             preparing: None,
-            cursor: 0,
+            turn: None,
             _permit: permit,
         })
     }
@@ -216,8 +217,8 @@ impl Coordinator {
     /// The files to look for changes in. Those of tabs that rest are looked at
     /// when the tabs are needed again.
     pub(super) fn watched_files(&self) -> Vec<Target> {
-        let watched = self.tabs.iter().filter_map(|tab| {
-            let state = self.state_of(tab)?;
+        let watched = self.tabs_in_use().into_iter().filter_map(|tab| {
+            let state = self.state(tab)?;
             if state.rest != super::session::Rest::Awake
                 || state.screen.loading
                 || state.live.is_some()
@@ -226,7 +227,7 @@ impl Coordinator {
                 return None;
             }
             Some(Target {
-                tab: tab.id,
+                tab,
                 document: state.screen.document?,
                 path: state.screen.path.clone()?,
                 known: state.known_file(),
@@ -553,20 +554,15 @@ impl Coordinator {
                 }
                 monitor.due = Instant::now() + Duration::from_secs(1);
             }
-            if monitor.preparing.is_none()
-                && self.opening.is_none()
-                && !self
-                    .tabs
-                    .iter()
-                    .any(|tab| self.state_of(tab).is_some_and(|state| state.screen.loading))
-            {
-                for step in 0..self.tabs.len() {
-                    let index = (monitor.cursor + step) % self.tabs.len();
-                    let entry = &self.tabs[index];
-                    let Some(state) = self.state_of(entry) else {
+            let tabs = self.tabs_in_use();
+            let loading = |tab: &TabId| self.state(*tab).is_some_and(|state| state.screen.loading);
+            if monitor.preparing.is_none() && self.opening.is_none() && !tabs.iter().any(loading) {
+                let turn = tabs.iter().position(|tab| Some(*tab) == monitor.turn);
+                let (before, after) = tabs.split_at(turn.map_or(0, |last| last + 1));
+                for &tab in after.iter().chain(before) {
+                    let Some(state) = self.state(tab) else {
                         continue;
                     };
-                    let tab = entry.id;
                     if state.rest != super::session::Rest::Awake
                         || !state.watch.confirmed
                         || state.input.pending.load(Ordering::Acquire) != 0
@@ -636,7 +632,7 @@ impl Coordinator {
                         progress,
                         said: None,
                     });
-                    monitor.cursor = index + 1;
+                    monitor.turn = Some(tab);
                     break;
                 }
             }
@@ -771,10 +767,11 @@ mod tests {
         let document = worker.document().unwrap();
         worker.action(Action::New).unwrap();
         let other = worker.tab.screen.tab.unwrap();
-        let held = worker.view_cancel.admit(&Action::ForTab(
+        let held = worker.view_cancel.epochs(&Action::ForTab(
             other,
             Box::new(Action::Insert("queued".into())),
         ));
+        held.iter().for_each(|epoch| epoch.admit());
         std::fs::write(&path, "new").unwrap();
         let prepared = prepared(&mut worker, document);
         worker.install_refresh(tab, document, prepared).unwrap();
@@ -783,7 +780,7 @@ mod tests {
             1
         );
         assert_eq!(worker.tab.screen.tab, Some(other));
-        for epoch in held {
+        for epoch in held.iter() {
             epoch.pending.fetch_sub(1, Ordering::AcqRel);
         }
         shutdown(worker);

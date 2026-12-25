@@ -9,8 +9,7 @@ use std::{env, panic, path::PathBuf, process::ExitCode};
 
 /// Parse native path arguments and report usage errors before acquiring the terminal.
 fn main() -> ExitCode {
-    // Retain only enough arguments to recognize flags and reject an overlong list.
-    let args: Vec<_> = env::args_os().skip(1).take(ede::TAB_LIMIT + 3).collect();
+    let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
         #[cfg(target_os = "macos")]
         [arg] if arg == "--ede-pasteboard-read" || arg == "--ede-pasteboard-write" => {
@@ -57,16 +56,12 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     if !follow
-        && (paths.len() > ede::TAB_LIMIT
-            || (!separated
-                && paths
-                    .iter()
-                    .any(|arg| arg.as_encoded_bytes().starts_with(b"-"))))
+        && !separated
+        && paths
+            .iter()
+            .any(|arg| arg.as_encoded_bytes().starts_with(b"-"))
     {
-        eprintln!(
-            "ede: expected at most {} file paths; use -- before dash-prefixed paths",
-            ede::TAB_LIMIT
-        );
+        eprintln!("ede: use -- before dash-prefixed paths");
         return ExitCode::from(2);
     };
     // Printing a panic from the default hook while raw/alternate-screen modes are active

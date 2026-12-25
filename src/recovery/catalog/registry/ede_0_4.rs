@@ -4,7 +4,8 @@
 //! the records in a list instead of a file. Every change that any test
 //! publishes is compared with it, so that the order and the contents of the
 //! records stay what older versions know. [`Reader`] and [`upgrade_locked`]
-//! are what it reads a catalog with and how it starts.
+//! are what it reads a catalog with and how it starts, and [`check_tab_count`]
+//! is a part of its check of the whole catalog.
 
 use super::{Id, Placement, Receipt, Record, Records, Tab, Update, instance_is_live};
 use crate::recovery::{
@@ -13,7 +14,7 @@ use crate::recovery::{
     private_open,
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::File,
     io::{self, BufReader, Read},
     path::Path,
@@ -171,6 +172,27 @@ impl Iterator for Reader {
         }
         Some(record)
     }
+}
+
+/// How many tabs a session could have.
+pub(super) const TABS: usize = 150;
+
+/// The part of the check of a catalog that counts the tabs of each session.
+/// Scratches that Recovery keeps aside do not count.
+pub(super) fn check_tab_count(path: &Path) -> io::Result<()> {
+    let mut ordinary = HashMap::new();
+    for row in Reader::open(path)? {
+        if let Record::Tab(tab) = row?
+            && !tab.kind.is_retained()
+        {
+            let count = ordinary.entry(tab.session).or_insert(0);
+            *count += 1;
+            if *count > TABS {
+                return Err(invalid("Session has too many ordinary tabs"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What a start does with the catalog, except for what makes a new one or

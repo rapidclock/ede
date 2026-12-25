@@ -369,14 +369,8 @@ impl Coordinator {
         }
         let mut changed = false;
         let now = std::time::Instant::now();
-        for index in 0..self.tabs.len() {
-            let entry = &self.tabs[index];
-            let id = entry.id;
-            if self
-                .state_of(entry)
-                .is_none_or(|state| state.live.is_none())
-                || self.search.holds_stream(id)
-            {
+        for id in self.tabs_in_use() {
+            if self.search.holds_stream(id) {
                 continue;
             }
             let Some(live) = self.state_mut(id).and_then(|state| state.live.as_mut()) else {
@@ -712,7 +706,7 @@ impl Coordinator {
     pub(super) fn stop_streams(&mut self) {
         self.export = None;
         self.tab.live = None;
-        for tab in &mut self.tabs {
+        for tab in self.tabs.iter_mut() {
             if let Some(state) = &mut tab.state {
                 state.live = None;
             }

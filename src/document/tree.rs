@@ -75,6 +75,7 @@ pub(super) struct Tree {
     pub(super) stream_reader: bool,
 }
 /// A [`Tree`] whose file is closed.
+#[derive(Clone, Copy)]
 pub(super) struct ClosedTree {
     pages: u64,
     generation: u64,

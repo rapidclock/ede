@@ -41,8 +41,7 @@ impl Coordinator {
             .flatten();
         let Some(attached) = self
             .tabs
-            .iter()
-            .find(|entry| entry.id == tab)
+            .with_id(tab)
             .and_then(|entry| entry.shared.as_ref())
         else {
             return Ok(Some((None, None)));
@@ -86,8 +85,7 @@ impl Coordinator {
         if reservation.is_none()
             && let Some(attached) = self
                 .tabs
-                .iter_mut()
-                .find(|entry| entry.id == tab)
+                .with_id_mut(tab)
                 .and_then(|entry| entry.shared.as_mut())
         {
             attached.claim = true;

@@ -354,8 +354,7 @@ impl Coordinator {
             let converted = offered
                 && self
                     .tabs
-                    .iter()
-                    .find(|entry| entry.id == tab)
+                    .with_id(tab)
                     .and_then(|entry| entry.shared.as_ref())
                     .is_some_and(|shared| !shared.is_scratch());
             let current = self.close_plan_mut(plan)?;
@@ -602,6 +601,7 @@ impl Coordinator {
                 .map(|row| (row.id, content_of(row)))
                 .collect()
         };
+        let known: HashSet<Id> = observed.iter().map(|row| row.id).collect();
         let unchanged = match choice {
             CloseChoice::Close | CloseChoice::SaveIndividually => {
                 scratches(&survey.tabs).is_empty()
@@ -609,13 +609,11 @@ impl Coordinator {
             CloseChoice::DiscardAll | CloseChoice::MoveAll(..) => {
                 scratches(&survey.tabs) == scratches(&observed)
             }
-        } && survey
-            .tabs
-            .iter()
-            .all(|row| observed.iter().any(|old| old.id == row.id));
+        } && survey.tabs.iter().all(|row| known.contains(&row.id));
         if !unchanged {
             return Err(io::Error::other("Session changed. Review Close again.").into());
         }
+        let surveyed: HashMap<Id, Option<u64>> = scratches(&survey.tabs);
         let mut captures = Vec::new();
         let mut pending = Vec::new();
         let shared = self.shared.as_ref().ok_or(Error::Closed)?;
@@ -690,11 +688,7 @@ impl Coordinator {
                 .is_some_and(|ack| ack.same_content(mark));
             // A parked buffer can predate a peer's checkpoint. Move the peer's
             // newer text; never publish edits made on the replaced revision.
-            let surveyed = survey
-                .tabs
-                .iter()
-                .find(|row| row.id == attached.row.id)
-                .and_then(content_of);
+            let surveyed = surveyed.get(&attached.row.id).copied().flatten();
             if attached.content() != surveyed && !clean {
                 return Err(io::Error::other(
                     "A scratch changed in another window. Open the session to review it, then Close again.",
@@ -841,15 +835,13 @@ impl Coordinator {
             .filter(|tab| tab.scope == Some(target))
             .map(|tab| tab.id)
             .collect();
-        for id in local {
+        let moved: HashMap<Id, &CatalogTab> = moved.iter().map(|row| (row.id, row)).collect();
+        let captured: HashSet<&Id> = captured.iter().collect();
+        for id in local.into_iter().rev() {
             let mark = self.shared_mark(id);
-            let entry = self
-                .tabs
-                .iter_mut()
-                .find(|tab| tab.id == id)
-                .ok_or(Error::Closed)?;
+            let entry = self.tabs.with_id_mut(id).ok_or(Error::Closed)?;
             if let Some(attached) = entry.shared.as_mut()
-                && let Some(row) = moved.iter().find(|row| row.id == attached.row.id)
+                && let Some(&row) = moved.get(&attached.row.id)
             {
                 entry.scope = Some(row.session);
                 // An unfinished load answers to the old row and would be refused.
@@ -909,7 +901,7 @@ impl Coordinator {
             .map(|tab| tab.id)
             .collect();
         self.show_nothing();
-        for tab in local {
+        for tab in local.into_iter().rev() {
             self.remove_tab(tab)?;
         }
         self.search.invalidate_documents();
@@ -1014,7 +1006,11 @@ pub(in crate::editor) mod tests {
         }
     }
 
-    fn survey(local: &mut Coordinator, inbox: &Receiver<Event>, id: Id) -> Arc<CloseSummary> {
+    pub(in crate::editor::shared) fn survey(
+        local: &mut Coordinator,
+        inbox: &Receiver<Event>,
+        id: Id,
+    ) -> Arc<CloseSummary> {
         local.close_command(CloseCommand::Survey(id));
         wait(local, inbox, |event| match event {
             Event::CloseSurvey(summary) => Some(summary),
@@ -1023,7 +1019,10 @@ pub(in crate::editor) mod tests {
         })
     }
 
-    fn closed(local: &mut Coordinator, inbox: &Receiver<Event>) -> Result<String, String> {
+    pub(in crate::editor::shared) fn closed(
+        local: &mut Coordinator,
+        inbox: &Receiver<Event>,
+    ) -> Result<String, String> {
         wait(local, inbox, |event| match event {
             Event::Closed(_, result) => Some(result.map_err(|error| error.message)),
             _ => None,
@@ -1040,7 +1039,7 @@ pub(in crate::editor) mod tests {
         notices.collect()
     }
 
-    fn sessions(local: &Coordinator) -> Vec<Session> {
+    pub(in crate::editor::shared) fn sessions(local: &Coordinator) -> Vec<Session> {
         let profile = &local.shared.as_ref().unwrap().profile;
         profile.call(|registry| registry.page(None)).unwrap()
     }
@@ -1476,7 +1475,7 @@ pub(in crate::editor) mod tests {
         let (mut peer, _peer_inbox) = window(&options, false);
         peer.attach_session(Some(target)).unwrap();
         let row = |local: &Coordinator, id| {
-            let tab = local.tabs.iter().find(|tab| tab.id == id).unwrap();
+            let tab = local.tabs.with_id(id).unwrap();
             tab.shared.as_ref().map(|shared| shared.row.id)
         };
         let same = peer.tabs.iter().map(|tab| tab.id);
@@ -2620,8 +2619,7 @@ pub(in crate::editor) mod tests {
         settle(&mut local, |local| {
             local
                 .tabs
-                .iter()
-                .find(|tab| tab.id == moved)
+                .with_id(moved)
                 .and_then(|tab| tab.shared.as_ref())
                 .is_some_and(|attached| {
                     !attached.pending_load && attached.loaded == Some(attached.authority())
@@ -2746,8 +2744,7 @@ pub(in crate::editor) mod tests {
             peer.tab.screen.loading
                 && peer
                     .tabs
-                    .iter()
-                    .find(|tab| tab.id == moved)
+                    .with_id(moved)
                     .and_then(|tab| tab.shared.as_ref())
                     .is_some_and(|attached| !attached.pending_load),
             "the first load is in flight"
@@ -2757,10 +2754,7 @@ pub(in crate::editor) mod tests {
             CloseChoice::MoveAll(default.id, default.membership),
         ));
         assert!(closed(&mut peer, &peer_inbox).is_ok());
-        assert_eq!(
-            peer.tabs.iter().find(|tab| tab.id == moved).unwrap().scope,
-            Some(default.id)
-        );
+        assert_eq!(peer.tabs.with_id(moved).unwrap().scope, Some(default.id));
         peer.switch_tab(moved).unwrap();
         settle(&mut peer, |peer| {
             !peer.tab.screen.loading && peer.tab.screen.document.is_some()
@@ -2843,15 +2837,13 @@ pub(in crate::editor) mod tests {
         .unwrap();
         settle(&mut peer, |peer| {
             peer.tabs
-                .iter()
-                .find(|tab| tab.id == moving)
+                .with_id(moving)
                 .is_some_and(|tab| tab.scope == Some(default.id))
         });
         settle(&mut local, |local| {
             local
                 .tabs
-                .iter()
-                .find(|entry| entry.id == tab)
+                .with_id(tab)
                 .is_some_and(|entry| entry.scope == Some(default.id))
         });
 
@@ -2880,8 +2872,7 @@ pub(in crate::editor) mod tests {
         settle(&mut local, |local| {
             local
                 .tabs
-                .iter()
-                .find(|entry| entry.id == tab)
+                .with_id(tab)
                 .and_then(|entry| entry.shared.as_ref())
                 .is_some_and(|attached| {
                     attached.content() == published && attached.loaded == Some(attached.authority())
@@ -3032,8 +3023,7 @@ pub(in crate::editor) mod tests {
         let observation = crate::test_support::deadline();
         while local
             .tabs
-            .iter()
-            .find(|entry| entry.id == tab)
+            .with_id(tab)
             .is_none_or(|entry| entry.scope != Some(default.id))
         {
             assert!(Instant::now() < observation, "the move was not observed");
@@ -3079,8 +3069,7 @@ pub(in crate::editor) mod tests {
         let deadline = crate::test_support::deadline();
         while local
             .tabs
-            .iter()
-            .find(|entry| entry.id == tab)
+            .with_id(tab)
             .and_then(|entry| entry.shared.as_ref())
             .is_some_and(|attached| attached.loaded == Some(attached.authority()))
         {

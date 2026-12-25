@@ -7,12 +7,20 @@ use crate::recovery::{
         Binding, FolderPanel, Placement, SavedView as BoundView, Session, StreamSource,
         Tab as CatalogTab, TabKind, folder,
         registry::{
-            CatalogView, Change, CloseBatch, NewTab, TabAuthority, TabChange, ViewBatch, Work,
+            CatalogView, Change, CloseBatch, FileBatch, NewTab, TabAuthority, TabChange, ViewBatch,
+            Work,
         },
     },
-    profile::{Profile, create_session, reap_streams, settle, transact_made, transact_tab_made},
+    profile::{
+        Profile, create_session, reap_streams, settle, transact_files, transact_made,
+        transact_tab_made,
+    },
 };
-use std::{collections::HashMap, io, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    time::Instant,
+};
 
 #[cfg(test)]
 use crate::recovery::profile::{transact, transact_tab};
@@ -108,7 +116,6 @@ impl AttachedTab {
     }
 
     /// The catalog row as this window last saw it.
-    #[cfg(test)]
     pub(super) fn row(&self) -> &CatalogTab {
         &self.row
     }
@@ -206,6 +213,8 @@ pub(super) struct Shared {
     quitting: Option<u64>,
     checkpoint_due: Instant,
     checkpoint_interval: Duration,
+    /// The last checkpoint failed, and the next one waits for its time.
+    checkpoint_waits: bool,
     checkpoint: Option<Checkpoint>,
     checkpoint_ack: Option<checkpoint::PendingAcknowledgement>,
     /// The scratch whose checkpoint started last. The tabs after it are next, so
@@ -248,6 +257,11 @@ struct Checkpoint {
 }
 
 impl Shared {
+    #[cfg(test)]
+    pub(super) fn profile(&self) -> &Profile {
+        &self.profile
+    }
+
     pub(super) fn new(options: Options) -> io::Result<Self> {
         let checkpoint_interval = options.interval;
         Ok(Self {
@@ -263,6 +277,7 @@ impl Shared {
             quitting: None,
             checkpoint_due: Instant::now() + checkpoint_interval,
             checkpoint_interval,
+            checkpoint_waits: false,
             checkpoint: None,
             checkpoint_ack: None,
             checkpoint_turn: None,
@@ -326,12 +341,7 @@ impl Coordinator {
     }
 
     pub(super) fn focus_conflict_tab(&mut self, tab: TabId) -> Result<(), Error> {
-        let scope = self
-            .tabs
-            .iter()
-            .find(|entry| entry.id == tab)
-            .ok_or(Error::StaleRevision)?
-            .scope;
+        let scope = self.tabs.with_id(tab).ok_or(Error::StaleRevision)?.scope;
         if scope != self.session_scope() && scope.is_some() {
             self.attach_session(scope)?;
         }
@@ -584,15 +594,8 @@ impl Coordinator {
             // Preserve the old viewport and its work until capacity and authority both hold.
             if previous != Some(id) {
                 self.reconcile_departures(&view)?;
-                self.make_room_for_shared(&view)?;
-                for row in &view.tabs {
-                    if self
-                        .tabs
-                        .iter()
-                        .any(|tab| tab.shared.as_ref().is_some_and(|tab| tab.row.id == row.id))
-                    {
-                        continue;
-                    }
+                let here = self.tabs.by_row();
+                for row in view.tabs.iter().filter(|row| !here.contains_key(&row.id)) {
                     let path = match &row.kind {
                         TabKind::Named { path, .. } => Some(path.clone()),
                         _ => None,
@@ -651,8 +654,8 @@ impl Coordinator {
                 Some(Some(local))
                     if self
                         .tabs
-                        .iter()
-                        .any(|tab| tab.id == local && tab.scope == Some(id)) =>
+                        .with_id(local)
+                        .is_some_and(|tab| tab.scope == Some(id)) =>
                 {
                     Some(local)
                 }
@@ -680,12 +683,7 @@ impl Coordinator {
         tab: TabId,
         membership: NewMembership,
     ) -> Result<(), Error> {
-        let Some(session) = self
-            .tabs
-            .iter()
-            .find(|entry| entry.id == tab)
-            .and_then(|entry| entry.scope)
-        else {
+        let Some(session) = self.tabs.with_id(tab).and_then(|entry| entry.scope) else {
             return Ok(());
         };
         let shared = self
@@ -706,7 +704,7 @@ impl Coordinator {
             };
             transact_tab_made(registry, TabChange::Add { session, id, kind })
         })?;
-        if let Some(tab) = self.tabs.iter_mut().find(|entry| entry.id == tab) {
+        if let Some(tab) = self.tabs.with_id_mut(tab) {
             let needs_open = matches!(row.kind, TabKind::Named { .. });
             tab.shared = Some(AttachedTab::new(row, needs_open));
         }
@@ -715,10 +713,54 @@ impl Coordinator {
         Ok(())
     }
 
+    /// Publish the rows of tabs that were admitted for `files`, all of the same
+    /// session, in one change. Returns those whose file is refused.
+    pub(super) fn publish_files(
+        &mut self,
+        files: &[(TabId, PathBuf)],
+    ) -> Result<Vec<(TabId, Error)>, Error> {
+        let session = files.first().and_then(|(tab, _)| self.tabs.with_id(*tab));
+        let Some(session) = session.and_then(|tab| tab.scope) else {
+            return Ok(Vec::new());
+        };
+        let mut tabs = HashMap::with_capacity(files.len());
+        let mut batch = FileBatch {
+            session,
+            files: Vec::with_capacity(files.len()),
+        };
+        for (tab, path) in files {
+            let id = Id::fresh()?;
+            tabs.insert(id, *tab);
+            batch.files.push((id, path.clone()));
+        }
+        let shared = self
+            .shared
+            .as_mut()
+            .expect("selected session belongs to a profile");
+        let (opened, unconfirmed) = shared.profile.call(move |registry| {
+            reap_streams(registry, session)?;
+            transact_files(registry, batch)
+        })?;
+        for row in opened.tabs {
+            let tab = tabs
+                .get(&row.id)
+                .and_then(|tab| self.tabs.with_id_mut(*tab));
+            if let Some(tab) = tab {
+                tab.shared = Some(AttachedTab::new(row, true));
+            }
+        }
+        shared.refresh_after_publication();
+        self.tell_unconfirmed("Opened the files", unconfirmed);
+        let refused = opened.refused.into_iter();
+        Ok(refused
+            .map(|(id, error)| (tabs[&id], error.into()))
+            .collect())
+    }
+
     /// The name that the window which keeps a tab has for it, too: a stream that
     /// another window reads has a longer label in this one.
     pub(super) fn shared_name(&self, tab: TabId) -> String {
-        let Some(entry) = self.tabs.iter().find(|entry| entry.id == tab) else {
+        let Some(entry) = self.tabs.with_id(tab) else {
             return String::new();
         };
         match entry.shared.as_ref().map(|attached| &attached.row.kind) {
@@ -746,8 +788,7 @@ impl Coordinator {
     ) -> Result<Option<CopyReservation>, Error> {
         let Some(at) = self
             .tabs
-            .iter()
-            .find(|entry| entry.id == tab)
+            .with_id(tab)
             .and_then(|entry| entry.shared.as_ref())
             .map(|attached| TabAuthority::from(&attached.row))
         else {
@@ -780,8 +821,7 @@ impl Coordinator {
     pub(super) fn convert_shared_to_named(&mut self, tab: TabId, path: &Path) -> Result<(), Error> {
         let Some(at) = self
             .tabs
-            .iter()
-            .find(|entry| entry.id == tab)
+            .with_id(tab)
             .and_then(|entry| entry.shared.as_ref())
             .map(|attached| TabAuthority::from(&attached.row))
         else {
@@ -814,8 +854,7 @@ impl Coordinator {
     pub(super) fn retire_shared_tab(&mut self, id: TabId) -> Result<(), Error> {
         let Some((entry, tab)) = self
             .tabs
-            .iter()
-            .find(|tab| tab.id == id)
+            .with_id(id)
             .and_then(|tab| Some((tab, tab.shared.as_ref()?)))
         else {
             return Ok(());
@@ -841,11 +880,7 @@ impl Coordinator {
 
     pub(super) fn capture_shared_close(&mut self, after: Option<After>) -> Result<(), Error> {
         let guard = if let Some(After::Close(id)) = after
-            && let Some(tab) = self
-                .tabs
-                .iter()
-                .find(|tab| tab.id == id)
-                .and_then(|tab| tab.shared.as_ref())
+            && let Some(tab) = self.tabs.with_id(id).and_then(|tab| tab.shared.as_ref())
         {
             let behind = tab.is_scratch() && !tab.claim && tab.loaded != Some(tab.authority());
             let state = self.state(id);
@@ -905,8 +940,7 @@ impl Coordinator {
     /// Identify the currently loaded shared row independently of any guard.
     pub(super) fn tab_membership(&self, id: TabId) -> Option<TabAuthority> {
         self.tabs
-            .iter()
-            .find(|tab| tab.id == id)
+            .with_id(id)
             .and_then(|tab| tab.shared.as_ref())
             .map(|attached| TabAuthority::from(&attached.row))
     }
@@ -920,8 +954,7 @@ impl Coordinator {
     pub(super) fn shared_load(&mut self, id: TabId) -> Result<Request, Error> {
         let row = self
             .tabs
-            .iter()
-            .find(|tab| tab.id == id)
+            .with_id(id)
             .and_then(|tab| tab.shared.as_ref())
             .map(|tab| tab.row.clone())
             .ok_or(Error::Closed)?;
@@ -948,6 +981,81 @@ impl Coordinator {
         }
     }
 
+    /// Where the texts of `tabs`, which are not loaded, would be loaded from. A
+    /// tab that has to be loaded to know has none.
+    pub(super) fn unread_sources(
+        &self,
+        tabs: &[TabId],
+    ) -> Result<Vec<Option<super::search::unread::Source>>, Error> {
+        use super::search::unread::Source;
+        let mut stored = Vec::new();
+        let mut sources = Vec::with_capacity(tabs.len());
+        for id in tabs {
+            let entry = self.tabs.with_id(*id);
+            let row = entry
+                .and_then(|entry| entry.shared.as_ref())
+                .map(|tab| tab.row());
+            sources.push(match row.map(|row| (row, &row.kind)) {
+                Some((_, TabKind::Named { path, .. })) => Some(Source::File(path.clone())),
+                Some((row, TabKind::Scratch { content, .. })) => {
+                    stored.push((sources.len(), TabAuthority::from(row), *content));
+                    None
+                }
+                Some((_, TabKind::Stream { .. })) => None,
+                None => self.state(*id).and_then(|state| match &state.scratch {
+                    Some(scratch) => scratch.restore.as_ref().map(|(_, path)| Source::Stored {
+                        path: path.clone(),
+                        content: None,
+                    }),
+                    None => state.screen.path.clone().map(Source::File),
+                }),
+            });
+        }
+        if let Some(shared) = self.shared.as_ref().filter(|_| !stored.is_empty()) {
+            let wanted: Vec<_> = stored
+                .iter()
+                .map(|(_, at, content)| (*at, *content))
+                .collect();
+            let paths = shared
+                .profile
+                .call(move |registry| registry.scratch_objects(&wanted))?;
+            for ((place, _, content), path) in stored.into_iter().zip(paths) {
+                sources[place] = path.map(|path| Source::Stored {
+                    path,
+                    content: Some(content),
+                });
+            }
+        }
+        Ok(sources)
+    }
+
+    /// How many more tabs can have unsaved changes, where there is a bound.
+    pub(super) fn room_for_unsaved(&self) -> Result<Option<usize>, Error> {
+        let Some(shared) = &self.shared else {
+            return Ok(None);
+        };
+        let left = shared.profile.call(|registry| Ok(registry.claims_left()))?;
+        Ok(Some(left))
+    }
+
+    /// Leave room for only `left` more tabs with unsaved changes, next to `id`.
+    #[cfg(test)]
+    pub(super) fn fill_claims(&self, id: TabId, left: usize) {
+        let tab = self.tabs.with_id(id).and_then(|tab| tab.shared.as_ref());
+        let at = TabAuthority::from(&tab.unwrap().row);
+        let fill = move |registry: &mut crate::recovery::catalog::registry::Registry| {
+            registry.fill_claims(at, left);
+            Ok(())
+        };
+        self.shared.as_ref().unwrap().profile.call(fill).unwrap();
+    }
+
+    /// The number of the stored text that tab `id` has been loaded from.
+    pub(super) fn loaded_content(&self, id: TabId) -> Option<u64> {
+        let tab = self.tabs.with_id(id)?.shared.as_ref()?;
+        tab.loaded.and_then(|LoadAuthority(_, content)| content)
+    }
+
     /// The row whose content `entry` still has to load, if any. Polling asks
     /// this of every tab, so it takes the entry instead of looking it up.
     pub(super) fn pending_shared_load(&self, entry: &super::session::Tab) -> Option<LoadAuthority> {
@@ -955,7 +1063,7 @@ impl Coordinator {
         if tab.is_scratch()
             && entry
                 .state
-                .as_ref()
+                .as_deref()
                 .unwrap_or(&self.tab)
                 .screen
                 .document
@@ -970,8 +1078,7 @@ impl Coordinator {
     pub(super) fn clear_shared_load(&mut self, id: TabId) {
         if let Some(tab) = self
             .tabs
-            .iter_mut()
-            .find(|tab| tab.id == id)
+            .with_id_mut(id)
             .and_then(|tab| tab.shared.as_mut())
         {
             tab.pending_load = false;
@@ -981,8 +1088,7 @@ impl Coordinator {
     pub(super) fn retry_shared_open(&mut self, id: TabId) -> bool {
         let Some(attached) = self
             .tabs
-            .iter_mut()
-            .find(|tab| tab.id == id)
+            .with_id_mut(id)
             .and_then(|tab| tab.shared.as_mut())
         else {
             return false;
@@ -1025,8 +1131,7 @@ impl Coordinator {
     pub(super) fn forget_loaded(&mut self, id: TabId) {
         let Some(attached) = self
             .tabs
-            .iter_mut()
-            .find(|tab| tab.id == id)
+            .with_id_mut(id)
             .and_then(|tab| tab.shared.as_mut())
         else {
             return;
@@ -1046,8 +1151,7 @@ impl Coordinator {
         let mark = self.shared_mark(id);
         if let Some(tab) = self
             .tabs
-            .iter_mut()
-            .find(|tab| tab.id == id)
+            .with_id_mut(id)
             .and_then(|tab| tab.shared.as_mut())
         {
             tab.acknowledged = mark;
@@ -1154,12 +1258,7 @@ impl Coordinator {
         completion: document::Completion,
     ) -> Result<(), Error> {
         let document = completion.document;
-        let Some(tab) = self
-            .tabs
-            .iter()
-            .find(|tab| tab.id == id)
-            .and_then(|tab| tab.shared.as_ref())
-        else {
+        let Some(tab) = self.tabs.with_id(id).and_then(|tab| tab.shared.as_ref()) else {
             self.service.close(document);
             return Ok(());
         };
@@ -1254,8 +1353,7 @@ impl Coordinator {
             self.service.close(document);
             if let Some(tab) = self
                 .tabs
-                .iter_mut()
-                .find(|tab| tab.id == id)
+                .with_id_mut(id)
                 .and_then(|tab| tab.shared.as_mut())
             {
                 tab.pending_load = true;
@@ -1284,7 +1382,7 @@ impl Coordinator {
         state.undo_views.clear();
         state.apply_info(info);
         // One file is shown, so a later failure moves nobody away.
-        for tab in &mut self.tabs {
+        for tab in self.tabs.iter_mut() {
             tab.startup = false;
         }
         let state = self.state_mut(id).ok_or(Error::Closed)?;
@@ -1302,8 +1400,7 @@ impl Coordinator {
         if let (Some(loaded), Some(TabKind::Named { path: current, .. })) = (
             loaded,
             self.tabs
-                .iter()
-                .find(|tab| tab.id == id)
+                .with_id(id)
                 .and_then(|tab| tab.shared.as_ref())
                 .map(|attached| attached.row.kind.clone()),
         ) && loaded != current
@@ -1323,21 +1420,20 @@ impl Coordinator {
     /// Retire closed rows and park relocated documents before reserving new slots.
     fn reconcile_departures(&mut self, view: &CatalogView) -> Result<(), Error> {
         let session = view.session.id;
+        let rows: HashSet<Id> = view.tabs.iter().map(|row| row.id).collect();
         let removed: Vec<_> = self
             .tabs
             .iter()
             .filter_map(|tab| {
                 let shared = tab.shared.as_ref()?;
-                (tab.scope == Some(session)
-                    && !shared.claim
-                    && !view.tabs.iter().any(|row| row.id == shared.row.id))
-                .then_some((tab.id, shared.row.id))
+                (tab.scope == Some(session) && !shared.claim && !rows.contains(&shared.row.id))
+                    .then_some((tab.id, shared.row.id))
             })
             .collect();
         if !removed.is_empty() {
             let ids: Vec<_> = removed.iter().map(|(_, id)| *id).collect();
             let generation = view.generation;
-            let mut relocated = self
+            let relocated = self
                 .shared
                 .as_ref()
                 .ok_or(Error::Closed)?
@@ -1356,38 +1452,16 @@ impl Coordinator {
                 let visible = self.visible_after(view);
                 self.park_departing(&local, &departing, &visible);
             }
-            for (id, stable) in removed {
-                if let Some(index) = relocated.iter().position(|t| t.id == stable) {
-                    let row = relocated.swap_remove(index);
+            let mut relocated: HashMap<_, _> =
+                relocated.into_iter().map(|row| (row.id, row)).collect();
+            for (id, stable) in removed.into_iter().rev() {
+                if let Some(row) = relocated.remove(&stable) {
                     self.reconcile_existing(id, row)?;
                 } else {
                     self.remove_tab(id)?;
                 }
             }
             self.search.invalidate_documents();
-        }
-        Ok(())
-    }
-
-    /// Private comparisons use local memory, but never exclude a shared member.
-    fn make_room_for_shared(&mut self, view: &CatalogView) -> Result<(), Error> {
-        let room = crate::TAB_LIMIT.saturating_sub(view.tabs.len());
-        let mut comparisons: Vec<_> = self
-            .tabs
-            .iter()
-            .filter(|t| t.scope == Some(view.session.id) && t.comparison_of.is_some())
-            .map(|t| t.id)
-            .collect();
-        // They follow the tabs around them, so their positions say nothing
-        // about their age; IDs are handed out in sequence.
-        comparisons.sort_unstable_by_key(|id| id.0);
-        for id in comparisons
-            .iter()
-            .take(comparisons.len().saturating_sub(room))
-        {
-            self.remove_tab(*id)?;
-            self.tab.screen.message =
-                "Closed the oldest saved-version comparison to open a shared tab".into();
         }
         Ok(())
     }
@@ -1409,16 +1483,11 @@ impl Coordinator {
         }
         let session = view.session.id;
         self.reconcile_departures(&view)?;
-        self.make_room_for_shared(&view)?;
         let mut refused = Vec::new();
         let standing = self.standing(session, staged);
+        let here = self.tabs.by_row();
         for row in view.tabs {
-            let existing = self
-                .tabs
-                .iter()
-                .position(|tab| tab.shared.as_ref().is_some_and(|tab| tab.row.id == row.id));
-            if let Some(index) = existing {
-                let id = self.tabs[index].id;
+            if let Some(&id) = here.get(&row.id) {
                 self.reconcile_existing(id, row)?;
                 continue;
             }
@@ -1465,9 +1534,7 @@ impl Coordinator {
         };
         if let Some(path) = &shared.crowded
             && shared.generation.is_some()
-            && self
-                .reserve_room(path.as_deref(), self.session_scope())
-                .is_ok()
+            && self.reserve_room(path.as_deref()).is_ok()
             && let Some(shared) = &mut self.shared
         {
             shared.refresh_after_publication();
@@ -1476,11 +1543,7 @@ impl Coordinator {
 
     /// Keep the peer's private caret and history on a pure membership change.
     fn reconcile_existing(&mut self, id: TabId, row: CatalogTab) -> Result<(), Error> {
-        let entry = self
-            .tabs
-            .iter_mut()
-            .find(|t| t.id == id)
-            .ok_or(Error::Closed)?;
+        let entry = self.tabs.with_id_mut(id).ok_or(Error::Closed)?;
         let current = entry.shared.as_mut().ok_or(Error::Closed)?;
         current.adopt_placement(&row);
         // Another window renamed this tab's file or a folder containing it:
@@ -1575,7 +1638,7 @@ impl Coordinator {
                 self.show_due = Some(Instant::now());
             }
         }
-        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+        if let Some(tab) = self.tabs.with_id_mut(id) {
             if let Some(label) = label {
                 tab.label = label;
             }
@@ -1753,12 +1816,16 @@ impl Coordinator {
     /// row whose membership changed is left for the next attach, as before.
     /// Returns whether any tab moved.
     fn follow_parked_renames(&mut self, rows: &[CatalogTab]) -> Result<bool, Error> {
+        if rows.is_empty() {
+            return Ok(false);
+        }
         let mut changed = false;
+        let here = self.tabs.by_row();
         for row in rows {
-            let renamed = self.tabs.iter().find_map(|tab| {
+            let renamed = here.get(&row.id).and_then(|id| {
+                let tab = self.tabs.with_id(*id)?;
                 let current = &tab.shared.as_ref()?.row;
-                (current.id == row.id
-                    && current.membership == row.membership
+                (current.membership == row.membership
                     && matches!(
                         (&current.kind, &row.kind),
                         (TabKind::Named { path: old, .. }, TabKind::Named { path: new, .. })
@@ -1807,15 +1874,16 @@ impl Coordinator {
                 )
             })
             .collect();
-        for (id, attached) in local {
+        let rows: HashMap<_, _> = rows.into_iter().map(|row| (row.id, row)).collect();
+        for (id, attached) in local.into_iter().rev() {
             match attached {
                 // A claim blocks every close, so this is unexpected; keep the text.
                 Some((_, true)) => continue,
                 Some((row, false)) => {
-                    if let Some(row) = rows.iter().find(|candidate| candidate.id == row) {
+                    if let Some(row) = rows.get(&row) {
                         let session = row.session;
                         self.reconcile_existing(id, row.clone())?;
-                        if let Some(entry) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+                        if let Some(entry) = self.tabs.with_id_mut(id) {
                             entry.scope = Some(session);
                         }
                         changed = true;
@@ -1838,7 +1906,7 @@ impl Coordinator {
 
     fn publish_session_view(&mut self, session: Id, active: Option<TabId>) -> Result<(), Error> {
         let focus = active
-            .and_then(|id| self.tabs.iter().find(|tab| tab.id == id))
+            .and_then(|id| self.tabs.with_id(id))
             .and_then(|tab| tab.shared.as_ref())
             .map(|tab| tab.row.id);
         let views: Vec<_> = self
@@ -1930,6 +1998,8 @@ fn content_of(tab: &CatalogTab) -> Option<u64> {
 
 #[cfg(test)]
 mod discard_tests;
+#[cfg(test)]
+mod many_tests;
 
 #[cfg(test)]
 mod resting_tests;
@@ -2061,7 +2131,7 @@ pub(in crate::editor) mod tests {
         settle(&mut local, |local| {
             local.tab.screen.path.as_deref() == Some(renamed.as_path())
         });
-        let entry = local.tabs.iter().find(|entry| entry.id == tab).unwrap();
+        let entry = local.tabs.with_id(tab).unwrap();
         assert_eq!(&*entry.label, "renamed.txt");
         assert_eq!(
             entry.path_hint.as_deref(),
@@ -2111,7 +2181,7 @@ pub(in crate::editor) mod tests {
         local.poll_opens().unwrap();
         assert_eq!(local.tab.screen.path.as_ref(), Some(&path));
         settle(&mut local, |local| {
-            let attached = local.tabs.iter().find(|entry| entry.id == tab).unwrap();
+            let attached = local.tabs.with_id(tab).unwrap();
             let attached = attached.shared.as_ref().unwrap();
             attached.loaded == Some(attached.authority())
         });
@@ -2741,14 +2811,14 @@ pub(in crate::editor) mod tests {
 
 #[cfg(test)]
 mod capacity_tests {
-    //! Tests for a window that visits several sessions holding the most tabs.
+    //! Tests for a window that visits several sessions with many tabs.
 
     use super::*;
-    use crate::{
-        TAB_LIMIT,
-        recovery::catalog::registry::{NewTab, Registry},
-    };
+    use crate::recovery::catalog::registry::{NewTab, Registry};
     use std::thread;
+
+    /// How many tabs each session has.
+    const TABS: usize = 150;
 
     /// Load every tab of the session of `local`, one after the other.
     fn load(local: &mut Coordinator) {
@@ -2765,14 +2835,14 @@ mod capacity_tests {
         }
     }
 
-    /// C9, C11: a window visits three full sessions and returns to the first.
+    /// C9, C11: a window visits three sessions and returns to the first.
     /// Every attach succeeds, the tabs of each session load and edit, and only
     /// those used last keep files open and memory reserved, so document work
     /// always has at least 24 MiB of the default buffer pool. A session that
     /// does not fit the tab allowance is refused whole, with the current session
     /// intact.
     #[test]
-    fn a_window_visits_three_full_sessions_and_refuses_a_fourth() {
+    fn a_window_visits_three_sessions_and_refuses_a_fourth() {
         use super::closing::tests::profile;
         use crate::editor::tests::coordinator;
         let root = tempfile::tempdir().unwrap();
@@ -2789,7 +2859,7 @@ mod capacity_tests {
             )
             .unwrap();
             let session = peer.created_at(generation).unwrap();
-            for n in 0..TAB_LIMIT {
+            for n in 0..TABS {
                 let path = root.path().join(format!("{name}-{n}"));
                 std::fs::write(&path, name).unwrap();
                 let id = Id::fresh().unwrap();
@@ -2811,7 +2881,7 @@ mod capacity_tests {
             let awake = local.awake.len();
             assert!(awake <= local.awake_limit + 1, "{awake} to begin with");
             load(&mut local);
-            assert_eq!(local.tabs.len(), (index + 1) * TAB_LIMIT);
+            assert_eq!(local.tabs.len(), (index + 1) * TABS);
             local.action(Action::Insert("edited ".into())).unwrap();
             let text = crate::editor::tests::contents(&mut local);
             assert_eq!(text, format!("edited {}", ["One", "Two", "Three"][index]));
@@ -2821,7 +2891,7 @@ mod capacity_tests {
         }
         // Now there is room for almost all of the fourth.
         let idle = Coordinator::idle_charge(Some(&root.path().join("Four-0")));
-        let _held = super::tests::take_places(&local, (TAB_LIMIT - 1) * idle);
+        let _held = super::tests::take_places(&local, (TABS - 1) * idle);
         let shown = local.tab.screen.tab;
         let before = local.service.headroom();
         let error = local.attach_session(Some(sessions[3])).unwrap_err();
@@ -2831,10 +2901,10 @@ mod capacity_tests {
         );
         assert_eq!(local.session_scope(), Some(sessions[2]));
         assert_eq!(local.tab.screen.tab, shown);
-        assert_eq!(local.tabs.len(), 3 * TAB_LIMIT);
+        assert_eq!(local.tabs.len(), 3 * TABS);
         assert_eq!(local.service.headroom(), before);
         local.attach_session(Some(sessions[0])).unwrap();
         assert_eq!(crate::editor::tests::contents(&mut local), "edited One");
-        assert_eq!(local.tabs.len(), 3 * TAB_LIMIT);
+        assert_eq!(local.tabs.len(), 3 * TABS);
     }
 }

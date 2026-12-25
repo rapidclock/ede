@@ -16,6 +16,7 @@ use crate::recovery::{
         self, COLORS, DisplayOrder, NameError, arriving_name, check_name, pick_color,
     },
 };
+use crate::text::grouped;
 use std::{collections::HashMap, error, fmt, io};
 
 /// Tabs of one session to place together, all or none.
@@ -108,14 +109,19 @@ impl fmt::Display for PlacementError {
                 write!(f, "Unpin {name} before adding it to a group.")
             }
             Self::Pinned(Tabs::Many(count)) => {
-                write!(f, "Unpin {count} tabs before adding them to a group.")
+                write!(
+                    f,
+                    "Unpin {} tabs before adding them to a group.",
+                    grouped(*count as u64)
+                )
             }
             Self::Grouped(Tabs::One(name)) => {
                 write!(f, "Remove {name} from its group before pinning it.")
             }
             Self::Grouped(Tabs::Many(count)) => write!(
                 f,
-                "Remove {count} tabs from their groups before pinning them."
+                "Remove {} tabs from their groups before pinning them.",
+                grouped(*count as u64)
             ),
             Self::Private => f.write_str("This tab cannot be pinned or grouped."),
             Self::Name(error) => error.fmt(f),
@@ -551,12 +557,12 @@ pub(super) mod tests {
         }
     }
 
-    /// Stage 08: only the tabs of a session are limited, not its groups. In a
-    /// full session every tab can have a group of its own, and a reader and a
-    /// relaunch find them all.
+    /// Stage 08: every tab of a session can have a group of its own, and a
+    /// reader and a relaunch find them all.
     #[test]
-    fn a_full_session_can_have_a_group_for_every_tab() {
-        let names: String = ('\u{4e00}'..).take(crate::TAB_LIMIT).collect();
+    fn a_session_can_have_a_group_for_every_tab() {
+        const TABS: usize = 150;
+        let names: String = ('\u{4e00}'..).take(TABS).collect();
         let mut work = Fixture::new(&names);
         for (n, name) in names.chars().enumerate() {
             work.grouped(&name.to_string(), &format!("Group {n}"));
@@ -565,7 +571,7 @@ pub(super) mod tests {
         let tabs = tabs.map(|(n, name)| format!("Group {n}:{name}"));
         let expected = tabs.collect::<Vec<_>>().join(" ");
         assert_eq!(work.shown(), expected);
-        assert_eq!(work.groups().len(), crate::TAB_LIMIT);
+        assert_eq!(work.groups().len(), TABS);
         work.registry = Registry::open(work.options.clone()).unwrap();
         assert_eq!(work.shown(), expected);
     }

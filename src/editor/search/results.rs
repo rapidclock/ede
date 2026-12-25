@@ -1,15 +1,21 @@
 //! Disk-backed occurrence ranges with bounded, cancellable UI pages.
-use super::folder::FileMatches;
+//!
+//! The matches of all tabs of one search are in one working file
+//! ([`Matches`]), and a tab's part is a range of it ([`Index`]). The list holds
+//! no text between drawings: a page reads the lines around its rows from the
+//! tab's document, from the closed files of a tab that sleeps, or again from
+//! the file of a tab that is not loaded, and closes what it has opened.
+use super::folder::{self, FileMatches, Hit};
+use super::unread::Unread;
 use super::*;
-use std::{
-    fs::File,
-    io::{BufWriter, Write},
-    os::unix::fs::FileExt,
-    path::Path,
-};
+use std::{fs::File, os::unix::fs::FileExt, path::Path, sync::atomic::AtomicU64};
 
 /// Maximum number of previews prepared at once.
 pub(crate) const PAGE_SIZE: usize = 16;
+
+/// How many documents that are awake a page reads at a time. Each takes three
+/// more open files while the page is drawn.
+const READ_AT_ONCE: usize = 4;
 
 /// A live match or an acknowledged edit in the search list.
 #[derive(Clone, Debug)]
@@ -32,28 +38,34 @@ pub(crate) struct Row {
 enum Target {
     /// An exact match in an open tab's revision.
     Tab { found: Found, caret: u64 },
+    /// A match in a tab that is not loaded.
+    Unread { hit: Box<Hit> },
     /// A match found by the folder scan in a file that was not open.
     File { file: Arc<FileMatches>, hit: usize },
 }
 
 impl Row {
+    fn of_hit(hit: &Hit, tab: TabId, file: Option<Arc<str>>, target: Target) -> Self {
+        Self {
+            tab,
+            line: hit.line,
+            column: hit.column,
+            before: hit.before.clone(),
+            matched: hit.matched.clone(),
+            after: hit.after.clone(),
+            change: None,
+            file,
+            target,
+        }
+    }
+
     /// The row for match `hit` of an unopened folder file.
     fn file(file: &Arc<FileMatches>, hit: usize) -> Self {
-        let found = &file.hits[hit];
-        Self {
-            tab: TabId(0),
-            line: found.line,
-            column: found.column,
-            before: found.before.clone(),
-            matched: found.matched.clone(),
-            after: found.after.clone(),
-            change: None,
-            file: Some(file.label.clone()),
-            target: Target::File {
-                file: file.clone(),
-                hit,
-            },
-        }
+        let target = Target::File {
+            file: file.clone(),
+            hit,
+        };
+        Self::of_hit(&file.hits[hit], TabId(0), Some(file.label.clone()), target)
     }
 }
 
@@ -80,76 +92,134 @@ pub(crate) struct PageRequest {
     pub navigation: Option<u64>,
 }
 
-/// Ranges written in canonical order. Feedback writes only actual text changes.
+/// The working file with the matches of all tabs of one search. It has no name,
+/// and is gone with the last [`Index`] that has a part of it.
+pub(super) struct Matches {
+    file: File,
+    /// Where the part of the next tab begins. Tabs are written one after
+    /// another.
+    end: AtomicU64,
+}
+
+impl Matches {
+    /// A new file in `folder`, or `None` when it cannot be made, which only
+    /// loses the list and not the search.
+    pub(super) fn new(folder: &Path) -> Option<Arc<Self>> {
+        let file = tempfile::tempfile_in(folder).ok()?;
+        let end = AtomicU64::new(0);
+        Some(Arc::new(Self { file, end }))
+    }
+}
+
+/// How the ranges of a search are kept.
+#[derive(Clone)]
+pub(super) enum Keep {
+    /// There is no list.
+    Nothing,
+    /// There should be a list, but its file could not be made.
+    Failed,
+    In(Arc<Matches>),
+}
+
+/// What is written of one tab at once.
+const WRITE_BYTES: usize = 64 << 10;
+
+/// The ranges of one tab, written in canonical order. Feedback writes only
+/// actual text changes.
 pub(super) struct Writer {
-    file: Option<BufWriter<File>>,
+    matches: Option<Arc<Matches>>,
+    /// Where this tab's part begins.
+    start: u64,
+    written: u64,
+    buffer: Vec<u8>,
     count: u64,
     first_match: u64,
     pub(super) failed: bool,
 }
 
 impl Writer {
-    /// A list kept in a file without a name in `folder`, or one that keeps
-    /// nothing when there is none to keep. A file that cannot be created only
-    /// loses the list, not the search.
-    pub(super) fn new(folder: Option<&Path>) -> Self {
-        let file = folder.and_then(|folder| tempfile::tempfile_in(folder).ok());
+    pub(super) fn new(keep: &Keep) -> Self {
+        let matches = match keep {
+            Keep::In(matches) => Some(matches.clone()),
+            Keep::Nothing | Keep::Failed => None,
+        };
         Self {
-            failed: folder.is_some() && file.is_none(),
-            file: file.map(BufWriter::new),
+            start: matches
+                .as_ref()
+                .map_or(0, |matches| matches.end.load(Ordering::Acquire)),
+            matches,
+            written: 0,
+            buffer: Vec::new(),
             count: 0,
             first_match: 0,
+            failed: matches!(keep, Keep::Failed),
         }
     }
 
     pub(super) fn push(&mut self, range: &Range<u64>) {
-        if let Some(file) = &mut self.file {
-            let mut record = [0; 16];
-            record[..8].copy_from_slice(&range.start.to_le_bytes());
-            record[8..].copy_from_slice(&range.end.to_le_bytes());
-            let available = !self.count.is_multiple_of(1 << 16)
-                || nix::sys::statvfs::fstatvfs(file.get_ref()).is_ok_and(|space| {
-                    u128::from(space.blocks_available()) * u128::from(space.fragment_size())
-                        >= (513 << 20)
-                });
-            if available && file.write_all(&record).is_ok() {
-                if self.count == 0 {
-                    self.first_match = range.start;
-                }
-                self.count += 1;
-            } else {
-                self.file = None;
-                self.failed = true;
-            }
+        let Some(matches) = &self.matches else {
+            return;
+        };
+        let available = !self.count.is_multiple_of(1 << 16)
+            || nix::sys::statvfs::fstatvfs(&matches.file).is_ok_and(|space| {
+                u128::from(space.blocks_available()) * u128::from(space.fragment_size())
+                    >= (513 << 20)
+            });
+        if !available {
+            self.fail();
+            return;
+        }
+        if self.count == 0 {
+            self.first_match = range.start;
+        }
+        self.count += 1;
+        self.buffer.extend(range.start.to_le_bytes());
+        self.buffer.extend(range.end.to_le_bytes());
+        if self.buffer.len() >= WRITE_BYTES {
+            self.flush();
         }
     }
 
-    pub(super) fn has_records(&self) -> bool {
-        self.file.is_some() && self.count != 0
+    fn fail(&mut self) {
+        self.matches = None;
+        self.buffer = Vec::new();
+        self.failed = true;
     }
 
+    fn flush(&mut self) {
+        let Some(matches) = &self.matches else {
+            return;
+        };
+        let at = self.start + self.written;
+        if matches.file.write_all_at(&self.buffer, at).is_err() {
+            self.fail();
+            return;
+        }
+        self.written += self.buffer.len() as u64;
+        self.buffer.clear();
+    }
+
+    /// The part of `tab`, whose ranges are of the text `of`. Nothing when it has
+    /// none, or when they could not be written ([`Self::failed`]).
     pub(super) fn finish(
         &mut self,
         tab: TabId,
-        document: DocumentId,
-        revision: document::Revision,
-        original: Option<Snapshot>,
+        of: Origin,
         change: Option<&'static str>,
     ) -> Option<Index> {
-        let file = match self.file.take()?.into_inner() {
-            Ok(file) => file,
-            Err(_) => {
-                self.failed = true;
-                return None;
-            }
-        };
-        (self.count != 0).then(|| Index {
+        self.flush();
+        let matches = self.matches.take().filter(|_| self.count != 0)?;
+        matches
+            .end
+            .store(self.start + self.written, Ordering::Release);
+        Some(Index {
             tab,
-            document,
-            revision,
-            data: Arc::new(Data { file, original }),
+            of,
+            matches,
+            start: self.start,
             count: self.count,
             change,
+            replaced: None,
             first: 0,
             first_match: self.first_match,
             before_change: None,
@@ -157,20 +227,27 @@ impl Writer {
     }
 }
 
-struct Data {
-    file: File,
-    original: Option<Snapshot>,
+/// The text that the ranges of a tab are of.
+#[derive(Clone, Debug)]
+pub(super) enum Origin {
+    Document(DocumentId, document::Revision),
+    /// The tab was not loaded.
+    Unread(Arc<Unread>),
 }
 
-/// One tab's ordered segment. Receipt snapshots describe text before the write.
+/// One tab's ordered segment. The ranges of a change are of the text that it
+/// replaced.
 #[derive(Clone)]
 pub(super) struct Index {
     pub(super) tab: TabId,
-    document: DocumentId,
-    pub(super) revision: document::Revision,
-    data: Arc<Data>,
+    pub(super) of: Origin,
+    matches: Arc<Matches>,
+    /// Where this tab's part of the file begins.
+    start: u64,
     count: u64,
     change: Option<&'static str>,
+    /// The text from before the change, with its files closed.
+    pub(super) replaced: Option<Arc<document::KeptText>>,
     first: u64,
     first_match: u64,
     pub(super) before_change: Option<u64>,
@@ -181,8 +258,9 @@ impl Index {
         let mut record = [0; 16];
         let offset = (self.first + row)
             .checked_mul(16)
+            .and_then(|offset| offset.checked_add(self.start))
             .ok_or(Error::InvalidRange)?;
-        self.data.file.read_exact_at(&mut record, offset)?;
+        self.matches.file.read_exact_at(&mut record, offset)?;
         let start = u64::from_le_bytes(record[..8].try_into().map_err(|_| Error::CorruptStorage)?);
         let end = u64::from_le_bytes(record[8..].try_into().map_err(|_| Error::CorruptStorage)?);
         Ok(start..end)
@@ -194,6 +272,11 @@ impl Index {
             count: end - start,
             ..self.clone()
         }
+    }
+
+    /// Whether the ranges are of `revision` of `document`.
+    fn is_of(&self, document: DocumentId, revision: document::Revision) -> bool {
+        matches!(self.of, Origin::Document(of, at) if of == document && at == revision)
     }
 
     /// Find the ordinal of a navigation candidate without scanning its document.
@@ -210,6 +293,31 @@ impl Index {
         Ok(None)
     }
 
+    /// The rows of a tab that is not loaded, from its text as it was searched.
+    fn unread_page(
+        &self,
+        text: &str,
+        range: Range<u64>,
+        cancel: &Cancellation,
+    ) -> Result<Vec<Row>, Error> {
+        let mut lines = folder::Lines::default();
+        range
+            .map(|index| {
+                let range = self.range(index)?;
+                let range = range.start as usize..range.end as usize;
+                if text.get(range.clone()).is_none() {
+                    return Err(Error::CorruptStorage);
+                }
+                let hit = folder::hit(text, range, &mut lines, cancel).ok_or(Error::Cancelled)?;
+                let target = Target::Unread {
+                    hit: Box::new(hit.clone()),
+                };
+                Ok(Row::of_hit(&hit, self.tab, None, target))
+            })
+            .collect()
+    }
+
+    /// The rows of a tab that has `snapshot` for its text.
     fn page(
         &self,
         snapshot: &Snapshot,
@@ -276,7 +384,7 @@ impl Index {
                         found: Found {
                             tab: self.tab,
                             document: snapshot.document(),
-                            revision: self.revision,
+                            revision: snapshot.revision(),
                             range,
                             extent: snapshot.len(),
                         },
@@ -288,18 +396,42 @@ impl Index {
     }
 }
 
+/// Where a page reads the lines of a tab from.
+enum RowText {
+    /// The document is awake.
+    Open(Snapshot),
+    /// It sleeps, and stays asleep.
+    Closed(Box<document::ClosedText>),
+}
+
+impl RowText {
+    fn revision(&self) -> document::Revision {
+        match self {
+            Self::Open(snapshot) => snapshot.revision(),
+            Self::Closed(text) => text.revision(),
+        }
+    }
+}
+
 struct Pending {
     request: PageRequest,
     /// The unopened files' rows the page was started with. They join a
     /// generation as the folder scan delivers them, so the same request can
     /// later name more rows than this page will hold.
     file_rows: u64,
+    /// The rows of this page that were drawn before, with other documents
+    /// open.
+    drawn: Vec<Row>,
+    /// Whether the rows being drawn now are the last ones.
+    last: bool,
     cancel: Cancellation,
     handle: JoinHandle<Result<Page, Error>>,
 }
 
 struct Page {
     rows: Vec<Row>,
+    /// A tab whose file is not what was searched any more.
+    stale: Option<TabId>,
     selected: Option<(u64, u64)>,
     jump_ordinal: Option<u64>,
     previous: Option<Found>,
@@ -317,8 +449,20 @@ pub(super) struct Jump {
 pub(super) enum JumpTo {
     /// A match in an open tab.
     Tab { found: Found, caret: u64 },
+    /// A match in a tab that is not loaded, which is loaded first.
+    Unread { tab: TabId, hit: Box<Hit> },
     /// Match `hit` of an unopened folder file, which is opened first.
     File { file: Arc<FileMatches>, hit: usize },
+}
+
+/// What came of looking after the list.
+#[derive(Default)]
+pub(super) struct Polled {
+    /// The list or its page is another one now.
+    pub(super) changed: bool,
+    pub(super) jump: Option<Jump>,
+    /// A tab whose results are of a text that is gone.
+    pub(super) stale: Option<TabId>,
 }
 
 /// Bounded resident metadata for the submitted search and latest replacement.
@@ -328,8 +472,14 @@ pub(super) struct Results {
     pub(super) changes: Vec<Index>,
     /// Unopened folder files with matches, listed after every tab.
     pub(super) files: Vec<Arc<FileMatches>>,
+    /// Replaced texts that something still read when they were replaced, so
+    /// that their files are open.
+    closing: Vec<Arc<document::KeptText>>,
     request: Option<PageRequest>,
     pending: Option<Pending>,
+    /// The page that was asked for again because a tab moved to other files
+    /// while its text was opened.
+    repeated: Option<PageRequest>,
     /// Test hook: a page thread takes this lock before it prepares its
     /// rows, so a test holding it keeps the page in flight.
     #[cfg(test)]
@@ -355,11 +505,24 @@ impl Results {
             .map(|index| index.first_match)
     }
 
+    /// List what was replaced in a tab, whose text was `replaced` until then.
+    pub(super) fn add_change(&mut self, mut index: Index, replaced: document::KeptText) {
+        let replaced = Arc::new(replaced);
+        self.closing.push(replaced.clone());
+        index.replaced = Some(replaced);
+        self.changes.push(index);
+    }
+
+    /// The parts of the list in the order in which it shows them.
     fn ordered(&self, owner: &Coordinator) -> Vec<Index> {
-        let mut ordered = Vec::new();
-        for tab in &owner.tabs {
-            let live = self.live.iter().find(|index| index.tab == tab.id);
-            let change = self.changes.iter().find(|index| index.tab == tab.id);
+        let parts = |parts: &[Index]| -> HashMap<TabId, usize> {
+            parts.iter().zip(0..).map(|(p, at)| (p.tab, at)).collect()
+        };
+        let (live, changes) = (parts(&self.live), parts(&self.changes));
+        let mut ordered = Vec::with_capacity(self.live.len() + self.changes.len());
+        for tab in owner.tabs.iter() {
+            let live = live.get(&tab.id).map(|at| &self.live[*at]);
+            let change = changes.get(&tab.id).map(|at| &self.changes[*at]);
             if let (Some(live), Some(change)) = (live, change)
                 && let Some(split) = live.before_change
                 && change.count == 1
@@ -392,17 +555,21 @@ impl Results {
         })
     }
 
+    /// Drop the results of tabs that were closed or have another text now.
     pub(super) fn prune(&mut self, owner: &Coordinator) -> bool {
         let before = self.live.len() + self.changes.len();
         for indices in [&mut self.live, &mut self.changes] {
             indices.retain(|index| {
-                owner.state(index.tab).is_some_and(|state| {
-                    !state.screen.loading
-                        && state.screen.document == Some(index.document)
-                        && state
-                            .info
-                            .as_ref()
-                            .is_some_and(|info| info.revision == index.revision)
+                owner.state(index.tab).is_some_and(|state| match index.of {
+                    Origin::Unread(_) => state.screen.document.is_none(),
+                    Origin::Document(document, revision) => {
+                        !state.screen.loading
+                            && state.screen.document == Some(document)
+                            && state
+                                .info
+                                .as_ref()
+                                .is_some_and(|info| info.revision == revision)
+                    }
                 })
             });
         }
@@ -478,9 +645,9 @@ impl Results {
         owner: &mut Coordinator,
         status: &mut Status,
         may_start: bool,
-    ) -> Result<(bool, Option<Jump>), Error> {
-        let mut dirty = false;
-        let mut jump = None;
+    ) -> Result<Polled, Error> {
+        let mut polled = Polled::default();
+        self.closing.retain(|replaced| !replaced.close());
         if self
             .pending
             .as_ref()
@@ -490,175 +657,238 @@ impl Results {
             let page = pending.handle.join().map_err(|_| Error::CorruptStorage)?;
             let request = pending.request;
             if !pending.cancel.is_cancelled() && request.generation == status.rows.generation {
+                polled.changed = true;
                 match page {
+                    Ok(page) if page.stale.is_some() => polled.stale = page.stale,
                     Ok(page) => {
-                        status.rows.start = request.start;
-                        status.rows.page = page.rows;
-                        if page.previous == status.current {
-                            status.rows.current = page.selected.map(|(selected, _)| selected);
-                            status.rows.ordinal = page.selected.map(|(_, ordinal)| ordinal);
+                        let mut drawn = pending.drawn;
+                        drawn.extend(page.rows);
+                        if pending.last {
+                            self.repeated = None;
+                            status.rows.start = request.start;
+                            status.rows.page = drawn;
+                            if page.previous == status.current {
+                                status.rows.current = page.selected.map(|(selected, _)| selected);
+                                status.rows.ordinal = page.selected.map(|(_, ordinal)| ordinal);
+                            }
+                            polled.jump = Self::jump(owner, status, request, page.jump_ordinal);
+                        } else if self.start(owner, status, request, drawn)? {
+                            polled.changed = false;
                         }
-                        if let Some(navigation) = request.navigation
-                            && navigation
-                                == owner.view_cancel.search_navigation.load(Ordering::Acquire)
-                            && let Some(index) = request.jump
-                            && let Some(row) = index
-                                .checked_sub(request.start)
-                                .and_then(|local| status.rows.page.get(local as usize))
-                            && row.change.is_none()
-                        {
-                            let to = match &row.target {
-                                Target::Tab { found, caret }
-                                    if Self::valid(
-                                        owner,
-                                        row.tab,
-                                        found.document,
-                                        found.revision,
-                                    ) =>
-                                {
-                                    Some(JumpTo::Tab {
-                                        found: found.clone(),
-                                        caret: *caret,
-                                    })
-                                }
-                                Target::Tab { .. } => None,
-                                Target::File { file, hit } => Some(JumpTo::File {
-                                    file: file.clone(),
-                                    hit: *hit,
-                                }),
-                            };
-                            jump = to.map(|to| Jump {
-                                to,
-                                row: index,
-                                ordinal: page.jump_ordinal,
-                                navigation,
-                            });
-                        }
+                    }
+                    // A tab woke and moved to other files just as this page
+                    // opened the ones it slept with.
+                    Err(Error::WorkingCopyLost) if self.repeated != Some(request) => {
+                        self.repeated = Some(request);
+                        self.request.get_or_insert(request);
                     }
                     Err(error) => status.rows.error = Some(error.to_string()),
                 }
-                dirty = true;
             }
         }
         if may_start
             && self.pending.is_none()
             && let Some(request) = self.request.take()
+            && !self.start(owner, status, request, Vec::new())?
         {
-            let ordered = self.ordered(owner);
-            let files = self.files.clone();
-            let file_rows = self.file_rows();
-            let current = status.current.clone();
-            let mut snapshots = Vec::new();
-            let end = request.start.saturating_add(PAGE_SIZE as u64);
-            let mut offset = 0;
-            for index in &ordered {
-                let next = offset + index.count;
-                if index.change.is_none()
-                    && offset < end
-                    && next > request.start
-                    && !snapshots.iter().any(|(tab, _)| *tab == index.tab)
-                {
-                    match owner.background_snapshot(index.tab, index.document) {
-                        Ok(snapshot) if snapshot.revision() == index.revision => {
-                            snapshots.push((index.tab, snapshot))
-                        }
-                        Ok(_) | Err(Error::StaleRevision | Error::Closed) => {
-                            return Ok((true, None));
-                        }
-                        Err(error) => {
-                            status.rows.error = Some(format!("Result page unavailable: {error}"));
-                            return Ok((true, None));
-                        }
+            polled.changed = true;
+        }
+        Ok(polled)
+    }
+
+    /// Where the page that was drawn for `request` leads, if it was asked for
+    /// to choose a match and the user has not gone elsewhere since.
+    fn jump(
+        owner: &Coordinator,
+        status: &Status,
+        request: PageRequest,
+        ordinal: Option<u64>,
+    ) -> Option<Jump> {
+        let (navigation, index) = (request.navigation?, request.jump?);
+        if navigation != owner.view_cancel.search_navigation.load(Ordering::Acquire) {
+            return None;
+        }
+        let local = index.checked_sub(request.start)?;
+        let row = status.rows.page.get(local as usize)?;
+        if row.change.is_some() {
+            return None;
+        }
+        let to = match &row.target {
+            Target::Tab { found, caret } => {
+                if !Self::valid(owner, row.tab, found.document, found.revision) {
+                    return None;
+                }
+                JumpTo::Tab {
+                    found: found.clone(),
+                    caret: *caret,
+                }
+            }
+            Target::Unread { hit } => JumpTo::Unread {
+                tab: row.tab,
+                hit: hit.clone(),
+            },
+            Target::File { file, hit } => JumpTo::File {
+                file: file.clone(),
+                hit: *hit,
+            },
+        };
+        Some(Jump {
+            to,
+            row: index,
+            ordinal,
+            navigation,
+        })
+    }
+
+    /// Draw the rows of the page `request` that come after `drawn`, as far as
+    /// [`READ_AT_ONCE`] goes. Returns whether that has started: a tab may have
+    /// another text by now, and then the list is about to change.
+    fn start(
+        &mut self,
+        owner: &mut Coordinator,
+        status: &mut Status,
+        request: PageRequest,
+        drawn: Vec<Row>,
+    ) -> Result<bool, Error> {
+        let ordered = self.ordered(owner);
+        let files = self.files.clone();
+        let file_rows = self.file_rows();
+        let current = status.current.clone();
+        let mut texts = HashMap::new();
+        let from = request.start + drawn.len() as u64;
+        let mut end = request.start.saturating_add(PAGE_SIZE as u64);
+        let mut last = true;
+        let mut open = 0;
+        let mut offset = 0;
+        for index in &ordered {
+            let next = offset + index.count;
+            if offset >= end {
+                break;
+            }
+            if next > from
+                && index.change.is_none()
+                && let Origin::Document(document, revision) = index.of
+                && !texts.contains_key(&index.tab)
+            {
+                let sleeps = owner.is_asleep(index.tab);
+                if !sleeps && open == READ_AT_ONCE {
+                    (end, last) = (offset, false);
+                    break;
+                }
+                open += usize::from(!sleeps);
+                let text = if sleeps {
+                    owner.closed_text(document).map(RowText::Closed)
+                } else {
+                    owner
+                        .snapshot_for_search(index.tab, document)
+                        .map(RowText::Open)
+                };
+                match text {
+                    Ok(text) if text.revision() == revision => {
+                        texts.insert(index.tab, text);
+                    }
+                    Ok(_) | Err(Error::StaleRevision | Error::Closed) => return Ok(false),
+                    Err(error) => {
+                        status.rows.error = Some(format!("Result page unavailable: {error}"));
+                        return Ok(false);
                     }
                 }
-                offset = next;
             }
-            let cancel = Cancellation::default();
-            let token = cancel.clone();
-            #[cfg(test)]
-            let gate = self.gate.clone();
-            let handle = thread::Builder::new()
-                .name("ede-search-page".into())
-                .spawn(move || {
-                    #[cfg(test)]
-                    if let Some(gate) = &gate {
-                        drop(gate.lock());
-                    }
-                    let mut rows = Vec::new();
-                    let mut selected = None;
-                    let mut jump_ordinal = None;
-                    let mut offset = 0;
-                    let mut live = 0;
-                    for index in ordered {
-                        token.check()?;
-                        let next = offset + index.count;
-                        if index.change.is_none()
-                            && let Some(found) = &current
-                            && found.tab == index.tab
-                            && found.revision == index.revision
-                            && let Some(local) = index.ordinal(found.range.start)?
-                        {
-                            selected = Some((offset + local, live + local + 1));
-                        }
-                        if let Some(target) = request.jump
-                            && index.change.is_none()
-                            && (offset..next).contains(&target)
-                        {
-                            jump_ordinal = Some(live + target - offset + 1);
-                        }
-                        if offset < end && next > request.start {
-                            let snapshot = index
-                                .data
-                                .original
-                                .as_ref()
-                                .or_else(|| {
-                                    snapshots
-                                        .iter()
-                                        .find(|(tab, _)| *tab == index.tab)
-                                        .map(|(_, snapshot)| snapshot)
-                                })
-                                .ok_or(Error::CorruptStorage)?;
-                            rows.extend(index.page(
-                                snapshot,
-                                request.start.saturating_sub(offset)..index.count.min(end - offset),
-                                &token,
-                            )?);
-                        }
-                        offset = next;
-                        if index.change.is_none() {
-                            live += index.count;
-                        }
-                    }
-                    // Unopened folder files follow every tab, in tree order.
-                    for file in &files {
-                        let count = file.hits.len() as u64;
-                        if let Some(target) = request.jump
-                            && (offset..offset + count).contains(&target)
-                        {
-                            jump_ordinal = Some(live + target - offset + 1);
-                        }
-                        for hit in 0..count {
-                            if (request.start..end).contains(&(offset + hit)) {
-                                rows.push(Row::file(file, hit as usize));
-                            }
-                        }
-                        offset += count;
-                        live += count;
-                    }
-                    Ok(Page {
-                        rows,
-                        selected,
-                        jump_ordinal,
-                        previous: current,
-                    })
-                })?;
-            self.pending = Some(Pending {
-                request,
-                file_rows,
-                cancel,
-                handle,
-            });
+            offset = next;
         }
-        Ok((dirty, jump))
+        let cancel = Cancellation::default();
+        let token = cancel.clone();
+        #[cfg(test)]
+        let gate = self.gate.clone();
+        let handle = thread::Builder::new()
+            .name("ede-search-page".into())
+            .spawn(move || {
+                #[cfg(test)]
+                if let Some(gate) = &gate {
+                    drop(gate.lock());
+                }
+                let mut page = Page {
+                    rows: Vec::new(),
+                    stale: None,
+                    selected: None,
+                    jump_ordinal: None,
+                    previous: None,
+                };
+                let mut offset = 0;
+                let mut live = 0;
+                for index in ordered {
+                    token.check()?;
+                    let next = offset + index.count;
+                    if index.change.is_none()
+                        && let Some(found) = &current
+                        && found.tab == index.tab
+                        && index.is_of(found.document, found.revision)
+                        && let Some(local) = index.ordinal(found.range.start)?
+                    {
+                        page.selected = Some((offset + local, live + local + 1));
+                    }
+                    if let Some(target) = request.jump
+                        && index.change.is_none()
+                        && (offset..next).contains(&target)
+                    {
+                        page.jump_ordinal = Some(live + target - offset + 1);
+                    }
+                    if offset < end && next > from {
+                        let range = from.saturating_sub(offset)..index.count.min(end - offset);
+                        let rows = match (&index.of, &index.replaced) {
+                            (_, Some(replaced)) => index.page(&replaced.open()?, range, &token)?,
+                            (Origin::Unread(unread), None) => {
+                                let Some(text) = unread.again() else {
+                                    page.stale = Some(index.tab);
+                                    return Ok(page);
+                                };
+                                index.unread_page(&text, range, &token)?
+                            }
+                            (Origin::Document(..), None) => {
+                                match texts.get(&index.tab).ok_or(Error::CorruptStorage)? {
+                                    RowText::Open(snapshot) => {
+                                        index.page(snapshot, range, &token)?
+                                    }
+                                    RowText::Closed(text) => {
+                                        index.page(&text.open()?, range, &token)?
+                                    }
+                                }
+                            }
+                        };
+                        page.rows.extend(rows);
+                    }
+                    offset = next;
+                    if index.change.is_none() {
+                        live += index.count;
+                    }
+                }
+                // Unopened folder files follow every tab, in tree order.
+                for file in &files {
+                    let count = file.hits.len() as u64;
+                    if let Some(target) = request.jump
+                        && (offset..offset + count).contains(&target)
+                    {
+                        page.jump_ordinal = Some(live + target - offset + 1);
+                    }
+                    for hit in 0..count {
+                        if (from..end).contains(&(offset + hit)) {
+                            page.rows.push(Row::file(file, hit as usize));
+                        }
+                    }
+                    offset += count;
+                    live += count;
+                }
+                page.previous = current;
+                Ok(page)
+            })?;
+        self.pending = Some(Pending {
+            request,
+            file_rows,
+            drawn,
+            last,
+            cancel,
+            handle,
+        });
+        Ok(true)
     }
 }

@@ -1144,6 +1144,42 @@ fn ede_0_4_refuses_the_catalog_of_a_running_ede() {
     assert!(files() == before);
 }
 
+/// Stage 04, C8: ede 0.4 takes back a catalog whose sessions have at most as
+/// many tabs as it allowed, and refuses one with more. When the last tabs too
+/// many are closed, it takes it back again.
+#[test]
+fn ede_0_4_refuses_a_session_with_too_many_tabs() {
+    let lab = Lab::new();
+    let path = catalog(&lab.options);
+    let session = many::add_session(&lab.options, "Full", (0..ede_0_4::TABS).map(many::file));
+    let restart = |add: usize, close: usize| {
+        let mut registry = Registry::open(lab.options.clone()).unwrap();
+        for n in 0..add {
+            named(&mut registry, session, &PathBuf::from(format!("/{n}.txt")));
+        }
+        let view = registry.snapshot(Some(session), None).unwrap().unwrap();
+        for tab in &view.tabs[..close] {
+            let (at, content) = (tab.into(), None);
+            let remove = Change::Tab(TabChange::Remove { at, content });
+            transact(&mut registry, remove).unwrap();
+        }
+        let tabs = view.tabs.len() - close;
+        drop(registry);
+        assert_eq!(&fs::read(&path).unwrap()[..8], b"EDECAT02");
+        (tabs, ede_0_4::check_tab_count(&path))
+    };
+    let (tabs, checked) = restart(0, 0);
+    assert_eq!((tabs, checked.unwrap()), (150, ()));
+    let (tabs, checked) = restart(2, 0);
+    let refused = checked.unwrap_err().to_string();
+    assert_eq!(
+        (tabs, &*refused),
+        (152, "Session has too many ordinary tabs")
+    );
+    let (tabs, checked) = restart(0, 2);
+    assert_eq!((tabs, checked.unwrap()), (150, ()));
+}
+
 /// The last Instance waits for the lock when it quits, but not for long.
 #[test]
 fn a_quit_waits_for_the_lock() {
@@ -1410,42 +1446,13 @@ fn changes_cost_the_same_with_many_tabs() {
         times.sort_unstable();
         times[times.len() / 2]
     };
-    for tabs in [150, 2_000, 10_000] {
+    for (sessions, tabs) in [(1, 150), (1, 2_000), (5, 10_000)] {
         let lab = Lab::new();
         let options = &lab.options;
-        // As many as fit in each session.
-        let (generation, mut rows) = saved(options);
-        let sessions = tabs / crate::TAB_LIMIT + 1;
-        for session in 0..sessions as u64 {
-            let row = Session {
-                id: Id::fresh().unwrap(),
-                ordinal: session + 1,
-                created: generation,
-                name: Some(format!("Work {session}")),
-                membership: generation,
-                focus: None,
-                folder: None,
-            };
-            let id = row.id;
-            rows.push(Record::Session(row));
-            for order in 0..(tabs / sessions) as u64 {
-                rows.push(Record::Tab(Tab {
-                    id: Id::fresh().unwrap(),
-                    session: id,
-                    order,
-                    membership: generation,
-                    placement: Placement::Ungrouped,
-                    kind: TabKind::Named {
-                        path: format!("/home/user/project/src/a/folder/file_{order}.rs").into(),
-                        diagnostic: String::new(),
-                    },
-                    view: None,
-                }));
-            }
+        for session in 0..sessions {
+            let files = (0..tabs / sessions).map(many::file);
+            many::add_session(options, &format!("Work {session}"), files);
         }
-        let records = rows.into_iter().map(Ok);
-        let written = crate::recovery::catalog::publish(options, generation, records).unwrap();
-        written.confirmed().unwrap();
         let length = bytes(options).len();
 
         let start = Instant::now();

@@ -19,7 +19,8 @@
 //! program that made them, so they have to outlive only their handles.
 
 use super::{
-    Document, DocumentId, DocumentInfo, Error, IoPoint, OpenOptions, Revision,
+    ClosedText, Document, DocumentId, DocumentInfo, Error, IoPoint, OpenOptions, Revision,
+    closed::{Access, working_file},
     history::{ClosedHistory, History, State},
     model::{Baseline, is_dirty},
     platform,
@@ -32,7 +33,7 @@ use super::{
 };
 use std::{
     fs::{self, File},
-    io::{self, Write},
+    io::Write,
     path::Path,
     sync::{
         Arc, Mutex,
@@ -229,15 +230,30 @@ impl Sleeping {
         let limits = &options.limits;
         let (text, lines) = self.source.lengths(limits);
         let folder = self.directory.path();
+        let open = |name, length| working_file(folder, name, length, Access::Write);
         Ok((
             permit,
             [
-                working_file(folder, TEXT, text)?,
-                working_file(folder, LINES, lines)?,
-                working_file(folder, TREE, self.tree.length(limits.node_page_bytes))?,
-                working_file(folder, HISTORY, self.history.length())?,
+                open(TEXT, text)?,
+                open(LINES, lines)?,
+                open(TREE, self.tree.length(limits.node_page_bytes))?,
+                open(HISTORY, self.history.length())?,
             ],
         ))
+    }
+
+    /// The current text, to read it without waking the document.
+    pub(super) fn text(&self, options: &OpenOptions, resources: &Arc<Resources>) -> ClosedText {
+        ClosedText {
+            folder: self.directory.path().to_owned(),
+            source: self.source,
+            tree: self.tree,
+            state: self.current,
+            document: self.id,
+            revision: self.revision,
+            options: options.clone(),
+            resources: resources.clone(),
+        }
     }
 
     /// What [`Document::info`](Document::info) said before, with the path that
@@ -265,41 +281,25 @@ impl Sleeping {
     }
 }
 
-/// Open the working file `name` in `folder`, which had `length` bytes or more.
-fn working_file(folder: &Path, name: &str, length: u64) -> Result<File, Error> {
-    let file = match fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(folder.join(name))
-    {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(Error::WorkingCopyLost);
-        }
-        file => file?,
-    };
-    if file.metadata()?.len() < length {
-        return Err(Error::WorkingCopyLost);
-    }
-    Ok(file)
-}
-
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::document::{
-        Cancellation, Capture, CaptureAdoption, Completion, Edit, FaultInjector, Request, Response,
-        SaveOutcome, SaveTarget, StorageLimits, StorageService, TextRange,
+        ByteOffset, Cancellation, Capture, CaptureAdoption, Completion, Edit, FaultInjector,
+        Request, Response, SaveOutcome, SaveTarget, Snapshot, StorageLimits, StorageService,
+        TextRange,
     };
     use nix::libc;
     #[cfg(target_os = "linux")]
     use std::path::PathBuf;
     use std::{
+        io,
         os::unix::fs::MetadataExt,
         sync::atomic::AtomicBool,
         time::{Duration, Instant},
     };
 
-    fn options(folder: &Path) -> OpenOptions {
+    pub(in crate::document) fn options(folder: &Path) -> OpenOptions {
         OpenOptions {
             limits: StorageLimits {
                 text_page_bytes: 32,
@@ -315,7 +315,7 @@ mod tests {
         }
     }
 
-    fn insert(document: &mut Document, at: u64, text: &str) {
+    pub(in crate::document) fn insert(document: &mut Document, at: u64, text: &str) {
         let edit = Edit {
             range: TextRange::new(at, at).unwrap(),
             text,
@@ -326,11 +326,20 @@ mod tests {
             .unwrap();
     }
 
-    fn text(document: &Document) -> String {
+    pub(in crate::document) fn text(document: &Document) -> String {
         let store = document.store.lock().unwrap();
         let mut bytes = vec![0; document.current.root.entry.bytes as usize];
         store.read(document.current, 0, &mut bytes).unwrap();
         String::from_utf8(bytes).unwrap()
+    }
+
+    /// Everything that `snapshot` reads.
+    pub(in crate::document) fn all(snapshot: &Snapshot) -> String {
+        if snapshot.is_empty() {
+            return String::new();
+        }
+        let window = snapshot.read_window(ByteOffset(0), (snapshot.len() as usize).max(4));
+        window.unwrap().text().to_owned()
     }
 
     /// The text after every step of undoing everything and redoing it again.
@@ -374,7 +383,7 @@ mod tests {
 
     /// Open descriptors of this process for files in `folder`.
     #[cfg(target_os = "linux")]
-    fn descriptors(folder: &Path) -> Vec<PathBuf> {
+    pub(in crate::document) fn descriptors(folder: &Path) -> Vec<PathBuf> {
         fs::read_dir("/proc/self/fd")
             .unwrap()
             .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
@@ -495,9 +504,10 @@ mod tests {
     }
 
     /// C2: after everything that replaces some of its files, a document holds
-    /// only files with a name in its own folder. Asleep it holds none, and
-    /// awake again it has the very same ones, with the same text, save state,
-    /// undo steps and redo steps, and goes on from there.
+    /// only files with a name in its own folder. Asleep it holds none, and its
+    /// text can be read all the same. Awake again it has the very same ones,
+    /// with the same text, save state, undo steps and redo steps, and goes on
+    /// from there.
     #[test]
     fn a_document_sleeps_and_wakes_with_the_same_files() {
         for (name, make) in documents() {
@@ -513,6 +523,7 @@ mod tests {
                     let before = files(&document);
                     let folder = document.store.lock().unwrap().directory.path().to_owned();
                     let info = format!("{:?}", document.info().unwrap());
+                    let words = text(&document);
                     let free = resources.buffers.available();
                     let Ok(asleep) = document.sleep(b"carets") else {
                         panic!("{name} did not sleep");
@@ -521,6 +532,12 @@ mod tests {
                     #[cfg(target_os = "linux")]
                     assert_eq!(descriptors(&folder), Vec::<PathBuf>::new(), "{name}");
                     assert_eq!(format!("{:?}", asleep.info()), info, "{name}");
+                    let closed = asleep.text(&options, &resources);
+                    let reader = closed.open().unwrap();
+                    assert_eq!(all(&reader), words, "{name}");
+                    drop(reader);
+                    #[cfg(target_os = "linux")]
+                    assert_eq!(descriptors(&folder), Vec::<PathBuf>::new(), "{name}");
                     let mut names: Vec<_> = fs::read_dir(&folder)
                         .unwrap()
                         .map(|entry| entry.unwrap().file_name().into_string().unwrap())

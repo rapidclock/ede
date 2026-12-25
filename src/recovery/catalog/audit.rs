@@ -136,16 +136,17 @@ mod tests {
     }
 
     /// C2: pinned tabs and groups with valid records pass, in any order of
-    /// records and however far apart they are, in a full session.
+    /// records and however far apart they are, in a session with thousands of
+    /// tabs.
     #[test]
-    fn a_full_session_with_pins_and_groups_is_accepted() {
-        let tabs = (0..crate::TAB_LIMIT as u128).map(|n| {
+    fn a_large_session_with_pins_and_groups_is_accepted() {
+        let tabs = (0..2_000).map(|n| {
             let placement = match n % 10 {
                 0 => Placement::Pinned,
                 n @ 1..=6 => in_group(0x100 + n),
                 _ => Placement::Ungrouped,
             };
-            tab(0x200 + n, 1, placement)
+            tab(0x1_0000 + n, 1, placement)
         });
         let groups = (1..=6).map(|n| Record::Group(group(0x100 + n, 1, &format!("G{n}"))));
         assert_eq!(

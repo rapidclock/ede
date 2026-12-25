@@ -41,7 +41,8 @@ pub(crate) use retarget::{Renamed, rebase};
 mod tabs;
 mod work;
 pub(crate) use tabs::{
-    CatalogView, NewTab, ObjectWriter, ScratchCheckpoint, TabAuthority, TabChange, ViewBatch,
+    CatalogView, DeadStream, FileBatch, NewTab, ObjectWriter, ScratchCheckpoint, TabAuthority,
+    TabChange, ViewBatch,
 };
 pub(crate) use work::Work;
 
@@ -118,6 +119,8 @@ pub(crate) struct Registry {
     lease: File,
     uncertain: Option<Id>,
     published_tabs: Option<(Id, Vec<Tab>)>,
+    /// The files that the last publication could not add, by request.
+    refused_files: Option<(Id, Vec<(Id, io::Error)>)>,
     /// The group the last publication created, by request.
     created_group: Option<(Id, Id)>,
     /// What the last publication did to the group it moved, by request.
@@ -163,6 +166,8 @@ pub(crate) enum Change {
         panel: FolderPanel,
     },
     Tab(TabChange),
+    /// Open several files as tabs of one session.
+    Files(FileBatch),
     /// The focus and tab views of a session a window is leaving.
     Views(ViewBatch),
     Move(MoveBatch),
@@ -269,6 +274,7 @@ impl Registry {
             lease,
             uncertain: None,
             published_tabs: None,
+            refused_files: None,
             created_group: None,
             moved_group: None,
             obsolete_objects: Vec::new(),
@@ -315,6 +321,7 @@ impl Registry {
         let rows = catalog.records();
         let update = match change {
             Change::Tab(change) => self.prepare_tab(rows, generation, change)?,
+            Change::Files(batch) => self.prepare_files(rows, generation, batch)?,
             Change::Views(batch) => Self::prepare_views(rows, batch)?,
             Change::Move(batch) => self.prepare_move(rows, generation, batch)?,
             Change::Close(batch) => self.prepare_close(rows, generation, batch)?,
@@ -371,6 +378,7 @@ impl Registry {
                 .filter_map(|tab| tab.replacement)
                 .collect(),
         ));
+        self.refused_files = Some((request, update.refused_files));
         self.created_group = update.created_group.map(|group| (request, group.id));
         self.moved_group = update.moved_group.map(|group| (request, group));
         self.obsolete_objects = obsolete;
@@ -452,6 +460,13 @@ impl Registry {
             .filter(|(published, _)| *published == request)
             .map(|(_, tabs)| tabs.as_slice())
             .ok_or_else(|| invalid("Missing acknowledged tab publication"))
+    }
+
+    /// The files of a [`Change::Files`] publication that got no tab, by the ID
+    /// that the tab would have had, each with the reason.
+    pub(crate) fn take_refused_files(&mut self, request: Id) -> Vec<(Id, io::Error)> {
+        let refused = self.refused_files.take_if(|(of, _)| *of == request);
+        refused.map_or_else(Vec::new, |(_, files)| files)
     }
 
     /// The group a [`PlaceTo::NewGroup`] publication created.
@@ -559,6 +574,8 @@ struct Update {
     moved_group: Option<MovedGroup>,
     /// A closed session whose record is omitted from the next generation.
     removed: Option<Id>,
+    /// What a [`Change::Files`] leaves out.
+    refused_files: Vec<(Id, io::Error)>,
 }
 
 impl Update {
@@ -660,6 +677,7 @@ fn prepare_session(rows: &Records, generation: u64, change: Change) -> io::Resul
         } => (Some(id), expected_name, name, None),
         Change::FolderPanel { .. } => unreachable!("handled above"),
         Change::Tab(_)
+        | Change::Files(_)
         | Change::Views(_)
         | Change::Move(_)
         | Change::Close(_)
@@ -789,5 +807,7 @@ pub(super) fn instance_is_live(instances: &Path, instance: Id) -> io::Result<boo
 
 #[cfg(test)]
 mod ede_0_4;
+#[cfg(test)]
+pub(crate) mod many;
 #[cfg(test)]
 mod store_tests;

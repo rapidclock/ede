@@ -51,7 +51,7 @@ use recovery::{RetainedScratch, Retention};
 pub(crate) use session::DocumentCounts;
 pub(crate) use session::absolute;
 pub(crate) use session::{GroupSummary, LineEndingStatus, TabId, TabSummary};
-use session::{OpenJob, RunningSave, SaveIntent, Tab, TabState, WaitingGuard};
+use session::{OpenJob, RunningSave, SaveIntent, TabState, Tabs, WaitingGuard};
 /// Tab-local input revokes prepared refreshes while queued intentions retain their charge.
 #[derive(Default)]
 struct InputEpoch {
@@ -59,6 +59,35 @@ struct InputEpoch {
     pending: AtomicUsize,
     read_only: AtomicBool,
 }
+impl InputEpoch {
+    /// Input for the tab enters the queue.
+    fn admit(&self) {
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        self.value.fetch_add(2, Ordering::AcqRel);
+    }
+}
+
+/// The tabs of the window, each with its epoch.
+type Targets = Vec<(TabId, Arc<InputEpoch>)>;
+
+/// The epochs of the tabs that an action is input for. It keeps them as long as
+/// it is queued, and there can be hundreds of actions and thousands of tabs, so
+/// one that is for every tab shares the list of the window.
+enum Epochs {
+    One(Option<Arc<InputEpoch>>),
+    All(Arc<Targets>),
+}
+
+impl Epochs {
+    fn iter(&self) -> impl Iterator<Item = &InputEpoch> {
+        let (one, all) = match self {
+            Self::One(epoch) => (epoch.as_deref(), &[][..]),
+            Self::All(targets) => (None, targets.as_slice()),
+        };
+        one.into_iter().chain(all.iter().map(|(_, epoch)| &**epoch))
+    }
+}
+
 /// Shared tab admission state is small and never holds a lock during filesystem I/O.
 #[derive(Default)]
 struct ViewControl {
@@ -66,7 +95,7 @@ struct ViewControl {
     active: Mutex<Cancellation>,
     layout: Arc<AtomicU64>,
     navigation: Arc<AtomicU64>,
-    targets: Mutex<Vec<(TabId, Arc<InputEpoch>)>>,
+    targets: Mutex<Arc<Targets>>,
     current: Mutex<Option<TabId>>,
     receiving: Mutex<Option<TabId>>,
     search: Mutex<Cancellation>,
@@ -133,7 +162,8 @@ impl ViewControl {
         }
     }
 
-    fn admit(&self, action: &Action) -> Vec<Arc<InputEpoch>> {
+    /// The epochs of the Tabs that `action` is input for.
+    fn epochs(&self, action: &Action) -> Epochs {
         let current = *self
             .current
             .lock()
@@ -174,17 +204,13 @@ impl ViewControl {
             .targets
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let epochs: Vec<_> = targets
-            .iter()
-            .filter(|(tab, _)| all || Some(*tab) == target)
-            .map(|(_, epoch)| epoch.clone())
-            .collect();
-        for epoch in &epochs {
-            epoch.pending.fetch_add(1, Ordering::AcqRel);
-            epoch.value.fetch_add(2, Ordering::AcqRel);
+        if all {
+            return Epochs::All(targets.clone());
         }
-        epochs
+        let mut epochs = targets.iter().filter(|(tab, _)| Some(*tab) == target);
+        Epochs::One(epochs.next().map(|(_, epoch)| epoch.clone()))
     }
+
     fn set_receiving(&self, tab: Option<TabId>) {
         let mut receiving = self
             .receiving
@@ -499,7 +525,6 @@ impl Action {
             Self::ForTab(_, action) => action.bytes(),
             _ => 0,
         }) + 128
-            + crate::TAB_LIMIT * std::mem::size_of::<Arc<InputEpoch>>()
     }
 }
 /// Whether queued `next` can replace the adjacent, not yet run `current`.
@@ -831,11 +856,11 @@ struct Envelope {
     navigation_epoch: u64,
     paste_slot: Arc<Mutex<Option<Cancellation>>>,
     used: Arc<QueueBudget>,
-    epochs: Vec<Arc<InputEpoch>>,
+    epochs: Epochs,
 }
 impl Drop for Envelope {
     fn drop(&mut self) {
-        for epoch in &self.epochs {
+        for epoch in self.epochs.iter() {
             epoch.pending.fetch_sub(1, Ordering::AcqRel);
         }
         self.used.bytes.fetch_sub(self.charge, Ordering::AcqRel);
@@ -1032,6 +1057,7 @@ impl Editor {
 
     /// Admit an ordered operation or visibly reject it without changing the document.
     pub fn submit(&mut self, mut action: Action) -> bool {
+        let epochs = self.view_cancel.epochs(&action);
         let charge = action.bytes();
         if self
             .used
@@ -1144,7 +1170,9 @@ impl Editor {
         };
         let reject_read_only =
             matches!(inner, Action::Save(_) | Action::SaveGuard(..)) || search::mutates(inner);
-        let epochs = self.view_cancel.admit(&action);
+        for epoch in epochs.iter() {
+            epoch.admit();
+        }
         let reject_read_only = reject_read_only
             && epochs
                 .iter()
@@ -1284,9 +1312,11 @@ struct Coordinator {
     view_cancel: Arc<ViewControl>,
     cancel: Cancellation,
     tab: TabState,
-    tabs: Vec<Tab>,
+    tabs: Tabs,
     /// The tabs that are awake, the one used last at the end.
     awake: Vec<TabId>,
+    /// Those of them that only a search has woken or loaded.
+    borrowed: session::Borrowed,
     /// How many tabs stay awake while the window is idle.
     awake_limit: usize,
     /// How long showing a tab waits for its file (see `session::LOAD_WAIT`).
@@ -1401,8 +1431,9 @@ impl Coordinator {
             view_cancel,
             cancel: Cancellation::default(),
             tab: TabState::default(),
-            tabs: Vec::new(),
+            tabs: Tabs::default(),
             awake: Vec::new(),
+            borrowed: session::Borrowed::default(),
             awake_limit,
             load_wait: session::LOAD_WAIT,
             rest_due: None,
@@ -1479,10 +1510,13 @@ impl Coordinator {
             if !self.poll_background() {
                 break;
             }
+            // A search goes through the tabs in many short steps, and each poll
+            // takes at most one.
+            let wait = Duration::from_millis(if self.search.busy() { 1 } else { 5 });
             match pending
                 .take()
                 .map(Ok)
-                .unwrap_or_else(|| self.inbox.recv_timeout(Duration::from_millis(5)))
+                .unwrap_or_else(|| self.inbox.recv_timeout(wait))
             {
                 Ok(mut envelope) => {
                     // Coalesce only adjacent disposable view requests. Text, mutations,
@@ -1730,12 +1764,6 @@ impl Coordinator {
         self.service
             .working_directory()
             .ok_or_else(|| std::io::Error::other("No folder for working files"))
-    }
-
-    /// The folder for the result list of a search that keeps one.
-    fn list_folder(&self, kept: bool) -> std::io::Result<Option<PathBuf>> {
-        kept.then(|| self.working_folder().map(Path::to_owned))
-            .transpose()
     }
 
     /// Leave one caret at the character where it was, or at the end of a text
@@ -2746,7 +2774,7 @@ impl Coordinator {
                 self.remove_guarded_tab(tab)?;
             }
             Action::RemoveTab(id) => {
-                let open = self.tabs.iter().any(|tab| tab.id == id);
+                let open = self.tabs.with_id(id).is_some();
                 self.event(Event::RemoveSkipped(id, open));
             }
             Action::CancelOpen(tab) => self.cancel_open(tab)?,
@@ -5391,6 +5419,25 @@ mod ordering_tests {
             inbox,
         )
     }
+    /// The queue holds as many tab switches with thousands of tabs as with one,
+    /// and each is input for every tab.
+    #[test]
+    fn the_queue_has_room_for_as_many_switches_with_thousands_of_tabs() {
+        let (mut editor, inbox) = bridge();
+        let targets = (0..10_000).map(|n| (TabId(n), Arc::default()));
+        *editor.view_cancel.targets.lock().unwrap() = Arc::new(targets.collect());
+        for _ in 0..256 {
+            assert!(editor.submit(Action::CycleTab(false)));
+        }
+        let pending = |n: usize| {
+            let targets = editor.view_cancel.targets.lock().unwrap();
+            targets[n].1.pending.load(Ordering::Acquire)
+        };
+        assert_eq!((pending(0), pending(9_999)), (256, 256));
+        while inbox.try_recv().is_ok() {}
+        assert_eq!((pending(0), pending(9_999)), (0, 0));
+    }
+
     /// All admitted interactions remain owned on overload; cancellation reaches a queued paste.
     #[test]
     fn queue_overload_and_queued_paste_cancellation() {
@@ -6574,11 +6621,12 @@ mod search_tests {
         }
     }
 
-    /// Maximum session membership retains bounded reports and survives repeated cancellation.
+    /// A search over many tabs has bounded reports and survives repeated cancellation.
     #[test]
-    fn a_full_session_and_repeated_cancellation_stay_within_shared_budget() {
+    fn many_tabs_and_repeated_cancellation_stay_within_shared_budget() {
+        const TABS: usize = 150;
         let mut worker = super::tests::coordinator(OpenOptions::default());
-        for index in 0..crate::TAB_LIMIT {
+        for index in 0..TABS {
             if index != 0 {
                 worker.add_new().unwrap();
             }
@@ -6589,10 +6637,10 @@ mod search_tests {
         request.browse = true;
         worker.action(Action::Search(request.clone())).unwrap();
         settle(&mut worker);
-        assert_eq!(worker.search.status.processed, crate::TAB_LIMIT as u64);
-        assert_eq!(worker.search.status.changed, crate::TAB_LIMIT);
-        assert_eq!(worker.search.status.outcomes.len(), crate::TAB_LIMIT);
-        assert_eq!(worker.search.status.rows.count, crate::TAB_LIMIT as u64);
+        assert_eq!(worker.search.status.processed, TABS as u64);
+        assert_eq!(worker.search.status.changed, TABS);
+        assert_eq!(worker.search.status.outcomes.len(), TABS);
+        assert_eq!(worker.search.status.rows.count, TABS as u64);
         assert!(!worker.search.status.rows.feedback_incomplete);
         worker.summarize();
         let active = worker.tab.screen.tab.unwrap();
@@ -6610,12 +6658,12 @@ mod search_tests {
             worker.action(Action::CancelSearch).unwrap();
             settle(&mut worker);
             assert!(!worker.search.status.busy);
-            assert!(worker.search.status.outcomes.len() <= crate::TAB_LIMIT);
+            assert!(worker.search.status.outcomes.len() <= TABS);
         }
         worker.action(Action::Search(request)).unwrap();
         settle(&mut worker);
-        assert_eq!(worker.search.status.total(), crate::TAB_LIMIT as u64);
-        assert_eq!(worker.search.status.rows.live, crate::TAB_LIMIT as u64);
+        assert_eq!(worker.search.status.total(), TABS as u64);
+        assert_eq!(worker.search.status.rows.live, TABS as u64);
         let document = worker.document().unwrap();
         let Response::Stats { usage, .. } = worker.call(Request::Stats(document)).unwrap() else {
             panic!("expected storage usage");

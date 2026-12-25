@@ -401,6 +401,10 @@ jobs:
             id: full-session
             test: full_session_benchmark
             setenv: EDE_BENCH_PEAK_RSS=1
+          - name: Full session with 2,000 tabs
+            id: many-tabs
+            test: full_session_benchmark
+            setenv: EDE_BENCH_PEAK_RSS=1 EDE_BENCH_TABS=2000
     steps:
       - name: Check out repository
         uses: actions/checkout@v6

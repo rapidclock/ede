@@ -5,9 +5,10 @@ use super::{
 };
 use crate::recovery::{Id, catalog::TabKind, private_open};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
+    ffi::OsString,
     fs,
-    io::{self, Read, Write},
+    io::{self, BufReader, Read, Write},
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
 };
@@ -44,6 +45,39 @@ impl Claim {
     /// tab's own path while an in-place save is advertised.
     pub(super) fn destination(&self) -> Option<&Path> {
         self.destination.as_deref()
+    }
+}
+
+/// What live peers have under way. A change that looks at many tabs reads it
+/// once: it stays true for as long as this Instance holds the registry lock.
+#[derive(Default)]
+pub(super) struct Peers {
+    /// Tabs with unsaved changes.
+    dirty: HashSet<Id>,
+    /// Tabs that are being saved.
+    saving: HashSet<Id>,
+    /// The paths that these saves have reserved for themselves.
+    reserved: HashSet<OsString>,
+}
+
+impl Peers {
+    /// See [`Registry::check_peer_work`].
+    pub(super) fn check_work(&self, id: Id, exclusive: bool) -> io::Result<()> {
+        if self.saving.contains(&id) || (exclusive && self.dirty.contains(&id)) {
+            return Err(KeptElsewhere::error("Another window has work in this tab"));
+        }
+        Ok(())
+    }
+
+    /// See [`Registry::check_peer_path`].
+    pub(super) fn check_path(&self, destination: &Path) -> io::Result<()> {
+        if self.reserved.contains(destination.as_os_str()) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Another window reserved this Save As path",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -164,6 +198,29 @@ impl Registry {
         destination: PathBuf,
     ) -> io::Result<()> {
         self.claim_work(at, content, Work::Transition(request), Some(destination))
+    }
+
+    /// How many more tabs this window can protect.
+    pub(crate) fn claims_left(&self) -> usize {
+        MAX_CLAIMS.saturating_sub(self.state.claims.len())
+    }
+
+    /// Protect as many tabs beside `at` as leave room for `left` more, in memory
+    /// only, for tests of the limit.
+    #[cfg(test)]
+    pub(crate) fn fill_claims(&mut self, at: TabAuthority, left: usize) {
+        while self.claims_left() > left {
+            let id = Id::fresh().unwrap();
+            self.state.claims.insert(
+                id,
+                Claim {
+                    at: TabAuthority { id, ..at },
+                    dirty: true,
+                    transition: None,
+                    destination: None,
+                },
+            );
+        }
     }
 
     fn claim_work(
@@ -317,13 +374,7 @@ impl Registry {
 
     /// A live process with unfinished work keeps its authority even if suspended.
     pub(super) fn check_peer_work(&self, id: Id, exclusive: bool) -> io::Result<()> {
-        self.check_peer_claims(|claim| {
-            if claim.at.id == id && (claim.transition.is_some() || (exclusive && claim.dirty)) {
-                Err(KeptElsewhere::error("Another window has work in this tab"))
-            } else {
-                Ok(())
-            }
-        })
+        self.peers()?.check_work(id, exclusive)
     }
 
     /// Refuse a rename while another window is saving one of the `tabs`
@@ -371,21 +422,27 @@ impl Registry {
     /// As reserved it. A peer's save in place does not reserve its own path
     /// against opening the file elsewhere.
     pub(super) fn check_peer_path(&self, destination: &Path) -> io::Result<()> {
-        self.check_peer_claims(|claim| {
-            if claim.transition.is_some()
-                && claim
-                    .destination
-                    .as_ref()
-                    .is_some_and(|path| path.as_os_str() == destination.as_os_str())
-            {
-                Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "Another window reserved this Save As path",
-                ))
-            } else {
+        self.peers()?.check_path(destination)
+    }
+
+    /// What the live peers have under way.
+    pub(super) fn peers(&self) -> io::Result<Peers> {
+        let mut peers = Peers::default();
+        self.scan_peers(
+            |_| Ok(()),
+            |_, claim| {
+                if claim.transition.is_some() {
+                    peers.saving.insert(claim.at.id);
+                    let destination = claim.destination.map(PathBuf::into_os_string);
+                    peers.reserved.extend(destination);
+                }
+                if claim.dirty {
+                    peers.dirty.insert(claim.at.id);
+                }
                 Ok(())
-            }
-        })
+            },
+        )?;
+        Ok(peers)
     }
 
     fn check_peer_claims(&self, check: impl Fn(Claim) -> io::Result<()>) -> io::Result<()> {
@@ -413,7 +470,7 @@ impl Registry {
                 continue;
             }
             let mut file = match private_open(&entry.path().join("state"), false) {
-                Ok(file) => file,
+                Ok(file) => BufReader::new(file),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
@@ -471,25 +528,26 @@ impl Registry {
 
     pub(super) fn write_state(&self, state: &State) -> io::Result<()> {
         let directory = instance_directory(&self.options.root.join("instances"), self.instance);
-        let mut file = tempfile::NamedTempFile::new_in(&directory)?;
-        file.write_all(MAGIC)?;
-        write_id(&mut file, self.instance)?;
-        write_id(&mut file, state.active.unwrap_or_default())?;
-        write_id(&mut file, state.attaching.unwrap_or_default())?;
-        file.write_all(&(state.claims.len() as u32).to_le_bytes())?;
+        let mut bytes = MAGIC.to_vec();
+        write_id(&mut bytes, self.instance);
+        write_id(&mut bytes, state.active.unwrap_or_default());
+        write_id(&mut bytes, state.attaching.unwrap_or_default());
+        bytes.extend((state.claims.len() as u32).to_le_bytes());
         for claim in state.claims.values() {
-            write_id(&mut file, claim.at.id)?;
-            write_id(&mut file, claim.at.session)?;
-            file.write_all(&claim.at.membership.to_le_bytes())?;
-            file.write_all(&[u8::from(claim.dirty)])?;
-            write_id(&mut file, claim.transition.unwrap_or_default())?;
+            write_id(&mut bytes, claim.at.id);
+            write_id(&mut bytes, claim.at.session);
+            bytes.extend(claim.at.membership.to_le_bytes());
+            bytes.push(claim.dirty.into());
+            write_id(&mut bytes, claim.transition.unwrap_or_default());
             let destination = claim
                 .destination
                 .as_ref()
                 .map_or(&[][..], |path| path.as_os_str().as_bytes());
-            file.write_all(&(destination.len() as u32).to_le_bytes())?;
-            file.write_all(destination)?;
+            bytes.extend((destination.len() as u32).to_le_bytes());
+            bytes.extend(destination);
         }
+        let mut file = tempfile::NamedTempFile::new_in(&directory)?;
+        file.write_all(&bytes)?;
         file.persist(directory.join("state"))
             .map_err(|error| error.error)?;
         Ok(())
@@ -502,13 +560,13 @@ fn read_id(file: &mut impl Read) -> io::Result<Id> {
     Ok(Id(u128::from_le_bytes(bytes)))
 }
 
-fn write_id(file: &mut impl Write, id: Id) -> io::Result<()> {
-    file.write_all(&id.0.to_le_bytes())
+fn write_id(bytes: &mut Vec<u8>, id: Id) {
+    bytes.extend(id.0.to_le_bytes());
 }
 
 impl Registry {
     /// A local dirty claim can follow its tab. An in-flight transition cannot.
-    pub(super) fn check_move_claims(&self, at: TabAuthority) -> io::Result<()> {
+    pub(super) fn check_move_claims(&self, peers: &Peers, at: TabAuthority) -> io::Result<()> {
         if self
             .state
             .claims
@@ -517,7 +575,7 @@ impl Registry {
         {
             return Err(io::Error::other("Finish saving before moving tabs"));
         }
-        self.check_peer_work(at.id, true)
+        peers.check_work(at.id, true)
     }
 
     /// Replace all local claims together. Until this succeeds, peers still check the stable ID.
@@ -613,19 +671,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (mut registry, at) = fixture(directory.path());
         registry.claim(at, None, Work::Dirty).unwrap();
-        // Fill the rest of the table in memory; only the limit is under test.
-        while registry.state.claims.len() < MAX_CLAIMS {
-            let id = Id::fresh().unwrap();
-            registry.state.claims.insert(
-                id,
-                Claim {
-                    at: TabAuthority { id, ..at },
-                    dirty: true,
-                    transition: None,
-                    destination: None,
-                },
-            );
-        }
+        registry.fill_claims(at, 0);
         let session = at.session;
         let other = transact_tab(
             &mut registry,

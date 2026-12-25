@@ -23,8 +23,8 @@ fn pump(local: &mut Coordinator, mut done: impl FnMut(&mut Coordinator) -> bool)
 fn attached(local: &Coordinator, tab: TabId, test: impl Fn(&AttachedTab) -> bool) -> bool {
     local
         .tabs
-        .iter()
-        .any(|entry| entry.id == tab && entry.shared.as_ref().is_some_and(&test))
+        .with_id(tab)
+        .is_some_and(|entry| entry.shared.as_ref().is_some_and(&test))
 }
 
 /// Two windows on `default` edit the same checkpointed scratch; A's
@@ -89,7 +89,7 @@ fn discard_on_close_of_a_conflicted_scratch_resolves_it() {
         b.poll_background();
         thread::sleep(Duration::from_millis(5));
     }
-    assert!(b.tabs.iter().any(|entry| entry.id == tab), "the tab stays");
+    assert!(b.tabs.with_id(tab).is_some(), "the tab stays");
     pump(&mut b, |b| {
         !b.tab.screen.loading && crate::editor::tests::contents(b) == "base-a"
     });

@@ -341,7 +341,7 @@ impl Document {
             self.blocking_leases.fetch_add(1, Ordering::AcqRel);
         }
         Ok(Snapshot {
-            store: self.store.clone(),
+            store: Some(self.store.clone()),
             state: Box::new(self.current),
             reader,
             document: self.id,

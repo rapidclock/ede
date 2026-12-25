@@ -66,10 +66,7 @@ impl Registry {
             })
             .transpose()?;
         let from = batch.group.map_or(Placement::Ungrouped, Placement::Group);
-        if source.id == destination.id
-            || batch.items.is_empty()
-            || batch.items.len() > crate::TAB_LIMIT
-        {
+        if source.id == destination.id || batch.items.is_empty() {
             return Err(invalid("Choose tabs and another session"));
         }
         if source.membership != batch.source.1 || destination.membership != batch.destination.1 {
@@ -105,12 +102,6 @@ impl Registry {
         if placed > 0 {
             return Err(io::Error::other(blocked_move(placed)));
         }
-        if present.len() + batch.items.len() > crate::TAB_LIMIT {
-            return Err(io::Error::other(format!(
-                "Destination exceeds {}",
-                *crate::OPEN_TAB_LIMIT
-            )));
-        }
         let display = DisplayOrder::new(&groups);
         let first = |tabs: &[(Id, Placement, u64)]| {
             tabs.iter()
@@ -125,6 +116,7 @@ impl Registry {
             .focus
             .or_else(|| first(&present))
             .or(Some(batch.items[0].at.id));
+        let peers = self.peers()?;
         let mut previous = None;
         let mut accepted = Vec::with_capacity(batch.items.len());
         for item in batch.items {
@@ -133,10 +125,10 @@ impl Registry {
                 return Err(invalid("Source order changed. Retry Move."));
             }
             previous = Some(tab.order);
-            self.check_move_claims(item.at)?;
+            self.check_move_claims(&peers, item.at)?;
             match &tab.kind {
                 TabKind::Named { path, .. } if item.base.is_none() && item.checkpoint.is_none() => {
-                    self.check_peer_path(path)?;
+                    peers.check_path(path)?;
                     if !paths.insert(path.as_os_str()) {
                         return Err(io::Error::other("Path already open in destination"));
                     }
@@ -542,13 +534,9 @@ mod tests {
             let group = work.grouped("ab", "Docs");
             (work, to, group)
         };
+        // The number of tabs in the destination does not.
         let (mut work, to, group) = start();
-        fill(&work, to, crate::TAB_LIMIT - 1);
-        let change = moving_group(&work, "ab", to, group);
-        refused(&mut work, change, "Destination exceeds 150 open tabs");
-        // Room for exactly the group.
-        let (mut work, to, group) = start();
-        fill(&work, to, crate::TAB_LIMIT - 2);
+        fill(&work, to, 160);
         move_group(&mut work, "ab", to, group);
 
         let (mut work, to, group) = start();

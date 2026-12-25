@@ -264,6 +264,7 @@ impl Source {
 
 /// A [`Source`] whose files are closed. What all documents of a service share,
 /// such as the limits, is not in it.
+#[derive(Clone, Copy)]
 pub(super) struct ClosedSource {
     pub(super) length: u64,
     lines: u64,

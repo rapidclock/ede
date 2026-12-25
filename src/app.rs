@@ -51,6 +51,10 @@ pub(crate) mod tabs;
 /// replaced the one it was aimed at.
 pub(crate) const INPUT_WHILE_LOADING: &str = "Input ignored until Ready";
 
+/// How many failures to open a Tab wait to be shown, one at a time. Those of a
+/// launch with thousands of missing files are not all worth a key press.
+const OPEN_ERROR_LIMIT: usize = 150;
+
 /// Scroll a text view one line, or to its top for Home and document start.
 fn scroll_text(scroll: u16, movement: Movement) -> u16 {
     match movement {
@@ -211,10 +215,13 @@ fn kept_text(kept: &[(TabId, String)]) -> Option<String> {
         (0, _) => return None,
         (1, _) => format!("Another window keeps {named} open. Save or close it in that window."),
         (count, 0) => format!(
-            "Another window keeps {count} tabs open: {named}. Save or close them in that window."
+            "Another window keeps {} tabs open: {named}. Save or close them in that window.",
+            crate::text::grouped(count as u64)
         ),
         (count, more) => format!(
-            "Another window keeps {count} tabs open: {named} and {more} more. Save or close them in that window."
+            "Another window keeps {} tabs open: {named} and {} more. Save or close them in that window.",
+            crate::text::grouped(count as u64),
+            crate::text::grouped(more as u64)
         ),
     })
 }
@@ -454,7 +461,7 @@ pub(crate) struct AppState {
     pub dirty: bool,
     pub screen: Screen,
     /// The widths of `screen`'s tab labels.
-    pub(crate) label_widths: crate::ui::LabelWidths,
+    pub(crate) strip_keys: crate::ui::StripKeys,
     pub(crate) syntax_epoch: u64,
     pub(crate) config_location: crate::settings::Location,
     pub(crate) settings: settings::Service,
@@ -579,7 +586,7 @@ impl AppState {
             startup_urls: Vec::new(),
             dirty: true,
             screen: Screen::default(),
-            label_widths: crate::ui::LabelWidths::default(),
+            strip_keys: crate::ui::StripKeys::default(),
             syntax_epoch: 0,
             config_location: crate::settings::Location::default(),
             settings: settings::Service::default(),
@@ -920,6 +927,7 @@ impl AppState {
                     | Modal::SessionName { .. }
                     | Modal::GroupChooser(_)
                     | Modal::RenameGroup(_)
+                    | Modal::Tabs(_)
             )
         ) || self.search_field_focused()
             || self.folder_naming()
@@ -1343,13 +1351,13 @@ impl AppState {
                 }
             }
             Event::OpenFailed(message) => {
-                if self.open_errors.len() < crate::TAB_LIMIT {
+                if self.open_errors.len() < OPEN_ERROR_LIMIT {
                     self.open_errors.push_back((message, None));
                 }
                 self.show_open_error();
             }
             Event::TabOpenFailed(tab, message) => {
-                if self.open_errors.len() < crate::TAB_LIMIT {
+                if self.open_errors.len() < OPEN_ERROR_LIMIT {
                     self.open_errors.push_back((message, Some(tab)));
                 }
                 self.show_open_error();
@@ -1603,7 +1611,10 @@ impl AppState {
             0 => {}
             _ if batch.beside.is_none() => {}
             1 => self.message("Closed 1 tab"),
-            closed => self.message(&format!("Closed {closed} tabs")),
+            closed => self.message(&format!(
+                "Closed {} tabs",
+                crate::text::grouped(closed as u64)
+            )),
         }
         let kept = std::mem::take(&mut batch.kept);
         if self.has_moved_on() {
@@ -1931,7 +1942,7 @@ impl AppState {
                 }
                 Err(error) => {
                     let message = format!("{}: {error}", crate::text::safe(text));
-                    if self.open_errors.len() < crate::TAB_LIMIT {
+                    if self.open_errors.len() < OPEN_ERROR_LIMIT {
                         self.open_errors.push_back((message, None));
                     }
                 }
@@ -2176,11 +2187,12 @@ impl AppState {
                     self.edit_field(FieldEdit::Picker(picker::FieldEdit::Text(text)));
                     return None;
                 }
-                if text == " "
-                    && layout.overlay.is_some()
-                    && matches!(self.modal, Some(Modal::Tabs(_)))
-                {
-                    self.tabs_space();
+                if layout.overlay.is_some() && matches!(self.modal, Some(Modal::Tabs(_))) {
+                    if text == " " && !self.tabs_filter_focused() {
+                        self.tabs_space();
+                    } else if self.focus_tabs_filter() {
+                        self.edit_field(FieldEdit::Text(text));
+                    }
                     return None;
                 }
                 // Space activates a focused workspace control, like Enter.
@@ -2247,6 +2259,7 @@ impl AppState {
                 self.dirty = true;
                 if self.paste.is_none() {
                     self.focus_picker_paste(layout);
+                    self.focus_tabs_filter();
                 }
                 let target = match self.paste.take() {
                     Some((cancel, _)) if cancel.is_cancelled() => {
@@ -2308,6 +2321,7 @@ impl AppState {
             }
             Input::PasteStarted(cancel) => {
                 let picker = self.focus_picker_paste(layout);
+                self.focus_tabs_filter();
                 self.paste = Some((cancel, self.paste_target()));
                 self.dirty = true;
                 picker.then_some(Intent::CancelPicker)
@@ -2375,10 +2389,14 @@ impl AppState {
         } else {
             map.command(context, key).or_else(|| {
                 // Dialogs have no keys for these two edits of a field.
-                map.command(Context::Picker, key).filter(|command| {
-                    matches!(command, Command::Delete | Command::SelectAll)
-                        && self.rename_field_focused()
-                })
+                let edits = self.rename_field_focused() || self.tabs_filter_focused();
+                let edit = map.command(Context::Picker, key).filter(|command| {
+                    edits && matches!(command, Command::Delete | Command::SelectAll)
+                });
+                // The key that finds text in the editor goes to the filter.
+                let filters = matches!(self.modal, Some(Modal::Tabs(_)));
+                let find = map.command(Context::Editor, key);
+                edit.or(find.filter(|command| filters && *command == Command::Find))
             })
         };
         if context == Context::Settings {
@@ -2649,6 +2667,9 @@ impl AppState {
             }
             if matches!(&self.modal,Some(Modal::Sessions(d)) if d.closing.is_some()) {
                 return self.close_chooser_back();
+            }
+            if self.clear_tabs_filter() {
+                return None;
             }
             if matches!(self.modal, Some(Modal::GroupChooser(_))) {
                 self.cancel_group_chooser();
@@ -3923,6 +3944,15 @@ impl AppState {
                         if let Control::TabsRow(row) = capture.control {
                             return self.tabs_click(row, &mouse);
                         }
+                        if capture.control == Control::TabsFilter
+                            && let Some(area) = layout.target_area(Control::TabsFilter)
+                        {
+                            self.tabs_filter_click(mouse.column.saturating_sub(area.x), area);
+                            return None;
+                        }
+                        if capture.control == Control::TabListBack {
+                            return self.close_tabs(layout);
+                        }
                         if capture.control == Control::PathField
                             && let Some(area) = layout.target_area(Control::PathField)
                             && matches!(self.modal, Some(Modal::RenameGroup(_)))
@@ -4123,7 +4153,7 @@ impl AppState {
         } else if self.modal.is_none() && !self.help && self.search.open {
             Some(Intent::DismissSearch)
         } else {
-            self.command(Command::Cancel, layout)
+            self.close_tabs(layout)
         }
     }
     /// Hit only the exact displayed revision/geometry; stale input is visibly rejected.
@@ -4416,6 +4446,9 @@ impl AppState {
         }
         if target.is_none() && matches!(self.modal, Some(Modal::RenameGroup(_))) {
             return self.rename_edit(edit.with_caret());
+        }
+        if target.is_none() && matches!(self.modal, Some(Modal::Tabs(_))) {
+            return self.tabs_filter_edit(edit.with_caret());
         }
         if target.is_none()
             && let Some(Modal::Open(dialog)) = &mut self.modal
@@ -6438,11 +6471,11 @@ mod coverage_tests {
         assert!(app.guard_return.is_none());
     }
 
-    /// Open failures show one at a time and queue at most a tab limit's worth.
+    /// Open failures show one at a time, and only so many wait.
     #[test]
-    fn open_errors_are_capped_at_the_tab_limit() {
+    fn open_errors_are_capped() {
         let mut app = two_tabs();
-        for index in 0..crate::TAB_LIMIT + 5 {
+        for index in 0..OPEN_ERROR_LIMIT + 5 {
             if index % 2 == 0 {
                 app.event(Event::OpenFailed(index.to_string()));
             } else {
@@ -6450,12 +6483,12 @@ mod coverage_tests {
             }
         }
         assert!(matches!(&app.modal, Some(Modal::Details(first, None)) if first == "0"));
-        assert_eq!(app.open_errors.len(), crate::TAB_LIMIT);
+        assert_eq!(app.open_errors.len(), OPEN_ERROR_LIMIT);
         assert_eq!(app.open_errors.front().unwrap().0, "1");
         assert_eq!(app.open_errors.front().unwrap().1, Some(TabId(1)));
         assert_eq!(
             app.open_errors.back().unwrap().0,
-            crate::TAB_LIMIT.to_string()
+            OPEN_ERROR_LIMIT.to_string()
         );
     }
 

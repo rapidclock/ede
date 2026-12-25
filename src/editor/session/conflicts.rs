@@ -30,8 +30,7 @@ impl Coordinator {
         let path = self.conflict_path(conflict)?;
         let scope = self
             .tabs
-            .iter()
-            .find(|tab| tab.id == conflict.tab)
+            .with_id(conflict.tab)
             .ok_or(Error::StaleRevision)?
             .scope;
         // Reuse a comparison only for the same file in the same session: Save
@@ -69,7 +68,7 @@ impl Coordinator {
             let tab = self.tabs.last_mut().expect("new comparison tab");
             tab.comparison_of = Some(conflict.tab);
             tab.label = format!("Saved version — {}", path_label(&path)).into();
-            let state = tab.state.as_mut().expect("new comparison tab state");
+            let state = tab.state.as_deref_mut().expect("new comparison tab state");
             state.capability = crate::search::Capability::ReadOnly;
             state.input.read_only.store(true, Ordering::Release);
             id
@@ -108,11 +107,7 @@ impl Coordinator {
         {
             state.reopen = Some(Reopen::ResolvedConflict(conflict, Arc::from(path)));
         }
-        let scope = self
-            .tabs
-            .iter()
-            .find(|tab| tab.id == conflict.tab)
-            .and_then(|tab| tab.scope);
+        let scope = self.tabs.with_id(conflict.tab).and_then(|tab| tab.scope);
         if let Err(error) = self.add_named_in_scope(path, false, scope) {
             message.push_str(&format!(". Could not open copy: {error}"));
         }

@@ -3,9 +3,10 @@
 use super::catalog::{Tab, registry::TabChange};
 use super::{
     Id, Options,
-    catalog::registry::{Change, ChangeStatus, ObjectWriter, Registry},
+    catalog::registry::{Change, ChangeStatus, DeadStream, FileBatch, ObjectWriter, Registry},
 };
 use std::{
+    collections::HashSet,
     io,
     path::PathBuf,
     sync::mpsc::{self, Receiver, SyncSender},
@@ -112,6 +113,27 @@ pub(crate) fn transact_tab_made(
     Ok((registry.published_tab(request)?, unconfirmed))
 }
 
+/// Open files as tabs. Returns the rows of those that have one now, and which
+/// were refused and why.
+pub(crate) fn transact_files(
+    registry: &mut Registry,
+    batch: FileBatch,
+) -> io::Result<(Opened, Option<io::Error>)> {
+    let request = Id::fresh()?;
+    let (_, unconfirmed) = transact_made(registry, request, Change::Files(batch))?;
+    let opened = Opened {
+        tabs: registry.published_rows(request)?.to_vec(),
+        refused: registry.take_refused_files(request),
+    };
+    Ok((opened, unconfirmed))
+}
+
+/// What became of the files of a [`FileBatch`].
+pub(crate) struct Opened {
+    pub(crate) tabs: Vec<Tab>,
+    pub(crate) refused: Vec<(Id, io::Error)>,
+}
+
 /// Publish a new session and return its ID. One that only the disk has not
 /// confirmed is made: attaching to it reads the catalog, which confirms it.
 pub(crate) fn create_session(
@@ -163,20 +185,36 @@ pub(crate) fn transact_protected_tab(
 /// publication authority. A remote row with a cached body is adopted by this
 /// window instead, which then restores it from the cache.
 pub(crate) fn reap_streams(registry: &mut Registry, session: Id) -> io::Result<()> {
-    for _ in 0..crate::TAB_LIMIT {
-        let Some(dead) = registry.dead_stream(session)? else {
+    reap_each(
+        registry,
+        |registry| registry.dead_stream(session),
+        |registry, change| transact_made(registry, Id::fresh()?, Change::Tab(change)).map(drop),
+    )
+}
+
+/// Retire what `next` finds until it finds none.
+///
+/// A row that another window has just changed answers `NotFound`, and may be
+/// named again with its new authority. One that is named again with the same
+/// authority is left as it is, or this would never end.
+fn reap_each<T>(
+    of: &mut T,
+    next: impl Fn(&T) -> io::Result<Option<DeadStream>>,
+    retire: impl Fn(&mut T, TabChange) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut tried = HashSet::new();
+    while let Some(dead) = next(of)? {
+        if !tried.insert(dead.at) {
             break;
-        };
+        }
         let change = if dead.restorable {
             TabChange::Adopt(dead.at, dead.owner)
         } else {
             TabChange::Reap(dead.at, dead.owner)
         };
-        match transact_made(registry, Id::fresh()?, Change::Tab(change)) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            result => {
-                result?;
-            }
+        match retire(of, change) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            result => result?,
         }
     }
     Ok(())
@@ -247,7 +285,47 @@ fn closed() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recovery::catalog::registry::TabAuthority;
     use std::sync::mpsc::sync_channel;
+
+    /// Stage 04, C5: retiring streams goes on with one that another window has
+    /// changed meanwhile when it is named with its new authority. It ends when
+    /// the same one is refused again and again.
+    #[test]
+    fn retiring_streams_ends_when_one_is_never_found() {
+        let dead = |id: u128, membership| DeadStream {
+            at: TabAuthority {
+                session: Id(1),
+                id: Id(id),
+                membership,
+            },
+            owner: Id(2),
+            restorable: false,
+        };
+        // The streams that are there, by membership, and what was tried.
+        let mut peers = (vec![(7, 3), (8, 1), (9, 1)], Vec::new());
+        type Peers = (Vec<(u128, u64)>, Vec<(u128, u64)>);
+        let next = |peers: &Peers| Ok(peers.0.first().map(|(id, at)| dead(*id, *at)));
+        let retire = |peers: &mut Peers, change| {
+            let TabChange::Reap(at, _) = change else {
+                panic!("it cannot be restored");
+            };
+            peers.1.push((at.id.0, at.membership));
+            match &mut peers.0[0] {
+                // It has got another place in the meantime.
+                (7, membership @ 3) => *membership = 4,
+                (9, _) => {}
+                _ => {
+                    peers.0.remove(0);
+                    return Ok(());
+                }
+            }
+            Err(io::ErrorKind::NotFound.into())
+        };
+        reap_each(&mut peers, next, retire).unwrap();
+        assert_eq!(peers.0, [(9, 1)]);
+        assert_eq!(peers.1, [(7, 3), (7, 4), (8, 1), (9, 1)]);
+    }
 
     /// F12: the profile worker queues a bounded number of jobs behind the
     /// running one; more are refused at once as busy rather than blocking

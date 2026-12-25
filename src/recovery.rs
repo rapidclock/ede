@@ -859,6 +859,12 @@ fn private_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Open the stored text at `path` to read it. See
+/// [`scratch_objects`](catalog::registry::Registry::scratch_objects).
+pub(crate) fn open_object(path: &Path) -> io::Result<File> {
+    private_open(path, false)
+}
+
 fn private_open(path: &Path, create: bool) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)

@@ -330,7 +330,7 @@ mod tests {
     }
 
     /// C6: a new group never repeats a color while one is free, every free
-    /// color can be drawn, and full sessions stay balanced.
+    /// color can be drawn, and sessions with many groups stay balanced.
     #[test]
     fn colors_are_drawn_from_the_least_used() {
         let mut used = Vec::new();

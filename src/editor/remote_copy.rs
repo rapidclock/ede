@@ -223,8 +223,7 @@ impl Coordinator {
         }
         Ok(self
             .tabs
-            .iter()
-            .find(|entry| entry.id == tab)
+            .with_id(tab)
             .map_or_else(|| Arc::from(""), |entry| entry.label.clone()))
     }
 }
@@ -395,7 +394,7 @@ mod tests {
         });
         owner.add_new().unwrap();
         owner.switch_tab(tab).unwrap();
-        let index = owner.tabs.iter().position(|entry| entry.id == tab).unwrap();
+        let index = owner.tabs.place(tab).unwrap();
         assert!(index > 0 && index + 1 < owner.tabs.len(), "a middle tab");
 
         let directory = tempfile::tempdir().unwrap();

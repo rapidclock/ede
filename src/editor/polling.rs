@@ -334,10 +334,8 @@ impl Coordinator {
         }
         let mut changed = false;
         let now = Instant::now();
-        for index in 0..self.tabs.len() {
-            let entry = &self.tabs[index];
-            let id = entry.id;
-            let live = self.state_of(entry).and_then(|state| state.live.as_ref());
+        for id in self.tabs_in_use() {
+            let live = self.state(id).and_then(|state| state.live.as_ref());
             if live.is_none_or(|live| live.poll.is_none()) {
                 continue;
             }
@@ -1484,7 +1482,7 @@ mod tests {
             "{}",
             second.tab.screen.message
         );
-        let entry = second.tabs.iter().find(|entry| entry.id == tab).unwrap();
+        let entry = second.tabs.with_id(tab).unwrap();
         assert_eq!(&*entry.label, "feed.txt");
         assert_eq!(server.requests().len(), 1, "nothing is fetched on restore");
 

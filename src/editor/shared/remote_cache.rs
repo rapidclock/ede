@@ -103,7 +103,7 @@ impl Coordinator {
     /// The authority of tab `id`'s remote row, when this window owns it.
     fn remote_row(&self, id: TabId) -> Option<(TabAuthority, ObjectWriter)> {
         let shared = self.shared.as_ref()?;
-        let attached = self.tabs.iter().find(|tab| tab.id == id)?.shared.as_ref()?;
+        let attached = self.tabs.with_id(id)?.shared.as_ref()?;
         match &attached.row.kind {
             TabKind::Stream {
                 owner,
@@ -120,8 +120,7 @@ impl Coordinator {
     /// Whether tab `id` has a cached body that a later session will restore.
     pub(in crate::editor) fn remote_cache_saved(&self, id: TabId) -> bool {
         self.tabs
-            .iter()
-            .find(|tab| tab.id == id)
+            .with_id(id)
             .and_then(|tab| tab.shared.as_ref())
             .is_some_and(|attached| {
                 matches!(

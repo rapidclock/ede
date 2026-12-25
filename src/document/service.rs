@@ -136,8 +136,9 @@ pub enum Request {
     ///
     /// Refused with [`Error::Busy`] while there is a snapshot, a staged
     /// transaction, or work that holds one. A document that sleeps answers
-    /// only [`Request::Info`], [`Request::Retarget`], [`Request::Wake`] and
-    /// [`StorageService::close`]; everything else gets [`Error::Asleep`].
+    /// only [`Request::Info`], [`Request::Retarget`], [`Request::ClosedText`],
+    /// [`Request::Wake`] and [`StorageService::close`]; everything else gets
+    /// [`Error::Asleep`].
     Sleep {
         /// Document whose files are closed.
         document: DocumentId,
@@ -147,6 +148,9 @@ pub enum Request {
     /// Open the files of a sleeping document again. It stays asleep when that
     /// fails. An open document answers with [`Error::Busy`].
     Wake(DocumentId),
+    /// The text of a sleeping document, to read it and leave the document
+    /// asleep. An open document answers with [`Error::Busy`].
+    ClosedText(DocumentId),
     /// Capture immutable clean named state for background refresh preparation.
     PrepareRefresh(DocumentId),
     #[doc(hidden)]
@@ -182,6 +186,7 @@ impl Request {
             | Self::Snapshot(id)
             | Self::BackgroundSnapshot(id)
             | Self::Wake(id)
+            | Self::ClosedText(id)
             | Self::Compact(id)
             | Self::PrepareRefresh(id)
             | Self::PrepareScratchRefresh(id)
@@ -261,6 +266,8 @@ pub enum Response {
         /// any more. The text and the undo steps are there in any case.
         view: Option<Vec<u8>>,
     },
+    /// Where a sleeping document has its text.
+    ClosedText(Box<super::ClosedText>),
     /// Immutable owner-captured task; its caller performs preparation off the mutation path.
     RefreshTask(Box<super::RefreshTask>),
     /// Atomic refresh outcome with explicit history pruning/reset information.
@@ -519,6 +526,17 @@ impl Documents {
             view: result?,
             info: self.info(id)?,
         })
+    }
+
+    /// The text of the sleeping document `id`.
+    fn closed_text(&self, id: DocumentId, options: &OpenOptions) -> Result<Response, Error> {
+        match self.held.get(&id) {
+            Some(Held::Asleep { document, .. }) => Ok(Response::ClosedText(Box::new(
+                document.text(options, &self.resources),
+            ))),
+            Some(Held::Open(_)) => Err(Error::Busy),
+            None => Err(Error::Closed),
+        }
     }
 
     /// Let go of the documents that were closed, except of the one with a
@@ -1215,10 +1233,12 @@ fn worker(
             }
         }
         documents.dispose_closed(saving.as_ref().map(|save| save.envelope.document));
+        // Nothing but this loop notices that a file has been read.
+        let wait = Duration::from_millis(if opening.is_empty() { 10 } else { 1 });
         let mut envelope = match ready
             .pop_front()
             .map(Ok)
-            .unwrap_or_else(|| inbox.recv_timeout(Duration::from_millis(10)))
+            .unwrap_or_else(|| inbox.recv_timeout(wait))
         {
             Ok(message) => message,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -1457,6 +1477,7 @@ fn execute(
             Ok(Response::Asleep)
         }
         Request::Wake(id) => documents.wake(id, options),
+        Request::ClosedText(id) => documents.closed_text(id, options),
         request => {
             let document = documents.open(envelope.document)?;
             match request {
@@ -1535,6 +1556,7 @@ fn execute(
                 | Request::Info(_)
                 | Request::Retarget { .. }
                 | Request::Sleep { .. }
+                | Request::ClosedText(_)
                 | Request::Wake(_) => unreachable!("routed before executing a document mutation"),
             }
         }
