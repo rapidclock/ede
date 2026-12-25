@@ -1489,10 +1489,13 @@ impl Coordinator {
             if !self.poll_background() {
                 break;
             }
+            // A search goes through the tabs in many short steps, and each poll
+            // takes at most one.
+            let wait = Duration::from_millis(if self.search.busy() { 1 } else { 5 });
             match pending
                 .take()
                 .map(Ok)
-                .unwrap_or_else(|| self.inbox.recv_timeout(Duration::from_millis(5)))
+                .unwrap_or_else(|| self.inbox.recv_timeout(wait))
             {
                 Ok(mut envelope) => {
                     // Coalesce only adjacent disposable view requests. Text, mutations,

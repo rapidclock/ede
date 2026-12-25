@@ -37,8 +37,8 @@ const ASK_AGAIN: Duration = Duration::from_secs(5);
 /// How many tabs at most go to sleep in one turn, for the same reason.
 const AT_ONCE: usize = 8;
 
-/// How many tabs may be awake for a search at one time, besides those that are
-/// awake because they were used.
+/// How many tabs more than usual may be awake while a search has some woken or
+/// loaded.
 const BORROWED: usize = 4;
 
 /// How long a search waits for the tabs that it is done with to fall asleep. A
@@ -46,14 +46,12 @@ const BORROWED: usize = 4;
 /// again, and that must not hold up the search for good.
 const BORROW_WAIT: Duration = Duration::from_secs(2);
 
-/// The tabs that were woken or loaded for a search.
+/// What a search has woken or loaded.
 #[derive(Debug, Default)]
 pub(in crate::editor) struct Borrowed {
-    /// The one that the search works on, which stays awake.
+    /// The tab that the search works on, which stays awake.
     now: Option<TabId>,
-    /// All that are awake, this one too.
-    tabs: Vec<TabId>,
-    /// Since when the search has waited for them to sleep.
+    /// Since when it has waited for those before it to sleep.
     waiting: Option<Instant>,
 }
 
@@ -190,7 +188,6 @@ impl Coordinator {
             }
             return;
         }
-        self.borrowed.tabs.retain(|tab| *tab != id);
         self.awake.retain(|tab| *tab != id);
         self.awake.push(id);
     }
@@ -208,19 +205,20 @@ impl Coordinator {
     /// Whether a search can have tab `id` woken or loaded now. Otherwise the
     /// tabs that it had before have to fall asleep first.
     pub(in crate::editor) fn may_borrow(&mut self, id: TabId) -> bool {
-        let mut borrowed = std::mem::take(&mut self.borrowed);
-        borrowed.tabs.retain(|id| self.awake.contains(id));
-        let awake = self.state(id).is_none_or(|state| state.rest == Rest::Awake);
-        let room = awake
-            || borrowed.tabs.len() < BORROWED
-            || self.awake.len() < self.awake_limit
-            || borrowed.waiting.get_or_insert_with(Instant::now).elapsed() > BORROW_WAIT;
-        if room {
-            borrowed.waiting = None;
-        }
         // The one before is done with.
-        borrowed.now = None;
-        self.borrowed = borrowed;
+        self.borrowed.now = None;
+        let rests = self
+            .state(id)
+            .is_some_and(|state| state.rest != Rest::Awake);
+        if !rests || self.awake.len() < self.awake_limit + BORROWED {
+            self.borrowed.waiting = None;
+            return true;
+        }
+        let since = *self.borrowed.waiting.get_or_insert_with(Instant::now);
+        let room = since.elapsed() > BORROW_WAIT;
+        if room {
+            self.borrowed.waiting = None;
+        }
         room
     }
 
@@ -232,9 +230,7 @@ impl Coordinator {
         if self.state(id).is_none_or(|state| state.rest == Rest::Awake) {
             return Ok(());
         }
-        self.need(id)?;
-        self.borrowed.tabs.push(id);
-        Ok(())
+        self.need(id)
     }
 
     /// The search is done with the tab that it borrowed last.
