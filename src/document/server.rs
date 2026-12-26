@@ -984,17 +984,17 @@ mod tests {
                 "Save As required: multiple hard links"
             );
             fs::remove_file(there.remote.path("other")).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o2755)).unwrap();
             let mut document = open();
-            // A write by somebody else than the administrator takes it away.
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o2755)).unwrap();
-            let mut special = there.open("file");
-            write(&mut special, "new ");
-            assert_eq!(
-                there.refused(&mut special),
-                "Save As required: special permissions or flags"
-            );
-            drop(special);
+            for special in [0o4755, 0o2755, 0o6755] {
+                // A write by somebody else than the administrator takes it away.
+                fs::set_permissions(&path, fs::Permissions::from_mode(special)).unwrap();
+                let mut special = there.open("file");
+                write(&mut special, "new ");
+                assert_eq!(
+                    there.refused(&mut special),
+                    "Save As required: special permissions or flags"
+                );
+            }
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
             assert_eq!(there.read("file"), b"text");
             let _ = there.save(&mut document);

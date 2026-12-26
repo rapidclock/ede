@@ -1156,6 +1156,23 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
         login("web1", config([target("web1")]))
     }
 
+    /// Where they were not typed, `ssh` finds the user and the port in its
+    /// settings.
+    #[test]
+    fn the_user_and_the_port_are_arguments_only_when_typed() {
+        assert!(typed(&web1()).is_empty());
+        let login = Login {
+            user: Some("rt".into()),
+            ..web1()
+        };
+        assert_eq!(typed(&login), ["-l", "rt"]);
+        let login = Login {
+            port: Some(22),
+            ..login
+        };
+        assert_eq!(typed(&login), ["-l", "rt", "-p", "22"]);
+    }
+
     pub(crate) fn next(connection: &Connection) -> Event {
         let left = deadline().saturating_duration_since(Instant::now());
         connection.events.recv_timeout(left).expect("an event")

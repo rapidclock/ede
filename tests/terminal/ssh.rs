@@ -462,9 +462,9 @@ fn ssh_addresses_open_at_launch() {
     };
     let desk = Desk::real(&server);
     let mut addresses = Vec::new();
-    for name in ["one.txt", "two.txt"] {
+    for (name, text) in [("one.md", "# one"), ("two.txt", "two")] {
         let path = server.path(name);
-        fs::write(&path, name).unwrap();
+        fs::write(&path, text).unwrap();
         addresses.push(format!(
             "ssh://web1{}",
             path.canonicalize().unwrap().display()
@@ -480,7 +480,9 @@ fn ssh_addresses_open_at_launch() {
     process.click_label("[Accept and Connect]", 1);
     process.expect("[Session 1 @ web1]");
     process.expect("two.txt ×");
-    process.expect("1 one.txt");
+    process.expect("1 # one");
+    // It is highlighted like any other file.
+    crate::syntax_color(&mut process, 2, 2, vt100::Color::Idx(13));
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();

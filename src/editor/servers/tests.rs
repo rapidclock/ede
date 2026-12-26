@@ -75,7 +75,8 @@ impl Setup {
     pub fn window(&self) -> Window {
         let connections = Connections::new(self.remote.ssh.clone());
         let known = self.remote.fixture.home.join("known");
-        connections.configure(&config([self.remote.server.target("web1", &known)]));
+        let target = |name: &str| self.remote.server.target(name, &known);
+        connections.configure(&config([target("web1"), target("web2")]));
         let options = OpenOptions {
             working_directory: None,
             ..OpenOptions::default()
@@ -253,6 +254,28 @@ fn a_file_of_a_server_opens_and_is_saved_there() {
     assert_eq!(window.sessions(), 2);
     assert_eq!(setup.logins(), 1);
     assert_eq!(setup.remote.names(), ["link", "notes.txt", "other.txt"]);
+    window.close();
+}
+
+/// C2: from a session on one server, a file on another one opens in a new
+/// session there.
+#[test]
+fn a_file_on_another_server_opens_in_a_session_of_its_own() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    let mut window = setup.window();
+    window.open(&[&notes]);
+    let first = window.session();
+    let web2 = Server::picked("web2", Kind::Target);
+    for sessions in [3, 4] {
+        window.open_on(&web2, &[&notes]);
+        let expected = "Opened notes.txt in a new Session on web2";
+        assert_eq!(window.message(), expected);
+        assert_eq!(window.tabs(), ["notes.txt"]);
+        assert_eq!(window.sessions(), sessions);
+        window.act(Action::SelectSession(first));
+    }
+    assert_eq!(setup.logins(), 2);
     window.close();
 }
 

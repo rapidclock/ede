@@ -530,10 +530,7 @@ impl Files {
             match batch.next(stop)?.1 {
                 Ok(Answer::Names(names)) if !names.is_empty() => {
                     for name in names {
-                        let text = name.name.as_bytes();
-                        let is_name = !matches!(text, b"" | b"." | b"..")
-                            && !text.iter().any(|byte| matches!(byte, 0 | b'/'));
-                        if is_name && !each(name) {
+                        if is_name(name.name.as_bytes()) && !each(name) {
                             return Ok(());
                         }
                     }
@@ -720,6 +717,11 @@ impl New<'_> {
         forget(&self.files.0.files.unfinished, &self.path);
         Ok(())
     }
+}
+
+/// Whether something in a folder can have this name.
+fn is_name(text: &[u8]) -> bool {
+    !matches!(text, b"" | b"." | b"..") && !text.iter().any(|byte| matches!(byte, 0 | b'/'))
 }
 
 /// A name for a file that is not finished. Nobody else has one like it.
@@ -997,6 +999,17 @@ pub(crate) mod tests {
         assert_eq!(list(500).len(), 500);
         let missing = files.list(&remote.path("missing"), &mut |_| true, ON);
         assert!(matches!(missing, Err(Error::NoSuchFile)));
+    }
+
+    /// A name that would lead out of the folder is none.
+    #[test]
+    fn a_name_stays_in_its_folder() {
+        for name in ["", ".", "..", "../x", "/etc/passwd", "a/b", "a\0b"] {
+            assert!(!is_name(name.as_bytes()), "{name:?}");
+        }
+        for name in ["a", "...", "..x", " ", "a\\b", "\n"] {
+            assert!(is_name(name.as_bytes()), "{name:?}");
+        }
     }
 
     #[test]
