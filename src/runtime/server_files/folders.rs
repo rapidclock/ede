@@ -298,6 +298,7 @@ fn the_panel_of_a_saved_session_asks_first() {
     ede.has_ended();
 
     let mut ede = desk.start();
+    ede.sees("New Scratch");
     ede.command(Command::Sessions);
     ede.sees("site @ web1");
     ede.click("site @ web1");
@@ -638,6 +639,7 @@ fn save_as_starts_in_the_opened_folder() {
     ede.sees_tree(&["v logs", "  - a.txt"]);
     ede.click_row("a.txt", 2);
     ede.sees("1 one");
+    ede.sees("Opened a.txt from web1");
     for _ in 0..2 {
         ede.command(Command::SaveAs);
         ede.sees("Server");
@@ -647,6 +649,7 @@ fn save_as_starts_in_the_opened_folder() {
         ede.has_closed();
         ede.command(Command::New);
         ede.sees("Untitled");
+        ede.sees("Ln 1, Col 1 ");
     }
 }
 
