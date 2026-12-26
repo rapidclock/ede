@@ -462,7 +462,7 @@ mod tests {
         test_support::deadline,
     };
     use std::{
-        fs,
+        fs::{self, File},
         os::unix::fs::{MetadataExt, PermissionsExt, symlink},
         process::Command,
         sync::{
@@ -1070,7 +1070,6 @@ mod tests {
             return;
         };
         there.remote.write("one", b"one");
-        there.remote.write("two", b"two");
         let link = there.remote.path("link");
         let point_to = |name: &str| {
             let _ = fs::remove_file(there.remote.path("link"));
@@ -1084,7 +1083,12 @@ mod tests {
         assert_eq!(there.read("one"), b"new one");
         assert_eq!(document.path(), Some(&*link));
 
+        // The link leads to another file, which looks the same.
         write(&mut document, "more ");
+        there.remote.write("two", b"new one");
+        let time = fs::metadata(there.remote.path("one")).unwrap().modified();
+        let two = File::options().write(true).open(there.remote.path("two"));
+        two.unwrap().set_modified(time.unwrap()).unwrap();
         point_to("two");
         let report = there.save(&mut document);
         assert!(matches!(report.error, Some(Error::SaveConflict)));
@@ -1102,7 +1106,7 @@ mod tests {
         let report = there.save(&mut document);
         assert!(matches!(report.error, Some(Error::SaveConflict)));
         assert_eq!(there.read("one"), b"new one");
-        assert_eq!(there.read("two"), b"two");
+        assert_eq!(there.read("two"), b"new one");
         assert_eq!(there.remote.names(), ["link", "one", "two"]);
     }
 
