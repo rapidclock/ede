@@ -6,8 +6,9 @@ use crate::ssh::connections::News;
 
 impl AppState {
     /// Keep the connections in step with the settings, and show the questions of
-    /// logins.
+    /// logins and the hosts for Open Remote.
     pub(crate) fn poll_servers(&mut self) {
+        self.poll_open_remote();
         let Some(connections) = self.connections.clone() else {
             return;
         };

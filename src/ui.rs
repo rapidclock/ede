@@ -1607,6 +1607,13 @@ impl LayoutSnapshot {
                 if server > 0 {
                     result.picker_server = Some(y - 2);
                 }
+                let label = picker_label_width(dialog);
+                result.add(
+                    Control::PathField,
+                    Rect::new(x + label, y - 1, width - label, 1),
+                );
+                // After the field, which Tab reaches from the list as it does
+                // in the dialogs for this computer.
                 if changes {
                     let (control, cells) = button(Control::PickerChange);
                     if server > 0 {
@@ -1615,11 +1622,6 @@ impl LayoutSnapshot {
                         group.push((control, cells));
                     }
                 }
-                let label = picker_label_width(dialog);
-                result.add(
-                    Control::PathField,
-                    Rect::new(x + label, y - 1, width - label, 1),
-                );
                 if !ruled && previous {
                     group.push((Control::PickerPrevious, 3));
                 }

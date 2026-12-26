@@ -1067,6 +1067,9 @@ impl AppState {
     /// The press on a control survives only while it keeps its exact cells and
     /// the press point still hits it. The text never moves for such a change. A
     /// menu can, but its release shows whether that is still outside.
+    ///
+    /// In the files of a server also when a listing comes, which can take a
+    /// while there. Cancel and Change have nothing to do with it.
     pub(crate) fn preserve_unchanged_press(
         &mut self,
         previous: &LayoutSnapshot,
@@ -1074,7 +1077,12 @@ impl AppState {
     ) {
         if let Some(capture) = &mut self.capture
             && capture.generation == previous.generation
-            && previous.only_background_changed(next)
+            && (previous.only_background_changed(next)
+                || matches!(
+                    capture.control,
+                    Control::PathCancel | Control::PickerChange
+                ) && previous.contains(Control::PickerChange)
+                    && next.contains(Control::PickerChange))
             && match capture.control {
                 Control::Content | Control::PaneOutside => true,
                 control => {

@@ -205,7 +205,11 @@ impl AppState {
         let Some(Modal::OpenRemote(dialog)) = &self.modal else {
             return;
         };
-        let Some(hosts) = dialog.hosts.get().filter(|_| !dialog.is_read) else {
+        // The targets are in the settings, which can still be on their way.
+        if dialog.is_read || self.settings.starting {
+            return;
+        }
+        let Some(hosts) = dialog.hosts.get() else {
             return;
         };
         let rows = self.server_rows(hosts);
