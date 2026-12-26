@@ -49,7 +49,8 @@ jobs:
             while kill -0 $p 2>/dev/null; do
               t=$(( $(date +%s) - s ))
               {
-                echo -n "$t cpu=$(( $(sed -n 's/^usage_usec //p' $c/cpu.stat) / 100000 )) "
+                u=$(sed -n 's/^usage_usec //p' $c/cpu.stat)
+                echo -n "$t cpu=$(( ${u:-0} / 100000 )) "
                 awk '/^(anon|file|kernel|shmem|file_dirty|file_writeback|active_file|inactive_file|slab|workingset_refault_file|pgscan_direct) /{v=$2; if ($1 !~ /refault|pgscan/) v=int(v/1048576); printf "%s=%d ",$1,v}' $c/memory.stat
                 echo -n "psi=$(sed -n 's/^full avg10=\([0-9.]*\).*/\1/p' $c/memory.pressure) io=$(sed -n 's/^full avg10=\([0-9.]*\).*/\1/p' $c/io.pressure) "
                 ps -C ede -o rss=,stat=,wchan:22= | tr -s '\n ' '  '
