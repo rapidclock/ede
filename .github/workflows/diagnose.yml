@@ -62,15 +62,16 @@ jobs:
               os.fsync(f.fileno())"
           limit=()
           if [ -n "${{ matrix.disk }}" ]; then limit=(--property="IOWriteBandwidthMax=/ ${{ matrix.disk }}"); fi
-          for i in $(seq 8); do
+          sudo dmesg -C
+          for i in $(seq 4); do
             for build in before after; do
               sudo systemd-run --wait --pipe --collect --quiet \
                 --property=MemoryMax=256M --property=MemorySwapMax=0 "${limit[@]}" \
                 --setenv="TMPDIR=$RUNNER_TEMP" --uid="$(id -u)" \
                 python3 "$GITHUB_WORKSPACE/.github/diagnose/one.py" "$RUNNER_TEMP/ede-$build" "$text" 12 > out 2>&1
               code=$?
-              killed=$(sudo journalctl -k --since "-40s" --no-pager | grep -c "Killed process .*(ede)")
-              echo "RESULT ${{ matrix.disk || 'full' }} $build exit=$code recent_kills=$killed $(tr '\n' ' ' < out | cut -c1-200)"
+              killed=$(sudo dmesg -c | grep "invoked oom-killer\|Memory cgroup out of memory" | sed 's/gfp_mask.*Killed/Killed/; s/^\[[^]]*\] //' | cut -c1-90 | tr '\n' ';')
+              echo "RESULT ${{ matrix.disk || 'full' }} $build exit=$code kernel=[$killed] $(tr '\n' ' ' < out | cut -c1-200)"
               sleep 2
             done
           done
