@@ -7,7 +7,7 @@ use crate::{
         shared::{
             DeleteRequest, EntryKind, EntryRequest, MoveRequest, PlacementRequest, Shared, identify,
         },
-        tests::{contents, coordinator},
+        tests::{contents, coordinator_with_profile},
     },
     picker,
     recovery::{
@@ -103,10 +103,11 @@ impl Setup {
             ..OpenOptions::default()
         };
         let shared = Shared::new(self.options()).unwrap();
-        let mut local = coordinator(OpenOptions {
+        let options = OpenOptions {
             working_directory: Some(shared.work().to_owned()),
             ..options
-        });
+        };
+        let mut local = coordinator_with_profile(options, Some(&self.options().root));
         let (events, inbox) = mpsc::sync_channel(256);
         local.events = events;
         local.shared = Some(shared);
@@ -1902,4 +1903,239 @@ fn search(literal: &str, all: bool) -> Action {
         folder: None,
         count: None,
     })
+}
+
+/// Two saves of the same text are both done, whatever becomes of the first one:
+/// the second can come while that runs, and when it was cut off. A new name goes
+/// behind it as well.
+#[test]
+fn a_save_of_the_same_text_is_no_failure() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    let mut window = setup.window();
+    window.open(&[&notes]);
+    let hold = window.connections.hold(&web1());
+    let mut expected = "one\n".to_owned();
+    for (is_cut, name) in [
+        (false, None),
+        (true, None),
+        (false, Some(1)),
+        (true, Some(2)),
+    ] {
+        let what = format!("{is_cut} {name:?}");
+        let path = name.map(|name| setup.remote.path(&format!("copy{name}.txt")));
+        window.connections.pass(Duration::from_secs(60));
+        window.local.poll_background();
+        window.results();
+        let files = hold.files().unwrap();
+        let cut = files.clone();
+        files.at_each_step(move |step| {
+            if is_cut && step == Step::Confirm {
+                cut.cut();
+            }
+            Ok(())
+        });
+        let before = window.local.tab.screen.path.clone().unwrap();
+        window.insert("a ");
+        expected.insert_str(0, "a ");
+        window.act(Action::Save(None));
+        if is_cut {
+            window.until("not cut", |window| {
+                window.away().is_some() && window.local.saving.is_none()
+            });
+            setup.remote.server.go();
+        }
+        window.act(Action::Save(path.clone()));
+        if is_cut {
+            window.come_back(&setup);
+        }
+        window.saved();
+        let results: Vec<_> = window.results().into_iter().map(|it| it.1).collect();
+        assert_eq!(results, [SaveResult::Saved, SaveResult::Saved], "{what}");
+        for path in [Some(before), path].into_iter().flatten() {
+            assert_eq!(fs::read_to_string(path).unwrap(), expected, "{what}");
+        }
+        assert!(!window.local.tab.screen.modified, "{what}");
+    }
+    assert_eq!(
+        setup.remote.names(),
+        ["copy1.txt", "copy2.txt", "notes.txt"]
+    );
+    window.close();
+}
+
+/// A new tab whose first save was cut off has its name. The next save asks for
+/// none, and writes what is there then.
+#[test]
+fn a_new_tab_is_saved_again_after_a_cut() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    let mut window = setup.window();
+    window.open(&[&notes]);
+    window.act(Action::New);
+    window.settled();
+    window.insert("first ");
+    window.connections.pass(Duration::ZERO);
+    let files = window.connections.hold(&web1()).files().unwrap();
+    let cut = files.clone();
+    files.at_each_step(move |step| {
+        if step == Step::Confirm {
+            cut.cut();
+        }
+        Ok(())
+    });
+    let path = setup.remote.path("new.txt");
+    window.act(Action::Save(Some(path.clone())));
+    window.until("not cut", |window| {
+        window.away().is_some() && window.local.saving.is_none()
+    });
+    setup.remote.server.go();
+    window.insert("second ");
+    window.inbox.try_iter().for_each(drop);
+    window.ask_to_save();
+    let asked = |event| matches!(event, Event::NeedSaveAs(..));
+    assert!(!window.inbox.try_iter().any(asked));
+    window.come_back(&setup);
+    window.saved();
+    assert_eq!(fs::read_to_string(&path).unwrap(), window.text());
+    assert_eq!(window.text(), "first second ");
+    assert_eq!(window.tabs(), ["notes.txt", "new.txt"]);
+    assert!(!window.local.tab.screen.modified);
+    window.close();
+}
+
+/// What the user writes in a new tab is kept for a crash, also while its save
+/// waits for a server, which can take for ever.
+#[test]
+fn a_new_tab_that_waits_is_stored() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    let mut window = setup.window();
+    window.open(&[&notes]);
+    window.local.set_shared_interval(Duration::from_millis(1));
+    for (name, at) in [("waits.txt", Step::Create), ("cut.txt", Step::Confirm)] {
+        window.act(Action::New);
+        window.settled();
+        let tab = window.local.tab.screen.tab.unwrap();
+        window.insert("first ");
+        window.until("not stored", |window| !window.local.awaits_checkpoint(tab));
+        window.connections.pass(Duration::ZERO);
+        let files = window.connections.hold(&web1()).files().unwrap();
+        let cut = files.clone();
+        files.at_each_step(move |step| {
+            if step == at {
+                cut.cut();
+            }
+            Ok(())
+        });
+        let path = setup.remote.path(name);
+        window.act(Action::Save(Some(path.clone())));
+        window.until("not cut", |window| {
+            window.away().is_some() && window.local.saving.is_none()
+        });
+        setup.remote.server.go();
+        window.insert("second ");
+        assert!(window.local.awaits_checkpoint(tab));
+        window.until("not stored", |window| !window.local.awaits_checkpoint(tab));
+        // The save writes the text of its moment, and the tab goes on.
+        window.come_back(&setup);
+        window.saved();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "first ", "{name}");
+        assert_eq!(window.text(), "first second ");
+        assert!(window.local.tab.screen.modified);
+        window.save(None);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "first second ");
+        window.connections.pass(Duration::from_secs(60));
+        window.local.poll_background();
+    }
+    window.close();
+}
+
+/// A save that waits for another one at its last steps gives that up with its
+/// connection: what it left on the server is removed at the next login.
+#[test]
+fn a_save_that_waits_for_its_turn_leaves_no_file() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    let mut window = setup.window();
+    window.open(&[&notes]);
+    window.connections.pass(Duration::ZERO);
+    let lock = crate::recovery::open_server_save_lock(&setup.options().root).unwrap();
+    let turn = crate::recovery::lock_file(&lock, &Cancellation::default()).unwrap();
+    window.insert("new ");
+    window.act(Action::Save(None));
+    window.until("nothing written", |_| setup.remote.names().len() == 2);
+    thread::sleep(Duration::from_millis(100));
+    window.lose(&setup);
+    window.until("still at it", |window| window.local.saving.is_none());
+    assert_eq!(window.message(), "Save of notes.txt waits for web1");
+    window.come_back(&setup);
+    drop(turn);
+    window.saved();
+    assert_eq!(fs::read(&notes).unwrap(), b"new one\n");
+    assert_eq!(setup.remote.names(), ["notes.txt"]);
+    window.close();
+}
+
+/// A save that waits holds up no typing, however much that is, also when it
+/// waited for another window first.
+#[test]
+fn a_save_that_waits_twice_holds_up_no_typing() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    let mut window = setup.window();
+    window.open(&[&notes]);
+    let lock = crate::recovery::open_file_save_lock(&setup.options().root).unwrap();
+    let turn = crate::recovery::lock_file(&lock, &Cancellation::default()).unwrap();
+    window.insert("new ");
+    window.ask_to_save();
+    assert_eq!(window.message(), "Waiting for another save to finish");
+    window.lose(&setup);
+    drop(turn);
+    window.until("does not wait", |window| {
+        window.message() == "Save of notes.txt waits for web1"
+    });
+    assert!(
+        window
+            .local
+            .saves
+            .iter()
+            .all(|save| save.captured.is_none())
+    );
+    window.come_back(&setup);
+    window.saved();
+    assert_eq!(fs::read(&notes).unwrap(), b"new one\n");
+    window.close();
+}
+
+/// To quit, the user gives up one save and then stays because of the next: the
+/// first tab says that its save is gone.
+#[test]
+fn a_save_that_is_given_up_waits_no_more() {
+    let Some(setup) = Setup::new() else { return };
+    let names = ["one.txt", "two.txt"];
+    let paths = names.map(|name| setup.remote.write(name, b"text\n"));
+    let mut window = setup.window();
+    window.open(&[&paths[0], &paths[1]]);
+    window.lose(&setup);
+    let tabs = names.map(|name| window.tab(name));
+    for (tab, name) in tabs.into_iter().zip(names) {
+        window.act(Action::Switch(tab));
+        window.insert("new ");
+        window.ask_to_save();
+        assert_eq!(window.message(), format!("Save of {name} waits for web1"));
+    }
+    window.act(Action::Guard(After::QuitTab(tabs[0])));
+    window.act(Action::Discard(After::QuitTab(tabs[0]), None));
+    window.act(Action::Guard(After::QuitTab(tabs[1])));
+    window.act(Action::CancelGuard);
+    assert_eq!(window.message(), "Save of two.txt waits for web1");
+    window.act(Action::Switch(tabs[0]));
+    assert_eq!(window.message(), "Save of one.txt was given up");
+    assert!(window.local.tab.screen.modified);
+    window.come_back(&setup);
+    window.saved();
+    assert_eq!(fs::read(&paths[0]).unwrap(), b"text\n");
+    assert_eq!(fs::read(&paths[1]).unwrap(), b"new text\n");
+    window.close();
 }

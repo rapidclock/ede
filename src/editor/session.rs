@@ -295,7 +295,7 @@ pub(super) struct SaveIntent {
     close_membership: Option<(u64, TabAuthority)>,
     /// The text captured when the save was first admitted but had to wait
     /// for the profile's file-save lock; the save writes this revision.
-    captured: Option<Snapshot>,
+    pub(super) captured: Option<Snapshot>,
     /// The tab's content was not at hand when the save was asked for: it waits
     /// until the tab has loaded.
     loads: bool,

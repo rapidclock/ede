@@ -3236,9 +3236,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                                 .into()
                         }
                         // ede keeps the text of a tab without a file.
-                        Some(server)
-                            if !may_save(app, *after) && app.tab_path_hint(id).is_none() =>
-                        {
+                        Some(server) if !may_save(app, *after) && app.is_untitled(id) => {
                             format!(
                                 "{server} is not connected. Discard gives up the save and keeps the \
                                  text."
@@ -4961,6 +4959,20 @@ mod tests {
     /// O02: after Find closes, the footer does not keep the search fields'
     /// idle instruction, which invalidating the search leaves behind; a
     /// real result (such as a replacement count) still shows there.
+    #[test]
+    fn a_long_session_name_leaves_room_for_its_state() {
+        let state = "  (reconnecting)";
+        let name = "The notes of a whole year @ web1";
+        assert_eq!(session_row("Notes", state, 40), "Notes  (reconnecting)");
+        assert_eq!(session_row(name, state, 60), format!("{name}{state}"));
+        assert_eq!(
+            session_row(name, state, 30),
+            "The notes of …  (reconnecting)"
+        );
+        // A name of some letters says more than the state.
+        assert_eq!(session_row(name, state, 20), "The notes of a whol…");
+    }
+
     #[test]
     fn closed_find_leaves_no_field_instruction_in_the_footer() {
         let mut app = AppState::new();

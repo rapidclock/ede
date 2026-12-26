@@ -1453,7 +1453,9 @@ impl AppState {
                     self.restore_guard_surface();
                     self.dirty = true;
                     return plan.map(|plan| {
-                        Intent::Editor(Action::CloseSession(CloseCommand::Cancel(plan)))
+                        Intent::Editor(Action::CloseSession(
+                            crate::editor::shared::CloseCommand::Cancel(plan),
+                        ))
                     });
                 }
             }
@@ -2127,6 +2129,15 @@ impl AppState {
             .and_then(After::target)
             .or(self.path_tab.filter(|tab| Some(*tab) != self.screen.tab))
             .map(|tab| self.tab_label(Some(tab)))
+    }
+
+    /// Whether `tab` is known to have no file yet.
+    pub(crate) fn is_untitled(&self, tab: Option<TabId>) -> bool {
+        let shown = self.screen.tabs.iter().find(|shown| Some(shown.id) == tab);
+        let shown = shown.map(|shown| &shown.path_hint);
+        shown
+            .or_else(|| Some(&self.hidden_tab(tab)?.path_hint))
+            .is_some_and(Option::is_none)
     }
 
     /// Provide enough native path context to distinguish matching basenames.

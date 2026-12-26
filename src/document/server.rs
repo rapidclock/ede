@@ -1137,6 +1137,20 @@ mod tests {
         assert_eq!(report.outcome, SaveOutcome::NotCommitted);
         assert!(matches!(report.error, Some(Error::SaveConflict)));
         assert_eq!(there.read("file"), b"new text\nand more\n");
+        // Somebody adds to it while its text is compared.
+        let path = there.remote.write("file", b"new text\n");
+        let files = there.remote.files();
+        files.at_each_step(move |step| {
+            if step == Step::LookAgain {
+                fs::write(&path, b"new text\nand more\n").unwrap();
+            }
+            Ok(())
+        });
+        let report = there.save_again(&mut document);
+        assert_eq!(report.outcome, SaveOutcome::NotCommitted);
+        assert!(matches!(report.error, Some(Error::SaveConflict)));
+        assert_eq!(there.read("file"), b"new text\nand more\n");
+        files.at_each_step(|_| Ok(()));
         // The file is gone: the text of this save never arrived, or somebody
         // removed it.
         fs::remove_file(there.remote.path("file")).unwrap();

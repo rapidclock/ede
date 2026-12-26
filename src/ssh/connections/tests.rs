@@ -1179,3 +1179,117 @@ fn a_state_is_told_in_a_few_words() {
         assert_eq!(away.waits("web1"), waits);
     }
 }
+
+/// A connection that came back just before the computer slept, and is gone when
+/// it wakes: that is a new drop, whose tries begin anew.
+#[test]
+fn a_sleep_soon_after_a_reconnect_starts_over() {
+    let line = Line::lost();
+    let start = line.connections.now();
+    while line.connections.now() - start < 20 * MINUTE {
+        line.connections.pass(line.hold.next_try());
+        line.hold.away();
+    }
+    line.does(THERE);
+    line.connections.pass(line.hold.next_try());
+    line.hold.logged_in();
+    line.connections.pass(30 * SECOND);
+    line.connections.told();
+    line.connections.sleep(8 * HOUR);
+    line.does(GONE);
+    line.cut();
+    assert_eq!(line.hold.next_try(), SECOND);
+    assert_eq!(
+        line.connections.told(),
+        ["Connection to web1 lost: the connection ended. Reconnecting…"]
+    );
+}
+
+/// Whoever closes a dialog that waits for a login wants none any more. Then all
+/// is as it was before, and no question comes later.
+#[test]
+fn a_login_of_a_dialog_ends_with_it() {
+    let line = Line::connected();
+    line.does(GONE);
+    line.cut();
+    // ede went on by itself, and does so again.
+    let slow = format!("sleep 0.2; ask \"{PASSWORD}\"; {THERE}");
+    line.does(SILENT);
+    let asked = line.hold.ask();
+    line.until_tries(2);
+    let process = line.processes().pop().unwrap();
+    drop(asked);
+    until_it_ends(&process);
+    assert_eq!(line.hold.next_try(), SECOND);
+
+    // Only the user can go on, and has not done so.
+    line.does(&slow);
+    line.connections.pass(SECOND);
+    let needs = Away::NeedsUser("the server asks for a password".into());
+    assert_eq!(line.hold.away(), needs);
+    let is_as_before = |before: &Away| {
+        let tries = line.tries();
+        line.connections.told();
+        drop(line.hold.ask());
+        assert_eq!(line.hold.away(), *before);
+        thread::sleep(Duration::from_millis(400));
+        line.is_quiet_for(HOUR);
+        assert!(line.connections.news().is_none());
+        assert!(line.tries() <= tries + 1);
+    };
+    is_as_before(&needs);
+    line.hold.disconnect();
+    is_as_before(&Away::Disconnected);
+
+    // Somebody else came to it.
+    line.does(&format!("sleep 0.2; {THERE}"));
+    let asked = line.hold.ask();
+    line.hold.reconnect();
+    drop(asked);
+    line.hold.logged_in();
+}
+
+/// The same for the first login. One that others wait for goes on.
+#[test]
+fn a_first_login_of_a_dialog_ends_with_it() {
+    let line = Line::new();
+    line.does(&format!("sleep 0.2; {THERE}"));
+    drop(line.hold.ask());
+    assert!(matches!(line.hold.state(), State::New));
+    let asked = line.hold.ask();
+    line.hold.login();
+    drop(asked);
+    line.hold.logged_in();
+}
+
+/// Reconnect before the first login: nothing on the screen may show how that
+/// ends, so a line does.
+#[test]
+fn the_end_of_a_first_login_is_told() {
+    let line = Line::new();
+    let told = |line: &Line, count: usize| {
+        let mut all = Vec::new();
+        line.connections.until("not told", || {
+            all.extend(line.connections.told());
+            (all.len() >= count).then_some(())
+        });
+        all
+    };
+    line.does(GONE);
+    line.hold.reconnect_and_tell();
+    let all = told(&line, 2);
+    assert_eq!(all[0], "Connecting to web1…");
+    assert!(all[1].starts_with("Could not reach web1"), "{all:?}");
+    line.does(THERE);
+    line.hold.reconnect_and_tell();
+    assert_eq!(told(&line, 2), ["Connecting to web1…", "Connected to web1"]);
+    // There is nothing to do, and nothing to tell.
+    line.hold.reconnect_and_tell();
+    assert_eq!(line.connections.told(), [""; 0]);
+    // Where a dialog shows the end, no line does.
+    let other = Line::new();
+    other.does(GONE);
+    other.hold.reconnect();
+    other.hold.down();
+    assert_eq!(other.connections.told(), [""; 0]);
+}

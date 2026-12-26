@@ -27,6 +27,12 @@ impl Program {
     fn lose(&self, desk: &Desk) {
         self.connections.pass(Duration::ZERO);
         desk.remote.server.go();
+        self.tries_later();
+    }
+
+    /// No try is on its way.
+    #[track_caller]
+    fn tries_later(&self) {
         self.until("not lost", |_| {
             matches!(self.away(), Some(Away::Reconnecting { next: Some(_), .. }))
         });
@@ -476,6 +482,7 @@ fn a_session_with_a_waiting_save_can_be_closed() {
     ede.write("new ");
     ede.command(Command::Save);
     ede.sees("Save of notes.txt waits for web1");
+    ede.tries_later();
     ede.command(Command::Sessions);
     ede.sees("[Close Session]");
     ede.click("[Close Session]");
@@ -581,4 +588,215 @@ fn a_session_with_a_new_tab_that_waits_can_be_closed() {
         drop(ede);
         desk.remote.server.come_back();
     }
+}
+
+/// The connection drops while the question about unsaved changes is open, with
+/// the focus on Save. Save goes away, and Enter must not give the text up.
+#[test]
+fn a_drop_during_the_quit_question_discards_nothing() {
+    let Some(desk) = Desk::new() else { return };
+    desk.remote.write("notes.txt", b"one\n");
+    let mut ede = desk.start();
+    open(&mut ede, &desk, "notes.txt");
+    ede.write("new ");
+    ede.command(Command::Quit);
+    ede.sees("[Discard]");
+    ede.press(KeyCode::Tab);
+    ede.sees(">Save<");
+    ede.lose(&desk);
+    ede.sees("web1 is not connected, so this file cannot be saved now.");
+    ede.sees("[Discard]   >Cancel<");
+    ede.press(KeyCode::Enter);
+    ede.has_closed();
+    ede.sees("1 new one");
+}
+
+/// Save in the question of a close leaves the save waiting, and the tab open.
+/// Nobody is held up by a question that has no answer.
+#[test]
+fn save_in_a_question_does_not_wait_for_the_server() {
+    let Some(desk) = Desk::new() else { return };
+    let notes = desk.remote.write("notes.txt", b"one\n");
+    let other = desk.remote.write("other.txt", b"two\n");
+    let mut ede = desk.start();
+    open(&mut ede, &desk, "notes.txt");
+    ede.write("new ");
+    ede.lose(&desk);
+    let waits = "Save of notes.txt waits for web1";
+    ede.command(Command::CloseTab);
+    ede.sees("[Discard]");
+    ede.click("[Save]");
+    ede.has_closed();
+    ede.sees(waits);
+    ede.write("and more ");
+    ede.sees("1 new and more one");
+    // The same for a session. Closing it can begin again.
+    for _ in 0..2 {
+        ede.command(Command::Sessions);
+        ede.sees("[Close Session]");
+        ede.click("[Close Session]");
+        ede.sees("1 unsaved file will ask to save first.");
+        ede.click("[Confirm]");
+        ede.sees("[Discard]");
+        ede.click("[Save]");
+        ede.has_closed();
+        ede.sees(waits);
+    }
+    desk.remote.server.come_back();
+    ede.connections.pass(ede.hold().next_try());
+    ede.sees("Saved notes.txt to web1");
+    assert_eq!(fs::read(&notes).unwrap(), b"new and more one\n");
+    ede.sees("[Session 1 @ web1] ");
+
+    // To quit, one save stands behind another one that has no answer.
+    ede.connections.pass(60 * SECOND);
+    ede.write("late ");
+    ede.command(Command::OpenUrl);
+    ede.sees("other.txt");
+    ede.write("other.txt");
+    ede.press(KeyCode::Enter);
+    ede.sees("1 two");
+    ede.write("late ");
+    desk.remote.server.freeze();
+    ede.command(Command::Save);
+    ede.command(Command::Quit);
+    ede.sees("notes.txt on web1");
+    ede.click("[Save]");
+    ede.lose(&desk);
+    ede.sees("web1 is not connected, so this file cannot be saved now.");
+    ede.sees("[Discard]   >Cancel<");
+    ede.command(Command::FocusPrevious);
+    ede.command(Command::Activate);
+    ede.sees("other.txt on web1");
+    ede.sees("web1 is not connected, so this file cannot be saved now.");
+    ede.press(KeyCode::Esc);
+    ede.has_closed();
+    assert_eq!(fs::read(&other).unwrap(), b"two\n");
+}
+
+/// The same for a new tab that gets its name in the question, and whose save is
+/// cut off. To quit is no loss for it, and the question says so.
+#[test]
+fn a_new_tab_that_waits_holds_up_nothing() {
+    let Some(desk) = Desk::new() else { return };
+    desk.remote.write("notes.txt", b"one\n");
+    let mut ede = desk.start();
+    open(&mut ede, &desk, "notes.txt");
+    ede.command(Command::New);
+    ede.write("new");
+    ede.connections.pass(Duration::ZERO);
+    let files = ede.hold().files().unwrap();
+    let cut = files.clone();
+    files.at_each_step(move |step| {
+        if step == Step::Create {
+            cut.cut();
+        }
+        Ok(())
+    });
+    ede.command(Command::CloseTab);
+    ede.sees("[Discard]");
+    ede.click("[Save]");
+    ede.until("not the server", |_| ede.row("Path") == "HOME/");
+    ede.write("new.txt");
+    ede.press(KeyCode::Enter);
+    ede.sees("Save of new.txt waits for web1");
+    desk.remote.server.go();
+    ede.has_closed();
+    ede.write("er");
+    ede.sees("1 newer");
+    ede.command(Command::Quit);
+    ede.sees("web1 is not connected. Discard gives up the save and keeps the text.");
+    ede.press(KeyCode::Esc);
+    ede.has_closed();
+    desk.remote.server.come_back();
+    ede.connections.pass(ede.hold().next_try());
+    ede.sees("Saved captured revision; newer edits unsaved");
+    assert_eq!(fs::read(desk.remote.path("new.txt")).unwrap(), b"new");
+}
+
+/// C10: a path that is looked at when the connection drops waits as well.
+#[test]
+fn a_path_waits_for_the_server() {
+    let Some(desk) = Desk::new() else { return };
+    desk.remote.write("notes.txt", b"one\n");
+    desk.remote.write("other.txt", b"other\n");
+    let mut ede = desk.start();
+    open(&mut ede, &desk, "notes.txt");
+    for (command, name, then) in [
+        (Command::SaveAs, "new.txt", "Saved new.txt to web1"),
+        (Command::OpenUrl, "other.txt", "1 other"),
+    ] {
+        ede.command(command);
+        ede.sees("other.txt");
+        ede.write(name);
+        ede.until("no name", |_| ede.row("Path").ends_with(name));
+        // The answer about what was typed until now is there.
+        thread::sleep(Duration::from_millis(500));
+        desk.remote.server.freeze();
+        ede.press(KeyCode::Enter);
+        ede.lose(&desk);
+        ede.sees("Waiting for web1…");
+        assert!(!ede.screen().contains("ended"), "{}", ede.screen());
+        desk.remote.server.come_back();
+        ede.connections.pass(ede.hold().next_try());
+        ede.has_closed();
+        ede.sees(then);
+        ede.connections.pass(60 * SECOND);
+    }
+}
+
+/// Who leaves Open Remote while it logs in does not want that any more. No
+/// question comes later, and a server that the user has left stays so.
+#[test]
+fn a_login_ends_with_open_remote() {
+    let Some(desk) = Desk::new() else { return };
+    desk.remote.write("notes.txt", b"one\n");
+    let mut ede = desk.start();
+    open(&mut ede, &desk, "notes.txt");
+    ede.command(Command::DisconnectServer);
+    ede.sees("[Session 1 @ web1 (disconnected)] ");
+    fs::write(desk.remote.fixture.home.join("known"), "").unwrap();
+    desk.remote.server.freeze();
+    ede.command(Command::OpenUrl);
+    ede.click("[Change]");
+    ede.sees("ede target");
+    ede.press(KeyCode::Enter);
+    ede.sees("Waiting for web1");
+    ede.press(KeyCode::Esc);
+    ede.press(KeyCode::Esc);
+    ede.has_closed();
+    desk.remote.server.come_back();
+    thread::sleep(SECOND);
+    ede.write("text ");
+    ede.sees("1 text one");
+    assert!(!ede.has_dialog());
+    ede.sees("[Session 1 @ web1 (disconnected)] ");
+}
+
+/// Reconnect before anything needed the server, with a tab on screen that has
+/// its text: the status line tells how that ends.
+#[test]
+fn a_first_login_by_command_is_told() {
+    let Some(desk) = Desk::new() else { return };
+    desk.remote.write("notes.txt", b"one\n");
+    let mut ede = desk.start();
+    open(&mut ede, &desk, "notes.txt");
+    ede.command(Command::New);
+    ede.write("new");
+    ede.sees("Scratch checkpoint retained");
+    drop(ede);
+    let mut ede = desk.start();
+    ede.command(Command::Sessions);
+    ede.sees("Session 1 @ web1");
+    ede.press(KeyCode::Down);
+    ede.press(KeyCode::Enter);
+    ede.sees("Not connected to web1. Press Enter to connect.");
+    ede.command(Command::NextTab);
+    ede.sees("1 new");
+    desk.remote.server.go();
+    ede.command(Command::ReconnectServer);
+    ede.sees("Could not reach web1");
+    desk.remote.server.come_back();
+    ede.command(Command::ReconnectServer);
+    ede.sees("Connected to web1");
 }
