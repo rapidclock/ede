@@ -177,7 +177,7 @@ In place of picking a server you can type an address, also when you start ede:
 
 The path starts at the top of the server and is taken as it is typed: `%20` is
 those three characters. `ede ssh://web1/a ssh://web1/b` opens both files in one
-new session. Files that are named together must be on one computer, and web
+new session. Files that are named together must be on one computer, and HTTP(S)
 addresses can join them. A folder can not be opened by its address yet.
 
 **Where things open.** A session has the files of one computer: this one, or one
@@ -188,10 +188,14 @@ server. The name of a server's session ends with ` @ ` and the server's name.
 | A file on this computer (**Open**) | A tab there | A new local session |
 | A file on `web1` (**Open Remote**) | A new session on `web1` | A tab there |
 | A file on another server (**Open Remote**) | A new session on that server | A new session on that server |
-| A web address (**Open Remote**) | A tab there | A tab there |
+| An HTTP(S) address (**Open Remote**) | A tab there | A tab there |
+
+**Follow File** also means this computer, and follows the file in a new local
+session.
 
 A tab of a server's file moves only to a session on the same server, and a tab of
-a file on this computer only to a local session. Scratches move anywhere.
+a file on this computer only to a local session. Scratches and HTTP(S) tabs move
+anywhere.
 
 **Editing.** The whole file is copied to this computer when it opens. After that
 its tab works like any other: editing, Find and Replace, pins, groups and
@@ -535,13 +539,13 @@ its name, `Docs` arrives as `Docs (2)`, with a long name cut to make room, and t
 status row says so. When its color is taken, it gets a random color that no other
 group there has while one is free. If another window changes the group while you
 choose, nothing moves; choose the session again to move the group as it is now. A
-group with a Stdin tab, a follower or a remote tab cannot move until you take that
-tab out of it.
+group with a Stdin tab or a follower cannot move until you take that tab out of
+it.
 
 You stay in the source session. Switch sessions to resume editing with your
 selection and Undo history intact. Moving a file leaves unsaved changes in this
-window until you save. A full destination, duplicate path, live stream, private
-comparison, or unresolved work in another window can block the entire move.
+window until you save. A full destination, duplicate path, Stdin tab or follower,
+private comparison, or unresolved work in another window can block the entire move.
 
 To remove a session for good, highlight it in **Sessions** and choose **Close Session**
 (**Close** in narrow windows).

@@ -116,14 +116,20 @@ pub(super) fn render(
     } else {
         (HELP.into(), DIM)
     };
-    render_message(frame, &text, style, inner, message);
+    let pad = padding(overlay);
+    let first = Rect {
+        height: message,
+        ..edges
+    };
+    render_message(frame, &text, style, first, pad);
     if dialog.rows.is_empty() {
         let text = if dialog.is_read { NO_SERVERS } else { READING };
-        let row = Rect {
+        let below = Rect {
             y: inner.y + message,
-            ..inner
+            height: layout.list_rows.min(2),
+            ..edges
         };
-        render_message(frame, text, DIM, row, layout.list_rows.min(2));
+        render_message(frame, text, DIM, below, pad);
     }
     if let Some(rule) = layout.picker_rule {
         let line = "─".repeat(usize::from(edges.width));
@@ -143,27 +149,33 @@ pub(super) fn render(
     }
 }
 
-/// Draw a message from the row `first` on, in at most `rows` rows.
+/// Draw a message in as many of the rows of `area` as it needs. Its color goes
+/// from edge to edge, and its text stays `pad` cells away from them.
 pub(super) fn render_message(
     frame: &mut Frame<'_>,
     text: &str,
     style: Style,
-    first: Rect,
-    rows: u16,
+    area: Rect,
+    pad: u16,
 ) {
-    let text = if rows > 1 {
-        fit_rows(text, first.width, rows)
+    let width = area.width.saturating_sub(2 * pad);
+    let text = if area.height > 1 {
+        fit_rows(text, width, area.height)
     } else {
-        fit_cells(text, first.width)
+        fit_cells(text, width)
     };
-    let message = Paragraph::new(text).wrap(Wrap { trim: false });
-    frame.render_widget(
-        message.style(style),
-        Rect {
-            height: rows,
-            ..first
-        },
-    );
+    let rows = wrapped_rows(&text, width) as u16;
+    let bar = Rect {
+        height: rows.clamp(area.height.min(1), area.height),
+        ..area
+    };
+    frame.buffer_mut().set_style(bar, style);
+    let inside = Rect {
+        x: area.x + pad,
+        width,
+        ..bar
+    };
+    frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inside);
 }
 
 /// One line of the list: the name, the address, and where the server is from.

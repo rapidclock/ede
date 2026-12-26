@@ -1310,26 +1310,69 @@ fn a_session_whose_target_is_gone() {
     assert_eq!(desk.remote.server.logins(), logins);
 }
 
+/// The settings that let ede open what [`page`] serves.
+const HTTP: &str = "[remote]\nenabled = true\n[remote.http]\nprotocols = [\"http\"]\n\
+                    allowed_domains = [\"127.0.0.1\"]\n";
+
+/// An address over HTTP that answers once, with `page`.
+fn page() -> (String, JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/page.txt", listener.local_addr().unwrap());
+    let answer = thread::spawn(move || {
+        use std::io::{Read, Write};
+        let (mut client, _) = listener.accept().unwrap();
+        let _ = client.read(&mut [0; 4096]);
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\npage\n";
+        client.write_all(head.as_bytes()).unwrap();
+    });
+    (address, answer)
+}
+
+/// C2 and C10: an address over HTTP that is typed in a session on a server opens
+/// there, and Save As makes it a file of the server.
+#[test]
+fn a_page_in_a_session_on_a_server() {
+    let Some(desk) = Desk::new() else { return };
+    desk.remote.write("notes.txt", b"one\n");
+    desk.configure(HTTP);
+    let (address, answer) = page();
+    let mut ede = desk.start();
+    open(&mut ede, &desk, "notes.txt");
+    ede.command(Command::OpenUrl);
+    ede.sees("[Change]");
+    ede.click("[Change]");
+    ede.sees("ede target");
+    ede.write(&address);
+    ede.press(KeyCode::Enter);
+    ede.has_closed();
+    ede.sees("1 page");
+    ede.sees("[Session 1 @ web1]");
+    answer.join().unwrap();
+    ede.command(Command::SaveAs);
+    ede.until("not the server", |_| ede.row("Path").starts_with("HOME/"));
+    ede.write("~/saved.txt");
+    ede.press(KeyCode::Enter);
+    ede.has_closed();
+    ede.sees("Saved saved.txt to web1");
+    ede.sees("Ln 1, Col 1");
+    ede.write("my ");
+    ede.command(Command::Save);
+    ede.sees("Saved saved.txt to web1");
+    assert_eq!(
+        fs::read(desk.remote.path("saved.txt")).unwrap(),
+        b"my page\n"
+    );
+}
+
 /// C4: a launch with addresses, one of them over HTTP(S).
 #[test]
 fn a_launch_with_the_files_of_a_server() {
     let Some(desk) = Desk::new() else { return };
     let names = ["one.txt", "two.txt"];
     let paths = names.map(|name| desk.remote.write(name, b"text\n"));
-    desk.configure(
-        "[remote]\nenabled = true\n[remote.http]\nprotocols = [\"http\"]\n\
-         allowed_domains = [\"127.0.0.1\"]\n",
-    );
+    desk.configure(HTTP);
     let logins = desk.remote.server.logins();
-    let web = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = format!("http://{}/page.txt", web.local_addr().unwrap());
-    let answer = thread::spawn(move || {
-        use std::io::{Read, Write};
-        let (mut client, _) = web.accept().unwrap();
-        let _ = client.read(&mut [0; 4096]);
-        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\npage\n";
-        client.write_all(head.as_bytes()).unwrap();
-    });
+    let (address, answer) = page();
     let ede = desk.launch(WIDE, |startup| {
         let mut all = paths.iter().map(|path| {
             let text = format!("ssh://web1{}", path.display());

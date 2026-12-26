@@ -149,11 +149,19 @@ impl Coordinator {
                 ),
                 outcome => {
                     let shown = crate::text::safe(&path.to_string_lossy());
-                    let mut text = match self.replace_with_local(tab, path.to_path_buf(), charge) {
-                        Ok(name) => format!("Saved local copy as {name}"),
-                        Err(error) => {
-                            format!("Saved local copy to {shown}; kept the remote tab: {error}")
-                        }
+                    let server = self.tabs.with_id(tab).and_then(|tab| tab.server.clone());
+                    let server = server.as_ref().map(|server| &server.name);
+                    let mut text = match self.replace_with_file(tab, path.to_path_buf(), charge) {
+                        Ok(name) => server.map_or_else(
+                            || format!("Saved local copy as {name}"),
+                            |server| format!("Saved {name} to {server}"),
+                        ),
+                        Err(error) => server.map_or_else(
+                            || format!("Saved local copy to {shown}; kept the remote tab: {error}"),
+                            |server| {
+                                format!("Saved {shown} to {server}; kept the remote tab: {error}")
+                            },
+                        ),
                     };
                     if outcome == SaveOutcome::CommittedDurabilityUncertain {
                         text.push_str(&format!(
@@ -191,12 +199,13 @@ impl Coordinator {
         }
     }
 
-    /// Turn remote tab `tab` into the local file at `path`, in place.
+    /// Turn remote tab `tab` into the file at `path`, in place: a file of the
+    /// server that its session is on, or of this computer.
     ///
     /// Returns the tab's new label. Fails, changing nothing, when the tab is
     /// gone or no longer remote, or the catalog refuses the conversion. After
     /// the conversion nothing can fail: the path charge is already held.
-    fn replace_with_local(
+    fn replace_with_file(
         &mut self,
         tab: TabId,
         path: PathBuf,
@@ -223,7 +232,10 @@ impl Coordinator {
         // Results and highlights for the downloaded text no longer apply.
         self.search.stream_promoted(tab);
         if self.tab.screen.tab == Some(tab) {
-            self.tab.screen.message = "Loading local copy".into();
+            self.tab.screen.message = match self.file_server(tab) {
+                Some(server) => format!("Loading the file from {}", server.name),
+                None => "Loading local copy".into(),
+            };
         }
         Ok(self
             .tabs

@@ -4201,9 +4201,11 @@ fn render_picker_body(
     if let Some(error) = &app.field_error {
         // Without a list there is room for all that `ssh` had to say.
         let is_empty = dialog.remote().is_some() && dialog.count() == 0;
-        let rows = if is_empty { 1 + layout.list_rows } else { 1 };
-        let first = Rect::new(inner.x + pad, inner.y, cells, 1);
-        open_remote::render_message(frame, &safe(error), PICKER_ERROR_STYLE, first, rows);
+        let area = Rect {
+            height: if is_empty { 1 + layout.list_rows } else { 1 },
+            ..message
+        };
+        open_remote::render_message(frame, &safe(error), PICKER_ERROR_STYLE, area, pad);
     } else if let Some(note) = picker_note(app, dialog, cells) {
         frame.render_widget(
             Paragraph::new(format!("{edge}{note}")).style(groups::DIM),
@@ -6438,12 +6440,12 @@ mod tests {
         let rule = overlay_row(&buffer, overlay, overlay.bottom() - 4);
         assert!(rule.chars().all(|c| c == '─'), "{rule:?}");
         let path = overlay_row(&buffer, overlay, overlay.bottom() - 3);
-        assert!(path.starts_with("Path /tmp/project/"), "{path:?}");
+        assert!(path.starts_with(" Path /tmp/project/"), "{path:?}");
         assert!(!path.contains("[Tab]"), "{path:?}");
         let buttons = overlay_row(&buffer, overlay, overlay.bottom() - 2);
-        assert!(buttons.starts_with("[Up] "), "{buttons:?}");
+        assert!(buttons.starts_with(" [Up] "), "{buttons:?}");
         assert!(
-            buttons.ends_with(" [Open] [Open Folder] [Cancel]"),
+            buttons.ends_with(" [Open] [Open Folder] [Cancel] "),
             "{buttons:?}"
         );
         assert_eq!(
@@ -6452,7 +6454,7 @@ mod tests {
         );
         assert_eq!(
             layout.target_area(Control::PathCancel).unwrap().right(),
-            overlay.right() - 1
+            overlay.right() - 2
         );
         assert_eq!(layout.list_rows(), overlay.height - 6);
         assert_eq!(
@@ -6472,7 +6474,7 @@ mod tests {
         let (layout, buffer) = draw(&mut app, WIDE);
         let overlay = layout.overlay.unwrap();
         let y = overlay.y + 1;
-        assert!(overlay_row(&buffer, overlay, y).starts_with("Entry does not exist"));
+        assert!(overlay_row(&buffer, overlay, y).starts_with(" Entry does not exist"));
         for x in [overlay.x + 1, overlay.right() - 2] {
             let cell = &buffer[(x, y)];
             assert_eq!(cell.bg, Color::Red, "{x}");
