@@ -3,11 +3,18 @@
 use super::*;
 use crate::{
     editor::{
-        shared::Shared,
+        shared::{MoveRequest, PlacementRequest, Shared},
         tests::{contents, coordinator},
     },
-    recovery::Options,
-    ssh::{address::Kind, files::tests::Remote, test_server::config},
+    recovery::{
+        Options,
+        catalog::{Placement, registry::PlaceTo},
+    },
+    ssh::{
+        address::{self, Kind},
+        files::tests::Remote,
+        test_server::config,
+    },
     test_support::deadline,
 };
 use std::{fs, os::unix::fs::PermissionsExt, sync::mpsc::Receiver};
@@ -103,7 +110,12 @@ impl Window {
     /// Open files as the dialog does, and wait until that has ended.
     #[track_caller]
     fn open(&mut self, paths: &[&Path]) {
-        let hold = self.connections.hold(&web1());
+        self.open_on(&web1(), paths);
+    }
+
+    #[track_caller]
+    fn open_on(&mut self, server: &Server, paths: &[&Path]) {
+        let hold = self.connections.hold(server);
         let paths = paths.iter().map(|path| path.to_path_buf()).collect();
         self.act(Action::OpenOnServer(hold, paths));
         self.settled();
@@ -491,6 +503,87 @@ fn a_change_on_the_server_reaches_the_tab_on_screen() {
     window.close();
 }
 
+/// C13: a tab moves only to a session on the computer that has its file.
+#[test]
+fn tabs_move_between_sessions_of_one_server() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    let other = setup.remote.write("other.txt", b"two\n");
+    let third = setup.remote.write("third.txt", b"three\n");
+    let todo = setup.profile.path().join("todo.txt");
+    fs::write(&todo, "todo\n").unwrap();
+    let mut window = setup.window();
+    let user = crate::ssh::test_server::user();
+    let with_user = format!("ssh://{user}@web1/");
+    let with_user = address::parse(with_user.as_ref()).unwrap();
+    let with_user = with_user.server(Kind::Target);
+    let local = window.session();
+    window.open(&[&other]);
+    let second = window.session();
+    window.act(Action::SelectSession(local));
+    window.open_on(&with_user, &[&third]);
+    let named = window.session();
+    window.act(Action::SelectSession(local));
+    window.open(&[&notes]);
+    let first = window.session();
+    window.act(Action::New);
+    window.insert("draft");
+    window.act(Action::SelectSession(local));
+    window.act(Action::Open(todo));
+    window.settled();
+    assert_eq!(
+        (window.tabs(), window.sessions()),
+        (vec!["todo.txt".into()], 4)
+    );
+
+    // Nothing moves when one of the tabs may not.
+    let refused = "todo.txt is on this computer and cannot move to a Session on web1";
+    assert_eq!(window.move_to(first, &["todo.txt"]), refused);
+    window.act(Action::SelectSession(first));
+    assert_eq!(window.tabs(), ["notes.txt", "Untitled 2"]);
+    let refused = "notes.txt is on web1 and can only move to a Session on web1";
+    for to in [local, named] {
+        for tabs in [&["notes.txt"][..], &["notes.txt", "Untitled 2"]] {
+            assert_eq!(window.move_to(to, tabs), refused);
+        }
+        let group = window.group(&["notes.txt", "Untitled 2"]);
+        assert_eq!(window.move_group_to(to, group), refused);
+        window.place(&["notes.txt", "Untitled 2"], PlaceTo::Ungrouped);
+    }
+    assert_eq!(window.tabs(), ["notes.txt", "Untitled 2"]);
+    window.act(Action::SelectSession(named));
+    let refused =
+        format!("third.txt is on {user}@web1 and can only move to a Session on {user}@web1");
+    assert_eq!(window.move_to(first, &["third.txt"]), refused);
+
+    // To the other session on the same server everything moves, with its edits.
+    window.act(Action::SelectSession(first));
+    window.act(Action::Switch(window.tab("notes.txt")));
+    window.insert("more ");
+    assert_eq!(window.move_to(second, &["notes.txt"]), "");
+    window.act(Action::SelectSession(second));
+    assert_eq!(window.tabs(), ["other.txt", "notes.txt"]);
+    window.act(Action::Switch(window.tab("notes.txt")));
+    window.settled();
+    assert_eq!(window.text(), "more one\n");
+    window.save(None);
+    assert_eq!(window.message(), "Saved notes.txt to web1");
+    assert_eq!(fs::read(&notes).unwrap(), b"more one\n");
+    // An untitled tab goes anywhere.
+    window.act(Action::SelectSession(first));
+    assert_eq!(window.move_to(local, &["Untitled 2"]), "");
+    window.act(Action::SelectSession(local));
+    assert_eq!(window.tabs(), ["todo.txt", "Untitled 2"]);
+    assert_eq!(window.move_to(first, &["Untitled 2"]), "");
+    // And a whole group, to a session on its server.
+    window.act(Action::SelectSession(second));
+    let group = window.group(&["other.txt", "notes.txt"]);
+    assert_eq!(window.move_group_to(first, group), "");
+    window.act(Action::SelectSession(first));
+    assert_eq!(window.tabs(), ["other.txt", "notes.txt", "Untitled 2"]);
+    window.close();
+}
+
 /// C14: the connection ends with the last session on the server.
 #[test]
 fn the_last_session_ends_the_connection() {
@@ -516,6 +609,67 @@ fn the_last_session_ends_the_connection() {
 }
 
 impl Window {
+    /// Move these tabs to another session. Returns why they did not.
+    fn move_to(&mut self, to: Id, labels: &[&str]) -> String {
+        let tabs = labels.iter().map(|label| self.tab(label)).collect();
+        self.request_move(to, tabs, None)
+    }
+
+    fn move_group_to(&mut self, to: Id, group: Id) -> String {
+        self.local.summarize();
+        let tabs = self.local.tab.screen.tabs.iter();
+        let tabs = tabs.filter(|tab| tab.placement == Placement::Group(group));
+        let tabs = tabs.map(|tab| tab.id).collect();
+        self.request_move(to, tabs, Some(group))
+    }
+
+    fn request_move(&mut self, to: Id, tabs: Vec<TabId>, group: Option<Id>) -> String {
+        let profile = self.local.shared.as_ref().unwrap().profile();
+        let sessions = profile.call(|registry| registry.page(None)).unwrap();
+        let authority = |id| {
+            let session = sessions.iter().find(|session| session.id == id).unwrap();
+            (id, session.membership)
+        };
+        let request = MoveRequest {
+            source: authority(self.session()),
+            destination: authority(to),
+            tabs,
+            group,
+            gate: Arc::default(),
+        };
+        match self.local.move_tabs(&request) {
+            Ok(()) => String::new(),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    fn place(&mut self, labels: &[&str], to: PlaceTo) {
+        self.local.summarize();
+        let tabs = labels.iter().map(|label| {
+            let id = self.tab(label);
+            let mut tabs = self.local.tab.screen.tabs.iter();
+            (id, tabs.find(|tab| tab.id == id).unwrap().placement)
+        });
+        let request = PlacementRequest::Place {
+            session: self.session(),
+            tabs: tabs.collect(),
+            to,
+            gate: None,
+        };
+        self.local.action(Action::Placement(request)).unwrap();
+        self.local.summarize();
+    }
+
+    /// Make a group of these tabs.
+    fn group(&mut self, labels: &[&str]) -> Id {
+        let to = PlaceTo::NewGroup {
+            name: "Docs".into(),
+            color: 0,
+        };
+        self.place(labels, to);
+        self.local.tab.screen.groups[0].id
+    }
+
     #[track_caller]
     fn close_session(&mut self, session: Id) {
         self.act(Action::SelectSession(session));

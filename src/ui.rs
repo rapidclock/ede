@@ -3332,8 +3332,17 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                     } else {
                         " "
                     };
+                    let has_changed_key = row.server.as_ref().is_some_and(|server| {
+                        let connections = app.connections.as_ref();
+                        connections.is_some_and(|all| all.has_changed_key(server))
+                    });
+                    let note = if has_changed_key {
+                        " (key changed)"
+                    } else {
+                        ""
+                    };
                     (
-                        format!("{marker} {}", safe(&row.label)),
+                        format!("{marker} {}{note}", safe(&row.label)),
                         index == dialog.highlight,
                     )
                 }),
@@ -3721,6 +3730,9 @@ fn render_actions(
         Command::ReloadHighlighting | Command::ReloadSettings
             if app.config_location.user_directory().is_none() =>
         {
+            format!("{} (disabled)", command.label())
+        }
+        Command::SaveCopy if app.session_server().is_none() => {
             format!("{} (disabled)", command.label())
         }
         _ => {

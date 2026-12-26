@@ -242,6 +242,16 @@ impl Connections {
         Hold(new)
     }
 
+    /// Whether ede is logged in to this server although its key had changed.
+    pub(crate) fn has_changed_key(&self, server: &Server) -> bool {
+        let table = self.table();
+        table.entries.iter().any(|entry| {
+            let is_changed =
+                matches!(&entry.stage, Stage::LoggedIn(_, account) if account.key_changed);
+            is_changed && entry.server.is_same(server)
+        })
+    }
+
     /// Take in what happened. Whether there was anything.
     pub(crate) fn poll(&self) -> bool {
         let mut table = self.table();

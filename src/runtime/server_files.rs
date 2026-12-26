@@ -8,9 +8,7 @@ use crate::{
     stream::Startup,
     test_support::deadline,
 };
-use crossterm::event::{
-    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use nix::{
     sys::signal::{Signal, kill},
     unistd::Pid,
@@ -18,7 +16,6 @@ use nix::{
 use ratatui::{backend::TestBackend, buffer::Buffer};
 use std::{
     fs,
-
     sync::{
         Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
@@ -220,10 +217,7 @@ impl Desk {
                 Some(&picker),
                 &mut app,
             );
-            for worker in [editor.shutdown(), picker.shutdown()]
-                .into_iter()
-                .flatten()
-            {
+            for worker in [editor.shutdown(), picker.shutdown()].into_iter().flatten() {
                 worker.join().unwrap();
             }
             result.unwrap();
@@ -339,7 +333,9 @@ impl Program {
     /// The names in the list of files, with the selected one's marker.
     fn files(&self) -> Vec<String> {
         let dialog = self.dialog();
-        let end = dialog.iter().position(|line| line.starts_with('─') && line != &dialog[0]);
+        let end = dialog
+            .iter()
+            .position(|line| line.starts_with('─') && line != &dialog[0]);
         let files = dialog[2..end.unwrap()].iter();
         let files = files.map(|line| line.trim().to_owned());
         files.filter(|line| !line.is_empty()).collect()
@@ -503,13 +499,22 @@ fn open_remote_lists_the_servers() {
     for (size, is_padded) in [(NARROW, true), (SMALL, false)] {
         ede.resize(size);
         ede.command(Command::OpenUrl);
-        ede.until("the hosts were not read", |_| !ede.screen().contains("Reading"));
+        ede.until("the hosts were not read", |_| {
+            !ede.screen().contains("Reading")
+        });
         let lines = ede.dialog();
         let pad = if is_padded { " " } else { "" };
-        assert!(lines[1].starts_with(&format!("{pad}Pick an SSH")), "{lines:?}");
+        assert!(
+            lines[1].starts_with(&format!("{pad}Pick an SSH")),
+            "{lines:?}"
+        );
         assert!(lines[2].starts_with(&format!("{pad}> web1 ")), "{lines:?}");
         assert!(lines[2].ends_with("ede target"), "{lines:?}");
-        assert!(ede.lines().iter().any(|line| line.contains("[Open] [Cancel]")));
+        assert!(
+            ede.lines()
+                .iter()
+                .any(|line| line.contains("[Open] [Cancel]"))
+        );
         assert_eq!(ede.row("Address"), "");
         ede.press(KeyCode::Esc);
         ede.has_closed();
@@ -548,7 +553,10 @@ fn open_remote_takes_an_address() {
             "An address needs the full path from the top of the server, not ~.",
         ),
         ("ssh:///x", "Not an ssh:// address: no server name"),
-        ("ssh://web1:0/x", "Not an ssh:// address: the port must be 1 to 65535"),
+        (
+            "ssh://web1:0/x",
+            "Not an ssh:// address: the port must be 1 to 65535",
+        ),
         ("ftp://web1/x", "Must be ssh://, http:// or https://."),
         ("web1", "Must be ssh://, http:// or https://."),
         ("", "Must be ssh://, http:// or https://."),
@@ -1012,8 +1020,18 @@ fn the_files_of_a_server_in_a_small_window() {
     ede.resize(NARROW);
     for (command, title, server, buttons) in [
         (Command::OpenUrl, "Open Remote", true, "[Open] [Cancel]"),
-        (Command::SaveAs, "Save As (new path)", true, "[Save] [Cancel]"),
-        (Command::SaveCopy, "Save Copy to This Computer", false, "[Save] [Cancel]"),
+        (
+            Command::SaveAs,
+            "Save As (new path)",
+            true,
+            "[Save] [Cancel]",
+        ),
+        (
+            Command::SaveCopy,
+            "Save Copy to This Computer",
+            false,
+            "[Save] [Cancel]",
+        ),
     ] {
         ede.command(command);
         ede.sees(buttons);
@@ -1021,9 +1039,14 @@ fn the_files_of_a_server_in_a_small_window() {
         ede.until("no folder", |_| ede.row("Path") == place);
         assert_eq!(ede.head().0, title);
         let dialog = ede.dialog();
-        let has_server = dialog.iter().any(|line| line.trim().starts_with("Server web1  ACCOUNT"));
+        let has_server = dialog
+            .iter()
+            .any(|line| line.trim().starts_with("Server web1  ACCOUNT"));
         assert_eq!(has_server, server);
-        assert_eq!(ede.screen().contains("[Change]"), command == Command::OpenUrl);
+        assert_eq!(
+            ede.screen().contains("[Change]"),
+            command == Command::OpenUrl
+        );
         ede.press(KeyCode::Esc);
         ede.has_closed();
     }
@@ -1031,14 +1054,24 @@ fn the_files_of_a_server_in_a_small_window() {
     ede.resize(SMALL);
     ede.command(Command::OpenUrl);
     ede.sees("notes.txt");
-    let expected = ["", "> notes.txt", "Path   HOME/", "[Up]      [Change] [Open] [Cancel]"];
+    let expected = [
+        "",
+        "> notes.txt",
+        "Path   HOME/",
+        "[Up]      [Change] [Open] [Cancel]",
+    ];
     assert_eq!(ede.dialog()[1..5], expected);
     ede.click("[Change]");
     ede.sees("ede target");
     ede.press(KeyCode::Esc);
     ede.command(Command::SaveAs);
     ede.sees("notes.txt");
-    let expected = ["", "> notes.txt", "Path   HOME/", "[Up]               [Save] [Cancel]"];
+    let expected = [
+        "",
+        "> notes.txt",
+        "Path   HOME/",
+        "[Up]               [Save] [Cancel]",
+    ];
     assert_eq!(ede.dialog()[1..5], expected);
     ede.press(KeyCode::Esc);
     ede.command(Command::SaveCopy);
@@ -1107,5 +1140,80 @@ fn a_tab_that_is_not_connected() {
     ede.write("more ");
     ede.command(Command::Save);
     ede.sees("Saved notes.txt to web1");
-    assert_eq!(fs::read(desk.remote.path("notes.txt")).unwrap(), b"more one\n");
+    assert_eq!(
+        fs::read(desk.remote.path("notes.txt")).unwrap(),
+        b"more one\n"
+    );
+}
+
+/// The key of the server had changed and the user's options allow that: the
+/// Sessions pane says so.
+#[test]
+fn a_server_whose_key_changed() {
+    let Some(desk) = Desk::new() else { return };
+    desk.remote.write("notes.txt", b"one\n");
+    let mut ede = desk.start();
+    open(&mut ede, &desk, "notes.txt");
+    ede.command(Command::Sessions);
+    ede.sees("  default");
+    assert!(ede.screen().contains("> Session 1 @ web1  "));
+    drop(ede);
+    desk.remote.server.replace_host_key();
+    let options = format!(
+        "IdentityFile = \"{}\"\nIdentitiesOnly = \"yes\"\nIdentityAgent = \"none\"\n\
+         UserKnownHostsFile = \"{}\"\nStrictHostKeyChecking = \"no\"\n",
+        desk.remote.server.key(),
+        desk.remote.fixture.home.join("known").display(),
+    );
+    desk.configure(&format!(
+        "[[ssh.targets]]\nname = \"changed\"\nhost = \"127.0.0.1\"\nport = {}\n\n\
+         [ssh.targets.options]\n{options}",
+        desk.remote.server.port(),
+    ));
+    let mut ede = desk.start();
+    ede.command(Command::OpenUrl);
+    ede.sees("changed");
+    ede.write(&format!(
+        "ssh://changed{}",
+        desk.remote.path("notes.txt").display()
+    ));
+    ede.press(KeyCode::Enter);
+    ede.sees("Opened notes.txt in a new Session on changed");
+    ede.command(Command::Sessions);
+    ede.sees("  default");
+    ede.sees("> Session 2 @ changed (key changed)");
+    ede.sees("  Session 1 @ web1  ");
+}
+
+/// The File menu has the command everywhere, and says where it is of no use.
+#[test]
+fn save_copy_in_the_menu() {
+    let Some(desk) = Desk::new() else { return };
+    desk.remote.write("notes.txt", b"one\n");
+    let mut ede = desk.start();
+    let label = "Save Copy to This Computer…";
+    let select = |ede: &mut Program| {
+        ede.command(Command::Menu);
+        ede.sees(label);
+        ede.press(KeyCode::Right);
+        for _ in 0..30 {
+            // The last line names the selected command.
+            if ede.dialog().iter().rev().nth(1).unwrap().contains(label) {
+                break;
+            }
+            ede.press(KeyCode::Down);
+        }
+        ede.dialog().iter().rev().nth(1).unwrap().trim().to_owned()
+    };
+    assert_eq!(select(&mut ede), format!("{label} (disabled)"));
+    ede.press(KeyCode::Enter);
+    assert!(!ede.screen().contains("[Save]"));
+    let expected = "Save Copy to This Computer is for Sessions on a server. Use Save As here.";
+    assert!(ede.status().ends_with(expected));
+    ede.press(KeyCode::Esc);
+    open(&mut ede, &desk, "notes.txt");
+    assert_eq!(select(&mut ede), label);
+    ede.press(KeyCode::Enter);
+    ede.sees("[Save]");
+    assert_eq!(ede.head().0, "Save Copy to This Computer");
 }

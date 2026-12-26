@@ -1078,10 +1078,8 @@ impl AppState {
         if let Some(capture) = &mut self.capture
             && capture.generation == previous.generation
             && (previous.only_background_changed(next)
-                || matches!(
-                    capture.control,
-                    Control::PathCancel | Control::PickerChange
-                ) && previous.contains(Control::PickerChange)
+                || matches!(capture.control, Control::PathCancel | Control::PickerChange)
+                    && previous.contains(Control::PickerChange)
                     && next.contains(Control::PickerChange))
             && match capture.control {
                 Control::Content | Control::PaneOutside => true,
