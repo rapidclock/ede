@@ -12,7 +12,11 @@ use crate::{
     picker,
     recovery::{
         Options,
-        catalog::{Placement, registry::PlaceTo},
+        catalog::{
+            Placement,
+            registry::{Change, CloseBatch, PlaceTo},
+        },
+        profile::transact,
     },
     search::Query,
     ssh::{
@@ -442,6 +446,38 @@ fn a_file_of_a_launch_stays_without_a_connection() {
     window.settled();
     assert_eq!(window.tabs(), ["one.txt", "two.txt"]);
     assert_eq!(window.local.tab.screen.tab, Some(tab));
+    window.close();
+}
+
+/// Another window closes the session of a server that this one has in the
+/// background.
+#[test]
+fn a_session_that_another_window_closes_ends_the_connection() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    let mut window = setup.window();
+    let first = window.session();
+    window.open(&[&notes]);
+    let there = window.session();
+    window.act(Action::SelectSession(first));
+    window.settled();
+    assert_eq!(setup.connections(), 1);
+    let profile = window.local.shared.as_ref().unwrap().profile();
+    let closed = profile.call(move |registry| {
+        let survey = registry.close_survey(there)?;
+        assert!(survey.viewers.is_empty() && survey.blockers.is_empty());
+        let change = Change::Close(CloseBatch {
+            session: (survey.session.id, survey.session.membership),
+            viewers: Vec::new(),
+            tabs: survey.tabs.iter().map(|tab| (tab.into(), None)).collect(),
+            destination: None,
+            checkpoints: Vec::new(),
+        });
+        transact(registry, change).map(drop)
+    });
+    closed.unwrap();
+    window.until("still connected", |_| setup.connections() == 0);
+    assert_eq!(window.told(), [""; 0]);
     window.close();
 }
 

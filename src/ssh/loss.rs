@@ -106,12 +106,12 @@ impl Files {
         }
     }
 
-    /// Whether a new file has got an access list from its folder. A login that
-    /// allows no commands does not show it.
-    pub(crate) fn inherits_access(&self, path: &Path, stop: Stop) -> Result<bool, Error> {
+    /// What a new file has got from its folder: an access list, or nothing. A
+    /// login that allows no commands does not show it.
+    pub(crate) fn inherited(&self, path: &Path, stop: Stop) -> Result<Loss, Error> {
         match self.commands().are_allowed().ok_or(Error::Gone)? {
-            Allowed::Yes => Ok(self.loss_by_command(path, stop)? != Loss::None),
-            Allowed::No | Allowed::NoAnswer => Ok(false),
+            Allowed::Yes => self.loss_by_command(path, stop),
+            Allowed::No | Allowed::NoAnswer => Ok(Loss::None),
         }
     }
 

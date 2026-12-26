@@ -270,6 +270,11 @@ impl ServerSave<'_> {
         self.check_same(baseline, stop)?;
         self.check_text(baseline, stop)?;
 
+        let is_unclear = || {
+            Error::Server(format!(
+                "Save As required: unable to check hard links and ACLs on {server}"
+            ))
+        };
         files.step(Step::Faithful)?;
         if baseline.version.mode & 0o7000 != 0 {
             return Err(Error::SaveAsRequired("special permissions or flags"));
@@ -282,11 +287,7 @@ impl ServerSave<'_> {
                     "extended attributes, ACLs or filesystem flags",
                 ));
             }
-            Loss::Unknown => {
-                return Err(Error::Server(format!(
-                    "Save As required: unable to check hard links and ACLs on {server}"
-                )));
-            }
+            Loss::Unknown => return Err(is_unclear()),
         }
         if !files.can_replace()? {
             return Err(Error::Server(format!(
@@ -298,10 +299,14 @@ impl ServerSave<'_> {
         let mut new = self.new_file(folder, baseline.version.mode)?;
         // Before the text is there, and before the permissions that make such a
         // list count.
-        if files.inherits_access(new.path(), stop)? {
-            return Err(Error::Server(format!(
-                "Save As required: the folder on {server} gives a new file an access list"
-            )));
+        match files.inherited(new.path(), stop)? {
+            Loss::None => {}
+            Loss::Unknown => return Err(is_unclear()),
+            Loss::Links | Loss::AccessList => {
+                return Err(Error::Server(format!(
+                    "Save As required: the folder on {server} gives a new file an access list"
+                )));
+            }
         }
         self.write(&new)?;
         files.step(Step::Permissions)?;
@@ -1077,6 +1082,14 @@ mod tests {
         );
         assert_eq!(there.read("file"), b"text");
         assert_eq!(there.remote.names(), ["file"]);
+        // Without an answer ede does not say what it does not know.
+        let mut document = there.edited("", Step::Private, |folder| {
+            fs::remove_file(unfinished(folder)).unwrap();
+        });
+        assert_eq!(
+            there.refused(&mut document),
+            "Save As required: unable to check hard links and ACLs on web1"
+        );
         // It does not count for a file that only the user can read.
         there.remote.files().at_each_step(|_| Ok(()));
         let copy = SaveTarget::New(there.remote.path("copy"));
@@ -1212,7 +1225,8 @@ mod tests {
         }
         let snapshot = document.snapshot().unwrap();
         let task = document.prepare_save(&snapshot, SaveTarget::Current);
-        let task = task.unwrap().on_server(Some(there.remote.files()));
+        let files = there.remote.files();
+        let task = task.unwrap().on_server(Some(files.clone()));
         let began = Instant::now();
         let done = task.run(&cancel, Some(there.profile.path()));
         assert!(began.elapsed() >= GIVEN_UP);
@@ -1224,6 +1238,10 @@ mod tests {
         // it is not. No other save waits for that: the lock is free.
         let lock = crate::recovery::open_server_save_lock(there.profile.path()).unwrap();
         lock.try_lock().unwrap();
+        // The connection has ended with it.
+        let late = Instant::now() + Duration::from_secs(3);
+        let ended = files.look(&there.remote.path("file"), &|| Instant::now() > late);
+        assert!(matches!(ended, Err(files::Error::Gone)));
         let process = fs::read_to_string(there.remote.path("../process")).unwrap();
         let process = nix::unistd::Pid::from_raw(process.trim().parse().unwrap());
         nix::sys::signal::kill(process, nix::sys::signal::Signal::SIGKILL).unwrap();

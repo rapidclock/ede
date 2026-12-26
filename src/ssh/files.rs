@@ -311,10 +311,13 @@ impl Drop for New<'_> {
         if self.has_its_name.get() {
             return;
         }
-        self.handle = None;
         let late = Instant::now() + REMOVAL;
-        let remove = Request::Remove(bytes(&self.path));
-        match self.files.done(remove, &|| Instant::now() >= late) {
+        let stop = &|| Instant::now() >= late;
+        // Some servers do not remove an open file.
+        if let Some(handle) = self.handle.take() {
+            let _ = self.files.done(handle.close(), stop);
+        }
+        match self.files.done(Request::Remove(bytes(&self.path)), stop) {
             Ok(()) | Err(Error::NoSuchFile) => {}
             Err(_) => lock(&self.files.0.files.unfinished).push(self.path.clone()),
         }
@@ -822,7 +825,8 @@ pub(crate) mod tests {
         }
 
         /// A server on which the user's home is the folder of this test. The
-        /// script `first` runs before the program that serves files.
+        /// script `first` runs before the program that serves files, which gets
+        /// what `set` leaves as its arguments.
         pub(crate) fn with_home(first: &str) -> Option<Self> {
             let mut folder = PathBuf::new();
             let mut remote = Self::with(|fixture| {
@@ -833,7 +837,7 @@ pub(crate) mod tests {
                     "force",
                     &format!(
                         "#!/bin/sh\ncd '{}'\ncase $SSH_ORIGINAL_COMMAND in *sftp*) {first}\n\
-                         exec {};; esac\nexec $SSH_ORIGINAL_COMMAND\n",
+                         exec {} \"$@\";; esac\nexec $SSH_ORIGINAL_COMMAND\n",
                         folder.display(),
                         sftp_server(),
                     ),
@@ -1072,6 +1076,20 @@ pub(crate) mod tests {
         assert_eq!(remote.names(), ["free", "there"]);
         drop(files.create(remote.path("new"), 0, ON).unwrap());
         assert_eq!(remote.names(), ["free", "there"]);
+    }
+
+    /// Not every server removes a file that is open.
+    #[test]
+    fn an_unfinished_file_is_closed_before_it_is_removed() {
+        let Some(remote) = Remote::with_home("set -- -e -l VERBOSE; exec 2>../log;") else {
+            return;
+        };
+        let new = remote.path(".ede-save-1");
+        drop(remote.files().create(new, 0, &|| false).unwrap());
+        assert_eq!(remote.names(), [""; 0]);
+        let log = fs::read_to_string(remote.path("../log")).unwrap();
+        let place = |text| log.find(text).expect("it is in the log");
+        assert!(place("close \"") < place("remove name"), "{log}");
     }
 
     /// What a connection could not remove, the next one to the same server

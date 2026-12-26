@@ -1715,11 +1715,12 @@ impl Coordinator {
                     servers,
                 }) => {
                     shared.failures = 0;
+                    changed |= self.follow_parked_renames(&rows)?;
+                    changed |= self.release_departed(&absent, rows)?;
+                    // The tabs of a session that is gone need no server.
                     if let Some(servers) = servers {
                         self.keep_servers(servers);
                     }
-                    changed |= self.follow_parked_renames(&rows)?;
-                    changed |= self.release_departed(&absent, rows)?;
                     if let Some(view) = view
                         && Some(view.session.id) == self.session_scope()
                     {

@@ -789,8 +789,28 @@ fn a_login_for_the_dialog() {
     ede.press(KeyCode::Down);
     ede.press(KeyCode::Enter);
     ede.sees("Connecting to silent…");
+    silent.set_nonblocking(true).unwrap();
+    let client = || {
+        let until = deadline();
+        loop {
+            match silent.accept() {
+                Ok((client, _)) => break client,
+                Err(error) => assert!(Instant::now() < until, "{error}"),
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let ends = |mut client: std::net::TcpStream| {
+        client.set_nonblocking(false).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        std::io::Read::read_to_end(&mut client, &mut Vec::new()).expect("ssh goes on");
+    };
     // Escape is about the login first, then about the dialog.
+    let first = client();
     ede.press(KeyCode::Esc);
+    ends(first);
     assert!(ede.first_line().starts_with("Pick an SSH server"));
     assert_eq!(ede.selected(), "silent");
     // So is another choice: the login was for something else.
@@ -802,6 +822,7 @@ fn a_login_for_the_dialog() {
         ede.sees("Connecting to silent…");
         ede.press(KeyCode::Left);
         ede.sees("Connecting to silent…");
+        let next = client();
         if address {
             ede.write("x");
             assert_eq!(ede.row("Address"), "ssh://silent/notes.txxt");
@@ -811,6 +832,7 @@ fn a_login_for_the_dialog() {
             assert_eq!(ede.selected(), "web1");
             ede.press(KeyCode::Down);
         }
+        ends(next);
         assert!(ede.first_line().starts_with("Pick an SSH server"));
     }
     ede.press(KeyCode::Down);
@@ -1519,7 +1541,10 @@ fn a_page_in_a_session_on_a_server() {
     ede.press(KeyCode::Enter);
     ede.has_closed();
     ede.sees("Saved saved.txt to web1");
-    ede.sees("Ln 1, Col 1");
+    // The page had a caret too. The strip tells when the file is there.
+    ede.until("not the file", |screen| {
+        ede.lines()[0].contains("saved.txt") && screen.contains("Ln 1, Col 1")
+    });
     ede.write("my ");
     ede.command(Command::Save);
     ede.sees("Saved saved.txt to web1");
