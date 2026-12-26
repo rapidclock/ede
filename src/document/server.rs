@@ -467,7 +467,7 @@ mod tests {
         process::Command,
         sync::{
             Arc, Mutex,
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
             mpsc,
         },
         thread,
@@ -814,6 +814,36 @@ mod tests {
                 assert!(there.read("file") == new.as_bytes(), "{at:?}");
             }
         }
+    }
+
+    /// Whoever looks at the file finds the whole old or the whole new text, at
+    /// any time.
+    #[test]
+    fn a_file_is_never_missing_during_a_save() {
+        let Some(there) = There::new() else {
+            return;
+        };
+        let line = "a line of text\n".repeat(2_000);
+        let path = there.remote.write("file", line.as_bytes());
+        let mut document = there.open("file");
+        let is_over = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let looks = scope.spawn(|| {
+                let mut lengths = Vec::new();
+                while !is_over.load(Ordering::Acquire) {
+                    lengths.push(fs::metadata(&path).map(|file| file.len()).ok());
+                }
+                lengths
+            });
+            for _ in 0..40 {
+                write(&mut document, "x");
+                saved(&there.save(&mut document));
+            }
+            is_over.store(true, Ordering::Release);
+            let lengths = looks.join().unwrap();
+            assert!(lengths.len() > 1_000);
+            assert!(lengths.is_sorted() && lengths[0].is_some(), "{lengths:?}");
+        });
     }
 
     /// The server swapped the files, and the answer was lost.
