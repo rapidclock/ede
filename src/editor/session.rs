@@ -990,7 +990,7 @@ impl Coordinator {
         Ok(id)
     }
 
-    fn add_named_in_scope(
+    pub(super) fn add_named_in_scope(
         &mut self,
         path: &Path,
         focus: bool,

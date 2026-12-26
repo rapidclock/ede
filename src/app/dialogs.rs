@@ -398,6 +398,14 @@ impl AppState {
         };
         let path = match dialog.deferred.take()? {
             Ok(picker::Outcome::LoggedIn) => return None,
+            Ok(picker::Outcome::Remote(path, leads_to)) => {
+                let hold = dialog.place.hold()?.clone();
+                if self.picker_path_busy(&path) {
+                    self.report_busy_picker_path(&path);
+                    return None;
+                }
+                return self.open_on(hold, path, leads_to);
+            }
             Ok(picker::Outcome::Page { page, enter }) => {
                 dialog.accept(page, enter);
                 if !enter {
@@ -453,13 +461,9 @@ impl AppState {
             }
         };
         let mode = dialog.mode;
-        let hold = dialog.place.hold().cloned();
         if self.picker_path_busy(&path) {
             self.report_busy_picker_path(&path);
             return None;
-        }
-        if let Some(hold) = hold.filter(|_| mode == picker::Mode::Open) {
-            return self.open_on(hold, path);
         }
         self.modal = None;
         self.field_paste = None;

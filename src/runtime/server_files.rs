@@ -793,6 +793,26 @@ fn a_login_for_the_dialog() {
     ede.press(KeyCode::Esc);
     assert!(ede.first_line().starts_with("Pick an SSH server"));
     assert_eq!(ede.selected(), "silent");
+    // So is another choice: the login was for something else.
+    for address in [false, true] {
+        if address {
+            ede.replace("ssh://silent/notes.txt");
+        }
+        ede.press(KeyCode::Enter);
+        ede.sees("Connecting to silent…");
+        ede.press(KeyCode::Left);
+        ede.sees("Connecting to silent…");
+        if address {
+            ede.write("x");
+            assert_eq!(ede.row("Address"), "ssh://silent/notes.txxt");
+            ede.press(KeyCode::BackTab);
+        } else {
+            ede.press(KeyCode::Up);
+            assert_eq!(ede.selected(), "web1");
+            ede.press(KeyCode::Down);
+        }
+        assert!(ede.first_line().starts_with("Pick an SSH server"));
+    }
     ede.press(KeyCode::Down);
     ede.press(KeyCode::Enter);
     ede.sees("Connection refused");
@@ -810,6 +830,68 @@ fn a_login_for_the_dialog() {
     ede.press(KeyCode::Esc);
     ede.has_closed();
     assert!(!ede.screen().contains('@'));
+}
+
+/// C2 and C18: the dialog stays until the file of an address is found, so that
+/// what is typed meanwhile never goes into it.
+#[test]
+fn an_address_whose_file_is_looked_for() {
+    let Some(desk) = Desk::new() else { return };
+    let notes = desk.remote.write("notes.txt", b"one\n");
+    fs::create_dir(desk.remote.path("site")).unwrap();
+    let address = |name: &str| format!("ssh://web1{}", desk.remote.path(name).display());
+    let own = desk.remote.server.connections();
+    let mut ede = desk.start();
+    ede.command(Command::OpenUrl);
+    ede.sees("web1");
+    for (name, expected) in [
+        ("missing.txt", "Open missing.txt on web1: No such file"),
+        ("site", "Open site on web1: Cannot open this file type"),
+    ] {
+        ede.replace(&address(name));
+        ede.press(KeyCode::Enter);
+        ede.until("nothing was told", |_| {
+            ede.first_line().starts_with(expected)
+        });
+        assert_eq!(ede.row("Address"), format!("ssh://web1HOME/{name}"));
+    }
+    // The login goes on, as another address of the server is likely next.
+    assert_eq!(desk.remote.server.connections(), own + 1);
+    ede.replace(&address("notes.txt"));
+    desk.signal(Signal::SIGSTOP);
+    ede.press(KeyCode::Enter);
+    ede.sees("Opening notes.txt from web1…");
+    ede.write("x");
+    assert!(ede.first_line().starts_with("Pick an SSH server"));
+    assert_eq!(ede.row("Address"), "ssh://web1HOME/notes.txtx");
+    desk.signal(Signal::SIGCONT);
+    ede.press(KeyCode::Enter);
+    ede.until("nothing was told", |_| {
+        ede.first_line() == "Open notes.txtx on web1: No such file"
+    });
+    ede.press(KeyCode::Esc);
+    ede.has_closed();
+    assert!(!ede.screen().contains("@ web1"));
+    // Nothing needs the login any more.
+    ede.until("still connected", |_| {
+        desk.remote.server.connections() == own
+    });
+    assert_eq!(fs::read(&notes).unwrap(), b"one\n");
+}
+
+/// A connection that the dialog made is lost: the window tells that.
+#[test]
+fn a_connection_of_the_dialog_that_is_lost() {
+    let Some(desk) = Desk::new() else { return };
+    let notes = desk.remote.write("notes.txt", b"one\n");
+    let mut ede = desk.start();
+    ede.command(Command::OpenUrl);
+    ede.sees("web1");
+    ede.write(&format!("ssh://web1{}", notes.display()));
+    ede.press(KeyCode::Enter);
+    ede.sees("1 one");
+    desk.remote.server.stop_connections();
+    ede.sees("Connection to web1 lost");
 }
 
 /// C18: a list that takes its time, and what can be done meanwhile.
@@ -998,7 +1080,11 @@ fn a_file_of_another_session_is_saved_on_its_computer() {
     // The file on the server, from a session on this computer.
     ede.command(Command::Quit);
     ede.sees("Unsaved changes");
-    assert!(ede.first_line().ends_with("far.txt on web1"), "{}", ede.screen());
+    assert!(
+        ede.first_line().ends_with("far.txt on web1"),
+        "{}",
+        ede.screen()
+    );
     ede.click("[Save]");
     ede.sees("changed on web1");
     ede.command(Command::SaveAs);
@@ -1020,7 +1106,11 @@ fn a_file_of_another_session_is_saved_on_its_computer() {
     ede.sees("@ web1]");
     ede.command(Command::Quit);
     ede.sees("Unsaved changes");
-    assert!(ede.first_line().ends_with("far.txt on web1"), "{}", ede.screen());
+    assert!(
+        ede.first_line().ends_with("far.txt on web1"),
+        "{}",
+        ede.screen()
+    );
     ede.click("[Discard]");
     ede.until("not the next", |_| !ede.first_line().contains("far.txt"));
     assert!(ede.first_line().ends_with("/near.txt"), "{}", ede.screen());

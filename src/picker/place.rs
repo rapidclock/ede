@@ -237,6 +237,14 @@ impl<'a> At<'a> {
         })
     }
 
+    /// The full path that `path` leads to on the server.
+    pub(super) fn resolve(&self, path: &Path) -> io::Result<PathBuf> {
+        match &self.server {
+            None => Ok(path.to_owned()),
+            Some((_, files)) => files.resolve(path, &self.stop()).map_err(failure),
+        }
+    }
+
     /// Succeeds when there is something of this name, also a link that leads
     /// nowhere.
     pub(super) fn find(&self, path: &Path) -> io::Result<()> {

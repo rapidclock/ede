@@ -159,13 +159,14 @@ text, and cannot close it while the window that reads it is running.
 
 ### Files on a server
 
-**Menu → File → Open Remote…** opens a file on a server over SSH, or a web
+**Menu → File → Open Remote…** opens a file on a server over SSH, or an HTTP(S)
 address (see [Files over HTTP(S)](#files-over-https)). The first step lists the
-targets of **Settings → SSH** and the hosts of your ssh config. Enter or a double
-click logs in with your `ssh` (see [SSH](#ssh) for its questions) and shows the
-files in your home folder there. **Path** takes a full path, a name in the folder
-shown, or `~/…`. **[Change]** goes back to the list of servers. A folder with more
-than 50,000 entries is listed in part; type a name to open any other file in it.
+targets of **Settings → SSH** and the hosts of your ssh config. Enter or a
+double click logs in with your `ssh` (see [SSH](#ssh) for its questions) and
+shows the files in your home folder there. **Path** takes a full path, a name in
+the folder shown, or `~/…`. **[Change]** goes back to the list of servers. A
+folder with more than 50,000 entries is listed in part; type a name to open any
+other file in it.
 
 In place of picking a server you can type an address, also when you start ede:
 
@@ -190,8 +191,8 @@ server. The name of a server's session ends with ` @ ` and the server's name.
 | A file on another server (**Open Remote**) | A new session on that server | A new session on that server |
 | An HTTP(S) address (**Open Remote**) | A tab there | A tab there |
 
-**Follow File** also means this computer, and follows the file in a new local
-session.
+**Follow File** also means a file on this computer. From a server's session it
+follows the file in a new local session.
 
 A tab of a server's file moves only to a session on the same server, and a tab of
 a file on this computer only to a local session. Scratches and HTTP(S) tabs move
@@ -282,15 +283,15 @@ turn it on again. A new delay applies to every open tab. Poll and Refresh are
 also in Tab Details and the **Streams** menu (**Poll Remote Tab**, **Refresh
 Now**).
 
-To edit a remote file, save a local copy: **Save** (Ctrl+S) or **Save As**
-(F4) on a remote tab opens the file browser where Save As starts with no
-file name filled in. Like every Save As, it only creates a new file. The copy
-holds the downloaded bytes unchanged, and the tab, in the same place, becomes
-that editable local file: polling stops and the session restores the file.
-Saving waits until the download and any check have finished; a download that
-failed part-way can be saved, under the title **Save partial download as**.
-**Export Retained Copy** writes the same bytes to a new file and keeps the
-remote tab.
+To edit a file opened over HTTP(S), save a copy of it: **Save** (Ctrl+S) or
+**Save As** (F4) on its tab opens the file browser where Save As starts with
+no file name filled in, on the computer that the session has the files of.
+Like every Save As, it only creates a new file. The copy holds the downloaded
+bytes unchanged, and the tab, in the same place, becomes that editable file:
+polling stops and the session restores the file. Saving waits until the
+download and any check have finished; a download that failed part-way can be
+saved, under the title **Save partial download as**. **Export Retained Copy**
+writes the same bytes to a new file and keeps the remote tab.
 
 Each check sends the `ETag` and `Last-Modified` validators from the copy shown
 to the server that issued them.

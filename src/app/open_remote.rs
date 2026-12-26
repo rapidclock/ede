@@ -2,14 +2,15 @@
 //!
 //! Step 2 lists the files of that server in the dialog of Open, which has the
 //! server as its [`Place`]. A login goes on while the dialog is on screen. The
-//! dialog has the only wish for it, so that it ends when the dialog closes.
+//! dialog has the only wish for it, so that it ends when the dialog closes, or
+//! when the user goes on to something else before the login is through.
 
 use super::*;
 use crate::{
     picker::{Field, FieldEdit as Edit, Place, Request},
     ssh::{
         address::{self, Kind, Server},
-        connections::Hold,
+        connections::{Hold, State},
         hosts::Host,
     },
 };
@@ -29,9 +30,10 @@ pub(crate) struct Row {
 struct Login {
     generation: u64,
     place: Place,
-    /// The file to open then. Without one its home folder is shown.
+    /// The file that the address names.
     path: Option<PathBuf>,
-    result: Option<Result<(), String>>,
+    /// The file to open, or that the home folder is to be shown.
+    result: Option<Result<picker::Outcome, String>>,
 }
 
 /// Step 1 of Open Remote.
@@ -50,16 +52,54 @@ pub(crate) struct Dialog {
     /// The server to select as soon as it is listed.
     wanted: Option<String>,
     login: Option<Login>,
+    /// The last login. It stays when a file did not open, for the next try.
+    hold: Option<Hold>,
+    /// A login was given up, which the worker does not know yet.
+    gave_up: bool,
     click: Option<(usize, u16, Instant)>,
     /// Changes with the rows, so that a press never lands on another server.
     pub(crate) revision: u64,
 }
 
 impl Dialog {
-    /// The server that ede logs in to.
-    pub(crate) fn connecting(&self) -> Option<&str> {
-        let hold = self.login.as_ref()?.place.hold()?;
-        Some(&hold.server().name)
+    /// What the dialog waits for.
+    pub(crate) fn waits_for(&self) -> Option<String> {
+        let login = self.login.as_ref()?;
+        let hold = login.place.hold()?;
+        let server = &hold.server().name;
+        Some(match &login.path {
+            Some(path) if matches!(hold.state(), State::LoggedIn(..)) => {
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                format!("Opening {} from {server}…", name.to_string_lossy())
+            }
+            _ => format!("Connecting to {server}…"),
+        })
+    }
+
+    /// What Enter opens: the address, or this server of the list.
+    fn choice(&self) -> Result<usize, String> {
+        if self.is_typed {
+            Err(self.address.text.clone())
+        } else {
+            Ok(self.highlight)
+        }
+    }
+
+    /// End the login when it is for another choice than `before`.
+    fn has_chosen(&mut self, before: &Result<usize, String>) {
+        if self.choice() != *before {
+            self.gave_up |= self.give_up();
+        }
+    }
+
+    /// End the login that goes on. Whether there was one.
+    fn give_up(&mut self) -> bool {
+        if self.login.take().is_none() {
+            return false;
+        }
+        let is_through = |hold: &Hold| matches!(hold.state(), State::LoggedIn(..));
+        self.hold = self.hold.take().filter(is_through);
+        true
     }
 
     /// The first row on screen.
@@ -171,6 +211,8 @@ impl AppState {
             is_read: false,
             wanted,
             login: None,
+            hold: None,
+            gave_up: false,
             click: None,
             revision: 0,
         };
@@ -272,10 +314,12 @@ impl AppState {
         let Some(Modal::OpenRemote(dialog)) = &mut self.modal else {
             return None;
         };
+        dialog.gave_up = false;
+        dialog.hold = place.hold().cloned();
         dialog.login = Some(Login {
             generation,
             place: place.clone(),
-            path,
+            path: path.clone(),
             result: None,
         });
         self.field_error = None;
@@ -283,7 +327,7 @@ impl AppState {
         Some(Intent::Picker(Request {
             generation,
             place,
-            operation: picker::Operation::LogIn,
+            operation: picker::Operation::LogIn(path),
         }))
     }
 
@@ -292,7 +336,7 @@ impl AppState {
         let Some(Modal::OpenRemote(dialog)) = &mut self.modal else {
             return false;
         };
-        let was_there = dialog.login.take().is_some();
+        let was_there = dialog.give_up();
         self.dirty |= was_there;
         was_there
     }
@@ -303,7 +347,7 @@ impl AppState {
             && let Some(login) = &mut dialog.login
             && login.generation == reply.generation
         {
-            login.result = Some(reply.result.map(drop));
+            login.result = Some(reply.result);
             self.dirty = true;
         }
     }
@@ -313,26 +357,34 @@ impl AppState {
         let Some(Modal::OpenRemote(dialog)) = &mut self.modal else {
             return None;
         };
-        let login = dialog.login.take_if(|login| login.result.is_some())?;
-        if let Some(Err(error)) = login.result {
-            self.field_message(&error);
-            return None;
+        if std::mem::take(&mut dialog.gave_up) {
+            return Some(Intent::CancelPicker);
         }
-        match login.path {
-            Some(path) => {
-                let hold = login.place.hold()?.clone();
-                self.open_on(hold, path)
+        let login = dialog.login.take_if(|login| login.result.is_some())?;
+        match login.result? {
+            Ok(picker::Outcome::Remote(path, leads_to)) => {
+                self.open_on(login.place.hold()?.clone(), path, leads_to)
             }
-            None => self.open_files_of(login.place, PathBuf::new()),
+            Ok(_) => self.open_files_of(login.place, PathBuf::new()),
+            Err(error) => {
+                self.field_message(&error);
+                None
+            }
         }
     }
 
-    /// Close the dialog and open a file of a server.
-    pub(super) fn open_on(&mut self, hold: Hold, path: PathBuf) -> Option<Intent> {
+    /// Close the dialog and open a file of a server, whose path leads to
+    /// `leads_to` there.
+    pub(super) fn open_on(
+        &mut self,
+        hold: Hold,
+        path: PathBuf,
+        leads_to: PathBuf,
+    ) -> Option<Intent> {
         self.modal = None;
         self.field_paste = None;
         self.field_submit = None;
-        self.tab_change(Action::OpenOnServer(hold, vec![path]))
+        self.tab_change(Action::OpenOnServer(hold, path, leads_to))
     }
 
     /// Enter or Open: use the address, or the selected server.
@@ -410,8 +462,10 @@ impl AppState {
         let Some(Modal::OpenRemote(dialog)) = &mut self.modal else {
             return false;
         };
+        let before = dialog.choice();
         let result = dialog.address.edit(edit);
         dialog.is_typed = true;
+        dialog.has_chosen(&before);
         self.field_error = result.err().map(Into::into);
         self.dirty = true;
         result.is_ok()
@@ -438,8 +492,10 @@ impl AppState {
         let is_second = dialog.click.take().is_some_and(|(first, y, at)| {
             (first, y) == (row, line) && now.duration_since(at) <= CLICK_INTERVAL
         });
+        let before = dialog.choice();
         dialog.highlight = row;
         dialog.is_typed = false;
+        dialog.has_chosen(&before);
         dialog.click = (!is_second).then_some((row, line, now));
         self.focus = Some(Control::ServerList);
         self.dirty = true;
@@ -516,12 +572,14 @@ impl AppState {
         if dialog.rows.is_empty() {
             return;
         }
+        let before = dialog.choice();
         let was_there = !dialog.is_typed;
         if was_there {
             let last = dialog.rows.len() - 1;
             dialog.highlight = dialog.highlight.saturating_add_signed(delta).min(last);
         }
         dialog.is_typed = false;
+        dialog.has_chosen(&before);
         dialog.click = None;
         self.focus = Some(Control::ServerList);
         self.dirty = true;

@@ -79,14 +79,15 @@ struct Made {
     before: Option<Id>,
 }
 
-/// Files that the user wants to open, before there are tabs for them.
+/// The files that were named at launch, before there are tabs for them.
 struct Look {
     hold: Hold,
     paths: Vec<PathBuf>,
     /// Begins once the server is there. The result tells for each path where
     /// it leads to.
     task: Option<Task<Vec<Result<PathBuf, Error>>>>,
-    made: Option<Made>,
+    /// The session that the launch has made for them.
+    made: Made,
 }
 
 /// How far a download is.
@@ -125,6 +126,8 @@ pub(super) struct Servers {
     connections: Option<Connections>,
     /// The servers in use. A connection stays as long as a session is on it.
     holds: Vec<Hold>,
+    /// The servers that sessions are on, as the catalog had them last.
+    in_catalog: Vec<Server>,
     /// The last change of the connections that was looked at.
     seen: u64,
     /// The servers that were connected then.
@@ -149,11 +152,22 @@ impl Servers {
             Some(place) => place,
             None => {
                 let hold = self.connections.as_ref()?.hold(server);
-                self.holds.push(hold);
+                self.keep(hold);
                 self.holds.len() - 1
             }
         };
         self.holds.get(place)
+    }
+
+    /// Keep this connection. A dialog can have logged in already, and its end
+    /// is told like that of any other.
+    fn keep(&mut self, hold: Hold) {
+        if !self.connected.contains(&hold) && matches!(hold.state(), State::LoggedIn(..)) {
+            self.connected.push(hold.clone());
+        }
+        if !self.holds.contains(&hold) {
+            self.holds.push(hold);
+        }
     }
 
     /// Whether the window can use servers at all.
@@ -208,13 +222,21 @@ fn amount(done: u64, total: u64) -> String {
 }
 
 impl Coordinator {
-    /// Let go of the connections that nothing needs any more: `servers` are
-    /// those that sessions are on.
-    pub(super) fn keep_servers(&mut self, servers: &[Server]) {
+    /// `servers` are those that sessions are on now.
+    pub(super) fn keep_servers(&mut self, servers: Vec<Server>) {
+        self.servers.in_catalog = servers;
+        self.release_servers();
+    }
+
+    /// Let go of the connections that nothing needs any more.
+    fn release_servers(&mut self) {
         let here = self.session_server();
         let saving = self.saving.iter().map(|save| &save.intent);
         let saves = saving.chain(&self.saves);
-        let mut needed: Vec<&Server> = servers.iter().chain(here.as_deref()).collect();
+        let mut needed: Vec<&Server> = self.servers.in_catalog.iter().collect();
+        needed.extend(here.as_deref());
+        // A session can be younger than what the catalog said.
+        needed.extend(self.tabs.iter().filter_map(|tab| tab.server.as_deref()));
         needed.extend(saves.filter_map(|intent| intent.server.as_deref()));
         needed.extend(self.servers.looks.iter().map(|look| look.hold.server()));
         let is_needed = |hold: &Hold| {
@@ -323,28 +345,43 @@ impl Coordinator {
         };
         let server = files.address.server(kind);
         self.create_and_attach(String::new(), None, Some(server.clone()))?;
-        let made = self.session_scope();
-        self.open_on_server(connections.hold(&server), files.paths, made);
-        Ok(())
-    }
-
-    /// Open files of a server for the user. They come into the session on
-    /// screen when that is on the same server, and otherwise into a new one.
-    /// `made` is the session that the launch has made for them, if it did.
-    pub(super) fn open_on_server(&mut self, hold: Hold, paths: Vec<PathBuf>, made: Option<Id>) {
-        if !self.servers.holds.contains(&hold) {
-            self.servers.holds.push(hold.clone());
-        }
+        let session = self.session_scope().ok_or(Error::InvalidRange)?;
+        let hold = connections.hold(&server);
+        self.servers.keep(hold.clone());
         hold.login();
         self.servers.looks.push(Look {
             hold,
-            paths,
+            paths: files.paths,
             task: None,
-            made: made.map(|session| Made {
+            made: Made {
                 session,
                 before: None,
-            }),
+            },
         });
+        Ok(())
+    }
+
+    /// Open the file `path` of a server, which leads to `leads_to` there, for
+    /// the user. It comes into the session on screen when that is on the same
+    /// server, and otherwise into a new one.
+    pub(super) fn open_there(
+        &mut self,
+        hold: Hold,
+        path: PathBuf,
+        leads_to: PathBuf,
+    ) -> Result<(), Error> {
+        let server = hold.server().clone();
+        self.servers.keep(hold);
+        let mut made = None;
+        match self.open_on(&server, &path, &leads_to, &mut made) {
+            Ok(tab) => self.switch_tab(tab),
+            Err(error) => {
+                self.server_open_error(&server, &path, &error);
+                self.leave_made(made)?;
+                self.release_servers();
+                Ok(())
+            }
+        }
     }
 
     /// Go on with everything that waits for a server. Whether anything changed.
@@ -438,31 +475,51 @@ impl Coordinator {
         look: Look,
         found: Result<Vec<Result<PathBuf, Error>>, Error>,
     ) -> Result<(), Error> {
-        let server = look.hold.server().clone();
-        let mut made = look.made;
+        let Look {
+            hold, paths, made, ..
+        } = look;
+        let server = hold.server();
         let found = match found {
             Ok(found) => found,
             Err(error) => {
                 self.event(Event::OpenFailed(error.to_string()));
-                return self.leave_made(made);
+                self.leave_made(Some(made))?;
+                self.release_servers();
+                return Ok(());
             }
         };
-        let mut shown = None;
-        for (path, leads_to) in look.paths.into_iter().zip(found) {
+        let mut first = None;
+        for (path, leads_to) in paths.into_iter().zip(found) {
+            let mut made = Some(made);
             let opened =
-                leads_to.and_then(|leads_to| self.open_on(&server, &path, &leads_to, &mut made));
+                leads_to.and_then(|leads_to| self.open_on(server, &path, &leads_to, &mut made));
             match opened {
-                Ok(tab) => shown = shown.or(Some(tab)),
-                Err(error) => self.server_open_error(&server, &path, &error),
+                Ok(tab) => first = first.or(Some(tab)),
+                Err(error) => self.server_open_error(server, &path, &error),
             }
         }
-        match shown {
-            Some(tab) => self.switch_tab(tab),
-            None => self.leave_made(made),
+        let Some(first) = first else {
+            self.leave_made(Some(made))?;
+            self.release_servers();
+            return Ok(());
+        };
+        // A login takes its time. Whoever writes something else by now goes on
+        // with that.
+        if self.tab.screen.modified || self.session_scope() != Some(made.session) {
+            let label = self.tabs.with_id(first).map(|tab| tab.label.clone());
+            let name = &server.name;
+            self.event(Event::Notice(format!(
+                "{} is open in its Session on {name}",
+                label.as_deref().unwrap_or_default()
+            )));
+            return Ok(());
         }
+        self.switch_tab(first)
     }
 
-    /// The tab for the file `path` of a server, which leads to `leads_to`.
+    /// The tab for the file `path` of a server, which leads to `leads_to`. It
+    /// comes into the session that was `made` for it, or that this makes when
+    /// the one on screen is not on the server.
     fn open_on(
         &mut self,
         server: &Server,
@@ -470,16 +527,13 @@ impl Coordinator {
         leads_to: &Path,
         made: &mut Option<Made>,
     ) -> Result<TabId, Error> {
-        let is_here = |this: &Self| {
-            let here = this.session_server();
-            here.is_some_and(|here| here.has_same_login(server))
-        };
-        if !is_here(self) {
+        let here = self.session_server();
+        if made.is_none() && !here.is_some_and(|here| here.has_same_login(server)) {
             let before = self.session_scope();
             self.create_and_attach(String::new(), None, Some(server.clone()))?;
             *made = self.session_scope().map(|session| Made { session, before });
         }
-        let scope = self.session_scope();
+        let scope = made.map_or_else(|| self.session_scope(), |made| Some(made.session));
         let mut tabs = self.tabs.iter().filter(|tab| tab.scope == scope);
         let is_it = |tab: &&Tab| {
             self.file_of(tab).is_some_and(|open| {
@@ -495,7 +549,7 @@ impl Coordinator {
             return Ok(open);
         }
         let next = self.next_tab;
-        self.add_named(path, false)?;
+        self.add_named_in_scope(path, false, scope, Some(Arc::new(server.clone())))?;
         let tab = TabId(self.next_tab);
         debug_assert_eq!(self.next_tab, next + 1, "one new tab");
         self.servers.new.push(NewTab { tab, made: *made });
@@ -581,6 +635,8 @@ impl Coordinator {
                     changed = true;
                 }
                 Some(state) if state.screen.document.is_some() => {}
+                // It has been there for a while, and stays for the user.
+                Some(_) if self.is_unconnected(new.tab).is_some() => {}
                 Some(_) => self.servers.new.push(new),
             }
         }
@@ -607,6 +663,7 @@ impl Coordinator {
             None => self.open_error(&path, error),
         }
         self.leave_made(new.made)?;
+        self.release_servers();
         Ok(true)
     }
 

@@ -4,9 +4,12 @@ use super::*;
 use crate::{
     editor::{
         search::{Operation, SearchRequest},
-        shared::{MoveRequest, PlacementRequest, Shared},
+        shared::{
+            DeleteRequest, EntryKind, EntryRequest, MoveRequest, PlacementRequest, Shared, identify,
+        },
         tests::{contents, coordinator},
     },
+    picker,
     recovery::{
         Options,
         catalog::{Placement, registry::PlaceTo},
@@ -39,6 +42,19 @@ fn web1() -> Server {
     Server::picked("web1", Kind::Target)
 }
 
+/// What the dialog does with this path once it is logged in.
+fn found(hold: Hold, path: &Path) -> io::Result<Action> {
+    let request = picker::Request {
+        generation: 0,
+        place: picker::Place::server(hold.clone()),
+        operation: picker::Operation::LogIn(Some(path.to_owned())),
+    };
+    match picker::read(&request, &Cancellation::default())? {
+        picker::Outcome::Remote(path, leads_to) => Ok(Action::OpenOnServer(hold, path, leads_to)),
+        _ => panic!("another answer"),
+    }
+}
+
 impl Setup {
     pub fn new() -> Option<Self> {
         Some(Self::with(Remote::new()?))
@@ -62,8 +78,8 @@ impl Setup {
     /// Open this file in a window of this setup, and wait for its text.
     pub fn open(&self, local: &mut Coordinator, path: &Path) {
         let hold = local.servers.connections.as_ref().unwrap().hold(&web1());
-        let open = Action::OpenOnServer(hold, vec![path.to_owned()]);
-        local.action(open).unwrap();
+        hold.logged_in();
+        local.action(found(hold, path).unwrap()).unwrap();
         let until = deadline();
         while local.tab.screen.path.as_deref() != Some(path) || local.tab.screen.loading {
             assert!(Instant::now() < until, "{}", local.tab.screen.message);
@@ -99,6 +115,12 @@ impl Setup {
         }
     }
 
+    /// How many connections the window has.
+    fn connections(&self) -> usize {
+        // One is the test's own.
+        self.remote.server.connections() - 1
+    }
+
     /// How often this test logged in.
     fn logins(&self) -> usize {
         self.remote.server.logins() - self.logins
@@ -123,7 +145,8 @@ impl Window {
         }
     }
 
-    /// Open files as the dialog does, and wait until that has ended.
+    /// Open files as the dialog does, one after another, and wait until that has
+    /// ended.
     #[track_caller]
     fn open(&mut self, paths: &[&Path]) {
         self.open_on(&web1(), paths);
@@ -131,10 +154,22 @@ impl Window {
 
     #[track_caller]
     fn open_on(&mut self, server: &Server, paths: &[&Path]) {
-        let hold = self.connections.hold(server);
-        let paths = paths.iter().map(|path| path.to_path_buf()).collect();
-        self.act(Action::OpenOnServer(hold, paths));
-        self.settled();
+        for path in paths {
+            let hold = self.connections.hold(server);
+            hold.logged_in();
+            self.act(found(hold, path).unwrap());
+            self.settled();
+        }
+    }
+
+    /// Start with these files of web1.
+    #[track_caller]
+    fn launch(&mut self, paths: &[&Path]) {
+        let files = OnServer {
+            address: address::parse("ssh://web1/x".as_ref()).unwrap(),
+            paths: paths.iter().map(|path| path.to_path_buf()).collect(),
+        };
+        self.local.start_on_server(files).unwrap();
     }
 
     #[track_caller]
@@ -290,21 +325,39 @@ fn a_file_that_does_not_open_leaves_no_session() {
     let notes = setup.remote.write("notes.txt", b"one\n");
     let mut window = setup.window();
     let first = window.session();
-    for (path, expected) in [
-        (&missing, "Open missing on web1: No such file"),
-        (&folder, "Open folder on web1: Cannot open this file type"),
-        (&binary, "Open binary on web1: Cannot open binary file"),
+    window.open(&[&binary]);
+    let told = window.told();
+    let expected = "Open binary on web1: Cannot open binary file";
+    assert!(told.len() == 1 && told[0].starts_with(expected), "{told:?}");
+    assert_eq!((window.session(), window.sessions()), (first, 1));
+    // Nobody needs the login any more.
+    window.until("still connected", |_| setup.connections() == 0);
+
+    // At launch one of several is enough for a session.
+    for (paths, expected) in [
+        (vec![&*missing], "Open missing on web1: No such file"),
+        (
+            vec![&folder],
+            "Open folder on web1: Cannot open this file type",
+        ),
+        (
+            vec![&binary],
+            "Open binary on web1: Cannot open binary file",
+        ),
     ] {
-        window.open(&[path]);
+        window.launch(&paths);
+        assert_eq!(window.sessions(), 2);
+        window.settled();
         let told = window.told();
         assert!(told.len() == 1 && told[0].starts_with(expected), "{told:?}");
-        assert_eq!((window.session(), window.sessions()), (first, 1));
+        assert_eq!(window.sessions(), 1);
+        window.until("still connected", |_| setup.connections() == 0);
     }
-    // One of several is enough for a session.
-    window.open(&[&missing, &binary, &notes]);
+    window.launch(&[&missing, &binary, &notes]);
+    window.settled();
+    window.until("not the next", |window| window.tabs() == ["notes.txt"]);
     assert_eq!(window.text(), "one\n");
     assert_eq!(window.told().len(), 2);
-    assert_eq!(window.tabs(), ["notes.txt"]);
     let second = window.session();
     window.open(&[&binary]);
     assert_eq!(window.tabs(), ["notes.txt"]);
@@ -318,14 +371,100 @@ fn a_login_that_fails_leaves_no_session() {
     let Some(setup) = Setup::new() else { return };
     let notes = setup.remote.write("notes.txt", b"one\n");
     let mut window = setup.window();
-    let first = window.session();
     // Its key was replaced, so ssh refuses it.
     setup.remote.server.replace_host_key();
-    window.open(&[&notes]);
+    window.launch(&[&notes]);
+    window.settled();
     let told = window.told();
     let expected = "so ssh refused to connect.";
     assert!(told.len() == 1 && told[0].ends_with(expected), "{told:?}");
-    assert_eq!((window.session(), window.sessions()), (first, 1));
+    assert_eq!(window.sessions(), 1);
+    window.until("still used", |window| !window.local.servers.are_used());
+    window.close();
+}
+
+/// A login at launch takes its time, and the user goes on meanwhile. The files
+/// come where they belong, and take nothing away from the user.
+#[test]
+fn files_that_come_late_do_not_disturb() {
+    let Some(setup) = Setup::new() else { return };
+    let one = setup.remote.write("one.txt", b"one\n");
+    let two = setup.remote.write("two.txt", b"two\n");
+    let mut window = setup.window();
+    let first = window.session();
+    // In the session that waits for them.
+    window.launch(&[&one, &two]);
+    let made = window.session();
+    window.act(Action::New);
+    window.insert("mine");
+    window.settled();
+    assert_eq!(window.text(), "mine");
+    assert_eq!(window.tabs(), ["Untitled 2", "one.txt", "two.txt"]);
+    assert_eq!(window.told(), ["one.txt is open in its Session on web1"]);
+
+    // In another session.
+    window.launch(&[&one]);
+    let waits = window.session();
+    window.act(Action::SelectSession(first));
+    window.settled();
+    assert_eq!((window.session(), window.sessions()), (first, 3));
+    assert_eq!(window.told(), ["one.txt is open in its Session on web1"]);
+    assert_eq!(window.tabs(), [""; 0]);
+    window.act(Action::SelectSession(waits));
+    window.until("no text", |window| window.message().starts_with("Opened"));
+    assert_eq!(window.text(), "one\n");
+    assert_ne!(waits, made);
+    window.close();
+}
+
+/// A file of a launch that was never looked at stays when the connection is
+/// lost and can not be made again.
+#[test]
+fn a_file_of_a_launch_stays_without_a_connection() {
+    let Some(setup) = Setup::new() else { return };
+    let one = setup.remote.write("one.txt", b"one\n");
+    let two = setup.remote.write("two.txt", b"two\n");
+    let mut window = setup.window();
+    window.launch(&[&one, &two]);
+    window.settled();
+    assert_eq!(window.text(), "one\n");
+    setup.remote.server.stop_connections();
+    window.until("not lost", |window| {
+        let state = window.local.servers.state(&web1());
+        matches!(state, State::Down(_))
+    });
+    let told = window.told();
+    assert!(told[0].starts_with("Connection to web1 lost"), "{told:?}");
+    setup.remote.server.replace_host_key();
+    let tab = window.tab("two.txt");
+    window.act(Action::Switch(tab));
+    window.act(Action::Connect(tab));
+    window.settled();
+    assert_eq!(window.tabs(), ["one.txt", "two.txt"]);
+    assert_eq!(window.local.tab.screen.tab, Some(tab));
+    window.close();
+}
+
+/// The dialog has logged in, and the window did not see that. The end of the
+/// connection is told nevertheless.
+#[test]
+fn the_end_of_a_login_of_the_dialog_is_told() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    let mut window = setup.window();
+    let hold = window.connections.hold(&web1());
+    hold.logged_in();
+    window.local.poll_background();
+    window.act(found(hold, &notes).unwrap());
+    window.settled();
+    assert_eq!(window.told(), [""; 0]);
+    setup.remote.server.stop_connections();
+    let mut told = Vec::new();
+    window.until("nothing told", |window| {
+        told.extend(window.told());
+        !told.is_empty()
+    });
+    assert!(told[0].starts_with("Connection to web1 lost"), "{told:?}");
     window.close();
 }
 
@@ -923,6 +1062,71 @@ fn a_save_here_does_not_wait_for_a_server() {
     window.close();
 }
 
+/// A file of a server can have the path of one on this computer. What the user
+/// does to that one is not about its tab.
+#[test]
+fn a_file_here_with_the_same_path_is_another_one() {
+    let Some(setup) = Setup::new() else { return };
+    let folder = setup.remote.path("site");
+    fs::create_dir(&folder).unwrap();
+    let notes = setup.remote.write("site/notes.txt", b"one\n");
+    let mut window = setup.window();
+    window.open(&[&notes]);
+    window.insert("mine ");
+    // Once in the window that has the tab, and once in another one.
+    let mut other = setup.window();
+    let mut far = (window.session(), window.tab("notes.txt"));
+    let mut name = "notes.txt";
+    let path_of = |window: &Window, tab| {
+        let tab = window.local.tabs.with_id(tab).unwrap();
+        window.local.file_on_server(tab).unwrap().1.to_owned()
+    };
+    for to in ["renamed.txt", "again.txt"] {
+        let window = if name == "notes.txt" {
+            &mut window
+        } else {
+            &mut other
+        };
+        window.act(Action::OpenFolder(folder.clone()));
+        window.act(Action::FolderEntry(EntryRequest {
+            id: 1,
+            kind: EntryKind::Rename {
+                from: folder.join(name),
+                name: to.into(),
+            },
+            location: None,
+        }));
+        window.until("not renamed", |_| folder.join(to).exists());
+        assert!(!folder.join(name).exists());
+        name = to;
+    }
+    // Nothing is unsaved here, so nothing is asked.
+    fs::write(&notes, "one\n").unwrap();
+    for window in [&mut window, &mut other] {
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(&notes, "one\n").unwrap();
+        window.act(Action::FolderDelete(DeleteRequest {
+            id: 1,
+            path: folder.clone(),
+            root: setup.remote.path(""),
+            identity: identify(&folder).unwrap(),
+            confirmed: None,
+        }));
+        window.until("not deleted", |_| !folder.exists());
+        window.settled();
+    }
+    assert_eq!(path_of(&window, far.1), notes);
+    window.act(Action::SelectSession(far.0));
+    window.settled();
+    assert_eq!(window.text(), "mine one\n");
+    assert_eq!(window.tabs(), ["notes.txt"]);
+    other.act(Action::SelectSession(far.0));
+    far.1 = other.tab("notes.txt");
+    assert_eq!(path_of(&other, far.1), notes);
+    other.close();
+    window.close();
+}
+
 /// Closing the tab of a file that is still being read stops that.
 #[test]
 fn closing_a_tab_that_loads_cancels_it() {
@@ -939,8 +1143,9 @@ fn closing_a_tab_that_loads_cancels_it() {
         Ok(())
     });
     for escape in [false, true] {
+        let open = found(hold.clone(), &notes).unwrap();
         let closed = gate.lock().unwrap();
-        window.act(Action::OpenOnServer(hold.clone(), vec![notes.clone()]));
+        window.act(open);
         window.until("no tab", |window| {
             window.message() == "Opening notes.txt from web1…"
         });

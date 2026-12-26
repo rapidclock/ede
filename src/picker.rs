@@ -4,7 +4,11 @@ mod field;
 mod path;
 mod place;
 
-use crate::{document::Cancellation, input::CLICK_INTERVAL, text::safe};
+use crate::{
+    document::{Cancellation, Error},
+    input::CLICK_INTERVAL,
+    text::safe,
+};
 use place::{At, Kind, NoConnection};
 use std::{
     collections::BTreeSet,
@@ -133,8 +137,9 @@ pub(crate) enum Inspect {
 /// A revocable operation on either native paths or editable text.
 #[derive(Clone, Debug)]
 pub(crate) enum Operation {
-    /// Wait for the login that the user began.
-    LogIn,
+    /// Wait for the login that the user began, and look for the file of an
+    /// address.
+    LogIn(Option<PathBuf>),
     Browse {
         /// No path stands for the home folder.
         directory: PathBuf,
@@ -204,6 +209,8 @@ pub(crate) enum Outcome {
         last: Option<Tint>,
     },
     File(PathBuf),
+    /// A file of a server to open, and where its path leads to there.
+    Remote(PathBuf, PathBuf),
     /// A listable folder chosen with Open Folder.
     Folder(PathBuf),
 }
@@ -257,7 +264,14 @@ impl Picker {
                         let reason = safe(&error.to_string());
                         let path = match &request.operation {
                             _ if NoConnection::is(&error) => return reason,
-                            Operation::LogIn => return reason,
+                            Operation::LogIn(None) => return reason,
+                            Operation::LogIn(Some(path)) => {
+                                let name = path.file_name().unwrap_or(path.as_os_str());
+                                let name = safe(&name.to_string_lossy());
+                                let server = request.place.hold();
+                                let server = server.map_or("", |hold| &hold.server().name);
+                                return format!("Open {name} on {server}: {reason}");
+                            }
                             Operation::Browse { directory, .. } => directory.to_string_lossy(),
                             Operation::Inspect { draft, .. } => draft.as_str().into(),
                             Operation::Activate(path, _)
@@ -336,6 +350,23 @@ impl Drop for Picker {
 /// Dispatch filesystem operations on the picker thread.
 pub(crate) fn read(request: &Request, cancel: &Cancellation) -> io::Result<Outcome> {
     let at = &request.place.at(cancel)?;
+    let opens = match &request.operation {
+        Operation::LogIn(path) => path.is_some(),
+        Operation::Activate(_, mode) | Operation::Inspect { mode, .. } => *mode == Mode::Open,
+        _ => false,
+    };
+    match read_at(at, request)? {
+        // The window opens it without asking the server once more. Until then
+        // the dialog is there, and takes what the user does.
+        Outcome::File(path) if at.is_remote() && opens => {
+            let leads_to = at.resolve(&path)?;
+            Ok(Outcome::Remote(path, leads_to))
+        }
+        outcome => Ok(outcome),
+    }
+}
+
+fn read_at(at: &At, request: &Request) -> io::Result<Outcome> {
     // Whoever goes into a folder sees it as it is now.
     let is_look = matches!(
         request.operation,
@@ -355,7 +386,11 @@ pub(crate) fn read(request: &Request, cancel: &Cancellation) -> io::Result<Outco
         })
     };
     match &request.operation {
-        Operation::LogIn => Ok(Outcome::LoggedIn),
+        Operation::LogIn(None) => Ok(Outcome::LoggedIn),
+        Operation::LogIn(Some(path)) => match at.kind(path)? {
+            Kind::File => Ok(Outcome::File(path.clone())),
+            _ => Err(io::Error::other(Error::UnsupportedType.to_string())),
+        },
         Operation::Browse {
             directory,
             page,
@@ -665,7 +700,7 @@ impl Dialog {
             Operation::Parent(_) => true,
             // The row says whether it is a folder.
             Operation::Activate(..) => self.row(self.highlight).is_some_and(|row| !row.file),
-            Operation::LogIn | Operation::Inspect { .. } | Operation::Folder(_) => false,
+            Operation::LogIn(_) | Operation::Inspect { .. } | Operation::Folder(_) => false,
         }
     }
 

@@ -111,8 +111,8 @@ pub(super) fn render(
     let edges = Rect::new(overlay.x + 1, inner.y, overlay.width - 2, 1);
     let (text, style) = if let Some(error) = &app.field_error {
         (safe(error), PICKER_ERROR_STYLE)
-    } else if let Some(name) = dialog.connecting() {
-        (format!("Connecting to {}…", safe(name)), Style::new())
+    } else if let Some(text) = dialog.waits_for() {
+        (safe(&text), Style::new())
     } else {
         (HELP.into(), DIM)
     };

@@ -305,9 +305,10 @@ pub(crate) enum Action {
     Paste(Arc<Spool>),
     FieldPaste(Arc<Spool>, u64),
     Open(PathBuf),
-    /// Open files of a server. They come into the session on screen when that is
-    /// on the same server, and otherwise into a new one.
-    OpenOnServer(Hold, Vec<PathBuf>),
+    /// Open a file of a server, whose path leads to the second one there. It
+    /// comes into the session on screen when that is on the same server, and
+    /// otherwise into a new one.
+    OpenOnServer(Hold, PathBuf, PathBuf),
     /// Log in to the server of a tab that is not connected, and load the tab.
     Connect(TabId),
     Follow(PathBuf),
@@ -532,10 +533,7 @@ impl Action {
             | Self::Save(Some(path))
             | Self::SaveConflictCopy(_, path)
             | Self::SaveGuard(_, Some(path)) => path.capacity(),
-            Self::OpenOnServer(_, paths) => paths
-                .iter()
-                .map(|path| path.capacity() + size_of::<PathBuf>())
-                .sum(),
+            Self::OpenOnServer(_, path, leads_to) => path.capacity() + leads_to.capacity(),
             Self::ForTab(_, action) => action.bytes(),
             _ => 0,
         }) + 128
@@ -2764,7 +2762,9 @@ impl Coordinator {
                 self.open_in_local_session(&path)?;
             }
             Action::Open(path) => self.open_and_show(&path)?,
-            Action::OpenOnServer(hold, paths) => self.open_on_server(hold, paths, None),
+            Action::OpenOnServer(hold, path, leads_to) => {
+                self.open_there(hold, path, leads_to)?;
+            }
             Action::Connect(tab) => self.connect(tab)?,
             Action::OpenSavedVersion(conflict) => self.open_saved_version(conflict)?,
             Action::SaveConflictCopy(conflict, path) => self.save_conflict_copy(conflict, path)?,

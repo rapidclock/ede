@@ -304,12 +304,12 @@ impl Shared {
         })
     }
 
-    /// Where this Instance keeps its working files.
     /// The server that the session on screen is on.
     pub(super) fn server(&self) -> Option<&Server> {
         self.selected.as_ref()?.server.as_ref()
     }
 
+    /// Where this Instance keeps its working files.
     pub(super) fn work(&self) -> &Path {
         &self.profile.work
     }
@@ -1716,7 +1716,7 @@ impl Coordinator {
                 }) => {
                     shared.failures = 0;
                     if let Some(servers) = servers {
-                        self.keep_servers(&servers);
+                        self.keep_servers(servers);
                     }
                     changed |= self.follow_parked_renames(&rows)?;
                     changed |= self.release_departed(&absent, rows)?;
