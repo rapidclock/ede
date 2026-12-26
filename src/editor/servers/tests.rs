@@ -21,7 +21,8 @@ use crate::{
     search::Query,
     ssh::{
         address::{self, Kind},
-        files::tests::Remote,
+        connections::News,
+        files::{Step, tests::Remote},
         test_server::config,
     },
     test_support::deadline,
@@ -242,7 +243,70 @@ impl Window {
             | Event::TabOpenFailed(_, text) => Some(text),
             _ => None,
         });
-        texts.collect()
+        let mut texts: Vec<_> = texts.collect();
+        texts.extend(std::iter::from_fn(|| self.connections.news()).filter_map(
+            |news| match news {
+                News::Told(text) => Some(text),
+                _ => None,
+            },
+        ));
+        texts
+    }
+
+    /// The server goes away for a while, and ede notices it.
+    #[track_caller]
+    fn lose(&mut self, setup: &Setup) {
+        setup.remote.server.go();
+        self.until("not lost", |window| {
+            matches!(
+                window.away(),
+                Some(Away::Reconnecting { next: Some(_), .. })
+            )
+        });
+    }
+
+    fn away(&self) -> Option<Away> {
+        self.connections.away(&web1())
+    }
+
+    /// The server is back, and ede tries at once.
+    #[track_caller]
+    fn come_back(&mut self, setup: &Setup) {
+        setup.remote.server.come_back();
+        self.until("not back", |window| match window.away() {
+            None => true,
+            Some(away) => {
+                if let Away::Reconnecting {
+                    next: Some(next), ..
+                } = away
+                {
+                    window.connections.pass(next);
+                }
+                false
+            }
+        });
+    }
+
+    /// Ask for a save, and do not wait for it.
+    fn ask_to_save(&mut self) {
+        self.act(Action::Save(None));
+        self.local.poll_background();
+    }
+
+    #[track_caller]
+    fn saved(&mut self) {
+        self.until("not saved", |window| {
+            window.local.saving.is_none() && window.local.saves.is_empty()
+        });
+    }
+
+    /// The tabs whose saves have ended since the last time, with the results.
+    fn results(&self) -> Vec<(TabId, SaveResult)> {
+        let results = self.inbox.try_iter().filter_map(|event| match event {
+            Event::Saved(tab, result, _) => Some((tab, result)),
+            _ => None,
+        });
+        results.collect()
     }
 
     fn close(self) {
@@ -432,20 +496,42 @@ fn a_file_of_a_launch_stays_without_a_connection() {
     window.launch(&[&one, &two]);
     window.settled();
     assert_eq!(window.text(), "one\n");
-    setup.remote.server.stop_connections();
-    window.until("not lost", |window| {
-        let state = window.local.servers.state(&web1());
-        matches!(state, State::Down(_))
-    });
+    setup.remote.server.replace_host_key();
+    window.lose(&setup);
     let told = window.told();
     assert!(told[0].starts_with("Connection to web1 lost"), "{told:?}");
-    setup.remote.server.replace_host_key();
     let tab = window.tab("two.txt");
     window.act(Action::Switch(tab));
-    window.act(Action::Connect(tab));
-    window.settled();
+    let waits = |text: &'static str| move |window: &mut Window| window.message() == text;
+    window.until("does not wait", waits("Waiting for web1…"));
+    setup.remote.server.come_back();
+    let hold = window.connections.hold(&web1());
+    window.connections.pass(hold.next_try());
+    window.until(
+        "does not need the user",
+        waits("Waiting for web1. Use Reconnect."),
+    );
+    // The user's own login fails too, and says why.
+    window.told();
+    window.act(Action::Reconnect(web1()));
+    window.until("not ended", |window| {
+        matches!(window.away(), Some(Away::NeedsUser(_)))
+    });
     assert_eq!(window.tabs(), ["one.txt", "two.txt"]);
     assert_eq!(window.local.tab.screen.tab, Some(tab));
+    assert!(matches!(
+        window.connections.news(),
+        Some(News::KeyChanged { .. })
+    ));
+    // ssh knows the new key now.
+    let known = setup.remote.fixture.home.join("known");
+    setup
+        .remote
+        .server
+        .make_known(&known, &setup.remote.server.host());
+    window.act(Action::Reconnect(web1()));
+    window.settled();
+    assert_eq!(window.text(), "two\n");
     window.close();
 }
 
@@ -532,29 +618,6 @@ fn a_session_that_comes_back_waits_for_the_user() {
     window.local.publish();
     assert_eq!(window.local.tab.screen.unconnected, None);
     assert_eq!(setup.logins(), 2);
-    window.close();
-}
-
-/// Until stage 08: a lost connection is told once, and the next save logs in.
-#[test]
-fn a_save_connects_again() {
-    let Some(setup) = Setup::new() else { return };
-    let notes = setup.remote.write("notes.txt", b"one\n");
-    let mut window = setup.window();
-    window.open(&[&notes]);
-    window.insert("more ");
-    setup.remote.server.stop_connections();
-    window.until("the loss was not told", |window| {
-        !window.local.servers.connected.iter().any(|_| true)
-    });
-    let told = window.told();
-    let is_loss = |text: &String| text.starts_with("Connection to web1 lost: ");
-    assert!(told.len() == 1 && told.iter().all(is_loss), "{told:?}");
-    assert_eq!(window.text(), "more one\n");
-    window.save(None);
-    assert_eq!(window.message(), "Saved notes.txt to web1");
-    assert_eq!(fs::read(&notes).unwrap(), b"more one\n");
-    assert_eq!((window.told(), setup.logins()), (Vec::new(), 2));
     window.close();
 }
 
@@ -1212,4 +1275,621 @@ fn the_amount_that_is_here_has_one_decimal() {
     ] {
         assert_eq!(amount(done, total), expected);
     }
+}
+
+/// C2 (stage 8): without its server the user goes on writing, and nothing is
+/// lost when the connection is back.
+#[test]
+fn a_dropped_connection_changes_nothing_about_a_tab() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.write("notes.txt", b"one two\n");
+    let mut window = setup.window();
+    window.open(&[&notes]);
+    window.insert("a ");
+    let began = Instant::now();
+    window.lose(&setup);
+    assert!(began.elapsed() < Duration::from_secs(2));
+    assert_eq!(
+        window.told(),
+        ["Connection to web1 lost: the server closed the connection. Reconnecting…"]
+    );
+    window.insert("b ");
+    assert_eq!(window.text(), "a b one two\n");
+    window.act(Action::Command(Command::Undo));
+    assert_eq!(window.text(), "a one two\n");
+    window.act(Action::Command(Command::Redo));
+    window.act(search("two", false));
+    window.until("it did not end", |window| !window.local.search.busy());
+    let found: Vec<_> = window
+        .local
+        .search
+        .status
+        .outcomes
+        .iter()
+        .map(|it| it.count)
+        .collect();
+    assert_eq!(found, [1]);
+    window.come_back(&setup);
+    let told = window.told();
+    assert!(
+        told.len() == 1 && told[0].starts_with("Reconnected to web1 after "),
+        "{told:?}"
+    );
+    assert_eq!(window.text(), "a b one two\n");
+    assert!(window.local.tab.screen.modified);
+    for expected in ["a one two\n", "one two\n"] {
+        window.act(Action::Command(Command::Undo));
+        assert_eq!(window.text(), expected);
+    }
+    assert!(!window.local.tab.screen.modified);
+    assert_eq!(setup.logins(), 2);
+    window.close();
+}
+
+/// C8 (stage 8): saves wait with the text that they were asked for, and run in
+/// that order.
+#[test]
+fn saves_wait_for_the_server() {
+    let Some(setup) = Setup::new() else { return };
+    let one = setup.remote.write("one.txt", b"one\n");
+    let two = setup.remote.write("two.txt", b"two\n");
+    let mut window = setup.window();
+    window.open(&[&one, &two]);
+    let (first, second) = (window.tab("one.txt"), window.tab("two.txt"));
+    window.lose(&setup);
+    window.results();
+    window.insert("new ");
+    window.ask_to_save();
+    assert_eq!(window.message(), "Save of two.txt waits for web1");
+    window.act(Action::Switch(first));
+    window.insert("new ");
+    window.ask_to_save();
+    assert_eq!(window.message(), "Save of one.txt waits for web1");
+    // This is not saved, and the document has to move its texts for it.
+    for text in ["a", "b"].repeat(12) {
+        window.act(Action::Command(Command::SelectAll));
+        window.insert(&text.repeat(64 << 10));
+    }
+    window.insert("!");
+    let later = window.text();
+    window.connections.pass(Duration::from_millis(1));
+    for _ in 0..20 {
+        window.local.poll_background();
+    }
+    assert_eq!(window.results(), []);
+    assert_eq!(fs::read(&one).unwrap(), b"one\n");
+    window.told();
+
+    window.come_back(&setup);
+    window.saved();
+    let expected = [(second, SaveResult::Saved), (first, SaveResult::Saved)];
+    assert_eq!(window.results(), expected);
+    assert_eq!(fs::read(&one).unwrap(), b"new one\n");
+    assert_eq!(fs::read(&two).unwrap(), b"new two\n");
+    assert!(window.text() == later);
+    assert!(window.local.tab.screen.modified);
+    window.save(None);
+    assert!(fs::read(&one).unwrap() == later.as_bytes());
+    assert!(!window.local.tab.screen.modified);
+    window.act(Action::Switch(second));
+    assert!(!window.local.tab.screen.modified);
+    assert_eq!(setup.remote.names(), ["one.txt", "two.txt"]);
+    window.close();
+}
+
+/// C8 (stage 8): of two saves of one tab only the newer text is written, and the
+/// status line says what a save waits for.
+#[test]
+fn a_second_save_takes_the_place_of_one_that_waits() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    let mut window = setup.window();
+    window.open(&[&notes]);
+    let tab = window.tab("notes.txt");
+    window.lose(&setup);
+    window.results();
+    let waits = "Save of notes.txt waits for web1";
+    for text in ["a ", "b "] {
+        window.insert(text);
+        window.ask_to_save();
+        assert_eq!(window.message(), waits);
+        assert_eq!(window.local.saves.len(), 1);
+    }
+    window.insert("c ");
+    // The save goes on waiting while the user has to do something, and says so.
+    setup.remote.server.replace_host_key();
+    setup.remote.server.come_back();
+    let hold = window.connections.hold(&web1());
+    window.connections.pass(hold.next_try());
+    let user = format!("{waits}. Use Reconnect.");
+    window.until("not told", |window| window.message() == user);
+    window.act(Action::Disconnect(web1()));
+    window.insert("d ");
+    window.ask_to_save();
+    window.until("not told", |window| window.message() == user);
+    assert_eq!(window.text(), "a b c d one\n");
+    let known = setup.remote.fixture.home.join("known");
+    setup
+        .remote
+        .server
+        .make_known(&known, &setup.remote.server.host());
+    window.act(Action::Reconnect(web1()));
+    window.saved();
+    assert_eq!(window.results(), [(tab, SaveResult::Saved)]);
+    assert_eq!(fs::read(&notes).unwrap(), b"a b c d one\n");
+    assert_eq!(window.message(), "Saved notes.txt to web1");
+    window.close();
+}
+
+/// C8 (stage 8): what somebody else wrote meanwhile stays.
+#[test]
+fn a_save_that_waited_can_be_a_conflict() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    let mut window = setup.window();
+    window.open(&[&notes]);
+    window.lose(&setup);
+    window.results();
+    window.insert("mine ");
+    window.ask_to_save();
+    fs::write(&notes, "theirs\n").unwrap();
+    window.come_back(&setup);
+    window.saved();
+    let results = window.results();
+    assert!(
+        matches!(results[..], [(_, SaveResult::Conflict(_))]),
+        "{results:?}"
+    );
+    assert_eq!(fs::read(&notes).unwrap(), b"theirs\n");
+    assert_eq!(window.text(), "mine one\n");
+    window.close();
+}
+
+/// C5 (stage 8): a server that ends every connection after two seconds gets a
+/// save that waits for it.
+#[test]
+fn a_save_fits_into_a_connection_that_does_not_hold() {
+    let served = "(sleep 2; kill $$) >/dev/null 2>&1 &";
+    let Some(remote) = Remote::with_home(served) else {
+        return;
+    };
+    let setup = Setup::with(remote);
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    let mut window = setup.window();
+    window.open(&[&notes]);
+    for text in ["a ", "b "] {
+        window.until("not lost", |window| window.away().is_some());
+        window.insert(text);
+        window.ask_to_save();
+        assert!(
+            window.message().ends_with(" waits for web1"),
+            "{}",
+            window.message()
+        );
+        window.saved();
+        assert_eq!(window.message(), "Saved notes.txt to web1");
+    }
+    assert_eq!(fs::read(&notes).unwrap(), b"a b one\n");
+    window.close();
+}
+
+/// C9 (stage 8): a save that is cut off at any step is done when the connection
+/// is back, or was done already. Until then nobody says that it is.
+#[test]
+fn a_save_that_is_cut_off_goes_on() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    let mut window = setup.window();
+    window.open(&[&notes]);
+    let hold = window.connections.hold(&web1());
+    let mut expected = "one\n".to_owned();
+    for at in [
+        Step::Same,
+        Step::Faithful,
+        Step::Room,
+        Step::Create,
+        Step::Private,
+        Step::Write,
+        Step::Permissions,
+        Step::Sync,
+        Step::SameAgain,
+        Step::Swap,
+        Step::Confirm,
+    ] {
+        window.results();
+        let files = hold.files().unwrap();
+        let cut = files.clone();
+        files.at_each_step(move |step| {
+            if step == at {
+                cut.cut();
+            }
+            Ok(())
+        });
+        window.insert("x ");
+        expected.insert_str(0, "x ");
+        window.ask_to_save();
+        let mut said = Vec::new();
+        window.until("not cut", |window| {
+            said.push(window.message().to_owned());
+            window.away().is_some() && window.local.saving.is_none()
+        });
+        window.local.poll_background();
+        let is_last = matches!(at, Step::Swap | Step::Confirm);
+        let waits = if is_last {
+            "Save of notes.txt was cut off. ede checks it when web1 is back."
+        } else {
+            "Save of notes.txt waits for web1"
+        };
+        assert_eq!(window.message(), waits, "{at:?}");
+        assert!(window.local.tab.screen.modified, "{at:?}");
+        let is_result = |text: &String| text.starts_with("Saved") || text.contains("failed");
+        assert!(!said.iter().any(is_result), "{at:?}: {said:?}");
+        assert_eq!(window.results(), [], "{at:?}");
+        // Whoever closes the tab now is asked.
+        window.act(Action::Guard(After::Close(window.tab("notes.txt"))));
+        let asks = window
+            .inbox
+            .try_iter()
+            .any(|event| matches!(event, Event::Guard(_, _, true)));
+        assert!(asks, "{at:?}");
+        window.act(Action::CancelGuard);
+
+        window.connections.pass(hold.next_try());
+        window.saved();
+        assert_eq!(window.message(), "Saved notes.txt to web1", "{at:?}");
+        assert!(!window.local.tab.screen.modified, "{at:?}");
+        assert_eq!(fs::read_to_string(&notes).unwrap(), expected, "{at:?}");
+        assert_eq!(setup.remote.names(), ["notes.txt"], "{at:?}");
+        let results = window.results();
+        assert!(
+            matches!(results[..], [(_, SaveResult::Saved)]),
+            "{at:?}: {results:?}"
+        );
+        // The next drop begins with a short wait again.
+        window.connections.pass(Duration::from_secs(60));
+        window.local.poll_background();
+    }
+    window.close();
+}
+
+/// C9 (stage 8): the file is neither the old one nor the new one after a save
+/// that was cut off at its last step. A newer save waits behind that one.
+#[test]
+fn a_save_that_is_cut_off_can_be_a_conflict() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    let mut window = setup.window();
+    window.open(&[&notes]);
+    let hold = window.connections.hold(&web1());
+    window.connections.pass(Duration::ZERO);
+    for (at, theirs) in [
+        (Step::Swap, false),
+        (Step::Confirm, false),
+        (Step::Confirm, true),
+    ] {
+        window.results();
+        let before = window.text();
+        let files = hold.files().unwrap();
+        let cut = files.clone();
+        files.at_each_step(move |step| {
+            if step == at {
+                cut.cut();
+            }
+            Ok(())
+        });
+        window.insert("a ");
+        window.ask_to_save();
+        window.until("not cut", |window| {
+            window.away().is_some() && window.local.saving.is_none()
+        });
+        setup.remote.server.go();
+        window.insert("b ");
+        window.ask_to_save();
+        assert_eq!(window.local.saves.len(), 2);
+        if theirs {
+            fs::write(&notes, "theirs\n").unwrap();
+        }
+        window.come_back(&setup);
+        window.saved();
+        let results = window.results();
+        assert_eq!(window.text(), format!("a b {before}"));
+        if theirs {
+            assert!(
+                matches!(results[..], [(_, SaveResult::Conflict(_))]),
+                "{results:?}"
+            );
+            assert_eq!(fs::read(&notes).unwrap(), b"theirs\n");
+            assert!(window.local.tab.screen.modified);
+            break;
+        }
+        let expected = [SaveResult::Saved, SaveResult::Saved];
+        assert_eq!(
+            results.iter().map(|result| result.1).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(fs::read_to_string(&notes).unwrap(), window.text());
+        assert!(!window.local.tab.screen.modified);
+        window.connections.pass(Duration::from_secs(60));
+        window.local.poll_background();
+    }
+    window.close();
+}
+
+/// C8 (stage 8): Save As waits as well, and another name can take its place.
+#[test]
+fn save_as_waits_for_the_server() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    let mut window = setup.window();
+    window.open(&[&notes]);
+    window.lose(&setup);
+    window.insert("new ");
+    for name in ["wrong.txt", "right.txt"] {
+        window.act(Action::Save(Some(setup.remote.path(name))));
+        window.local.poll_background();
+        assert_eq!(window.message(), format!("Save of {name} waits for web1"));
+    }
+    window.come_back(&setup);
+    window.saved();
+    assert_eq!(setup.remote.names(), ["notes.txt", "right.txt"]);
+    assert_eq!(window.tabs(), ["right.txt"]);
+    assert_eq!(
+        fs::read(setup.remote.path("right.txt")).unwrap(),
+        b"new one\n"
+    );
+    assert_eq!(fs::read(&notes).unwrap(), b"one\n");
+    window.close();
+}
+
+/// C10 (stage 8): a tab without its text waits for the server, and one that is
+/// closed meanwhile asks for nothing any more.
+#[test]
+fn opening_waits_for_the_server() {
+    let Some(setup) = Setup::new() else { return };
+    let names = ["one.txt", "two.txt", "three.txt"];
+    let paths = names.map(|name| setup.remote.write(name, name.as_bytes()));
+    let mut window = setup.window();
+    window.launch(&[&paths[0], &paths[1], &paths[2]]);
+    window.settled();
+    let (two, three) = (window.tab("two.txt"), window.tab("three.txt"));
+    // One is cut off while its text comes.
+    let files = window.connections.hold(&web1()).files().unwrap();
+    let cut = files.clone();
+    files.at_each_step(move |step| {
+        if step == Step::Read {
+            cut.cut();
+        }
+        Ok(())
+    });
+    setup.remote.server.go();
+    window.act(Action::Switch(two));
+    window.until("does not wait", |window| {
+        window.message() == "Waiting for web1…"
+    });
+    window.act(Action::Switch(three));
+    window.until("does not wait", |window| {
+        window.message() == "Waiting for web1…"
+    });
+    assert!(window.local.tab.screen.loading);
+    window.act(Action::RemoveTab(three));
+    window.act(Action::Switch(two));
+    window.local.poll_background();
+    assert_eq!(window.tabs(), ["one.txt", "two.txt"]);
+    window.come_back(&setup);
+    window.settled();
+    assert_eq!(window.text(), "two.txt");
+    window.until("still wanted", |window| {
+        window.local.servers.downloads.is_empty()
+    });
+    assert_eq!(window.told().len(), 2);
+    window.close();
+}
+
+/// C10 (stage 8): the files that were named at launch wait too.
+#[test]
+fn a_launch_goes_on_when_the_server_is_back() {
+    let Some(setup) = Setup::new() else { return };
+    let one = setup.remote.write("one.txt", b"one\n");
+    let mut window = setup.window();
+    // Somebody is logged in already, and the server answers slowly.
+    let hold = window.connections.hold(&web1());
+    let files = hold.logged_in();
+    setup.remote.server.freeze();
+    window.launch(&[&one]);
+    window.until("not asked", |window| {
+        window
+            .local
+            .servers
+            .looks
+            .iter()
+            .any(|look| look.task.is_some())
+    });
+    files.cut();
+    window.until("does not wait", |window| {
+        window.away().is_some()
+            && window
+                .local
+                .servers
+                .looks
+                .iter()
+                .all(|look| look.task.is_none())
+    });
+    window.come_back(&setup);
+    window.settled();
+    assert_eq!(window.text(), "one\n");
+    window.close();
+}
+
+/// C14 (stage 8): what others wrote meanwhile is there after the reconnect.
+#[test]
+fn a_change_during_a_drop_reaches_the_tab() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    let mut window = setup.window();
+    window.open(&[&notes]);
+    window.lose(&setup);
+    fs::write(&notes, "theirs\n").unwrap();
+    window.come_back(&setup);
+    let back = Instant::now();
+    window.until("not refreshed", |window| window.text() == "theirs\n");
+    // Not only with the next look, which comes every five seconds.
+    assert!(back.elapsed() < Duration::from_secs(4));
+    window.close();
+}
+
+/// C5 (stage 8): whoever types, saves or comes back to the session does not
+/// wait for the next try.
+#[test]
+fn the_user_makes_ede_try_at_once() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    let mut window = setup.window();
+    let here = window.session();
+    window.open(&[&notes]);
+    let there = window.session();
+    type Does = fn(&mut Window, [Id; 2]);
+    let all: [(&str, Does); 3] = [
+        ("typing", |window, _| window.insert("x")),
+        ("save", |window, _| window.ask_to_save()),
+        ("session", |window, [here, there]| {
+            window.act(Action::SelectSession(here));
+            window.act(Action::SelectSession(there));
+        }),
+    ];
+    for (what, does) in all {
+        window.lose(&setup);
+        let hold = window.connections.hold(&web1());
+        for _ in 0..4 {
+            window.connections.pass(hold.next_try());
+        }
+        assert!(hold.next_try() > Duration::from_secs(8));
+        setup.remote.server.come_back();
+        does(&mut window, [here, there]);
+        window.until(what, |_| hold.files().is_some());
+        window.saved();
+        window.connections.pass(Duration::from_secs(60));
+        window.local.poll_background();
+    }
+    // Looking around in a file is no sign of that.
+    window.lose(&setup);
+    let hold = window.connections.hold(&web1());
+    window.connections.pass(Duration::from_secs(40));
+    let next = hold.next_try();
+    window.act(Action::Command(Command::SelectAll));
+    assert_eq!(hold.next_try(), next);
+    window.close();
+}
+
+/// C11 (stage 8): without the user's connection the text stays, and a save waits
+/// for the user.
+#[test]
+fn disconnect_leaves_the_text() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    let mut window = setup.window();
+    window.open(&[&notes]);
+    window.insert("a ");
+    window.act(Action::Disconnect(web1()));
+    window.until("still connected", |_| setup.connections() == 0);
+    assert_eq!(window.told(), ["Disconnected from web1"]);
+    assert_eq!(window.away(), Some(Away::Disconnected));
+    assert_eq!(window.text(), "a one\n");
+    window.insert("b ");
+    window.ask_to_save();
+    let waits = "Save of notes.txt waits for web1. Use Reconnect.";
+    assert_eq!(window.message(), waits);
+    window.connections.pass(Duration::from_secs(120));
+    for _ in 0..20 {
+        window.local.poll_background();
+    }
+    assert_eq!(setup.logins(), 1);
+    window.act(Action::Reconnect(web1()));
+    window.saved();
+    assert_eq!(window.told(), ["Reconnected to web1"]);
+    assert_eq!(fs::read(&notes).unwrap(), b"a b one\n");
+    assert_eq!(setup.logins(), 2);
+    window.close();
+}
+
+/// A tab whose save waits for a server that is away can be closed. The user is
+/// asked, and what they discard is not written later.
+#[test]
+fn a_save_that_waits_does_not_keep_a_tab() {
+    let Some(setup) = Setup::new() else { return };
+    let one = setup.remote.write("one.txt", b"one\n");
+    let two = setup.remote.write("two.txt", b"two\n");
+    let mut window = setup.window();
+    window.open(&[&one, &two]);
+    let tab = window.tab("two.txt");
+    window.lose(&setup);
+    window.insert("new ");
+    window.ask_to_save();
+    window.results();
+    window.act(Action::Guard(After::Close(tab)));
+    let asked = window.inbox.try_iter().find_map(|event| match event {
+        Event::Guard(_, after, asks) => Some((after, asks)),
+        _ => None,
+    });
+    assert_eq!(asked, Some((After::Close(tab), true)));
+    window.act(Action::Discard(After::Close(tab), None));
+    window.until("still there", |window| {
+        let events: Vec<_> = window.inbox.try_iter().collect();
+        events
+            .iter()
+            .any(|event| matches!(event, Event::Proceed(..)))
+    });
+    window.act(Action::RemoveTab(tab));
+    window.until("not closed", |window| window.tabs() == ["one.txt"]);
+    assert!(window.local.saves.is_empty());
+    window.come_back(&setup);
+    window.settled();
+    assert_eq!(fs::read(&two).unwrap(), b"two\n");
+    window.close();
+}
+
+/// A search over all tabs does not wait for the text of one whose server is
+/// away. It says that it did not look there.
+#[test]
+fn a_search_does_not_wait_for_a_server() {
+    let Some(setup) = Setup::new() else { return };
+    let one = setup.remote.write("one.txt", b"word\n");
+    let two = setup.remote.write("two.txt", b"word\n");
+    let mut window = setup.window();
+    window.launch(&[&one, &two]);
+    window.settled();
+    window.lose(&setup);
+    window.act(search("word", true));
+    window.until("it did not end", |window| !window.local.search.busy());
+    let outcomes = &window.local.search.status.outcomes;
+    let told: Vec<_> = outcomes
+        .iter()
+        .map(|outcome| (outcome.count, &*outcome.message))
+        .collect();
+    assert_eq!(
+        told,
+        [(1, "Complete"), (0, "Skipped: Not connected to web1")]
+    );
+    window.come_back(&setup);
+    window.act(search("word", true));
+    window.until("it did not end", |window| !window.local.search.busy());
+    window.close();
+}
+
+/// Look for this text, in the tab on screen or in all.
+fn search(literal: &str, all: bool) -> Action {
+    Action::Search(SearchRequest {
+        replacement_scope: None,
+        navigation: None,
+        query: Query {
+            literal: literal.into(),
+            ..Query::default()
+        },
+        replacement: String::new(),
+        all,
+        operation: Operation::List,
+        browse: all,
+        expected: None,
+        folder: None,
+        count: None,
+    })
 }

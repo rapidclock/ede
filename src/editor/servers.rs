@@ -509,6 +509,18 @@ impl Coordinator {
                     State::New => Some(Err(Error::Server(format!("Not connected to {name}")))),
                 },
             };
+            // It begins again when the server is back.
+            let is_cut = |found: &Vec<Result<PathBuf, Error>>| {
+                let mut found = found.iter();
+                found.any(|found| matches!(found, Err(Error::Disconnected)))
+            };
+            let result = match result {
+                Some(Ok(found)) if is_cut(&found) => {
+                    look.task = None;
+                    None
+                }
+                result => result,
+            };
             let Some(result) = result else {
                 at += 1;
                 continue;

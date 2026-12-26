@@ -230,6 +230,12 @@ impl Coordinator {
         let written = path.clone();
         match self.spawn_export(tab, path, server.as_deref()) {
             Ok((worker, cancel)) => {
+                if let Some(server) = &server
+                    && let Some(away) = self.servers.away(server)
+                {
+                    let name = super::session::path_label(&written);
+                    self.event(Event::Exported(away.holds_up(&name, &server.name)));
+                }
                 self.export = Some(Export {
                     tab,
                     worker: Some(worker),

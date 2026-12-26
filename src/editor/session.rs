@@ -1747,22 +1747,27 @@ impl Coordinator {
         }
     }
 
-    /// Have the tab say that this save waits for its server, once for each way
-    /// in which that stands.
-    fn say_that_it_waits(&mut self, intent: &mut SaveIntent, server: &str, away: &Away) {
-        let name = self.name_of(intent);
-        let text = if !intent.was_cut {
-            away.holds_up(&name, server)
-        } else {
-            let user = if away.rests() { " Use Reconnect." } else { "" };
-            format!("Save of {name} was cut off. ede checks it when {server} is back.{user}")
-        };
-        if intent.told != text {
-            if let Some(state) = self.state_mut(intent.tab) {
-                state.screen.report_news(text.clone());
+    /// Have each tab whose save waits for `server` say so, once for each way in
+    /// which that stands.
+    fn say_that_they_wait(&mut self, server: &Server, away: &Away) {
+        let mut saves = std::mem::take(&mut self.saves);
+        for intent in saves.iter_mut().filter(|it| it.goes_to(Some(server))) {
+            let name = self.name_of(intent);
+            let server = &server.name;
+            let text = if !intent.was_cut {
+                away.holds_up(&name, server)
+            } else {
+                let user = if away.rests() { " Use Reconnect." } else { "" };
+                format!("Save of {name} was cut off. ede checks it when {server} is back.{user}")
+            };
+            if intent.told != text {
+                if let Some(state) = self.state_mut(intent.tab) {
+                    state.screen.report_news(text.clone());
+                }
+                intent.told = text;
             }
-            intent.told = text;
         }
+        self.saves = saves;
     }
 
     /// The name of the file that this save writes.
@@ -1950,21 +1955,20 @@ impl Coordinator {
                 // The login has yet to end, or a connection to come back.
                 Some(Ok(None)) => {
                     let server = intent.server.clone().ok_or(Error::InvalidRange)?;
-                    let name = &server.name;
+                    let tab = intent.tab;
+                    self.saves.insert(place, intent);
                     match self.servers.away(&server) {
-                        // It goes on as soon as that changes.
-                        Some(away) => self.say_that_it_waits(&mut intent, name, &away),
+                        // They go on as soon as that changes.
+                        Some(away) => self.say_that_they_wait(&server, &away),
                         None => {
-                            if let Some(state) = self.state_mut(intent.tab) {
-                                state
-                                    .screen
-                                    .report_routine(format!("Connecting to {name}…"));
+                            if let Some(state) = self.state_mut(tab) {
+                                let text = format!("Connecting to {}…", server.name);
+                                state.screen.report_routine(text);
                             }
                             self.save_retry = Some(Instant::now() + SAVE_RETRY);
                         }
                     }
                     held_up.push(Some(server));
-                    self.saves.insert(place, intent);
                     continue;
                 }
                 Some(Err(reason)) => {
