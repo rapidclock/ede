@@ -1444,6 +1444,31 @@ mod tests {
         assert_eq!(there.read("other"), b"new text");
     }
 
+    #[test]
+    #[ignore = "run in release mode; prints how long files take"]
+    fn how_long_files_take() {
+        let Some(there) = There::new() else {
+            return;
+        };
+        for mib in [1, 64] {
+            let line = b"The quick brown fox jumps over the lazy dog, 0123456789 again.\n\n";
+            there.remote.write("file", &line.repeat(mib << 14));
+            let (mut opens, mut saves) = (Vec::new(), Vec::new());
+            for _ in 0..5 {
+                let start = Instant::now();
+                let mut document = there.open("file");
+                opens.push(start.elapsed().as_millis());
+                write(&mut document, "x");
+                let start = Instant::now();
+                saved(&there.save(&mut document));
+                saves.push(start.elapsed().as_millis());
+            }
+            opens.sort_unstable();
+            saves.sort_unstable();
+            println!("{mib} MiB: open {opens:?} ms, save {saves:?} ms");
+        }
+    }
+
     /// Names are bytes, and ede changes nothing about them.
     #[test]
     fn a_file_keeps_its_name() {
