@@ -29,6 +29,7 @@ producer | cargo run --locked
 cargo run --locked < path/to/input.txt
 cargo run --locked -- --follow path/to/current.log
 cargo run --locked -- https://example.com/notes.md
+cargo run --locked -- ssh://web1/etc/hosts
 cargo run --locked -- --safe-config path/to/file.txt
 cargo run --locked -- path/to/project
 ```
@@ -156,15 +157,105 @@ offers **Export Retained Copy** to a new path. A failed EOF conversion also
 offers **Retry Finish**. Other windows of the session show a live tab without its
 text, and cannot close it while the window that reads it is running.
 
-### Remote files
+### Files on a server
 
-ede can open `http://` and `https://` URLs read-only. The feature is off until
-you turn on **Open remote files** and list **Allowed domains** under
-**Settings → Remote → HTTP**. Then open a URL with **Menu → File → Open Remote File…**
-(type an `http://` or `https://` URL in its **URL** field) or
-pass it as an argument; arguments starting with `http://` or `https://` are
-URLs, and a `./` prefix keeps a URL-like name local. URL arguments open after
-local files once settings have loaded.
+**Menu → File → Open Remote…** opens a file on a server over SSH, or a web
+address (see [Files over HTTP(S)](#files-over-https)). The first step lists the
+targets of **Settings → SSH** and the hosts of your ssh config. Enter or a double
+click logs in with your `ssh` (see [SSH](#ssh) for its questions) and shows the
+files in your home folder there. **Path** takes a full path, a name in the folder
+shown, or `~/…`. **[Change]** goes back to the list of servers. A folder with more
+than 50,000 entries is listed in part; type a name to open any other file in it.
+
+In place of picking a server you can type an address, also when you start ede:
+
+| Address | Opens |
+| --- | --- |
+| `ssh://web1/etc/hosts` | A file on `web1`, which is a target, a host of your ssh config, or any host name |
+| `ssh://rt@files.example.net:2222/srv/x` | The same with a user and a port |
+| `ssh://[2001:db8::1]/srv/x` | An IPv6 address |
+
+The path starts at the top of the server and is taken as it is typed: `%20` is
+those three characters. `ede ssh://web1/a ssh://web1/b` opens both files in one
+new session. Files that are named together must be on one computer, and web
+addresses can join them. A folder can not be opened by its address yet.
+
+**Where things open.** A session has the files of one computer: this one, or one
+server. The name of a server's session ends with ` @ ` and the server's name.
+
+| What you open | In a local session | In a session on `web1` |
+| --- | --- | --- |
+| A file on this computer (**Open**) | A tab there | A new local session |
+| A file on `web1` (**Open Remote**) | A new session on `web1` | A tab there |
+| A file on another server (**Open Remote**) | A new session on that server | A new session on that server |
+| A web address (**Open Remote**) | A tab there | A tab there |
+
+A tab of a server's file moves only to a session on the same server, and a tab of
+a file on this computer only to a local session. Scratches move anywhere.
+
+**Editing.** The whole file is copied to this computer when it opens. After that
+its tab works like any other: editing, Find and Replace, pins, groups and
+highlighting need no connection. ede looks every 5 seconds whether the file on
+screen changed on the server, and at any other one when you switch to it. A tab
+without unsaved changes shows the new text.
+
+**Saving.** **Save** and **Save As** write where the session is. Before a save
+replaces a file, ede
+
+1. reads the whole file on the server once more and compares it with what you
+   opened, so that nobody's change is lost. When it differs, the dialog
+   `Save conflict` offers to keep editing, to open the version on the server, or
+   to save under another name. Saving a large file therefore takes about as long
+   as opening it and saving it together;
+2. writes the new text into a new file in the same folder and has the server write
+   it to its disk;
+3. checks the old file again and swaps the two in one step, so that the file is
+   always the old or the new one, also when the connection ends in the middle.
+
+The file keeps its permissions. When it is reached through a link, the link
+stays. ede does not replace a file that would lose something by it, and says why:
+
+- a file with more than one name (hard links),
+- a file whose owner or group ede could not give to the new one,
+- a file with a set-user-ID, set-group-ID or sticky bit,
+- a file with an access control list,
+- any file for which the server gives no clear answer about these,
+- any file on a server that can not swap two files in one step.
+
+**Save As** works in all these cases. Two limits: extended attributes and
+security labels (SELinux) are not kept by a save on a server. And where the login
+allows only file transfer and no commands, ede can not see access control lists,
+and does not notice that it drops one.
+
+A file named `.ede-save-` and 8 more characters on a server is a save that was not
+finished. ede removes its own ones at the next login. When no ede is saving in
+that folder, it can be deleted.
+
+**Save Copy to This Computer…** writes the text of a tab in a server's session,
+with its unsaved changes, to a new file on this computer. The tab stays what it
+is.
+
+**The connection.** Everything that this ede has open on a server uses one login.
+It ends with the last session on that server. When the connection is lost, your
+tabs and unsaved changes stay, and the next **Save** or **Open Remote** in the
+session logs in again. When ede starts it connects to no server by itself: the
+tabs of a server's session say `Not connected to web1. Press Enter to connect.`
+When a target is no longer in Settings, its sessions can not connect until you add
+it again, as the same name could lead to another computer.
+
+ede 0.4.x can not open a profile that has a session on a server. It reports
+`Unknown session record kind` and leaves the data in place. Close those sessions
+first to go back to it.
+
+### Files over HTTP(S)
+
+ede can open `http://` and `https://` addresses read-only. The feature is off
+until you turn on **Open HTTP(S) addresses** and list **Allowed domains** under
+**Settings → Remote → HTTP**. Then type the address into **Menu → File → Open
+Remote…**, or pass it as an argument; arguments starting with `http://` or
+`https://` are addresses, and a `./` prefix keeps such a name local. They open
+after other files once settings have loaded. In a session on a server, too, the
+page is fetched from this computer: `http://localhost` is this computer there.
 
 A remote tab is marked `@` in the tab strip and the Tabs pane. Its text is
 read-only, searchable, and highlighted from the URL's file name, or from the
@@ -946,7 +1037,7 @@ layout.
 
 **Remote** has two pages, listed under it in the sidebar while it is
 selected: **Protocols** (HTTP and HTTPS) and **HTTP**, which groups
-**General** (Open remote files), **Redirects**, **Polling** (Poll remote tabs,
+**General** (Open HTTP(S) addresses), **Redirects**, **Polling** (Poll remote tabs,
 Poll delay), **Allowed Domains** (**Allowed domains (N) ›**), and **SSL**
 (**Skip SSL Verification**, **Only for these domains (N) ›**). When the
 sidebar has no room for them, the pages appear above the list with ‹ and ›.
@@ -994,8 +1085,8 @@ settings. Safe mode disables saving and reloading.
 ### SSH
 
 ede can keep a list of servers, with the options that the system's `ssh` is to
-use for each, and log in to them with that `ssh`. This version logs in only to
-test a target. It does not open files on a server yet.
+use for each, and log in to them with that `ssh`.
+[Files on a server](#files-on-a-server) says how to open and save files there.
 
 Open **Settings → SSH**. It has three pages:
 

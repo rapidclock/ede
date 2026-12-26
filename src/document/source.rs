@@ -15,7 +15,7 @@ use std::{
     path::Path,
     sync::Arc,
 };
-use tempfile::{NamedTempFile, TempDir};
+use tempfile::TempDir;
 
 /// The name of a document's text in its own folder.
 ///
@@ -319,7 +319,7 @@ pub(super) enum Original {
     /// A file that stays as it is. It is cloned when the file system can.
     Copy(File),
     /// A file in the same folder for working files, which becomes the text.
-    Take(NamedTempFile),
+    Take(tempfile::NamedTempFile),
 }
 impl Original {
     pub(super) fn file(&self) -> &File {

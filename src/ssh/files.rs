@@ -391,6 +391,10 @@ impl Files {
     #[cfg(test)]
     pub(crate) fn cut(&self) {
         self.0.end();
+        // Nothing that is asked from now on reaches the server.
+        while lock(&self.0.files.jobs).is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     fn batch(&self) -> Batch<'_> {
