@@ -1,0 +1,430 @@
+//! What the window shows of a connection that dropped.
+
+use super::*;
+use crate::ssh::{
+    address::{Kind, Server},
+    connections::{Away, Hold},
+};
+
+const SECOND: Duration = Duration::from_secs(1);
+
+fn web1() -> Server {
+    Server::picked("web1", Kind::Target)
+}
+
+impl Program {
+    fn hold(&self) -> Hold {
+        self.connections.hold(&web1())
+    }
+
+    fn away(&self) -> Option<Away> {
+        self.connections.away(&web1())
+    }
+
+    /// The server goes away. Time stands still from now on.
+    #[track_caller]
+    fn lose(&self, desk: &Desk) {
+        self.connections.pass(Duration::ZERO);
+        desk.remote.server.go();
+        self.until("not lost", |_| {
+            matches!(self.away(), Some(Away::Reconnecting { next: Some(_), .. }))
+        });
+    }
+}
+
+/// What the pane shows of the session on the server, without the marker.
+#[track_caller]
+fn row(ede: &Program) -> String {
+    let dialog = ede.dialog();
+    let row = dialog.iter().find(|line| line.contains("@ web1"));
+    let row = row.unwrap_or_else(|| panic!("no session:\n{}", ede.screen()));
+    // A button with the focus looks different.
+    row[2..].replace(">Reconnect<", "[Reconnect]")
+}
+
+/// Wait for this row in the pane.
+#[track_caller]
+fn sees_row(ede: &Program, expected: &str) {
+    ede.until(expected, |_| ede.has_dialog() && row(ede) == expected);
+}
+
+/// The name of a session with its state, what goes on, and the button at the end
+/// of the row.
+fn wide(state: &str, text: &str) -> String {
+    let start = format!("Session 1 @ web1 ({state})  {text}");
+    let width = 68 - "[Reconnect]".len();
+    format!("{start:<width$}[Reconnect]")
+}
+
+/// C15: each state has its word behind the name of the session, and its row in
+/// the Sessions pane.
+#[test]
+fn the_window_says_how_a_connection_stands() {
+    let Some(desk) = Desk::new() else { return };
+    desk.remote.write("notes.txt", b"one\n");
+    let mut ede = desk.start();
+    open(&mut ede, &desk, "notes.txt");
+    ede.sees("[Session 1 @ web1] ");
+    ede.lose(&desk);
+    ede.sees("[Session 1 @ web1 (reconnecting)] ");
+    ede.sees("Connection to web1 lost: the server closed the connection. Reconnecting…");
+    ede.command(Command::Sessions);
+    // The whole text has no room beside the button.
+    sees_row(&ede, &wide("reconnecting", "next try in 1 s"));
+    ede.connections.pass(400 * SECOND / 1000);
+    sees_row(&ede, &wide("reconnecting", "next try in 1 s"));
+    for _ in 0..5 {
+        ede.connections.pass(ede.hold().next_try());
+    }
+    assert_eq!(ede.hold().next_try(), 30 * SECOND);
+    ede.connections.pass(SECOND);
+    sees_row(&ede, &wide("reconnecting", "next try in 29 s"));
+
+    // The user does not wait for that, by the mouse and by the keys.
+    ede.click("[Reconnect]");
+    sees_row(&ede, &wide("reconnecting", "next try in 1 s"));
+    ede.connections.pass(ede.hold().next_try());
+    ede.hold().away();
+    ede.press(KeyCode::Esc);
+    ede.has_closed();
+    ede.command(Command::Sessions);
+    sees_row(&ede, &wide("reconnecting", "next try in 2 s"));
+    ede.press(KeyCode::Tab);
+    ede.press(KeyCode::Enter);
+    sees_row(&ede, &wide("reconnecting", "next try in 1 s"));
+
+    while let Away::Reconnecting { next, .. } = ede.hold().away() {
+        ede.connections.pass(next.unwrap());
+    }
+    sees_row(&ede, &wide("paused", "no connection for 1 hour"));
+    ede.sees("No connection to web1 for 1 hour. ede stopped trying; use Reconnect.");
+
+    let known = desk.remote.fixture.home.join("known");
+    fs::write(&known, "").unwrap();
+    desk.remote.server.come_back();
+    // The button still has the focus.
+    ede.press(KeyCode::Enter);
+    ede.sees("The authenticity of host");
+    ede.press(KeyCode::Esc);
+    sees_row(&ede, &wide("needs you", "the login was cancelled"));
+    ede.sees("Login to web1 cancelled");
+    ede.press(KeyCode::Esc);
+    ede.has_closed();
+    ede.sees("[Session 1 @ web1 (needs you)] ");
+
+    ede.command(Command::ReconnectServer);
+    ede.sees("The authenticity of host");
+    ede.click("[Accept and Connect]");
+    ede.has_closed();
+    ede.sees("Reconnected to web1 after 6");
+    ede.sees("[Session 1 @ web1] ");
+    ede.command(Command::Sessions);
+    sees_row(&ede, "Session 1 @ web1");
+    ede.press(KeyCode::Esc);
+
+    ede.command(Command::DisconnectServer);
+    ede.sees("Disconnected from web1");
+    ede.sees("[Session 1 @ web1 (disconnected)] ");
+    ede.command(Command::Sessions);
+    sees_row(&ede, &wide("disconnected", "disconnected by you"));
+    ede.click("[Reconnect]");
+    sees_row(&ede, "Session 1 @ web1");
+    ede.press(KeyCode::Esc);
+    ede.sees("Reconnected to web1 ");
+}
+
+/// C15: with little room the state and the button stay.
+#[test]
+fn the_state_has_room_in_a_small_window() {
+    let Some(desk) = Desk::new() else { return };
+    let notes = desk.remote.write("notes.txt", b"one\n");
+    for size in [NARROW, SMALL] {
+        let mut ede = desk.start_in(size);
+        ede.command(Command::OpenUrl);
+        ede.until("no dialog", |_| ede.has_dialog());
+        ede.write(&format!("ssh://web1{}", notes.display()));
+        ede.press(KeyCode::Enter);
+        ede.has_closed();
+        ede.sees("1 one");
+        ede.lose(&desk);
+        ede.command(Command::Sessions);
+        ede.sees("[Reconnect]");
+        let (width, expected) = match size {
+            NARROW => (52, " @ web1 (reconnecting)  next t… [Reconnect]"),
+            _ => (32, " @ web1 (r… [Reconnect]"),
+        };
+        let row = row(&ede);
+        assert!(row.ends_with(expected), "{row}");
+        assert_eq!(row.chars().count(), width);
+        desk.remote.server.come_back();
+        ede.click("[Reconnect]");
+        ede.until("not back", |screen| !screen.contains("[Reconnect]"));
+    }
+}
+
+/// C15: the commands do what they can, and say why they can not do more.
+#[test]
+fn disconnect_and_reconnect_are_in_the_menu() {
+    let Some(desk) = Desk::new() else { return };
+    desk.remote.write("notes.txt", b"one\n");
+    let mut ede = desk.start();
+    let offered = |ede: &mut Program| {
+        ede.command(Command::Menu);
+        ede.click("Sessions    ");
+        ede.sees("Reconnect to Server");
+        let names = ["Disconnect from Server", "Reconnect to Server"];
+        let offered = names.map(|name| {
+            ede.press(KeyCode::Right);
+            for _ in 0..20 {
+                // The last line names the selected command.
+                let last = ede.dialog().iter().rev().nth(1).unwrap().trim().to_owned();
+                if last.contains(name) {
+                    return !last.contains("(disabled)");
+                }
+                ede.press(KeyCode::Down);
+            }
+            panic!("no {name}:\n{}", ede.screen());
+        });
+        ede.press(KeyCode::Esc);
+        offered
+    };
+    assert_eq!(offered(&mut ede), [false, false]);
+    for command in [Command::DisconnectServer, Command::ReconnectServer] {
+        ede.command(command);
+        ede.sees("This Session is not on a server");
+        ede.press(KeyCode::Right);
+    }
+    open(&mut ede, &desk, "notes.txt");
+    assert_eq!(offered(&mut ede), [true, false]);
+    ede.command(Command::ReconnectServer);
+    ede.sees("Connected to web1");
+    ede.lose(&desk);
+    assert_eq!(offered(&mut ede), [true, true]);
+    ede.command(Command::DisconnectServer);
+    ede.sees("Disconnected from web1");
+    assert_eq!(offered(&mut ede), [false, true]);
+    ede.command(Command::DisconnectServer);
+    ede.sees("Not connected to web1");
+}
+
+/// C15: nobody waits for a server to quit. Then a file there can only be given
+/// up. A tab that closes can leave its save waiting.
+#[test]
+fn quit_offers_no_save_without_the_server() {
+    let Some(desk) = Desk::new() else { return };
+    let notes = desk.remote.write("notes.txt", b"one\n");
+    let mut ede = desk.start();
+    open(&mut ede, &desk, "notes.txt");
+    ede.write("new ");
+    ede.command(Command::Quit);
+    ede.sees("[Discard]");
+    assert!(ede.screen().contains("Save"), "{}", ede.screen());
+    ede.press(KeyCode::Esc);
+    ede.lose(&desk);
+
+    ede.command(Command::Quit);
+    ede.sees("[Discard]");
+    let dialog = ede.dialog();
+    assert_eq!(dialog[1], "Quit — HOME/notes.txt on web1");
+    assert_eq!(
+        dialog[2],
+        "web1 is not connected, so this file cannot be saved now."
+    );
+    assert!(
+        ede.screen().contains("[Discard]   >Cancel<"),
+        "{}",
+        ede.screen()
+    );
+    assert!(!dialog.concat().contains("[Save"));
+    // The key of Save does nothing either.
+    ede.press(KeyCode::Char('s'));
+    ede.sees("[Discard]   >Cancel<");
+    // It is there again while the question is open.
+    desk.remote.server.come_back();
+    ede.connections.pass(ede.hold().next_try());
+    ede.sees("Save");
+    ede.press(KeyCode::Esc);
+    ede.has_closed();
+
+    ede.lose(&desk);
+    ede.command(Command::CloseTab);
+    ede.sees("[Discard]");
+    assert_eq!(
+        ede.dialog()[2],
+        "web1 is not connected, so Save waits until it is."
+    );
+    ede.press(KeyCode::Esc);
+    // A save that waits is no reason to stay, and it is asked about too.
+    ede.command(Command::Save);
+    ede.sees("Save of notes.txt waits for web1");
+    ede.command(Command::Quit);
+    ede.sees("web1 is not connected, so this file cannot be saved now.");
+    // Nothing is drawn after this.
+    let place = ede.place("[Discard]");
+    for kind in [MouseEventKind::Down, MouseEventKind::Up] {
+        let click = MouseEvent {
+            kind: kind(MouseButton::Left),
+            column: place.0,
+            row: place.1,
+            modifiers: KeyModifiers::NONE,
+        };
+        ede.keys.send(Input::Pointer(click)).unwrap();
+    }
+    let end = deadline();
+    while !ede.thread.as_ref().is_some_and(JoinHandle::is_finished) {
+        assert!(Instant::now() < end, "{}", ede.screen());
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(fs::read(&notes).unwrap(), b"one\n");
+}
+
+/// C6: ede asks nothing by itself, and takes no key away from the text. Then
+/// Reconnect asks.
+#[test]
+fn typing_goes_on_while_a_login_needs_the_user() {
+    let Some(desk) = Desk::new() else { return };
+    let notes = desk.remote.write("notes.txt", b"\n");
+    let mut ede = desk.start();
+    open(&mut ede, &desk, "notes.txt");
+    let text = "what the user types arrives";
+    let mut typed = text.chars();
+    let mut some = |ede: &mut Program, count: usize| {
+        for ch in typed.by_ref().take(count) {
+            ede.press(KeyCode::Char(ch));
+            assert!(!ede.has_dialog(), "{}", ede.screen());
+        }
+    };
+    some(&mut ede, 5);
+    ede.lose(&desk);
+    some(&mut ede, 5);
+    let known = desk.remote.fixture.home.join("known");
+    fs::write(&known, "").unwrap();
+    desk.remote.server.come_back();
+    // The first try after that needs the user.
+    let mut tries = 0;
+    while let Away::Reconnecting { next, .. } = ede.hold().away() {
+        ede.connections.pass(next.unwrap());
+        some(&mut ede, 1);
+        tries += 1;
+    }
+    assert_eq!(tries, 1);
+    ede.sees("web1 needs you: ssh does not know the server yet. Use Reconnect.");
+    some(&mut ede, 5);
+    ede.sees("[Session 1 @ web1 (needs you)] ");
+    ede.connections.pass(3600 * SECOND);
+    some(&mut ede, 100);
+    ede.sees(&format!("1 {text}"));
+    assert!(!ede.has_dialog());
+
+    ede.command(Command::Save);
+    ede.sees("Save of notes.txt waits for web1. Use Reconnect.");
+    ede.command(Command::ReconnectServer);
+    ede.sees("The authenticity of host");
+    ede.click("[Accept and Connect]");
+    ede.has_closed();
+    ede.sees("Saved notes.txt to web1");
+    assert_eq!(fs::read_to_string(&notes).unwrap(), format!("{text}\n"));
+
+    // A key that changed is told in the same way, with all that ssh says.
+    desk.remote.server.replace_host_key();
+    ede.connections.pass(60 * SECOND);
+    ede.lose(&desk);
+    desk.remote.server.come_back();
+    ede.connections.pass(ede.hold().next_try());
+    ede.sees("web1 needs you: the server's key changed. Use Reconnect.");
+    assert!(!ede.has_dialog());
+    ede.command(Command::ReconnectServer);
+    ede.until("nothing told", |_| ede.has_dialog());
+    ede.sees("SSH: web1 · Server key changed");
+}
+
+/// C10: the dialogs wait for the server and go on with it. Closing one is
+/// always possible.
+#[test]
+fn the_dialogs_wait_for_the_server() {
+    let Some(desk) = Desk::new() else { return };
+    desk.remote.write("notes.txt", b"one\n");
+    desk.remote.write("other.txt", b"other\n");
+    let mut ede = desk.start();
+    open(&mut ede, &desk, "notes.txt");
+    for command in [Command::OpenUrl, Command::SaveAs] {
+        ede.lose(&desk);
+        ede.command(command);
+        ede.sees("Waiting for web1…");
+        ede.press(KeyCode::Esc);
+        ede.has_closed();
+        ede.command(command);
+        ede.sees("Waiting for web1…");
+        desk.remote.server.come_back();
+        if let Away::Reconnecting { next, .. } = ede.hold().away() {
+            ede.connections.pass(next.unwrap());
+        }
+        ede.sees("other.txt");
+        ede.press(KeyCode::Esc);
+        ede.has_closed();
+        ede.connections.pass(60 * SECOND);
+    }
+    // A list that was cut off comes after all, and so does a file.
+    ede.command(Command::OpenUrl);
+    ede.sees("other.txt");
+    ede.press(KeyCode::Down);
+    ede.until("not selected", |_| ede.row("Path").ends_with("/other.txt"));
+    ede.lose(&desk);
+    ede.press(KeyCode::Enter);
+    ede.sees("Waiting for web1…");
+    desk.remote.server.come_back();
+    if let Away::Reconnecting { next, .. } = ede.hold().away() {
+        ede.connections.pass(next.unwrap());
+    }
+    ede.has_closed();
+    ede.sees("1 other");
+
+    // Only the user can go on: the dialog says so, and has the way.
+    ede.connections.pass(60 * SECOND);
+    ede.lose(&desk);
+    ede.command(Command::OpenUrl);
+    ede.sees("Waiting for web1…");
+    fs::write(desk.remote.fixture.home.join("known"), "").unwrap();
+    desk.remote.server.come_back();
+    if let Away::Reconnecting { next, .. } = ede.hold().away() {
+        ede.connections.pass(next.unwrap());
+    }
+    ede.sees("Waiting for web1. Use Reconnect.");
+    ede.click("[Change]");
+    ede.sees("ede target");
+    ede.press(KeyCode::Enter);
+    ede.sees("The authenticity of host");
+    ede.click("[Accept and Connect]");
+    ede.sees("notes.txt");
+}
+
+/// C3: a server that does not answer any more is noticed after the time of the
+/// settings, and the window answers all the while.
+#[test]
+fn a_silent_server_holds_up_no_key() {
+    let Some(desk) = Desk::new() else { return };
+    desk.remote.write("notes.txt", b"\n");
+    desk.configure("[ssh]\ndrop_silent_after_seconds = 6\n");
+    let mut ede = desk.start();
+    open(&mut ede, &desk, "notes.txt");
+    desk.remote.server.freeze();
+    let start = Instant::now();
+    let mut waits = Vec::new();
+    while ede.away().is_none() {
+        assert!(start.elapsed() < 20 * SECOND, "{}", ede.screen());
+        let key = Instant::now();
+        ede.press(KeyCode::Char('x'));
+        waits.push(key.elapsed());
+        thread::sleep(Duration::from_millis(20));
+    }
+    let took = start.elapsed();
+    assert!((5..=9).contains(&took.as_secs()), "{took:?}");
+    ede.sees("Connection to web1 lost: the server stopped answering. Reconnecting…");
+    // Other tests use the processor too, so a few may take longer.
+    waits.sort_unstable();
+    let most = waits[waits.len() * 95 / 100];
+    assert!(most < Duration::from_millis(100), "{most:?}");
+    let line = "x".repeat(waits.len().min(60));
+    ede.sees(&line);
+    desk.remote.server.come_back();
+}

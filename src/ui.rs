@@ -3551,21 +3551,32 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             } else {
                 Style::default()
             };
+            let mut area = target.area;
+            let mut label = label;
+            if let Control::SessionRow(id) = target.control
+                && let Some(button) = layout.target_area(Control::SessionReconnect(id))
+            {
+                area.width = button.x.saturating_sub(area.x + 1);
+                label = fit_cells(&label, area.width);
+            }
             let label_width = label.width() as u16;
             frame.render_widget(Paragraph::new(label).style(style), target.area);
             if let (Control::SessionRow(id), Some(Modal::Sessions(dialog))) =
                 (target.control, app.surface())
                 && let Some(row) = dialog.rows.iter().find(|row| row.id == id)
             {
-                let mut area = target.area;
-                if let Some(button) = layout.target_area(Control::SessionReconnect(id)) {
-                    area.width = button.x.saturating_sub(area.x + 1);
-                }
                 let away = row.server.as_ref().and_then(|server| app.away(server));
                 match away {
                     Some(away) => {
                         let style = Style::default().add_modifier(Modifier::DIM);
-                        let text = away.text();
+                        let mut text = away.text();
+                        let cells = area.width.saturating_sub(label_width + 2);
+                        // What comes next matters more than what was.
+                        if text.width() > usize::from(cells)
+                            && let Some((_, next)) = text.split_once(" · ")
+                        {
+                            text = next.to_owned();
+                        }
                         render_beside(frame.buffer_mut(), area, label_width, &text, style);
                     }
                     None => render_session_folder(frame.buffer_mut(), area, label_width, row),

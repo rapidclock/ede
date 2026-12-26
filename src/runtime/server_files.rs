@@ -202,8 +202,9 @@ impl Desk {
         let urls = change(&mut startup);
         let root = self.root.path().to_owned();
         let ssh = self.remote.ssh.clone();
+        let connections = Connections::new(ssh.clone());
+        let seen = connections.clone();
         let run = move || {
-            let connections = Connections::new(ssh.clone());
             let startup = Startup {
                 connections: Some(connections.clone()),
                 ..startup
@@ -238,6 +239,7 @@ impl Desk {
             result.unwrap();
         };
         let program = Program {
+            connections: seen,
             keys,
             shown,
             is_over,
@@ -268,6 +270,8 @@ impl Desk {
 
 /// ede as it runs, seen from its window.
 struct Program {
+    /// Those of the program. Their clock is for the tests of drops.
+    connections: Connections,
     keys: Sender<Input>,
     shown: Arc<Mutex<Shown>>,
     is_over: Arc<AtomicBool>,
@@ -466,6 +470,8 @@ impl Program {
         self.until("the dialog stayed", |_| !self.has_dialog());
     }
 }
+
+mod dropped;
 
 /// C18: step 1, as it is drawn, and what the keys do in it.
 #[test]
