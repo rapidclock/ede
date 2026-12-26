@@ -881,6 +881,9 @@ fn editor_geometry(layout: &LayoutSnapshot) -> (u16, u16, u64, u16, bool) {
 }
 
 #[cfg(test)]
+mod server_files;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{command::Command, status};

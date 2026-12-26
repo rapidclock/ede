@@ -783,6 +783,32 @@ pub(crate) mod tests {
             })
         }
 
+        /// A server on which the user's home is the folder of this test. The
+        /// script `first` runs before the program that serves files.
+        pub(crate) fn with_home(first: &str) -> Option<Self> {
+            let mut folder = PathBuf::new();
+            let mut remote = Self::with(|fixture| {
+                folder = fixture.root().join("rt");
+                fs::create_dir(&folder).unwrap();
+                folder = folder.canonicalize().unwrap();
+                let force = fixture.program(
+                    "force",
+                    &format!(
+                        "#!/bin/sh\ncd '{}'\ncase $SSH_ORIGINAL_COMMAND in *sftp*) {first}\n\
+                         exec {};; esac\nexec $SSH_ORIGINAL_COMMAND\n",
+                        folder.display(),
+                        sftp_server(),
+                    ),
+                );
+                format!(
+                    "Subsystem sftp internal-sftp\nForceCommand exec {}\n",
+                    force.display()
+                )
+            })?;
+            remote.folder = folder;
+            Some(remote)
+        }
+
         /// A server that runs this script in the place of `ls`.
         pub(crate) fn with_ls(script: &str) -> Option<Self> {
             Self::with(|fixture| {
@@ -816,6 +842,11 @@ pub(crate) mod tests {
 
         pub(crate) fn path(&self, name: impl AsRef<OsStr>) -> PathBuf {
             self.folder.join(name.as_ref())
+        }
+
+        /// The folder of this test on the server.
+        pub(crate) fn home(&self) -> String {
+            self.folder.display().to_string()
         }
 
         pub(crate) fn write(&self, name: impl AsRef<OsStr>, text: &[u8]) -> PathBuf {
