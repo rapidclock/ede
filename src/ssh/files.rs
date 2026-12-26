@@ -669,10 +669,9 @@ impl Files {
                 mode: Some(PRIVATE),
                 ..Attributes::default()
             };
-            match new.change(private, stop) {
-                Err(error @ (Error::Gone | Error::Stopped)) => return Err(error),
-                // What came of it is looked at.
-                _ => {}
+            // What else came of it is looked at.
+            if let Err(error @ (Error::Gone | Error::Stopped)) = new.change(private, stop) {
+                return Err(error);
             }
             if others()? & !may != 0 {
                 let reason = "unable to keep the new file private";
