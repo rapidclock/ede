@@ -28,12 +28,17 @@ use crate::recovery::profile::{transact, transact_tab};
 
 mod checkpoint;
 mod delete;
+pub(super) use delete::failed_message;
 pub(crate) use delete::{
-    Count, DeleteReply, DeleteRequest, Deletion, Identity, Target as DeleteTarget, UNSAVED_SHOWN,
-    UnsavedFile, count, identify, wait_for_delete,
+    Confirmed, Count, DeleteReply, DeleteRequest, Deletion, Identity, ROOT_NOT_DELETED,
+    Target as DeleteTarget, UNSAVED_SHOWN, UnsavedFile, count, deleted_message, identify,
+    wait_for_delete,
 };
 mod entries;
-pub(crate) use entries::{EntryKind, EntryRequest, holds_root};
+pub(crate) use entries::{EntryKind, EntryRequest, MOVED, holds_root};
+pub(super) use entries::{
+    ROOT_STAYS, leads_back, left_behind, not_followed, shown, single_component, wait_for_save,
+};
 mod closing;
 pub(crate) use closing::{CloseChoice, CloseCommand, CloseFailure, CloseSummary};
 mod movement;
@@ -267,7 +272,12 @@ struct Checkpoint {
 }
 
 impl Shared {
-    #[cfg(test)]
+    /// The folder of the profile.
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The thread that reads and writes the catalog.
     pub(super) fn profile(&self) -> &Profile {
         &self.profile
     }
@@ -453,6 +463,9 @@ impl Coordinator {
             .call(move |registry| Ok(registry.snapshot(Some(id), None)?.map(|v| v.session)))?;
         if let Some(session) = session
             && let Some(folder) = &session.folder
+            // The session of a folder on a server shows when that is gone, and
+            // can be used until then.
+            && session.server.is_none()
         {
             folder::check_root(&folder.root)
                 .map_err(|reason| io::Error::other(format!("{}: {reason}", session.label())))?;
@@ -2043,12 +2056,14 @@ fn session_row(session: &Session) -> SessionRow {
     }
 }
 
-/// A Sessions pane row, with its folder checked when the pane lists it.
+/// A Sessions pane row, with its folder checked when the pane lists it. A
+/// server is not asked for that.
 fn listed_row(session: &Session) -> SessionRow {
     SessionRow {
         folder_error: session
             .folder
             .as_ref()
+            .filter(|_| session.server.is_none())
             .and_then(|folder| folder::check_root(&folder.root).err()),
         ..session_row(session)
     }

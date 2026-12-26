@@ -407,6 +407,24 @@ impl Coordinator {
         Ok(changed)
     }
 
+    /// Something in the path of the file was renamed on its server, and this is
+    /// the first look since. When it is still the same file, the document gets
+    /// to know where that is now.
+    fn find_after_rename(&mut self, observation: &Observation) {
+        let Observation { target, result } = observation;
+        let known = target.known.as_ref();
+        if let Ok(seen) = result
+            && known.is_some_and(|known| known.has_moved_to(seen))
+            && let Ok(Response::Info(info)) = self.call(Request::Locate {
+                document: target.document,
+                resolved: seen.leads_to().to_owned(),
+            })
+            && let Some(state) = self.state_mut(target.tab)
+        {
+            state.apply_info(info);
+        }
+    }
+
     fn poll_monitor(&mut self, monitor: &mut Monitor) -> Result<bool, Error> {
         let mut changed = false;
         if let Ok(observations) = monitor.inbox.try_recv() {
@@ -438,6 +456,7 @@ impl Coordinator {
                     preparing.cancel.cancel();
                 }
                 let place = self.place_of(tab);
+                self.find_after_rename(&observation);
                 let Some(state) = self.state_mut(observation.target.tab) else {
                     continue;
                 };

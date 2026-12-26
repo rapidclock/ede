@@ -36,6 +36,8 @@ pub(crate) use super::sftp::{Attributes, Name};
 const TICK: Duration = Duration::from_millis(20);
 /// How many requests for more names of a folder are on the way at a time.
 const LISTS: usize = 8;
+/// How many folders are listed at a time.
+const FOLDERS: usize = 16;
 /// How long ede waits for the removal of a file that it could not finish.
 const REMOVAL: Duration = Duration::from_secs(5);
 /// How many names a folder can list that nothing in it can have. Two are usual,
@@ -129,8 +131,8 @@ impl fmt::Display for Error {
     }
 }
 
-/// The steps of reading and saving a file, where a test can cut the connection
-/// or let the step fail.
+/// The steps of what ede does with files and folders, where a test can cut the
+/// connection or let the step fail.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Step {
     /// Reading: where the path leads to, and what is there.
@@ -155,6 +157,12 @@ pub(crate) enum Step {
     SameAgain,
     Swap,
     Confirm,
+    /// In a folder: something gets another name, or is made.
+    Change,
+    /// Whether a folder is still the one to delete something in.
+    Check,
+    /// Some entries are removed.
+    Remove,
 }
 
 /// Files that ede made on a server and could not remove. They belong to a
@@ -376,6 +384,83 @@ fn misfit() -> Error {
     Error::Refused("The server sent another answer".into())
 }
 
+/// The place that a tag of [`Files::ask_all`] stands for.
+fn own_tag(tag: u64) -> usize {
+    usize::try_from(tag).expect("a tag of ede")
+}
+
+/// The path in the answer to [`Request::RealPath`].
+fn full_path(answer: Answer) -> Result<PathBuf, Error> {
+    let Answer::Names(names) = answer else {
+        return Err(misfit());
+    };
+    let path = names.into_iter().next().ok_or_else(misfit)?.name;
+    let bytes = path.as_bytes();
+    if bytes.first() != Some(&b'/') || bytes.contains(&0) {
+        return Err(Error::Refused("The server gave no full path".into()));
+    }
+    Ok(path.into())
+}
+
+/// A folder whose names are on their way.
+struct Listing {
+    /// The open folder, once the server has opened it.
+    handle: Option<Handle>,
+    /// How many requests of it have no answer yet, and how many may be so.
+    open: usize,
+    most: usize,
+    /// Nothing more is asked of it.
+    is_over: bool,
+    /// How many names there were that nothing in it can have.
+    no_names: usize,
+    error: Option<Error>,
+}
+
+impl Listing {
+    /// One that was asked to be opened.
+    fn new() -> Self {
+        Self {
+            handle: None,
+            open: 1,
+            // One answer holds about a hundred names. More than one is asked
+            // for when the folder has more than that.
+            most: 1,
+            is_over: false,
+            no_names: 0,
+            error: None,
+        }
+    }
+
+    fn take(&mut self, answer: Result<Answer, Refused>, each: &mut dyn FnMut(Name) -> bool) {
+        match answer {
+            Ok(Answer::Handle(handle)) => self.handle = Some(handle),
+            Ok(Answer::Names(names)) if !names.is_empty() => {
+                for name in names {
+                    if !is_name(name.name.as_bytes()) {
+                        self.no_names += 1;
+                    } else if !self.is_over && !each(name) {
+                        self.is_over = true;
+                    }
+                }
+                if self.no_names > NO_NAMES {
+                    self.fail(misfit());
+                }
+                self.most = LISTS;
+            }
+            Ok(_) => self.is_over = true,
+            Err(refused) if self.handle.is_some() && refused.code == Refused::END => {
+                self.is_over = true;
+            }
+            Err(refused) => self.fail(refused.into()),
+        }
+    }
+
+    fn fail(&mut self, error: Error) {
+        self.is_over = true;
+        self.error.get_or_insert(error);
+    }
+}
+
 impl Files {
     /// The name of the server, as the user knows it.
     pub(crate) fn server(&self) -> &str {
@@ -477,15 +562,7 @@ impl Files {
 
     /// The full path that `path` leads to.
     pub(crate) fn resolve(&self, path: &Path, stop: Stop) -> Result<PathBuf, Error> {
-        let Answer::Names(names) = self.ask(Request::RealPath(bytes(path)), stop)? else {
-            return Err(misfit());
-        };
-        let path = names.into_iter().next().ok_or_else(misfit)?.name;
-        let bytes = path.as_bytes();
-        if bytes.first() != Some(&b'/') || bytes.contains(&0) {
-            return Err(Error::Refused("The server gave no full path".into()));
-        }
-        Ok(path.into())
+        full_path(self.ask(Request::RealPath(bytes(path)), stop)?)
     }
 
     /// The folder that a login starts in, the home folder of the user.
@@ -503,32 +580,134 @@ impl Files {
         self.attributes(Request::Stat(bytes(path)), stop)
     }
 
-    /// The same for many paths at once. `found` gets each result with the place
-    /// of its path, in no certain order. Nothing for a path that leads nowhere.
-    pub(crate) fn look_through_all(
+    /// Ask `count` things at once, as many as the server may have before it.
+    /// `take` gets each answer with its number, in no certain order.
+    fn ask_all(
         &self,
-        paths: &[PathBuf],
-        found: &mut dyn FnMut(usize, Option<Attributes>),
+        count: usize,
+        request: &dyn Fn(usize) -> Request,
+        take: &mut dyn FnMut(usize, Result<Answer, Refused>) -> Result<(), Error>,
         stop: Stop,
     ) -> Result<(), Error> {
         let mut batch = self.batch();
         let mut next = 0;
         loop {
-            while batch.open < AT_ONCE && next < paths.len() {
-                batch.send(next as u64, Request::Stat(bytes(&paths[next])))?;
+            while batch.open < AT_ONCE && next < count {
+                batch.send(next as u64, request(next))?;
                 next += 1;
             }
             if batch.open == 0 {
                 return Ok(());
             }
             let (tag, answer) = batch.next(stop)?;
-            let attributes = match answer {
-                Ok(Answer::Attributes(attributes)) => Some(attributes),
-                Ok(_) => return Err(misfit()),
-                Err(_) => None,
-            };
-            found(usize::try_from(tag).expect("a tag of ede"), attributes);
+            take(own_tag(tag), answer)?;
         }
+    }
+
+    fn attributes_of_all(
+        &self,
+        paths: &[PathBuf],
+        request: fn(Vec<u8>) -> Request,
+        found: &mut dyn FnMut(usize, Result<Attributes, Error>),
+        stop: Stop,
+    ) -> Result<(), Error> {
+        let mut take = |at, answer| {
+            found(
+                at,
+                match answer {
+                    Ok(Answer::Attributes(attributes)) => Ok(attributes),
+                    Ok(_) => return Err(misfit()),
+                    Err(refused) => Err(Error::from(refused)),
+                },
+            );
+            Ok(())
+        };
+        let request = |at: usize| request(bytes(&paths[at]));
+        self.ask_all(paths.len(), &request, &mut take, stop)
+    }
+
+    /// [`Self::look`] for many paths at once. `found` gets each result with the
+    /// place of its path, in no certain order.
+    pub(crate) fn look_all(
+        &self,
+        paths: &[PathBuf],
+        found: &mut dyn FnMut(usize, Result<Attributes, Error>),
+        stop: Stop,
+    ) -> Result<(), Error> {
+        self.attributes_of_all(paths, Request::Lstat, found, stop)
+    }
+
+    /// The same for [`Self::look_through`].
+    pub(crate) fn look_through_all(
+        &self,
+        paths: &[PathBuf],
+        found: &mut dyn FnMut(usize, Result<Attributes, Error>),
+        stop: Stop,
+    ) -> Result<(), Error> {
+        self.attributes_of_all(paths, Request::Stat, found, stop)
+    }
+
+    /// The same for [`Self::resolve`].
+    pub(crate) fn resolve_all(
+        &self,
+        paths: &[PathBuf],
+        found: &mut dyn FnMut(usize, Result<PathBuf, Error>),
+        stop: Stop,
+    ) -> Result<(), Error> {
+        let mut take = |at, answer| {
+            found(
+                at,
+                match answer {
+                    Ok(answer) => full_path(answer),
+                    Err(refused) => Err(Error::from(refused)),
+                },
+            );
+            Ok(())
+        };
+        let request = |at: usize| Request::RealPath(bytes(&paths[at]));
+        self.ask_all(paths.len(), &request, &mut take, stop)
+    }
+
+    /// The full path that each path leads to, and what there is at the path
+    /// itself, a link when it is one. `found` gets each result with the place of
+    /// its path, in no certain order.
+    pub(crate) fn place_all(
+        &self,
+        paths: &[PathBuf],
+        found: &mut dyn FnMut(usize, Result<(PathBuf, Attributes), Error>),
+        stop: Stop,
+    ) -> Result<(), Error> {
+        // The first answer about each, until the second one is there.
+        let mut halves: HashMap<usize, Result<Answer, Refused>> = HashMap::new();
+        let request = |at: usize| {
+            let path = bytes(&paths[at / 2]);
+            if at.is_multiple_of(2) {
+                Request::Lstat(path)
+            } else {
+                Request::RealPath(path)
+            }
+        };
+        let mut take = |at: usize, answer| {
+            let at = at / 2;
+            let Some(other) = halves.remove(&at) else {
+                halves.insert(at, answer);
+                return Ok(());
+            };
+            let both = other.and_then(|other| Ok((other, answer?)));
+            found(
+                at,
+                match both {
+                    Err(refused) => Err(refused.into()),
+                    Ok(
+                        (Answer::Attributes(attributes), real)
+                        | (real, Answer::Attributes(attributes)),
+                    ) => full_path(real).map(|real| (real, attributes)),
+                    Ok(_) => return Err(misfit()),
+                },
+            );
+            Ok(())
+        };
+        self.ask_all(2 * paths.len(), &request, &mut take, stop)
     }
 
     /// Give each name in a folder to `each`, until that is false. Names that
@@ -539,39 +718,106 @@ impl Files {
         each: &mut dyn FnMut(Name) -> bool,
         stop: Stop,
     ) -> Result<(), Error> {
-        let folder = self.handle(Request::OpenDir(bytes(path)), stop)?;
+        let mut result = Ok(());
+        self.list_all(
+            &[path.to_owned()],
+            &mut |_, name| each(name),
+            &mut |_, listed| result = listed,
+            stop,
+        )?;
+        result
+    }
+
+    /// [`Self::list`] for many folders, some of them at a time. `each` gets
+    /// every name with the place of its folder. It is false when it wants no
+    /// more of that folder. `done` gets how the listing of each folder ended.
+    pub(crate) fn list_all(
+        &self,
+        folders: &[PathBuf],
+        each: &mut dyn FnMut(usize, Name) -> bool,
+        done: &mut dyn FnMut(usize, Result<(), Error>),
+        stop: Stop,
+    ) -> Result<(), Error> {
         let mut batch = self.batch();
-        // One answer holds about a hundred names. More than one is asked for
-        // when the folder has more than that.
-        let mut most = 1;
-        let mut no_names = 0;
-        let mut is_over = false;
+        let mut listings: HashMap<usize, Listing> = HashMap::new();
+        let mut next = 0;
         loop {
-            while !is_over && batch.open < most {
-                batch.send(0, Request::ReadDir(folder.bytes()))?;
+            while listings.len() < FOLDERS && next < folders.len() {
+                batch.send(next as u64, Request::OpenDir(bytes(&folders[next])))?;
+                listings.insert(next, Listing::new());
+                next += 1;
             }
             if batch.open == 0 {
                 return Ok(());
             }
-            match batch.next(stop)?.1 {
-                Ok(Answer::Names(names)) if !names.is_empty() => {
-                    for name in names {
-                        if !is_name(name.name.as_bytes()) {
-                            no_names += 1;
-                        } else if !each(name) {
-                            return Ok(());
-                        }
-                    }
-                    if no_names > NO_NAMES {
-                        return Err(misfit());
-                    }
-                    most = LISTS;
-                }
-                Ok(_) => is_over = true,
-                Err(refused) if refused.code == Refused::END => is_over = true,
-                Err(refused) => return Err(refused.into()),
+            let (tag, answer) = batch.next(stop)?;
+            let at = own_tag(tag);
+            let listing = listings.get_mut(&at).ok_or_else(misfit)?;
+            listing.open -= 1;
+            listing.take(answer, &mut |name| each(at, name));
+            while let Some(handle) = &listing.handle
+                && !listing.is_over
+                && listing.open < listing.most
+            {
+                batch.send(tag, Request::ReadDir(handle.bytes()))?;
+                listing.open += 1;
+            }
+            if listing.open == 0 {
+                let error = listings.remove(&at).and_then(|listing| listing.error);
+                done(at, error.map_or(Ok(()), Err));
             }
         }
+    }
+
+    /// Make an empty file, which the server gives what its mask leaves of the
+    /// permissions `mode`. It fails when there is something of that name.
+    pub(crate) fn make_file(&self, path: &Path, mode: u32, stop: Stop) -> Result<(), Error> {
+        self.step(Step::Change)?;
+        self.handle(Request::Open(bytes(path), Open::New(mode)), stop)
+            .map(drop)
+    }
+
+    /// The same for an empty folder.
+    pub(crate) fn make_folder(&self, path: &Path, mode: u32, stop: Stop) -> Result<(), Error> {
+        self.step(Step::Change)?;
+        self.done(Request::MakeFolder(bytes(path), mode), stop)
+    }
+
+    /// Give something another name. It fails when that is there.
+    pub(crate) fn rename(&self, from: &Path, to: &Path, stop: Stop) -> Result<(), Error> {
+        self.step(Step::Change)?;
+        self.done(Request::Rename(bytes(from), bytes(to)), stop)
+    }
+
+    /// The same, but it takes the place of what is there. For a name that is
+    /// only spelled in another way, which the server takes for the same.
+    pub(crate) fn respell(&self, from: &Path, to: &Path, stop: Stop) -> Result<(), Error> {
+        self.step(Step::Change)?;
+        self.done(Request::Replace(bytes(from), bytes(to)), stop)
+    }
+
+    /// Remove files and links, or empty folders, all at once. `removed` gets the
+    /// end of each with the place of its path.
+    pub(crate) fn remove_all(
+        &self,
+        paths: &[PathBuf],
+        are_folders: bool,
+        removed: &mut dyn FnMut(usize, Result<(), Error>),
+        stop: Stop,
+    ) -> Result<(), Error> {
+        let mut take = |at, answer: Result<Answer, Refused>| {
+            removed(at, answer.map(drop).map_err(Error::from));
+            Ok(())
+        };
+        let request = |at: usize| {
+            let path = bytes(&paths[at]);
+            if are_folders {
+                Request::RemoveFolder(path)
+            } else {
+                Request::Remove(path)
+            }
+        };
+        self.ask_all(paths.len(), &request, &mut take, stop)
     }
 
     /// Read the first `size` bytes of a file. `take` gets them in pieces, with
@@ -1043,6 +1289,168 @@ pub(crate) mod tests {
         assert_eq!(list(500).len(), 500);
         let missing = files.list(&remote.path("missing"), &mut |_| true, ON);
         assert!(matches!(missing, Err(Error::NoSuchFile)));
+    }
+
+    /// Many folders are listed at once, each with all of its names. One that
+    /// can not be listed disturbs no other.
+    #[test]
+    fn many_folders_are_listed_at_once() {
+        let Some(remote) = Remote::new() else {
+            return;
+        };
+        let mut folders = Vec::new();
+        for at in 0..40 {
+            let folder = remote.path(format!("folder {at}"));
+            fs::create_dir(&folder).unwrap();
+            for name in 0..at * 20 {
+                fs::write(folder.join(format!("{name}")), "").unwrap();
+            }
+            folders.push(folder);
+        }
+        folders.insert(7, remote.path("missing"));
+        let mut found = vec![0; folders.len()];
+        let mut ends = vec![None; folders.len()];
+        remote
+            .files()
+            .list_all(
+                &folders,
+                &mut |at, _| {
+                    found[at] += 1;
+                    // Of the last one the first ten are enough.
+                    at != 40 || found[at] < 10
+                },
+                &mut |at, end| ends[at] = Some(end.map_err(|error| error.to_string())),
+                ON,
+            )
+            .unwrap();
+        for (at, end) in ends.iter().enumerate() {
+            let (count, expected) = match at {
+                7 => (0, Err("No such file".into())),
+                40 => (10, Ok(())),
+                at => ((at - usize::from(at > 7)) * 20, Ok(())),
+            };
+            assert_eq!((found[at], end.as_ref()), (count, Some(&expected)), "{at}");
+        }
+    }
+
+    #[test]
+    fn many_paths_are_asked_about_at_once() {
+        let Some(remote) = Remote::new() else {
+            return;
+        };
+        let files = remote.files();
+        fs::create_dir(remote.path("folder")).unwrap();
+        symlink("folder", remote.path("link")).unwrap();
+        symlink("nowhere", remote.path("broken")).unwrap();
+        let mut paths: Vec<_> = (0..200)
+            .map(|at| remote.write(format!("file {at}"), b""))
+            .collect();
+        paths.extend(["folder", "link", "broken", "missing"].map(|name| remote.path(name)));
+        let kinds = |through: bool| {
+            let mut kinds = vec![String::new(); paths.len()];
+            let mut found = |at: usize, found: Result<Attributes, Error>| {
+                kinds[at] = match found {
+                    Ok(found) if found.is_folder() => "folder".into(),
+                    Ok(found) if found.is_link() => "link".into(),
+                    Ok(_) => "file".into(),
+                    Err(error) => error.to_string(),
+                };
+            };
+            if through {
+                files.look_through_all(&paths, &mut found, ON).unwrap();
+            } else {
+                files.look_all(&paths, &mut found, ON).unwrap();
+            }
+            assert!(kinds[..200].iter().all(|kind| kind == "file"));
+            kinds.split_off(200)
+        };
+        assert_eq!(kinds(false), ["folder", "link", "link", "No such file"]);
+        let none = "No such file";
+        assert_eq!(kinds(true), ["folder", "folder", none, none]);
+
+        let mut real = vec![None; paths.len()];
+        let mut found = |at: usize, path: Result<PathBuf, Error>| real[at] = path.ok();
+        files.resolve_all(&paths, &mut found, ON).unwrap();
+        for at in 0..201 {
+            assert_eq!(real[at].as_ref(), Some(&paths[at]));
+        }
+        assert_eq!(real[201], Some(remote.path("folder")));
+
+        let paths = ["link", "missing/deep", "folder", "link/."].map(|name| remote.path(name));
+        let mut places = Vec::new();
+        let mut found = |at: usize, place: Result<(PathBuf, Attributes), Error>| {
+            places.push((at, place.map_err(|error| error.to_string())));
+        };
+        files.place_all(&paths, &mut found, ON).unwrap();
+        places.sort_by_key(|(at, _)| *at);
+        let real = remote.path("folder");
+        let kinds: Vec<_> = places
+            .into_iter()
+            .map(|(_, place)| place.map(|(real, found)| (real, found.is_link())))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                Ok((real.clone(), true)),
+                Err("No such file".into()),
+                Ok((real.clone(), false)),
+                Ok((real, false)),
+            ]
+        );
+    }
+
+    /// What ede makes in a folder takes the place of nothing.
+    #[test]
+    fn entries_are_made_renamed_and_removed() {
+        let mask = "umask 027;";
+        let Some(remote) = Remote::with_home(mask) else {
+            return;
+        };
+        let files = remote.files();
+        let mode = |name: &str| fs::metadata(remote.path(name)).unwrap().mode() & 0o7777;
+        let (file, folder) = (remote.path("file"), remote.path("folder"));
+        files.make_file(&file, 0o666, ON).unwrap();
+        files.make_folder(&folder, 0o777, ON).unwrap();
+        // What the mask of the server leaves.
+        assert_eq!((mode("file"), mode("folder")), (0o640, 0o750));
+        fs::write(&file, "text").unwrap();
+        assert!(files.make_file(&file, 0o666, ON).is_err());
+        assert!(files.make_folder(&folder, 0o777, ON).is_err());
+        assert!(files.make_folder(&file, 0o777, ON).is_err());
+
+        let other = remote.write("other", b"other");
+        assert!(files.rename(&other, &file, ON).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"text");
+        files.rename(&other, &remote.path("new"), ON).unwrap();
+        files.rename(&folder, &remote.path("moved"), ON).unwrap();
+        assert_eq!(remote.names(), ["file", "moved", "new"]);
+        // This one does take a place.
+        files.respell(&remote.path("new"), &file, ON).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"other");
+
+        let remove_folder = || {
+            let mut is_gone = false;
+            let mut removed = |_, end: Result<(), Error>| is_gone = end.is_ok();
+            let folder = [remote.path("moved")];
+            files.remove_all(&folder, true, &mut removed, ON)?;
+            Ok::<_, Error>(is_gone)
+        };
+        let inside = remote.write("moved/inside", b"");
+        symlink("../file", remote.path("moved/link")).unwrap();
+        assert!(!remove_folder().unwrap());
+        let paths = [inside, remote.path("moved/link"), remote.path("missing")];
+        let mut ends = vec![None; paths.len()];
+        let mut removed = |at: usize, end: Result<(), Error>| {
+            ends[at] = Some(end.map_err(|error| error.to_string()));
+        };
+        files.remove_all(&paths, false, &mut removed, ON).unwrap();
+        assert_eq!(
+            ends,
+            [Some(Ok(())), Some(Ok(())), Some(Err("No such file".into()))]
+        );
+        assert!(remove_folder().unwrap());
+        // Only the link has gone, and not what it led to.
+        assert_eq!(remote.names(), ["file"]);
     }
 
     /// A name that would lead out of the folder is none.

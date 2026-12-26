@@ -13,7 +13,7 @@ use crate::{
     },
     ssh::address::Kind,
 };
-use std::fs;
+use std::{fs, sync::Arc};
 
 const FILE: &str = "/srv/notes.txt";
 
@@ -295,17 +295,199 @@ fn a_change_here_leaves_the_same_path_there_alone() {
     let renamed = Renamed::new(&dir);
     let spellings = registry.check_retarget(&renamed, &to).unwrap();
     assert_eq!(spellings, [(dir.clone(), to.clone())]);
-    transact(&mut registry, Change::RetargetPaths { spellings }).unwrap();
-    let path = |tab: &Tab| {
-        let view = registry.snapshot(Some(tab.session), None).unwrap().unwrap();
-        let row = view.tabs.into_iter().find(|row| row.id == tab.id).unwrap();
-        match row.kind {
-            TabKind::Named { path, .. } => path,
-            _ => unreachable!(),
-        }
+    retarget(&mut registry, spellings, None);
+    assert_eq!(path(&registry, &local), to.join("notes.txt"));
+    assert_eq!(path(&registry, &remote), file);
+}
+
+fn retarget(registry: &mut Registry, spellings: Vec<(PathBuf, PathBuf)>, on: Option<Server>) {
+    let change = Change::RetargetPaths {
+        spellings,
+        server: on,
     };
-    assert_eq!(path(&local), to.join("notes.txt"));
-    assert_eq!(path(&remote), file);
+    transact(registry, change).unwrap();
+}
+
+/// The path that a tab has now.
+fn path(registry: &Registry, tab: &Tab) -> PathBuf {
+    let view = registry.snapshot(Some(tab.session), None).unwrap().unwrap();
+    let row = view.tabs.into_iter().find(|row| row.id == tab.id).unwrap();
+    match row.kind {
+        TabKind::Named { path, .. } => path,
+        _ => unreachable!(),
+    }
+}
+
+/// A new folder session on a server, or on this computer for an empty text.
+fn folder_session(registry: &mut Registry, on: &str, root: &str) -> Session {
+    let on = (!on.is_empty()).then(|| server(on));
+    let id = create_session(registry, String::new(), Some(root.into()), on).unwrap();
+    read(registry, id)
+}
+
+/// C1: a folder session on a server is named after its folder, and the names
+/// of all sessions are told apart, wherever their folders are.
+#[test]
+fn a_folder_session_on_a_server_is_named_after_its_folder() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut registry = Registry::open(options(folder.path())).unwrap();
+    let root = "/home/rt/site";
+    let first = folder_session(&mut registry, "web1", root);
+    assert_eq!(first.label(), "site @ web1");
+    assert_eq!(first.folder.as_ref().unwrap().root, Path::new(root));
+    let second = folder_session(&mut registry, "web1", root);
+    assert_eq!(second.label(), "site (2) @ web1");
+    let elsewhere = folder_session(&mut registry, "rt@web2", root);
+    assert_eq!(elsewhere.label(), "site (3) @ rt@web2");
+    assert_eq!(folder_session(&mut registry, "", root).label(), "site (4)");
+    assert_eq!(
+        folder_session(&mut registry, "web1", "/").label(),
+        "/ @ web1"
+    );
+
+    rename(&mut registry, second.id, "Logs").unwrap();
+    assert_eq!(read(&registry, second.id).label(), "Logs @ web1");
+    rename(&mut registry, second.id, "").unwrap();
+    let restored = read(&registry, second.id);
+    assert_eq!(restored, second);
+}
+
+/// C13: ede 0.4 refuses a profile with a folder session of a server.
+#[test]
+fn ede_0_4_refuses_a_folder_session_on_a_server() {
+    let folder = tempfile::tempdir().unwrap();
+    let options = options(folder.path());
+    let mut registry = Registry::open(options.clone()).unwrap();
+    let there = folder_session(&mut registry, "web1", "/srv/site");
+    let panel = FolderPanel {
+        width: 33,
+        show_hidden: false,
+        expanded: vec!["logs".into(), "logs/old".into()],
+        ..FolderPanel::default()
+    };
+    let change = Change::FolderPanel {
+        id: there.id,
+        panel: panel.clone(),
+    };
+    transact(&mut registry, change).unwrap();
+    drop(registry);
+    let bytes = fs::read(options.root.join("catalog")).unwrap();
+    let error = ede_0_4::upgrade_locked(&options).unwrap_err();
+    assert_eq!(error.to_string(), "Unknown session record kind");
+    assert_eq!(fs::read(options.root.join("catalog")).unwrap(), bytes);
+
+    let registry = Registry::open(options).unwrap();
+    let kept = read(&registry, there.id);
+    assert_eq!(kept.server, there.server);
+    assert_eq!(
+        kept.folder.unwrap(),
+        Folder {
+            root: "/srv/site".into(),
+            panel
+        }
+    );
+}
+
+/// C6: what follows an entry of a server that is renamed: the tabs and the
+/// folder sessions of every session on that server, also those that reach it
+/// through a link, and nothing with the same path elsewhere.
+#[test]
+fn a_rename_on_a_server_is_followed_on_that_server_only() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut registry = Registry::open(options(folder.path())).unwrap();
+    let sites = ["web1", "web1", "web2", "rt@web1", ""]
+        .map(|on| folder_session(&mut registry, on, "/srv/site"));
+    let tabs = sites
+        .each_ref()
+        .map(|session| named(&mut registry, session.id, Path::new("/srv/site/a.txt")));
+    let linked = session(&mut registry, "web1").id;
+    let linked = named(&mut registry, linked, Path::new("/home/rt/www/a.txt"));
+
+    let there = server("web1");
+    let mut asked = registry.paths_on(&there).unwrap();
+    asked.sort();
+    assert_eq!(
+        asked,
+        [
+            "/home/rt/www/a.txt",
+            "/srv/site",
+            "/srv/site",
+            "/srv/site/a.txt",
+            "/srv/site/a.txt"
+        ]
+        .map(PathBuf::from)
+    );
+    let real = [
+        ("/srv/site", "/srv/site"),
+        ("/srv/site/a.txt", "/srv/site/a.txt"),
+        ("/home/rt/www", "/srv/site"),
+        ("/home/rt/www/a.txt", "/srv/site/a.txt"),
+        ("/home/rt", "/home/rt"),
+    ];
+    let real = real.map(|(path, real)| (path.into(), real.into())).into();
+    let paths = Resolved::There(there.clone(), Arc::new(real));
+    let renamed = Renamed::on_server(Path::new("/srv/site"), false, paths);
+    let spellings = registry
+        .check_retarget(&renamed, Path::new("/srv/new"))
+        .unwrap();
+    assert_eq!(
+        spellings,
+        [("/srv/site", "/srv/new"), ("/home/rt/www", "/srv/new")]
+            .map(|(from, to)| (from.into(), to.into()))
+    );
+    retarget(&mut registry, spellings, Some(there));
+    for (index, (session, tab)) in sites.iter().zip(&tabs).enumerate() {
+        let root = if index < 2 { "/srv/new" } else { "/srv/site" };
+        let row = read(&registry, session.id);
+        assert_eq!(row.folder.unwrap().root, Path::new(root));
+        assert_eq!(path(&registry, tab), Path::new(root).join("a.txt"));
+    }
+    assert_eq!(path(&registry, &linked), Path::new("/srv/new/a.txt"));
+
+    // Nor does a rename here move what is on a server.
+    let spellings = vec![("/srv/site".into(), "/srv/old".into())];
+    retarget(&mut registry, spellings, None);
+    for (session, root) in sites.iter().zip(["new", "new", "site", "site", "old"]) {
+        let row = read(&registry, session.id);
+        assert_eq!(row.folder.unwrap().root, Path::new("/srv").join(root));
+    }
+}
+
+/// C6: another window's save of a file of the server makes a rename there
+/// wait. One of a file with the same path here, or on another server, does
+/// not.
+#[test]
+fn a_save_on_the_server_holds_up_a_rename_there() {
+    let folder = tempfile::tempdir().unwrap();
+    let options = options(folder.path());
+    let mut registry = Registry::open(options.clone()).unwrap();
+    let dir = Path::new("/srv/dir");
+    let to = Path::new("/srv/moved");
+    let there = server("web1");
+    let check = |registry: &Registry| {
+        let paths = Resolved::There(there.clone(), Arc::default());
+        let renamed = Renamed::on_server(dir, false, paths);
+        registry.check_retarget(&renamed, to).map(drop)
+    };
+    for (on, waits) in [("web1", true), ("web2", false), ("", false)] {
+        let mut peer = Registry::open(options.clone()).unwrap();
+        let session = session(&mut registry, on).id;
+        let row = named(&mut registry, session, &dir.join("a.txt"));
+        peer.claim((&row).into(), None, Work::Dirty).unwrap();
+        check(&registry).unwrap();
+        peer.claim_save_in_place((&row).into(), dir.join("a.txt"))
+            .unwrap();
+        let error = check(&registry).err().map(|error| error.kind());
+        assert_eq!(error, waits.then_some(io::ErrorKind::WouldBlock));
+        peer.release_save_in_place((&row).into()).unwrap();
+
+        let outside = named(&mut registry, session, Path::new("/srv/b.txt"));
+        let request = Id::fresh().unwrap();
+        peer.reserve_save_as((&outside).into(), None, request, dir.join("new.txt"))
+            .unwrap();
+        let error = check(&registry).err().map(|error| error.kind());
+        assert_eq!(error, waits.then_some(io::ErrorKind::WouldBlock));
+    }
 }
 
 /// What is written for a session here is what older versions know.

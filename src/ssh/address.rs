@@ -123,9 +123,6 @@ impl fmt::Display for Address {
     }
 }
 
-/// What an address without a path gets.
-pub(crate) const NO_PATH: &str = "No path given. Opening a server folder comes in a later version.";
-
 impl Address {
     pub(crate) fn server(&self, kind: Kind) -> Server {
         Server {

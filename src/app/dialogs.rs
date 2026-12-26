@@ -281,11 +281,12 @@ impl AppState {
         let saves = matches!(mode, picker::Mode::Save | picker::Mode::SaveRemote);
         let tab_or_shown = tab.or(self.screen.tab);
         let place = saves.then(|| self.place_of(tab_or_shown)).flatten();
-        let directory = if place.is_some() {
-            self.remote_folder(tab_or_shown)
-        } else if saves && let Some(root) = self.folder_save_root() {
-            // A folder session saves into its folder; the picker can browse anywhere.
+        // A folder session saves into its folder; the picker can browse anywhere.
+        let root = saves.then(|| self.folder_save_root(tab_or_shown)).flatten();
+        let directory = if let Some(root) = root {
             root
+        } else if place.is_some() {
+            self.remote_folder(tab_or_shown)
         } else if mode.destination() || self.session_server().is_some() {
             self.launch_directory.clone()
         } else {
@@ -446,14 +447,8 @@ impl AppState {
             }
             Ok(picker::Outcome::File(path)) => path,
             Ok(picker::Outcome::Folder(path)) => {
-                self.modal = None;
-                self.field_paste = None;
-                self.field_submit = None;
-                // Opening a folder switches sessions: Find and the paste
-                // target belong to the session being left.
-                self.close_search();
-                self.revoke_clipboard_target();
-                return self.tab_change(Action::OpenFolder(path));
+                let place = dialog.place.clone();
+                return self.open_folder(&place, path);
             }
             Err(error) => {
                 self.field_message(&error);

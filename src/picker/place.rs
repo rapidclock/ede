@@ -24,9 +24,9 @@ use std::{
 };
 
 /// How many entries are read of one folder of a server.
-const ENTRIES: usize = 50_000;
+pub(crate) const ENTRIES: usize = 50_000;
 /// How many bytes their names have at most.
-const NAME_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const NAME_BYTES: usize = 4 * 1024 * 1024;
 /// How many folders of a server are kept: the one on screen, and those around
 /// it that a typed path names.
 const FOLDERS: usize = 4;
@@ -282,6 +282,18 @@ impl<'a> At<'a> {
         }
     }
 
+    /// Whether a folder can be listed. Unlike [`Self::can_list`] this reads no
+    /// more of a server's folder than its beginning.
+    pub(super) fn can_open(&self, path: &Path) -> io::Result<()> {
+        self.check()?;
+        match &self.server {
+            None => fs::read_dir(path).map(drop),
+            Some((_, files)) => files
+                .list(path, &mut |_| false, &self.stop())
+                .map_err(failure),
+        }
+    }
+
     /// Whether a path can go through this folder. ede can not enter one of this
     /// computer that it can not list.
     pub(super) fn can_enter(&self, path: &Path) -> io::Result<()> {
@@ -412,7 +424,7 @@ impl<'a> At<'a> {
             .filter(|place| names[*place].1.is_none())
             .collect();
         let paths: Vec<_> = asked.iter().map(|at| path.join(&names[*at].0)).collect();
-        let mut found = |place: usize, attributes| names[asked[place]].1 = attributes;
+        let mut found = |place: usize, found: Result<_, _>| names[asked[place]].1 = found.ok();
         files
             .look_through_all(&paths, &mut found, &self.stop())
             .map_err(failure)?;

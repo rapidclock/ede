@@ -575,9 +575,9 @@ pub(crate) struct Signature {
     /// The question of `ssh` over all of it.
     question: Option<u64>,
     /// The side panel's session, chosen width, collapsed flag, action row,
-    /// tree revision and first row: everything that moves its targets or
-    /// the document.
-    folder: Option<(crate::recovery::Id, u16, bool, bool, u64, usize)>,
+    /// tree revision, first row and whether a message stands in place of the
+    /// tree: everything that moves its targets or the document.
+    folder: Option<(crate::recovery::Id, u16, bool, bool, u64, usize, bool)>,
     /// Whether this window shows line numbers; the editor lays out the gutter.
     pub(crate) line_numbers: bool,
 }
@@ -694,7 +694,7 @@ impl LayoutSnapshot {
         if let (Some(old), Some(new)) = (&mut before.folder, &next.signature.folder)
             && (old.0, old.1, old.2, old.3) == (new.0, new.1, new.2, new.3)
         {
-            (old.4, old.5) = (new.4, new.5);
+            (old.4, old.5, old.6) = (new.4, new.5, new.6);
         }
         before.take_label_widths(&next.signature);
         before == next.signature
@@ -973,6 +973,7 @@ impl LayoutSnapshot {
                     panel.show_buttons,
                     panel.tree.revision(),
                     panel.top,
+                    panel.root_message().is_some(),
                 )
             }),
             line_numbers: app.line_numbers_shown(),
@@ -1652,24 +1653,12 @@ impl LayoutSnapshot {
                     group.push((Control::PickerNext, 3));
                 }
                 group.push((Control::PickerOpen, dialog.mode.label().width() as u16 + 2));
-                if dialog.mode == picker::Mode::Open && !is_remote {
+                if dialog.mode == picker::Mode::Open {
                     group.push(button(Control::PickerOpenFolder));
                 }
                 group.push(button(Control::PathCancel));
-                let up = dialog.parent().map(|_| button(Control::PickerUp));
-                // Shorten Open Folder (`[Folder]`, then `[Dir]`) rather than wrap the row.
-                if let Some(index) = group
-                    .iter()
-                    .position(|(control, _)| *control == Control::PickerOpenFolder)
-                {
-                    for label in PICKER_OPEN_FOLDER_LABELS {
-                        group[index].1 = label.width() as u16 + 2;
-                        let span = up.iter().chain(&group).map(|(_, w)| w + 1).sum::<u16>();
-                        if span <= width + 1 {
-                            break;
-                        }
-                    }
-                }
+                let mut up = dialog.parent().map(|_| button(Control::PickerUp));
+                fit_picker_buttons(&mut up, &mut group, width);
                 let (buttons, _) = dialog_buttons(Rect::new(x, overlay.y, width, 1), y, up, &group);
                 for (control, area) in buttons {
                     result.add(control, area);
@@ -2488,10 +2477,11 @@ fn dialog_buttons(
     (targets, rows.len() as u16)
 }
 
-/// The short label that a button takes in a narrow Sessions pane, if it has
+/// The short label that a button takes where there is little room, if it has
 /// one.
 fn compact_label(control: Control) -> Option<&'static str> {
     match control {
+        Control::PickerChange => Some("Back"),
         Control::SessionClose => Some("Close"),
         _ => None,
     }
@@ -2542,21 +2532,31 @@ fn render_beside(
     buffer.set_stringn(area.x + start, area.y, &text, usize::from(cells), style);
 }
 
-/// The name of the session on screen in `cells` cells, with how its connection
-/// stands. A name that is too long gives way to that.
+/// The name of the session on screen for its button, in `cells` cells.
 fn session_label(
     app: &AppState,
     session: &crate::editor::shared::SessionRow,
     cells: u16,
+) -> String {
+    session_name(app, session, cells, SESSION_LABEL_MAX)
+}
+
+/// The name of the session on screen in `cells` cells, with how its connection
+/// stands. The name has at most `most` cells, and gives way to that.
+fn session_name(
+    app: &AppState,
+    session: &crate::editor::shared::SessionRow,
+    cells: u16,
+    most: u16,
 ) -> String {
     let name = safe(&session.label);
     let word = app.session_away();
     let word = word.map_or_else(String::new, |away| format!(" ({})", away.word()));
     let room = cells.saturating_sub(word.width() as u16);
     if word.is_empty() || room < 4 {
-        return fit_cells(&(name + &word), cells.min(SESSION_LABEL_MAX));
+        return fit_cells(&(name + &word), cells.min(most));
     }
-    fit_cells(&name, room.min(SESSION_LABEL_MAX)) + &word
+    fit_cells(&name, room.min(most)) + &word
 }
 
 /// A row of the Sessions pane in `cells` cells: `name`, and then `state`, which
@@ -2616,6 +2616,44 @@ const PICKER_OPEN_FOLDER: &str = PICKER_OPEN_FOLDER_LABELS[0];
 /// Button width for a label: the text plus its two bracket cells.
 fn button(control: Control) -> (Control, u16) {
     (control, control.label().width() as u16 + 2)
+}
+
+/// Bring the buttons of a file dialog into one row of `width` cells, as a second
+/// one would cover the path. Open Folder is shortened first (`[Folder]`, then
+/// `[Dir]`), and then Change. In the smallest window even that can be too much
+/// with the buttons for the pages, and what can be done in another way goes.
+fn fit_picker_buttons(
+    up: &mut Option<(Control, u16)>,
+    group: &mut Vec<(Control, u16)>,
+    width: u16,
+) {
+    let is_wide = |up: &Option<_>, group: &[(Control, u16)]| {
+        let buttons = up.iter().chain(group);
+        buttons.map(|(_, cells)| cells + BUTTON_GAP).sum::<u16>() > width + BUTTON_GAP
+    };
+    let place = |group: &[(Control, u16)], wanted| {
+        let mut buttons = group.iter();
+        buttons.position(|(control, _)| *control == wanted)
+    };
+    if let Some(folder) = place(group, Control::PickerOpenFolder) {
+        for label in PICKER_OPEN_FOLDER_LABELS {
+            group[folder].1 = label.width() as u16 + 2;
+            if !is_wide(up, group) {
+                return;
+            }
+        }
+    }
+    if let Some(change) = place(group, Control::PickerChange)
+        && is_wide(up, group)
+    {
+        group[change].1 = compact_width(Control::PickerChange, group[change].1);
+    }
+    if is_wide(up, group) {
+        group.retain(|(control, _)| *control != Control::PickerOpenFolder);
+    }
+    if is_wide(up, group) {
+        *up = None;
+    }
 }
 
 /// Fit `text` into `cells`, replacing its tail with `…` when it is too wide.
@@ -3104,7 +3142,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Some(Modal::PersistenceError(_)) => " Scratch persistence failed ",
             Some(Modal::FolderOptions) => " Folder Options ",
             Some(Modal::FolderMenu(_)) => "",
-            Some(Modal::FolderDelete(dialog)) => dialog.title(),
+            Some(Modal::FolderDelete(dialog)) => &dialog.title(),
             None => " Help ",
         };
         let mut block = Block::default().title(title).borders(Borders::ALL);

@@ -383,6 +383,7 @@ impl SaveTask {
             resolved: destination,
             version,
             place: Place::Here,
+            moved: false,
         };
         // The published descriptor is externally writable. Its freshly observed metadata
         // cannot by itself prove that it still contains the state we serialized. Compare

@@ -130,7 +130,7 @@ impl AppState {
                 News::KeyChanged { name, changed } => {
                     self.ask(About::KeyChanged { name, changed });
                 }
-                News::Told(text) => self.message(&text),
+                News::Told(text) => self.connection_message(&text),
             }
         }
     }

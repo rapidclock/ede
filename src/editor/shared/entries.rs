@@ -14,10 +14,14 @@
 //! The opened folder itself is never renamed, however an entry's path
 //! reaches it ([`holds_root`]): a link to a folder above the root makes the
 //! panel list the root, and the folders holding it, as entries.
+//!
+//! What is asked for on a server goes on in
+//! [`servers::entries`](super::super::servers::entries), which never waits for the
+//! server and shares the rules and the last steps with this module.
 
 use super::*;
 use crate::recovery::{
-    catalog::registry::{Renamed, rebase},
+    catalog::registry::{Renamed, Spellings, rebase},
     profile::{settle_first, transact_request},
 };
 use nix::libc;
@@ -32,6 +36,8 @@ use std::{
 pub(crate) struct EntryRequest {
     pub(crate) id: u64,
     pub(crate) kind: EntryKind,
+    /// The server that the folder is on. `None` is this computer.
+    pub(crate) server: Option<Server>,
     /// Where the folder that receives the new entry, or holds the renamed
     /// one, resolved (links followed) when the user reviewed the action.
     /// If a link in its path has changed since, the request is refused
@@ -57,11 +63,42 @@ pub(crate) enum EntryKind {
 }
 
 /// A user-visible name: lossy UTF-8 with control characters replaced.
-pub(super) fn shown(name: &OsStr) -> String {
+pub(in crate::editor) fn shown(name: &OsStr) -> String {
     name.to_string_lossy()
         .chars()
         .map(|c| if c.is_control() { '\u{fffd}' } else { c })
         .collect()
+}
+
+/// Why the opened folder keeps its name.
+pub(in crate::editor) const ROOT_STAYS: &str = "The folder root cannot be renamed.";
+
+/// Why an entry is not renamed by a path that goes through itself.
+pub(in crate::editor) fn leads_back(name: &OsStr) -> String {
+    format!(
+        "{} cannot be renamed through a link that leads back to it.",
+        shown(name)
+    )
+}
+
+pub(in crate::editor) fn wait_for_save(name: &str) -> String {
+    format!("Wait for {name} to finish saving.")
+}
+
+/// Why the tabs could not follow a rename of `from` to `to`, which was not
+/// done or was undone.
+pub(in crate::editor) fn not_followed(error: &io::Error, from: &OsStr, to: &OsStr) -> String {
+    match error.kind() {
+        io::ErrorKind::WouldBlock => wait_for_save(&shown(from)),
+        io::ErrorKind::AlreadyExists => format!("A tab for {} is already open.", shown(to)),
+        _ => error.to_string(),
+    }
+}
+
+/// The rename was done, and neither could the tabs follow it nor could it be
+/// undone.
+pub(in crate::editor) fn left_behind(error: &io::Error) -> String {
+    format!("Renamed, but open tabs could not follow: {error}. Rename it back to keep editing.")
 }
 
 /// A short reason for a failed create or rename of `name` in `folder`;
@@ -160,7 +197,7 @@ fn too_long_in(folder: &Path, name: &OsStr, from: Option<&Path>) -> TooLong {
 }
 
 /// A name the panel may send: one non-empty component.
-fn single_component(name: &OsStr) -> bool {
+pub(in crate::editor) fn single_component(name: &OsStr) -> bool {
     let bytes = name.as_bytes();
     !bytes.is_empty()
         && name != "."
@@ -319,6 +356,9 @@ impl Coordinator {
     /// Do a panel request and answer it with its result: the new entry's
     /// absolute path, or a message to show under the name field.
     pub(in crate::editor) fn folder_entry(&mut self, request: EntryRequest) {
+        if request.server.is_some() {
+            return self.entry_on_server(request);
+        }
         let folder = match &request.kind {
             EntryKind::Create { folder, .. } => Some(folder.as_path()),
             EntryKind::Rename { from, .. } => from.parent(),
@@ -390,7 +430,7 @@ impl Coordinator {
     }
 
     /// The path tab `id` saves to, from its document or its catalog row.
-    pub(super) fn tab_path(&self, id: TabId) -> Option<PathBuf> {
+    pub(in crate::editor) fn tab_path(&self, id: TabId) -> Option<PathBuf> {
         if let Some(path) = self.state(id).and_then(|state| state.screen.path.clone()) {
             return Some(path);
         }
@@ -403,7 +443,21 @@ impl Coordinator {
 
     /// [`Self::tab_path`] of a tab whose file is on this computer.
     pub(super) fn local_path(&self, tab: &super::super::session::Tab) -> Option<PathBuf> {
-        self.tab_path(tab.id).filter(|_| tab.server.is_none())
+        self.path_on(tab, None)
+    }
+
+    /// [`Self::tab_path`] of a tab whose file is on `server`, or on this
+    /// computer.
+    pub(in crate::editor) fn path_on(
+        &self,
+        tab: &super::super::session::Tab,
+        server: Option<&Server>,
+    ) -> Option<PathBuf> {
+        let is_there = match (tab.server.as_deref(), server) {
+            (Some(own), Some(server)) => own.has_same_login(server),
+            (own, server) => own.is_none() && server.is_none(),
+        };
+        self.tab_path(tab.id).filter(|_| is_there)
     }
 
     pub(super) fn rename_entry(&mut self, from: &Path, name: &OsStr) -> Result<PathBuf, String> {
@@ -420,16 +474,13 @@ impl Coordinator {
             .and_then(|row| row.folder)
             .is_some_and(|root| holds_root(from, &root))
         {
-            return Err("The folder root cannot be renamed.".into());
+            return Err(ROOT_STAYS.into());
         }
         if to == from {
             return Ok(to);
         }
         if reached_through_itself(from) {
-            return Err(format!(
-                "{} cannot be renamed through a link that leads back to it.",
-                shown(old_name)
-            ));
+            return Err(leads_back(old_name));
         }
         // This window's tabs, under whichever spelling of `from` each uses:
         // nothing affected may be saving or opening.
@@ -439,40 +490,17 @@ impl Coordinator {
             .iter()
             .filter_map(|tab| Some((tab.id, renamed.spelling(&self.local_path(tab)?, &to)?)))
             .collect();
-        for &(id, _) in &affected {
-            let label = self
-                .tabs
-                .with_id(id)
-                .map_or_else(|| shown(old_name), |tab| tab.label.to_string());
-            let state = self.state(id);
-            if self.saving_for(id)
-                || self.queued_for(id)
-                || state.is_some_and(|state| {
-                    state.uncertain.is_some() || state.pending_shared_save.is_some()
-                })
-            {
-                return Err(format!("Wait for {label} to finish saving."));
-            }
-            if state.is_none_or(|state| state.screen.loading) {
-                return Err(format!("Wait for {label} to finish opening."));
-            }
-        }
+        self.check_tabs_rest(affected.iter().map(|&(id, _)| id), old_name)?;
         // A Save As or save in this window writing into the entry, under
         // any spelling: a scratch saving into the folder has no path yet.
         if self
-            .save_destinations()
+            .save_destinations(None)
             .iter()
             .any(|path| renamed.reaches(path))
         {
-            return Err(format!("Wait for {} to finish saving.", shown(old_name)));
+            return Err(wait_for_save(&shown(old_name)));
         }
-        let busy = |error: io::Error| match error.kind() {
-            io::ErrorKind::WouldBlock => format!("Wait for {} to finish saving.", shown(old_name)),
-            io::ErrorKind::AlreadyExists => {
-                format!("A tab for {} is already open.", shown(name))
-            }
-            _ => error.to_string(),
-        };
+        let busy = |error| not_followed(&error, old_name, name);
         // Saves in every window publish under this lock. Holding it from the
         // check of other windows through the catalog update (or the undo of
         // the rename) means no save is part way through, and none that
@@ -513,47 +541,99 @@ impl Coordinator {
         if let Some(hook) = &mut self.after_disk_rename {
             hook();
         }
-        // Set when the catalog names the new paths but could not confirm it.
-        let mut unconfirmed = None;
-        if let Some(shared) = &mut self.shared {
-            let stands = spellings.clone();
-            let change = Change::RetargetPaths { spellings };
-            // The error of a failed update, and whether the update was
-            // published all the same: the catalog was replaced and only
-            // its confirmation (a directory sync) failed.
-            let outcome = shared.profile.call(move |registry| {
-                let request = Id::fresh()?;
-                let made = transact_request(registry, request, change).map(drop);
-                Ok(made.map_err(|error| {
-                    let open = registry.pending() == Some(request);
-                    if open {
-                        registry.stand_by_rename(stands);
-                    }
-                    (error, open)
-                }))
-            });
-            match outcome.unwrap_or_else(|error| Err((error, false))) {
-                Ok(()) => {}
-                // Every window reads the new paths from the catalog now.
-                // Undoing the rename on disk would leave them all pointing
-                // at names that do not exist, so the rename stands. The next
-                // observation confirms the publication, or makes it again if
-                // the disk did not keep it.
-                Err((error, true)) => unconfirmed = Some(error),
-                Err((error, false)) => {
-                    // Put the entry back so the tabs still match the disk.
-                    let restored = rename_no_replace(&to, from);
-                    return Err(match restored {
-                        Ok(()) => busy(error),
-                        Err(_) => format!(
-                            "Renamed, but open tabs could not follow: {error}. Rename it back to keep editing."
-                        ),
-                    });
-                }
+        let unconfirmed = match self.publish_rename(spellings, None) {
+            Ok(unconfirmed) => unconfirmed,
+            Err(error) => {
+                // Put the entry back so the tabs still match the disk.
+                return Err(match rename_no_replace(&to, from) {
+                    Ok(()) => busy(error),
+                    Err(_) => left_behind(&error),
+                });
             }
-            shared.refresh_after_publication();
-        }
+        };
         drop(guard);
+        self.follow_rename(affected, unconfirmed);
+        Ok(to)
+    }
+
+    /// Nothing may be saving or opening in the tabs `affected` by a rename of
+    /// the entry `name`.
+    pub(in crate::editor) fn check_tabs_rest(
+        &self,
+        affected: impl IntoIterator<Item = TabId>,
+        name: &OsStr,
+    ) -> Result<(), String> {
+        for id in affected {
+            let label = self
+                .tabs
+                .with_id(id)
+                .map_or_else(|| shown(name), |tab| tab.label.to_string());
+            let state = self.state(id);
+            if self.saving_for(id)
+                || self.queued_for(id)
+                || state.is_some_and(|state| {
+                    state.uncertain.is_some() || state.pending_shared_save.is_some()
+                })
+            {
+                return Err(wait_for_save(&label));
+            }
+            if state.is_none_or(|state| state.screen.loading) {
+                return Err(format!("Wait for {label} to finish opening."));
+            }
+        }
+        Ok(())
+    }
+
+    /// Have the catalog name the new paths after a rename on `server`, or on
+    /// this computer. Returns the error when the catalog names them and could
+    /// not confirm it. After any other error the rename has to be undone.
+    pub(in crate::editor) fn publish_rename(
+        &mut self,
+        spellings: Spellings,
+        server: Option<Server>,
+    ) -> io::Result<Option<io::Error>> {
+        let Some(shared) = &mut self.shared else {
+            return Ok(None);
+        };
+        let stands = spellings.clone();
+        let change = Change::RetargetPaths {
+            spellings,
+            server: server.clone(),
+        };
+        // The error of a failed update, and whether the update was
+        // published all the same: the catalog was replaced and only
+        // its confirmation (a directory sync) failed.
+        let outcome = shared.profile.call(move |registry| {
+            let request = Id::fresh()?;
+            let made = transact_request(registry, request, change).map(drop);
+            Ok(made.map_err(|error| {
+                let open = registry.pending() == Some(request);
+                if open {
+                    registry.stand_by_rename(stands, server);
+                }
+                (error, open)
+            }))
+        });
+        let unconfirmed = match outcome.unwrap_or_else(|error| Err((error, false))) {
+            Ok(()) => None,
+            // Every window reads the new paths from the catalog now.
+            // Undoing the rename on disk would leave them all pointing
+            // at names that do not exist, so the rename stands. The next
+            // observation confirms the publication, or makes it again if
+            // the disk did not keep it.
+            Err((error, true)) => Some(error),
+            Err((error, false)) => return Err(error),
+        };
+        shared.refresh_after_publication();
+        Ok(unconfirmed)
+    }
+
+    /// Point the tabs of this window at the new paths, which the catalog has.
+    pub(in crate::editor) fn follow_rename(
+        &mut self,
+        affected: Vec<(TabId, (PathBuf, PathBuf))>,
+        unconfirmed: Option<io::Error>,
+    ) {
         for (id, (from, to)) in affected {
             self.retarget_tab(id, &from, &to);
         }
@@ -563,7 +643,6 @@ impl Coordinator {
                 "Renamed. The session update is not yet confirmed: {error}"
             )));
         }
-        Ok(to)
     }
 
     /// Point tab `id` at its path under `to` after `from` was renamed: its
@@ -1318,6 +1397,7 @@ pub(in crate::editor::shared) mod tests {
             local.folder_entry(EntryRequest {
                 id: 7,
                 kind,
+                server: None,
                 location: Some(reviewed.clone()),
             });
             let answer = events
@@ -1705,7 +1785,7 @@ pub(in crate::editor::shared) mod tests {
                 id: 3,
                 path: docs.clone(),
                 root: root.path().to_path_buf(),
-                identity: super::super::identify(&docs).unwrap(),
+                entry: super::super::Confirmed::Here(super::super::identify(&docs).unwrap()),
                 confirmed: None,
             });
             assert!(

@@ -480,6 +480,8 @@ pub(crate) struct AppState {
     /// The connections to servers, shared with the editor. `None` in tests that
     /// use no servers.
     pub(crate) connections: Option<crate::ssh::connections::Connections>,
+    /// Where a long list of what a server has goes, once the profile is open.
+    pub(crate) working_folder: Option<crate::working_folder::WorkingFolder>,
     /// The settings that the connections have, by their generation.
     configured: Option<u64>,
     /// The last change of the connections that was drawn.
@@ -615,6 +617,7 @@ impl AppState {
             settings_ui: None,
             ssh: None,
             connections: None,
+            working_folder: None,
             configured: None,
             connections_seen: 0,
             rows_away: Vec::new(),
@@ -1255,6 +1258,9 @@ impl AppState {
         }
         match event {
             Event::ProfileUnavailable(message) | Event::Notice(message) => self.message(&message),
+            Event::Outcome(message) => {
+                self.show_outcome(StatusMessage::new(Severity::Info, &message));
+            }
             Event::MoveWaiting(gate, error) => {
                 if let Some(Modal::Sessions(dialog)) = &mut self.modal
                     && dialog
@@ -1277,6 +1283,7 @@ impl AppState {
             Event::Closed(plan, result) => self.close_reply(plan, result),
             Event::Sessions(rows, next) => return self.sessions_reply(rows, next),
             Event::FolderEntry(id, result) => return self.folder_entry_done(id, result),
+            Event::FolderEntryLost(id, message) => self.folder_entry_lost(id, &message),
             Event::FolderDelete(id, reply) => self.folder_delete_reply(id, reply),
             Event::FolderPanelUnsaved(id) => self.folder_unsaved(id),
             Event::ScratchConflict(conflict, message) => {

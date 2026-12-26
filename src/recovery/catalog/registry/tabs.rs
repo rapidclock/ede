@@ -1086,6 +1086,7 @@ mod tests {
         let grouped = work.row("b").id;
         let retarget = Change::RetargetPaths {
             spellings: vec![("/b".into(), "/c".into())],
+            server: None,
         };
         kept(&mut work.registry, grouped, retarget);
         assert_eq!(work.shown(), "*saved *page Docs:c a");

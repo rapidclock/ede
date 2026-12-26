@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::{
-    picker::{Field, FieldEdit as Edit, Place, Request},
+    picker::{Field, FieldEdit as Edit, Goal, Place, Request},
     ssh::{
         address::{self, Kind, Server},
         connections::{Asked, Hold, State},
@@ -33,9 +33,9 @@ struct Login {
     /// The login ends when nobody waits for it any more.
     _asked: Arc<Asked>,
     place: Place,
-    /// The file that the address names.
-    path: Option<PathBuf>,
-    /// The file to open, or that the home folder is to be shown.
+    /// What to go on with after it.
+    goal: Goal,
+    /// The file or folder to open, or that the home folder is to be shown.
     result: Option<Result<picker::Outcome, String>>,
 }
 
@@ -70,14 +70,25 @@ impl Dialog {
         let login = self.login.as_ref()?;
         let remote = login.place.remote()?;
         let server = remote.name();
-        Some(match (remote.waits_for(), &login.path) {
+        Some(match (remote.waits_for(), login.goal.name()) {
             (Some(text), _) => text,
-            (None, Some(path)) => {
-                let name = path.file_name().unwrap_or(path.as_os_str());
-                format!("Opening {} from {server}…", name.to_string_lossy())
-            }
+            (None, Some(name)) => format!("Opening {name} from {server}…"),
             (None, None) => format!("Connecting to {server}…"),
         })
+    }
+
+    /// What an address without a path gets, while one is in the field.
+    pub(crate) fn opens_home(&self) -> Option<String> {
+        let text = OsStr::new(self.address.text.trim());
+        if !address::is_address(text) {
+            return None;
+        }
+        let address = address::parse(text).ok()?;
+        let opens = || {
+            let server = &address.name;
+            format!("No path given: opens your home folder on {server}.")
+        };
+        address.path.is_none().then(opens)
     }
 
     /// What Enter opens: the address, or this server of the list.
@@ -132,6 +143,9 @@ impl Dialog {
 
 /// What the Address field is told for anything else.
 pub(crate) const NO_ADDRESS: &str = "Must be ssh://, http:// or https://.";
+
+/// What it is told when it is to name a folder and is a web address.
+const NO_FOLDER: &str = "Only an ssh:// address can name a folder.";
 
 /// Whether a text is an address that ede fetches over HTTP(S).
 pub(crate) fn is_http(text: &str) -> bool {
@@ -323,8 +337,8 @@ impl AppState {
         Some(Intent::CancelPicker)
     }
 
-    /// Log in to a server for step 2, or for the file that the address names.
-    fn log_in(&mut self, server: &Server, path: Option<PathBuf>) -> Option<Intent> {
+    /// Log in to a server for step 2, or for what the address names.
+    fn log_in(&mut self, server: &Server, goal: Goal) -> Option<Intent> {
         let Some(connections) = &self.connections else {
             self.field_message("SSH is not available");
             return None;
@@ -345,7 +359,7 @@ impl AppState {
             generation,
             _asked: asked,
             place: place.clone(),
-            path: path.clone(),
+            goal: goal.clone(),
             result: None,
         });
         self.field_error = None;
@@ -353,7 +367,7 @@ impl AppState {
         Some(Intent::Picker(Request {
             generation,
             place,
-            operation: picker::Operation::LogIn(path),
+            operation: picker::Operation::LogIn(goal),
         }))
     }
 
@@ -378,7 +392,7 @@ impl AppState {
         }
     }
 
-    /// Go on after a login: to the file, or to the files.
+    /// Go on after a login: to the file or folder, or to the files.
     pub(super) fn finish_login(&mut self) -> Option<Intent> {
         let Some(Modal::OpenRemote(dialog)) = &mut self.modal else {
             return None;
@@ -391,6 +405,7 @@ impl AppState {
             Ok(picker::Outcome::Remote(path, leads_to)) => {
                 self.open_on(login.place.hold()?.clone(), path, leads_to)
             }
+            Ok(picker::Outcome::Folder(path)) => self.open_folder(&login.place, path),
             Ok(_) => self.open_files_of(login.place, PathBuf::new()),
             Err(error) => {
                 self.field_message(&error);
@@ -413,6 +428,22 @@ impl AppState {
         self.tab_change(Action::OpenOnServer(hold, path, leads_to))
     }
 
+    /// Close the dialog and open a folder of the place that it lists, in a new
+    /// session.
+    pub(super) fn open_folder(&mut self, place: &Place, path: PathBuf) -> Option<Intent> {
+        self.modal = None;
+        self.field_paste = None;
+        self.field_submit = None;
+        // Opening a folder switches sessions: Find and the paste target belong
+        // to the session being left.
+        self.close_search();
+        self.revoke_clipboard_target();
+        self.tab_change(match place.hold() {
+            None => Action::OpenFolder(path),
+            Some(hold) => Action::OpenFolderOnServer(hold.clone(), path),
+        })
+    }
+
     /// Enter or Open: use the address, or the selected server.
     pub(super) fn submit_open_remote(&mut self) -> Option<Intent> {
         let Some(Modal::OpenRemote(dialog)) = &self.modal else {
@@ -421,13 +452,44 @@ impl AppState {
         if !dialog.is_typed {
             let row = dialog.rows.get(dialog.highlight)?;
             let server = Server::picked(&row.name, row.kind);
-            return self.log_in(&server, None);
+            return self.log_in(&server, Goal::Files);
         }
+        self.submit_address(false)
+    }
+
+    /// Open Folder: the folder that the address names. Without an address the
+    /// selected server is to be opened, whose folders come next.
+    fn open_address_folder(&mut self) -> Option<Intent> {
+        let Some(Modal::OpenRemote(dialog)) = &mut self.modal else {
+            return None;
+        };
+        if dialog.address.text.trim().is_empty()
+            && self.field_paste.is_none()
+            && !dialog.rows.is_empty()
+        {
+            dialog.is_typed = false;
+            return self.submit_open_remote();
+        }
+        let before = dialog.choice();
+        dialog.is_typed = true;
+        dialog.has_chosen(&before);
+        self.submit_address(true)
+    }
+
+    /// Use the address, for the folder that it names or for whatever it names.
+    fn submit_address(&mut self, is_folder: bool) -> Option<Intent> {
+        let Some(Modal::OpenRemote(dialog)) = &self.modal else {
+            return None;
+        };
         if let Some(pending) = &mut self.field_paste {
             pending.submit = true;
             return None;
         }
         let text = dialog.address.text.trim().to_owned();
+        if is_http(&text) && is_folder {
+            self.field_message(NO_FOLDER);
+            return None;
+        }
         if is_http(&text) {
             return match self.remote_request(&text) {
                 Ok(request) => {
@@ -453,9 +515,9 @@ impl AppState {
                 return None;
             }
         };
-        let Some(path) = address.path.clone() else {
-            self.field_message(address::NO_PATH);
-            return None;
+        let goal = match address.path.clone() {
+            Some(path) if !is_folder => Goal::Open(path),
+            path => Goal::Folder(path.unwrap_or_default()),
         };
         let listed = dialog.rows.iter().find(|row| row.name == address.name);
         let kind = match listed {
@@ -463,7 +525,7 @@ impl AppState {
             None if dialog.is_read => Kind::Other,
             None => self.connections.as_ref()?.kind(&address.name)?,
         };
-        self.log_in(&address.server(kind), Some(path))
+        self.log_in(&address.server(kind), goal)
     }
 
     /// Whether typed text goes into the Address field.
@@ -558,6 +620,7 @@ impl AppState {
                     Control::PathField | Control::ServerList | Control::PickerOpen => {
                         self.submit_open_remote()
                     }
+                    Control::PickerOpenFolder => self.open_address_folder(),
                     _ => None,
                 };
             }

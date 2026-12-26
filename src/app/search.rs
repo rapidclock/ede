@@ -196,9 +196,12 @@ pub(crate) fn display(text: &str) -> String {
 impl AppState {
     /// A search request for the window's fields. In a folder session it
     /// carries the folder, so Current session also searches unopened files.
+    /// The files of a server are not searched.
     pub(crate) fn search_request(&self, operation: Operation) -> SearchRequest {
+        let panel = self.folder.as_ref();
+        let panel = panel.filter(|panel| !panel.is_on_server());
         SearchRequest {
-            folder: self.folder.as_ref().map(|panel| Scope {
+            folder: panel.map(|panel| Scope {
                 root: panel.root.clone(),
                 show_hidden: panel.tree.show_hidden(),
             }),

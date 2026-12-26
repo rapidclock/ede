@@ -39,6 +39,7 @@ pub(crate) mod remote_copy;
 use refresh::{Monitor, Watch};
 pub(crate) mod search;
 mod servers;
+pub(crate) use servers::{noted, refused_without_connection};
 mod session;
 pub(crate) mod shared;
 mod streams;
@@ -309,6 +310,8 @@ pub(crate) enum Action {
     /// comes into the session on screen when that is on the same server, and
     /// otherwise into a new one.
     OpenOnServer(Hold, PathBuf, PathBuf),
+    /// Open a folder of a server in a new session.
+    OpenFolderOnServer(Hold, PathBuf),
     /// Log in to the server of a tab that is not connected, and load the tab.
     Connect(TabId),
     /// Log in to a server now, whatever ede tries by itself.
@@ -472,6 +475,7 @@ impl Action {
             | Self::SelectSession(_)
             | Self::NewSession(_)
             | Self::OpenFolder(_)
+            | Self::OpenFolderOnServer(..)
             | Self::RenameSession(..)
             | Self::SaveFolderPanel(..)
             | Self::RecoveryPage { .. }
@@ -504,6 +508,7 @@ impl Action {
                             | Self::SelectSession(_)
                             | Self::NewSession(_)
                             | Self::OpenFolder(_)
+                            | Self::OpenFolderOnServer(..)
                             | Self::FocusConflictTab(_)
                             | Self::Follow(_)
                             | Self::CancelActiveOpen(_)
@@ -534,6 +539,7 @@ impl Action {
                 .sum(),
             Self::Open(path)
             | Self::OpenFolder(path)
+            | Self::OpenFolderOnServer(_, path)
             | Self::Save(Some(path))
             | Self::SaveConflictCopy(_, path)
             | Self::SaveGuard(_, Some(path)) => path.capacity(),
@@ -683,6 +689,11 @@ pub(crate) enum Event {
     /// The answer to [`Action::FolderEntry`] with its request id: the new
     /// entry's absolute path, or why nothing changed.
     FolderEntry(u64, Result<PathBuf, String>),
+    /// The connection to the server ended before that was known, with the text
+    /// that says so. The answer comes once the server is back.
+    FolderEntryLost(u64, String),
+    /// What became of a change on a server that the user no longer waits for.
+    Outcome(String),
     /// [`Action::SaveFolderPanel`] for this session failed in storage
     /// after the window dispatched it: the window keeps the panel state
     /// unsaved, so Quit or the next change saves it again.
@@ -2721,6 +2732,7 @@ impl Coordinator {
             Action::SelectSession(id) => self.select_session(id)?,
             Action::NewSession(name) => self.create_session(name)?,
             Action::OpenFolder(path) => self.open_folder(&path)?,
+            Action::OpenFolderOnServer(hold, path) => self.open_folder_there(hold, path)?,
             Action::RenameSession(id, expected, name) => self.rename_session(id, expected, name)?,
             Action::SaveFolderPanel(id, panel) => self.save_folder_panel(id, panel)?,
             Action::FolderEntry(_)

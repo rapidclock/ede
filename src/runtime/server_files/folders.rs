@@ -1,0 +1,758 @@
+//! Folders of a server: how they are opened, and the panel that shows them.
+
+use super::{dropped::SECOND, *};
+use crate::ssh::files::Step;
+use std::{
+    io::{Read, Write},
+    net::{Shutdown, TcpListener, TcpStream},
+};
+
+impl Program {
+    /// The lines of the folder panel, without the blanks at their ends: the
+    /// heading, the action buttons, and the tree or what stands in its place.
+    fn panel(&self) -> Vec<String> {
+        let lines = self.lines();
+        let is_rule = |line: &String| line.starts_with("──");
+        let mut parts = lines.split(is_rule).filter(|part| part.len() > 3);
+        let rows = parts.next().unwrap_or_default().iter();
+        let rows = rows.map(|line| line.split(['│', '‹']).next().unwrap().trim_end().to_owned());
+        let mut rows: Vec<_> = rows.collect();
+        while rows.last().is_some_and(String::is_empty) {
+            rows.pop();
+        }
+        rows
+    }
+
+    /// Wait for these rows in the tree.
+    #[track_caller]
+    fn sees_tree(&self, expected: &[&str]) {
+        self.until(&format!("{expected:?} are not there"), |_| {
+            self.panel().get(2..).is_some_and(|rows| rows == expected)
+        });
+    }
+
+    /// Click on the row with this name in the tree, twice for `times` 2.
+    #[track_caller]
+    fn click_row(&mut self, name: &str, times: usize) {
+        // The next click is no part of this one.
+        thread::sleep(crate::input::CLICK_INTERVAL);
+        let lines = self.lines();
+        let is_it = |line: &String| {
+            let row = line.split(['│', '‹']).next().unwrap().trim_end();
+            row.trim_start().trim_start_matches(['>', '-', 'v']).trim() == name
+        };
+        let y = lines.iter().skip(2).position(is_it);
+        let y = y.unwrap_or_else(|| panic!("no {name}:\n{}", self.screen())) + 2;
+        let x = lines[y].find(name.chars().next().unwrap()).unwrap();
+        let place = (u16::try_from(x).unwrap(), u16::try_from(y).unwrap());
+        for _ in 0..times {
+            self.mouse(MouseEventKind::Down(MouseButton::Left), place);
+            self.mouse(MouseEventKind::Up(MouseButton::Left), place);
+        }
+    }
+
+    /// The program ends by itself.
+    #[track_caller]
+    fn has_ended(&self) {
+        let end = deadline();
+        while !self.thread.as_ref().unwrap().is_finished() {
+            assert!(Instant::now() < end, "it goes on:\n{}", self.screen());
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Open a folder of the server in a session of its own.
+    #[track_caller]
+    fn open_site(&mut self, desk: &Desk) {
+        self.address(&format!("ssh://web1{}/site", desk.remote.home()));
+        self.press(KeyCode::Enter);
+        self.has_closed();
+        self.sees(" in a new Session on web1");
+    }
+
+    /// The label of the session button, which is not there below a dialog.
+    #[track_caller]
+    fn session(&self) -> String {
+        self.sees(" [Tabs]");
+        let first = self.lines().remove(0);
+        let end = first.find(" [Tabs]").unwrap() - 1;
+        // It can have the focus.
+        let start = first[..end].rfind(['[', '>']).unwrap();
+        first[start + 1..end].to_owned()
+    }
+
+    /// Open Remote, with this address in its field.
+    #[track_caller]
+    fn address(&mut self, text: &str) {
+        self.command(Command::OpenUrl);
+        self.sees("Open Remote");
+        // From a session on a server the dialog shows its files.
+        if self.screen().contains("[Change]") {
+            self.click("[Change]");
+            self.sees("Address");
+        }
+        self.write(text);
+        assert_eq!(self.row("Address"), self.words(text));
+    }
+}
+
+/// C1: Open Folder in both steps of Open Remote, and an address that names a
+/// folder. Each time the folder comes into a new session.
+#[test]
+fn open_folder_in_open_remote() {
+    let Some(desk) = Desk::new() else { return };
+    let site = desk.remote.path("site");
+    fs::create_dir_all(site.join("logs")).unwrap();
+    desk.remote.write("notes.txt", b"one\n");
+    desk.remote.write("site/logs/a.log", b"");
+    let home = desk.remote.home();
+    let at = |path: &str| format!("ssh://web1{home}{path}");
+    let mut ede = desk.start();
+
+    // Step 1: Open and Open Folder with the address of a folder.
+    ede.address(&at("/site"));
+    ede.press(KeyCode::Enter);
+    ede.sees("Opened site in a new Session on web1");
+    ede.has_closed();
+    assert_eq!(ede.session(), "site @ web1");
+    ede.address(&at("/site/"));
+    ede.click("[Open Folder]");
+    ede.sees("Opened site (2) in a new Session on web1");
+    assert_eq!(ede.session(), "site (2) @ web1");
+
+    // No path is the home folder, and that is said before.
+    for (button, name) in [("[Open]", "rt"), ("[Open Folder]", "rt (2)")] {
+        ede.address("ssh://web1");
+        let expected = "No path given: opens your home folder on web1.";
+        assert_eq!(ede.first_line(), expected);
+        ede.click(button);
+        ede.sees(&format!("Opened {name} in a new Session on web1"));
+        ede.has_closed();
+        assert_eq!(ede.session(), format!("{name} @ web1"));
+    }
+
+    // What is no folder is refused, and the dialog stays.
+    for (path, expected) in [
+        (&*at("/notes.txt"), "Open notes.txt on web1: Not a folder"),
+        (&at("/missing"), "Open missing on web1: No such file"),
+        (
+            "https://example.com/",
+            "Only an ssh:// address can name a folder.",
+        ),
+        ("web1", "Must be ssh://, http:// or https://."),
+    ] {
+        ede.address(path);
+        ede.click("[Open Folder]");
+        ede.until(expected, |_| ede.first_line() == expected);
+        ede.press(KeyCode::Esc);
+        ede.has_closed();
+    }
+
+    // Without an address the selected server shows its files.
+    ede.address("");
+    ede.click("[Open Folder]");
+    ede.sees("[Change]");
+    ede.until("no list", |_| ede.files() == ["> site/", "notes.txt"]);
+    // The button is where the last one was, and this is no double-click.
+    thread::sleep(crate::input::CLICK_INTERVAL);
+    ede.click("[Open Folder]");
+    ede.sees("Opened site (3) in a new Session on web1");
+    ede.has_closed();
+
+    // Step 2 with a path that is typed, and with a file that is selected.
+    ede.command(Command::OpenUrl);
+    ede.until("no list", |_| {
+        ede.has_dialog() && ede.row("Path") == "HOME/"
+    });
+    ede.write("site/logs");
+    assert_eq!(ede.row("Path"), "HOME/site/logs");
+    // A list that comes between a press and its release takes the click away.
+    ede.until("no list", |_| ede.files().concat().contains("a.log"));
+    ede.click("[Open Folder]");
+    ede.sees("Opened logs in a new Session on web1");
+    ede.has_closed();
+    ede.command(Command::OpenUrl);
+    ede.until("no list", |_| ede.has_dialog() && ede.files().len() == 2);
+    ede.press(KeyCode::Down);
+    assert_eq!(ede.row("Path"), "HOME/notes.txt");
+    ede.click("[Open Folder]");
+    ede.sees("Opened rt (3) in a new Session on web1");
+    ede.has_closed();
+}
+
+/// C15 and C10: the panel shows the server's folder as one of this computer,
+/// under the name of the session, and follows what others change.
+#[test]
+fn the_panel_shows_a_folder_of_a_server() {
+    let Some(desk) = Desk::new() else { return };
+    let site = desk.remote.path("site");
+    fs::create_dir_all(site.join("logs/old")).unwrap();
+    desk.remote.write("site/README.md", b"# site\n");
+    desk.remote.write("site/logs/today", b"quiet\n");
+    std::os::unix::fs::symlink("nowhere", site.join("broken")).unwrap();
+    for size in [WIDE, NARROW] {
+        let mut ede = desk.start_in(size);
+        ede.open_site(&desk);
+        ede.sees_tree(&["> logs", "- broken →", "- README.md"]);
+        let panel = ede.panel();
+        let name = if size == WIDE {
+            "site @ web1  "
+        } else {
+            "site (2) @…"
+        };
+        assert!(
+            panel[0].starts_with(name) && panel[0].ends_with(" [⚙]"),
+            "{}",
+            panel[0]
+        );
+        assert!(panel[1].starts_with("[+File] [+Dir]"), "{}", panel[1]);
+
+        ede.click_row("logs", 2);
+        ede.sees_tree(&[
+            "v logs",
+            "  > old",
+            "  - today",
+            "- broken →",
+            "- README.md",
+        ]);
+        ede.click_row("today", 2);
+        ede.sees("1 quiet");
+        // The same file once more is the same tab.
+        ede.click_row("README.md", 2);
+        ede.sees("1 # site");
+        ede.click_row("today", 2);
+        ede.sees("1 quiet");
+        assert_eq!(ede.lines()[0].matches("today").count(), 1);
+        ede.click_row("broken →", 1);
+        ede.sees("Cannot read link target: No such file");
+        ede.command(Command::RefreshFolderPanel);
+
+        let began = Instant::now();
+        desk.remote.write("site/logs/tomorrow", b"");
+        fs::rename(site.join("README.md"), site.join("notes.md")).unwrap();
+        let rows = [
+            "v logs",
+            "  > old",
+            "  - today",
+            "  - tomorrow",
+            "- broken →",
+            "- notes.md",
+        ];
+        ede.sees_tree(&rows);
+        let took = began.elapsed();
+        assert!(took < 6 * SECOND || cfg!(target_os = "macos"), "{took:?}");
+        fs::remove_file(site.join("logs/tomorrow")).unwrap();
+        fs::rename(site.join("notes.md"), site.join("README.md")).unwrap();
+    }
+}
+
+/// C8: without a connection the tree stays as it was. A folder that was not
+/// listed yet waits, and all that is expanded is listed again afterwards.
+#[test]
+fn the_panel_waits_for_the_connection() {
+    let Some(desk) = Desk::new() else { return };
+    for folder in ["site/a", "site/b/c"] {
+        fs::create_dir_all(desk.remote.path(folder)).unwrap();
+    }
+    desk.remote.write("site/a/one", b"");
+    desk.remote.write("site/b/two", b"");
+    let mut ede = desk.start();
+    ede.open_site(&desk);
+    ede.sees_tree(&["> a", "> b"]);
+    ede.click_row("a", 2);
+    ede.sees_tree(&["v a", "  - one", "> b"]);
+    ede.lose(&desk);
+    ede.sees("site … (reconnecting) [⚙]");
+    assert_eq!(ede.panel()[2..], ["v a", "  - one", "> b"]);
+
+    ede.click_row("b", 2);
+    ede.sees_tree(&["v a", "  - one", "v b", "  Waiting for web1…"]);
+    ede.command(Command::RefreshFolderPanel);
+    ede.sees("Not connected to web1");
+    desk.remote.write("site/a/new", b"");
+    // A try goes on since the click.
+    ede.tries_later();
+    desk.remote.server.come_back();
+    ede.connections.pass(ede.hold().next_try());
+    ede.sees_tree(&["v a", "  - new", "  - one", "v b", "  > c", "  - two"]);
+    assert!(ede.panel()[0].starts_with("site @ web1   "));
+}
+
+/// C4 and C13: a session that was saved asks before it connects, and then shows
+/// the folders that were expanded. An opened folder that is gone can come back.
+#[test]
+fn the_panel_of_a_saved_session_asks_first() {
+    let Some(desk) = Desk::new() else { return };
+    let site = desk.remote.path("site");
+    fs::create_dir_all(site.join("logs/old")).unwrap();
+    desk.remote.write("site/logs/old/file", b"");
+    let mut ede = desk.start();
+    ede.open_site(&desk);
+    ede.sees_tree(&["> logs"]);
+    ede.click_row("logs", 2);
+    ede.click_row("old", 2);
+    let tree = ["v logs", "  v old", "    - file"];
+    ede.sees_tree(&tree);
+    // What the panel shows is saved at the end at the latest.
+    ede.keys.send(Input::Command(Command::Quit)).unwrap();
+    ede.has_ended();
+
+    let mut ede = desk.start();
+    ede.sees("New Scratch");
+    ede.command(Command::Sessions);
+    ede.sees("site @ web1");
+    ede.click("site @ web1");
+    ede.press(KeyCode::Enter);
+    ede.has_closed();
+    ede.sees_tree(&["Not connected to web1", "[Retry]"]);
+    ede.command(Command::NewFolderFile);
+    ede.sees("Warning: Not connected to web1");
+    assert_eq!(desk.remote.server.logins(), 2, "one is the test's own");
+    ede.click("[Retry]");
+    ede.sees_tree(&tree);
+
+    let away = desk.remote.path("away");
+    fs::rename(&site, &away).unwrap();
+    ede.command(Command::RefreshFolderPanel);
+    ede.until("not gone", |_| {
+        ede.panel()[2].starts_with("Folder not found")
+    });
+    fs::rename(&away, &site).unwrap();
+    ede.click("[Retry]");
+    ede.sees_tree(&tree);
+}
+
+impl Program {
+    /// Give the name field this text and send it.
+    fn name_it(&mut self, name: &str) {
+        let all = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        self.give(Input::Key(all));
+        self.write(name);
+        self.press(KeyCode::Enter);
+    }
+}
+
+/// C5, C6, C7 and C15: new entries, another name and Delete, from the panel.
+#[test]
+fn the_panel_changes_a_folder_of_a_server() {
+    let Some(desk) = Desk::new() else { return };
+    changes_a_folder(&desk, WIDE);
+}
+
+#[test]
+fn a_narrow_panel_changes_a_folder_of_a_server() {
+    let Some(desk) = Desk::new() else { return };
+    changes_a_folder(&desk, NARROW);
+}
+
+/// C12: the panel runs no command on the server.
+#[test]
+fn file_transfer_is_enough_for_the_panel() {
+    let options = "Subsystem sftp internal-sftp\nForceCommand internal-sftp\n";
+    let Some(remote) = Remote::with(|_| options.into()) else {
+        return;
+    };
+    let desk = Desk::with(remote);
+    changes_a_folder(&desk, WIDE);
+    // A command would be one more session of the same login.
+    let log = desk.remote.server.log();
+    let sessions = log.matches("Starting session").count();
+    assert_eq!(sessions, desk.remote.server.logins(), "{log}");
+}
+
+fn changes_a_folder(desk: &Desk, size: (u16, u16)) {
+    let site = desk.remote.path("site");
+    fs::create_dir_all(site.join("logs/old")).unwrap();
+    fs::create_dir_all(desk.remote.path("outside")).unwrap();
+    for file in ["logs/a", "logs/old/b", "logs/old/c", "z"] {
+        desk.remote.write(format!("site/{file}"), b"text\n");
+    }
+    desk.remote.write("outside/kept", b"");
+    std::os::unix::fs::symlink("../outside", site.join("way")).unwrap();
+    let mut ede = desk.start_in(size);
+    ede.open_site(desk);
+    ede.sees_tree(&["> logs", "> way →", "- z"]);
+
+    // Something new comes to where the selected entry is.
+    ede.click_row("z", 1);
+    ede.command(Command::NewFolderFile);
+    ede.name_it("logs");
+    ede.sees("logs already e");
+    ede.name_it("a.txt");
+    ede.sees_tree(&["> logs", "> way →", "- a.txt", "- z"]);
+    ede.sees("a.txt");
+    ede.until("not opened", |_| ede.lines()[0].contains("a.txt"));
+    assert_eq!(fs::read(site.join("a.txt")).unwrap(), b"");
+    ede.command(Command::FocusFolderPanel);
+    ede.click_row("a.txt", 1);
+    ede.command(Command::RenameFolderEntry);
+    ede.name_it("notes.txt");
+    ede.sees_tree(&["> logs", "> way →", "- notes.txt", "- z"]);
+    ede.until("does not follow", |_| ede.lines()[0].contains("notes.txt"));
+    ede.command(Command::NewFolderDirectory);
+    ede.name_it("docs");
+    ede.sees_tree(&["v docs", "> logs", "> way →", "- notes.txt", "- z"]);
+    assert!(site.join("docs").is_dir() && site.join("notes.txt").is_file());
+
+    // Each kind of entry has its question, and Cancel is the answer that
+    // Enter gives.
+    for (row, expected) in [
+        (
+            "logs",
+            &[
+                "Delete the folder logs with 3 files and 1 folder?",
+                "HOME/site/logs",
+                "This cannot be undone.",
+            ][..],
+        ),
+        (
+            "notes.txt",
+            &[
+                "Delete the file notes.txt?",
+                "HOME/site/notes.txt",
+                "This cannot be undone.",
+            ],
+        ),
+        (
+            "way →",
+            &[
+                "Delete the link way?",
+                "HOME/site/way",
+                "Its target is not touched.",
+                "This cannot be undone.",
+            ],
+        ),
+    ] {
+        ede.click_row(row, 1);
+        ede.command(Command::DeleteFolderEntry);
+        ede.sees("[Delete]");
+        assert_eq!(ede.head().0, "Delete on web1");
+        let text = ede.dialog();
+        assert_eq!(&text[1..=expected.len()], expected);
+        assert!(ede.screen().contains(">Cancel<"), "{}", ede.screen());
+        ede.press(KeyCode::Enter);
+        ede.has_closed();
+    }
+    assert!(site.join("logs/old/b").exists());
+
+    // What is outside of the opened folder is said.
+    ede.click_row("way →", 2);
+    ede.sees_tree(&[
+        "v docs",
+        "> logs",
+        "v way →",
+        "  - kept",
+        "- notes.txt",
+        "- z",
+    ]);
+    ede.click_row("kept", 1);
+    ede.command(Command::DeleteFolderEntry);
+    ede.sees("[Delete]");
+    assert_eq!(ede.dialog()[2], "It is outside site, at HOME/outside/kept");
+    ede.click("[Delete]");
+    ede.sees("Deleted kept on web1.");
+    assert_eq!(
+        fs::read_dir(desk.remote.path("outside")).unwrap().count(),
+        0
+    );
+
+    ede.click_row("logs", 1);
+    ede.command(Command::DeleteFolderEntry);
+    ede.sees("[Delete]");
+    ede.click("[Delete]");
+    ede.sees("Deleted logs on web1.");
+    ede.sees_tree(&["v docs", "v way →", "- notes.txt", "- z"]);
+    assert!(!site.join("logs").exists());
+
+    // A tab with unsaved edits has the second question.
+    ede.click_row("notes.txt", 2);
+    ede.mouse(MouseEventKind::Down(MouseButton::Left), (50, 9));
+    ede.mouse(MouseEventKind::Up(MouseButton::Left), (50, 9));
+    ede.write("mine");
+    ede.sees("1 mine");
+    ede.click_row("notes.txt", 1);
+    ede.command(Command::DeleteFolderEntry);
+    ede.sees("[Delete]");
+    ede.click("[Delete]");
+    ede.sees("[Delete Anyway]");
+    let (title, line) = ede.head();
+    assert_eq!(title, "Unsaved edits");
+    assert_eq!(line, "Unsaved edits will be lost in 1 file:");
+    assert_eq!(ede.dialog()[2], "notes.txt in site");
+    ede.click("[Delete Anyway]");
+    ede.sees("Deleted notes.txt on web1.");
+    ede.sees("1 mine");
+    assert_eq!(fs::read_dir(&site).unwrap().count(), 3);
+}
+
+/// C2, C8 and C9: nothing is changed without a connection, and what had no
+/// answer is told. The window goes on all the while.
+#[test]
+fn the_panel_says_what_a_lost_connection_leaves() {
+    let Some(desk) = Desk::new() else { return };
+    let site = desk.remote.path("site");
+    fs::create_dir_all(site.join("logs")).unwrap();
+    for at in 0..300 {
+        desk.remote.write(format!("site/logs/{at}"), b"");
+    }
+    desk.remote.write("site/notes.txt", b"\n");
+    let mut ede = desk.start();
+    ede.open_site(&desk);
+    ede.sees_tree(&["> logs", "- notes.txt"]);
+    ede.click_row("notes.txt", 1);
+
+    // A silent server was not asked for the folder yet. Keys do not wait.
+    desk.remote.server.freeze();
+    ede.command(Command::NewFolderDirectory);
+    ede.name_it("docs");
+    let key = Instant::now();
+    ede.press(KeyCode::Char('x'));
+    assert!(key.elapsed() < SECOND, "{:?}", key.elapsed());
+    ede.lose(&desk);
+    ede.sees_tree(&["> docs", "Not connected to web1", "> logs", "- notes.txt"]);
+    ede.press(KeyCode::Esc);
+    let refused = [
+        Command::NewFolderFile,
+        Command::NewFolderDirectory,
+        Command::RenameFolderEntry,
+        Command::DeleteFolderEntry,
+    ];
+    let refuses = |ede: &mut Program| {
+        for command in refused {
+            ede.command(Command::ToggleFolderPanel);
+            ede.command(Command::ToggleFolderPanel);
+            ede.command(command);
+            ede.sees("Not connected to web1");
+            assert!(!ede.has_dialog(), "{command:?}");
+            assert_eq!(ede.panel()[2..], ["> logs", "- notes.txt"]);
+        }
+    };
+    refuses(&mut ede);
+    desk.remote.server.come_back();
+    ede.connections.pass(ede.hold().next_try());
+    ede.until("not back", |_| ede.away().is_none());
+
+    // The answer is lost.
+    let files = ede.hold().files().unwrap();
+    let cut = files.clone();
+    files.at_each_step(move |step| {
+        if step == Step::Change {
+            cut.cut();
+        }
+        Ok(())
+    });
+    ede.click_row("notes.txt", 1);
+    ede.command(Command::NewFolderDirectory);
+    ede.name_it("docs");
+    ede.sees("Connection to web1 lost. ede checks later whether docs was");
+    ede.sees_tree(&["> logs", "- notes.txt"]);
+    desk.remote.server.go();
+    ede.tries_later();
+    desk.remote.server.come_back();
+    ede.connections.pass(ede.hold().next_try());
+    ede.sees("docs was not created");
+
+    // The connection ends in the middle of a deletion.
+    ede.click_row("logs", 1);
+    ede.command(Command::DeleteFolderEntry);
+    ede.sees("Delete the folder logs with 300 files and 0 folders?");
+    let files = ede.hold().files().unwrap();
+    let (cut, rounds) = (files.clone(), Mutex::new(0));
+    files.at_each_step(move |step| {
+        if step == Step::Check {
+            let mut rounds = rounds.lock().unwrap();
+            *rounds += 1;
+            if *rounds == 3 {
+                cut.cut();
+            }
+        }
+        Ok(())
+    });
+    ede.click("[Delete]");
+    ede.sees("Delete of logs was cut off after 64 entries. The rest is still on");
+    desk.remote.server.go();
+    ede.tries_later();
+    refuses(&mut ede);
+    desk.remote.server.come_back();
+    ede.connections.pass(ede.hold().next_try());
+    ede.until("not back", |_| ede.away().is_none());
+    ede.click_row("logs", 1);
+    ede.command(Command::DeleteFolderEntry);
+    ede.sees("Delete the folder logs with 236 files and 0 folders?");
+
+    // It ends while the dialog is open.
+    desk.remote.server.go();
+    ede.tries_later();
+    ede.click("[Delete]");
+    ede.sees("Not connected to web1");
+    ede.has_closed();
+    assert_eq!(fs::read_dir(site.join("logs")).unwrap().count(), 236);
+
+    // The user has disconnected it.
+    ede.command(Command::DisconnectServer);
+    ede.sees("(disconnected)");
+    refuses(&mut ede);
+    desk.remote.server.come_back();
+}
+
+/// Find in the session of a server's folder looks at the open tabs, and says
+/// that the other files were not searched. This computer's folder of the same
+/// path is not searched either.
+#[test]
+fn find_says_that_a_folder_of_a_server_is_not_searched() {
+    let Some(desk) = Desk::new() else { return };
+    fs::create_dir(desk.remote.path("site")).unwrap();
+    for name in ["a.txt", "b.txt"] {
+        desk.remote.write(format!("site/{name}"), b"needle\n");
+    }
+    let mut ede = desk.start();
+    ede.open_site(&desk);
+    ede.sees_tree(&["- a.txt", "- b.txt"]);
+    ede.click_row("a.txt", 2);
+    ede.sees("1 needle");
+    ede.command(Command::Find);
+    ede.write("needle");
+    ede.click("Options");
+    thread::sleep(crate::input::CLICK_INTERVAL);
+    ede.click("[Current tab]");
+    ede.sees(">Current session<");
+    ede.click("[Find]");
+    ede.sees("1 match");
+    ede.click("[Summary]");
+    ede.sees("a.txt · 1 match · Complete");
+    ede.press(KeyCode::End);
+    ede.sees("Files that are not open were not searched on web1");
+    assert!(!ede.dialog().iter().any(|line| line.contains("b.txt")));
+}
+
+/// Save As in the session of a server's folder starts in that folder, also for a
+/// page that has no file yet.
+#[test]
+fn save_as_starts_in_the_opened_folder() {
+    let Some(desk) = Desk::new() else { return };
+    fs::create_dir_all(desk.remote.path("site/logs")).unwrap();
+    desk.remote.write("site/logs/a.txt", b"one\n");
+    let mut ede = desk.start();
+    ede.open_site(&desk);
+    ede.sees_tree(&["> logs"]);
+    ede.click_row("logs", 2);
+    ede.sees_tree(&["v logs", "  - a.txt"]);
+    ede.click_row("a.txt", 2);
+    ede.sees("1 one");
+    ede.sees("Opened a.txt from web1");
+    for _ in 0..2 {
+        ede.command(Command::SaveAs);
+        ede.sees("Server");
+        ede.until("no list", |_| ede.files() == ["> logs/"]);
+        assert_eq!(ede.row("Path"), "HOME/site/");
+        ede.press(KeyCode::Esc);
+        ede.has_closed();
+        ede.command(Command::New);
+        ede.sees("Untitled");
+        ede.sees("Ln 1, Col 1 ");
+    }
+}
+
+/// Another way to this port, on which everything takes `delay` longer in each
+/// direction. Returns its port.
+fn slow_way(to: u16, delay: Duration) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        while let Ok((near, _)) = listener.accept() {
+            let far = TcpStream::connect(("127.0.0.1", to)).unwrap();
+            let back = (far.try_clone().unwrap(), near.try_clone().unwrap());
+            for (from, to) in [(near, far), back] {
+                from.set_nodelay(true).unwrap();
+                thread::spawn(move || relay(from, to, delay));
+            }
+        }
+    });
+    port
+}
+
+fn relay(mut from: TcpStream, mut to: TcpStream, delay: Duration) {
+    let (sender, received) = mpsc::channel::<(Instant, Vec<u8>)>();
+    thread::spawn(move || {
+        for (at, bytes) in received {
+            thread::sleep(at.saturating_duration_since(Instant::now()));
+            if to.write_all(&bytes).is_err() {
+                break;
+            }
+        }
+        let _ = to.shutdown(Shutdown::Both);
+    });
+    let mut buffer = vec![0; 64 << 10];
+    while let Ok(read @ 1..) = from.read(&mut buffer) {
+        let bytes = buffer[..read].to_vec();
+        if sender.send((Instant::now() + delay, bytes)).is_err() {
+            break;
+        }
+    }
+}
+
+/// C14: a server that is far away. A folder of 5,000 entries is listed in under
+/// 5 seconds, and no key waits for it.
+#[test]
+fn a_large_folder_over_a_slow_connection() {
+    let Some(desk) = Desk::new() else { return };
+    let big = desk.remote.path("site/big");
+    fs::create_dir_all(&big).unwrap();
+    for at in 0..5_000 {
+        fs::write(
+            big.join(format!("{at:04} with a name of a usual length")),
+            "",
+        )
+        .unwrap();
+    }
+    desk.remote.write("site/notes.txt", b"");
+    let server = &desk.remote.server;
+    let port = slow_way(server.port(), Duration::from_millis(100));
+    let config = desk.root.path().join("config/config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    let text = text.replace(
+        &format!("port = {}", server.port()),
+        &format!("port = {port}"),
+    );
+    fs::write(&config, text).unwrap();
+    let known = desk.remote.fixture.home.join("known");
+    server.make_known(&known, &format!("[127.0.0.1]:{port}"));
+
+    let mut ede = desk.start();
+    ede.open_site(&desk);
+    ede.sees_tree(&["> big", "- notes.txt"]);
+    ede.click_row("notes.txt", 2);
+    ede.sees("Opened notes.txt from web1");
+    let key = |ede: &mut Program| {
+        let began = Instant::now();
+        ede.press(KeyCode::Char('x'));
+        let took = began.elapsed();
+        thread::sleep(Duration::from_millis(20));
+        took
+    };
+    // How long nine of ten keys take at most. Other tests use the processor
+    // too, so that this is not always short.
+    let most = |waits: &mut Vec<Duration>| {
+        waits.sort_unstable();
+        waits[waits.len() * 9 / 10]
+    };
+    let mut before: Vec<_> = (0..20).map(|_| key(&mut ede)).collect();
+    let began = Instant::now();
+    ede.click_row("big", 2);
+    ede.mouse(MouseEventKind::Down(MouseButton::Left), (50, 9));
+    ede.mouse(MouseEventKind::Up(MouseButton::Left), (50, 9));
+    let mut waits = Vec::new();
+    while !ede.panel().iter().any(|row| row.contains("- 0000")) {
+        assert!(began.elapsed() < 30 * SECOND, "{}", ede.screen());
+        waits.push(key(&mut ede));
+    }
+    let took = began.elapsed();
+    let (before, most) = (most(&mut before), most(&mut waits));
+    // On a computer that has nothing else to do.
+    if before < Duration::from_millis(20) {
+        assert!(took < 5 * SECOND, "{took:?}");
+    }
+    let limit = Duration::from_millis(100).max(4 * before);
+    assert!(most < limit, "{most:?}, and {before:?} before");
+    ede.sees(&"x".repeat(20 + waits.len().min(40)));
+}

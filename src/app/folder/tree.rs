@@ -11,6 +11,9 @@
 //! after every change and identified by [`Tree::revision`] so the layout can
 //! tell when row positions moved.
 //!
+//! The folder can also be on a server. Its [`Lister`] is another one then (see
+//! [`remote`](super::remote)), and the tree is the same.
+//!
 //! Symlinks are resolved while listing, at most [`HOP_LIMIT`] links deep, and
 //! keep a [`Link`] describing the outcome. A symlinked folder whose target is
 //! the root or a folder above it in the displayed path is a loop: it is
@@ -18,6 +21,8 @@
 //! [`Stamp`], which the [`Lister`] compares on a [`Request::Check`] to re-list
 //! only folders that changed outside ede.
 
+use super::remote;
+use crate::ssh::files::Files;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     ffi::{OsStr, OsString},
@@ -26,7 +31,7 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender},
     thread,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// Entries shown per folder; the rest are summarized in a final row.
@@ -36,19 +41,30 @@ pub(crate) const HOP_LIMIT: usize = 3;
 /// A folder modified this soon before it was listed may change again within
 /// the same timestamp tick, so the next check lists it again regardless.
 const SETTLE: Duration = Duration::from_secs(2);
+/// A server's clock is less wrong than this.
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// A file system object's device and inode, used to recognize loops.
-pub(crate) type Identity = (u64, u64);
+/// What tells one folder from all others, used to recognize loops.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum Identity {
+    /// Its device and inode.
+    Here(u64, u64),
+    /// Its full path on the server, as the server gives it.
+    There(PathBuf),
+}
 
 /// A listed folder's identity and change marks, read (following links)
 /// just before its entries.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Stamp {
     pub(crate) identity: Identity,
     modified: (i64, i64),
     changed: (i64, i64),
-    /// The folder was modified within [`SETTLE`] of being listed.
+    /// The folder may have changed since without a sign of it: it was
+    /// modified within [`SETTLE`] of being listed.
     unsettled: bool,
+    /// When it was listed, for a folder of a server.
+    listed: Option<Instant>,
 }
 
 impl Stamp {
@@ -63,11 +79,46 @@ impl Stamp {
             // cannot tell; treat it as settled rather than re-list forever.
             .is_some_and(|age| age < SETTLE);
         Ok(Self {
-            identity: (metadata.dev(), metadata.ino()),
+            identity: Identity::Here(metadata.dev(), metadata.ino()),
             modified: (metadata.mtime(), metadata.mtime_nsec()),
             changed: (metadata.ctime(), metadata.ctime_nsec()),
             unsettled,
+            listed: None,
         })
+    }
+
+    /// The stamp of a folder of a server, which was `modified` in this second
+    /// of the server's clock and is at `real` there.
+    ///
+    /// That clock can be wrong, so a change of the last day may be one of this
+    /// very second, after which another one leaves no sign. Such a folder is
+    /// listed once more, unless `before` is a listing that is [`SETTLE`] old
+    /// and had the same time: a second that long ago is over.
+    pub(crate) fn of_server(real: PathBuf, modified: Option<u32>, before: Option<&Self>) -> Self {
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let now = now.map_or(0, |now| now.as_secs());
+        let is_young = modified.is_some_and(|at| now.saturating_sub(at.into()) < DAY.as_secs());
+        let mut stamp = Self {
+            identity: Identity::There(real),
+            modified: (modified.unwrap_or_default().into(), 0),
+            changed: (0, 0),
+            unsettled: false,
+            listed: Some(Instant::now()),
+        };
+        let is_over = before.is_some_and(|before| {
+            let age = before.listed.map(|listed| listed.elapsed());
+            before.identity == stamp.identity
+                && before.modified == stamp.modified
+                && age.is_some_and(|age| age >= SETTLE)
+        });
+        stamp.unsettled = is_young && !is_over;
+        stamp
+    }
+
+    /// As if it had been listed this long before.
+    #[cfg(test)]
+    pub(crate) fn make_older(&mut self, by: Duration) {
+        self.listed = self.listed.and_then(|listed| listed.checked_sub(by));
     }
 
     /// Whether a folder listed with this stamp must be listed again, given
@@ -94,7 +145,7 @@ pub(crate) enum Kind {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Link {
     /// The chain ends at a file or folder; a folder's identity is kept for
-    /// the loop guard.
+    /// the loop guard, and on a server also where a file really is.
     Resolved(Option<Identity>),
     /// A link in the chain points at nothing; holds the first link's text.
     Broken(String),
@@ -142,9 +193,9 @@ impl Entry {
     }
 
     /// The resolved folder identity of a symlinked folder.
-    fn link_target(&self) -> Option<Identity> {
+    fn link_target(&self) -> Option<&Identity> {
         match &self.link {
-            Some(Link::Resolved(identity)) => *identity,
+            Some(Link::Resolved(identity)) => identity.as_ref(),
             _ => None,
         }
     }
@@ -155,6 +206,8 @@ impl Entry {
 pub(crate) struct Contents {
     pub(crate) entries: Vec<Entry>,
     pub(crate) stamp: Option<Stamp>,
+    /// The folder has more entries, which were not read.
+    pub(crate) is_cut: bool,
 }
 
 impl From<Vec<Entry>> for Contents {
@@ -162,6 +215,7 @@ impl From<Vec<Entry>> for Contents {
         Self {
             entries,
             stamp: None,
+            is_cut: false,
         }
     }
 }
@@ -201,10 +255,14 @@ pub(crate) enum RowKind {
     },
     /// The dim `loading…` child of a folder being listed.
     Loading,
+    /// The same for a folder that waits for the connection to its server.
+    Waiting(String),
     /// The dim error child of a folder that cannot be listed.
     Error(String),
     /// The dim `… N more not shown` child of a large folder.
     More(usize),
+    /// The same for a folder so large that ede did not read all of it.
+    AtLeast(usize),
     /// The temporary row of New File or New Folder, holding the name field.
     Draft(Kind),
     /// The red validation or file-system error under a name field.
@@ -233,8 +291,9 @@ impl Row {
         match &self.kind {
             RowKind::Entry { path, .. } => display_name(path.file_name().unwrap_or_default()),
             RowKind::Loading => "loading…".into(),
-            RowKind::Error(message) => message.clone(),
+            RowKind::Error(message) | RowKind::Waiting(message) => message.clone(),
             RowKind::More(count) => format!("… {count} more not shown"),
+            RowKind::AtLeast(count) => format!("… {count} or more not shown"),
             RowKind::Draft(_) => String::new(),
             RowKind::DraftError(message) => message.clone(),
         }
@@ -279,6 +338,9 @@ pub(crate) struct Tree {
     /// An entry whose inline rename is with the editor: a listing that
     /// already lacks it keeps its expanded state for [`Tree::renamed`].
     renaming: Option<PathBuf>,
+    /// What stands in a folder that has no listing, while its server is not
+    /// connected.
+    waiting: Option<String>,
 }
 
 impl Tree {
@@ -297,6 +359,7 @@ impl Tree {
             revision: 0,
             relist: Vec::new(),
             renaming: None,
+            waiting: None,
         };
         tree.rebuild();
         tree
@@ -306,6 +369,15 @@ impl Tree {
     /// arrives, or clear the mark.
     pub(crate) fn set_renaming(&mut self, path: Option<PathBuf>) {
         self.renaming = path;
+    }
+
+    /// Set or clear what stands in a folder that has no listing while its
+    /// server is not connected.
+    pub(crate) fn set_waiting(&mut self, waiting: Option<String>) {
+        if self.waiting != waiting {
+            self.waiting = waiting;
+            self.rebuild();
+        }
     }
 
     /// Folders to list again because a listed child vanished, for the
@@ -415,6 +487,7 @@ impl Tree {
                     .iter()
                     .filter(|path| {
                         path.parent() == Some(folder.as_path())
+                            && !contents.is_cut
                             && self.renaming.as_deref() != Some(path.as_path())
                             && !contents.entries.iter().any(|entry| {
                                 entry.kind == Kind::Folder
@@ -481,10 +554,37 @@ impl Tree {
     }
 
     /// The stamp of `folder`'s finished listing, if it has one.
-    pub(crate) fn stamp(&self, folder: &Path) -> Option<Stamp> {
+    pub(crate) fn stamp(&self, folder: &Path) -> Option<&Stamp> {
         match self.listings.get(folder) {
-            Some(Listing::Loaded(contents)) => contents.stamp,
+            Some(Listing::Loaded(contents)) => contents.stamp.as_ref(),
             _ => None,
+        }
+    }
+
+    /// Where the entry at `path` (root-relative) really is on its server, as
+    /// far as the listings tell. A link is not followed for `itself`.
+    pub(crate) fn real_path(&self, path: &Path, itself: bool) -> Option<PathBuf> {
+        let there = |identity: &Identity| match identity {
+            Identity::There(real) => Some(real.clone()),
+            Identity::Here(..) => None,
+        };
+        let Some(name) = path.file_name() else {
+            return there(&self.stamp(Path::new(""))?.identity);
+        };
+        let parent = path.parent().unwrap_or(Path::new(""));
+        let link = match self.listings.get(parent) {
+            Some(Listing::Loaded(contents)) if !itself => {
+                let mut entries = contents.entries.iter();
+                entries
+                    .find(|entry| entry.name == name)
+                    .and_then(|entry| entry.link.as_ref())
+            }
+            _ => None,
+        };
+        match link {
+            Some(Link::Resolved(real)) => there(real.as_ref()?),
+            Some(_) => None,
+            None => Some(self.real_path(parent, false)?.join(name)),
         }
     }
 
@@ -512,14 +612,19 @@ impl Tree {
     /// Folders Refresh lists again: the root and every expanded folder that
     /// has been listed or failed, parents first.
     pub(crate) fn refreshable(&self) -> Vec<PathBuf> {
+        self.known(|listing| !matches!(listing, Listing::Loading))
+    }
+
+    /// Those, and the ones that were asked for and have no listing yet.
+    pub(crate) fn asked(&self) -> Vec<PathBuf> {
+        self.known(|_| true)
+    }
+
+    /// The root and the expanded folders with such a listing, parents first.
+    fn known(&self, is_wanted: impl Fn(&Listing) -> bool) -> Vec<PathBuf> {
         let mut folders: Vec<PathBuf> = std::iter::once(PathBuf::new())
             .chain(self.expanded.iter().cloned())
-            .filter(|folder| {
-                matches!(
-                    self.listings.get(folder),
-                    Some(Listing::Loaded(_) | Listing::Failed(_))
-                )
-            })
+            .filter(|folder| self.listings.get(folder).is_some_and(&is_wanted))
             .collect();
         folders.sort_by_key(|folder| folder.components().count());
         folders
@@ -814,7 +919,10 @@ impl Tree {
         match self.listings.get(folder) {
             None | Some(Listing::Loading) => rows.push(Row {
                 depth,
-                kind: RowKind::Loading,
+                kind: match &self.waiting {
+                    Some(waiting) => RowKind::Waiting(waiting.clone()),
+                    None => RowKind::Loading,
+                },
             }),
             Some(Listing::Failed(message)) => rows.push(Row {
                 depth,
@@ -865,10 +973,15 @@ impl Tree {
                         self.flatten(&path, depth + 1, ancestors, rows);
                     }
                 }
-                if more > 0 {
+                if more > 0 || contents.is_cut {
                     rows.push(Row {
                         depth,
-                        kind: RowKind::More(more),
+                        kind: if contents.is_cut {
+                            // One at least, which was seen and not taken.
+                            RowKind::AtLeast(more.max(1))
+                        } else {
+                            RowKind::More(more)
+                        },
                     });
                 }
                 if pushed {
@@ -884,16 +997,22 @@ impl Tree {
 fn push_identity(ancestors: &mut Vec<Identity>, contents: &Contents) -> bool {
     contents
         .stamp
-        .map(|stamp| ancestors.push(stamp.identity))
+        .as_ref()
+        .map(|stamp| ancestors.push(stamp.identity.clone()))
         .is_some()
 }
 
 /// Whether `entry` is a symlinked folder leading back to the root or a
-/// folder above it in the displayed path.
+/// folder above it in the displayed path. The paths of a server also tell
+/// whether it leads to a folder that holds the root.
 fn looped(entry: &Entry, ancestors: &[Identity]) -> bool {
+    let holds_root = |target: &Identity| match (target, ancestors.first()) {
+        (Identity::There(target), Some(Identity::There(root))) => root.starts_with(target),
+        _ => false,
+    };
     entry
         .link_target()
-        .is_some_and(|identity| ancestors.contains(&identity))
+        .is_some_and(|target| ancestors.contains(target) || holds_root(target))
 }
 
 /// The error text of a folder that no longer exists.
@@ -997,7 +1116,7 @@ pub(crate) fn resolve(path: &Path) -> (Kind, Link) {
     if metadata.is_dir() {
         (
             Kind::Folder,
-            Link::Resolved(Some((metadata.dev(), metadata.ino()))),
+            Link::Resolved(Some(Identity::Here(metadata.dev(), metadata.ino()))),
         )
     } else if metadata.is_file() {
         (Kind::File, Link::Resolved(None))
@@ -1063,11 +1182,12 @@ pub(crate) fn list_contents(folder: &Path) -> Result<Contents, String> {
     Ok(Contents {
         entries,
         stamp: Some(stamp),
+        is_cut: false,
     })
 }
 
 /// Folders first, then by lowercase name, then by native bytes.
-fn sort(entries: &mut [Entry]) {
+pub(super) fn sort(entries: &mut [Entry]) {
     entries.sort_by_cached_key(|entry| {
         (
             entry.kind != Kind::Folder,
@@ -1125,11 +1245,22 @@ pub(crate) enum Reply {
 /// below it was asked for earlier and may have been read before the change.
 ///
 /// Dropping the lister stops the worker after its current request.
+///
+/// The folders of a server are listed by several workers, so their answers can
+/// come in another order. As long as there is no connection nothing is sent,
+/// and what a connection cut off gets no answer: the caller asks for all of it
+/// again when [`Lister::connect`] says that there is a new one.
 pub(crate) struct Lister {
-    requests: Sender<(u64, Request)>,
+    worker: Worker,
     results: Receiver<Reply>,
     /// The number of the last request sent.
     sent: std::cell::Cell<u64>,
+}
+
+/// Who does the work of a [`Lister`].
+enum Worker {
+    Here(Sender<(u64, Request)>),
+    There(remote::Workers, Option<Files>),
 }
 
 impl Lister {
@@ -1137,8 +1268,9 @@ impl Lister {
     pub(crate) fn new(root: PathBuf) -> Self {
         let (requests, inbox) = mpsc::channel::<(u64, Request)>();
         let (outbox, results) = mpsc::channel();
-        let sent = std::cell::Cell::new(0);
-        let spawned = thread::Builder::new()
+        // Without a worker, every listing reports the failure: its end of the
+        // channel is dropped with it.
+        let _ = thread::Builder::new()
             .name("ede-folder-list".into())
             .spawn(move || {
                 while let Ok((id, request)) = inbox.recv() {
@@ -1147,30 +1279,46 @@ impl Lister {
                     }
                 }
             });
-        if spawned.is_err() {
-            // Without a worker, every listing reports the failure.
-            let (outbox, results) = mpsc::channel();
-            let (requests, inbox) = mpsc::channel();
-            drop(inbox);
-            drop(outbox);
-            return Self {
-                requests,
-                results,
-                sent,
-            };
-        }
+        Self::with(Worker::Here(requests), results)
+    }
+
+    /// Start the workers for folders under `root` of a server.
+    pub(crate) fn on_server(root: PathBuf) -> Self {
+        let (workers, results) = remote::Workers::start(root);
+        Self::with(Worker::There(workers, None), results)
+    }
+
+    fn with(worker: Worker, results: Receiver<Reply>) -> Self {
         Self {
-            requests,
+            worker,
             results,
-            sent,
+            sent: std::cell::Cell::new(0),
         }
+    }
+
+    /// Use this connection from now on, or none. Whether there is a new one,
+    /// which nothing was asked over.
+    pub(crate) fn connect(&mut self, now: Option<Files>) -> bool {
+        let Worker::There(_, files) = &mut self.worker else {
+            return false;
+        };
+        let is_new = match (&now, &*files) {
+            (Some(now), Some(before)) => !now.is_same(before),
+            (now, _) => now.is_some(),
+        };
+        *files = now;
+        is_new
     }
 
     /// Number `request` and send it to the worker.
     fn send(&self, request: Request) -> Result<(), Request> {
         let id = self.sent.get() + 1;
         self.sent.set(id);
-        self.requests.send((id, request)).map_err(|error| error.0.1)
+        match &self.worker {
+            Worker::Here(requests) => requests.send((id, request)).map_err(|error| error.0.1),
+            Worker::There(_, None) => Ok(()),
+            Worker::There(workers, Some(files)) => workers.send(id, files, request),
+        }
     }
 
     /// The number of the last request sent, 0 before the first. A listing
@@ -1524,7 +1672,10 @@ mod tests {
         let metadata = fs::metadata(&outside).unwrap();
         assert_eq!(
             outside_link.link,
-            Some(Link::Resolved(Some((metadata.dev(), metadata.ino()))))
+            Some(Link::Resolved(Some(Identity::Here(
+                metadata.dev(),
+                metadata.ino()
+            ))))
         );
         let broken = entry(&entries, "broken");
         assert_eq!(broken.kind, Kind::Special);

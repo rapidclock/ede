@@ -5,8 +5,8 @@ use crate::{
     editor::{
         search::{Operation, SearchRequest},
         shared::{
-            CloseChoice, CloseCommand, DeleteRequest, EntryKind, EntryRequest, MoveRequest,
-            PlacementRequest, Shared, identify,
+            CloseChoice, CloseCommand, Confirmed, DeleteRequest, EntryKind, EntryRequest,
+            MoveRequest, PlacementRequest, Shared, identify,
         },
         tests::{contents, coordinator_with_profile},
     },
@@ -30,6 +30,9 @@ use crate::{
 };
 use std::{fs, os::unix::fs::PermissionsExt, sync::mpsc::Receiver};
 
+mod entries;
+mod removals;
+
 /// A window of its own on a profile, and a server that it can use.
 pub(in crate::editor) struct Window {
     pub local: Coordinator,
@@ -50,13 +53,18 @@ fn web1() -> Server {
 
 /// What the dialog does with this path once it is logged in.
 fn found(hold: Hold, path: &Path) -> io::Result<Action> {
+    found_for(hold, picker::Goal::Open(path.to_owned()))
+}
+
+fn found_for(hold: Hold, goal: picker::Goal) -> io::Result<Action> {
     let request = picker::Request {
         generation: 0,
         place: picker::Place::server(hold.clone()),
-        operation: picker::Operation::LogIn(Some(path.to_owned())),
+        operation: picker::Operation::LogIn(goal),
     };
     match picker::read(&request, &Cancellation::default())? {
         picker::Outcome::Remote(path, leads_to) => Ok(Action::OpenOnServer(hold, path, leads_to)),
+        picker::Outcome::Folder(path) => Ok(Action::OpenFolderOnServer(hold, path)),
         _ => panic!("another answer"),
     }
 }
@@ -175,6 +183,7 @@ impl Window {
         let files = OnServer {
             address: address::parse("ssh://web1/x".as_ref()).unwrap(),
             paths: paths.iter().map(|path| path.to_path_buf()).collect(),
+            no_folder: (paths.len() > 1).then_some("not with files"),
         };
         self.local.start_on_server(files).unwrap();
     }
@@ -239,6 +248,7 @@ impl Window {
     fn told(&self) -> Vec<String> {
         let texts = self.inbox.try_iter().filter_map(|event| match event {
             Event::Notice(text)
+            | Event::Outcome(text)
             | Event::Failure(text)
             | Event::OpenFailed(text)
             | Event::Exported(text)
@@ -390,8 +400,8 @@ fn a_file_that_does_not_open_leaves_no_session() {
     let Some(setup) = Setup::new() else { return };
     let missing = setup.remote.path("missing");
     let binary = setup.remote.write("binary", &[0, 159, 146, 150]);
-    let folder = setup.remote.path("folder");
-    fs::create_dir(&folder).unwrap();
+    let pipe = setup.remote.path("pipe");
+    nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
     let notes = setup.remote.write("notes.txt", b"one\n");
     let mut window = setup.window();
     let first = window.session();
@@ -406,10 +416,7 @@ fn a_file_that_does_not_open_leaves_no_session() {
     // At launch one of several is enough for a session.
     for (paths, expected) in [
         (vec![&*missing], "Open missing on web1: No such file"),
-        (
-            vec![&folder],
-            "Open folder on web1: Cannot open this file type",
-        ),
+        (vec![&pipe], "Open pipe on web1: Cannot open this file type"),
         (
             vec![&binary],
             "Open binary on web1: Cannot open binary file",
@@ -432,6 +439,137 @@ fn a_file_that_does_not_open_leaves_no_session() {
     window.open(&[&binary]);
     assert_eq!(window.tabs(), ["notes.txt"]);
     assert_eq!((window.session(), window.sessions()), (second, 2));
+    window.close();
+}
+
+impl Window {
+    /// The names of all sessions but the first one, as the Sessions pane shows
+    /// them, each with the folder after it.
+    fn rows(&mut self) -> Vec<String> {
+        self.act(Action::ListSessions(None));
+        let rows = self.inbox.try_iter().filter_map(|event| match event {
+            Event::Sessions(rows, _) => Some(rows),
+            _ => None,
+        });
+        let rows = rows.last().unwrap();
+        let text = |row: &shared::SessionRow| {
+            assert_eq!(row.folder_error, None);
+            let folder = row.folder.as_deref().unwrap_or(Path::new("-"));
+            format!("{} {}", row.label, folder.display())
+        };
+        let rows = rows.iter().filter(|row| !row.default);
+        rows.map(text).collect()
+    }
+
+    fn row(&self) -> shared::SessionRow {
+        self.local.session_row().unwrap()
+    }
+
+    #[track_caller]
+    fn open_folder(&mut self, server: &Server, path: &Path) {
+        let hold = self.connections.hold(server);
+        hold.logged_in();
+        let goal = picker::Goal::Folder(path.to_owned());
+        self.act(found_for(hold, goal).unwrap());
+    }
+}
+
+/// C1: a folder of a server always opens in a new session, named after it.
+#[test]
+fn a_folder_of_a_server_opens_in_a_session_of_its_own() {
+    let Some(setup) = Setup::new() else { return };
+    let site = setup.remote.path("site");
+    fs::create_dir(&site).unwrap();
+    let notes = setup.remote.write("site/notes.txt", b"one\n");
+    let link = setup.remote.path("link");
+    std::os::unix::fs::symlink("site", &link).unwrap();
+    let mut window = setup.window();
+    let web2 = Server::picked("web2", Kind::Target);
+    let up = site.join("logs/../../link/.");
+    for (server, path, told) in [
+        (web1(), &site, "site in a new Session on web1"),
+        // The same folder again, from a session on its server.
+        (web1(), &site, "site (2) in a new Session on web1"),
+        (web2.clone(), &site, "site (3) in a new Session on web2"),
+        // As it was typed: only what the text itself says is resolved.
+        (web1(), &up, "link in a new Session on web1"),
+    ] {
+        window.open_folder(&server, path);
+        assert_eq!(window.told(), [format!("Opened {told}")]);
+        assert_eq!(window.tabs(), [""; 0]);
+        let here = window.local.session_server().unwrap();
+        assert!(here.has_same_login(&server));
+    }
+    assert_eq!(window.row().folder.as_deref(), Some(&*link));
+    let expected = [
+        format!("site @ web1 {}", site.display()),
+        format!("site (2) @ web1 {}", site.display()),
+        format!("site (3) @ web2 {}", site.display()),
+        format!("link @ web1 {}", link.display()),
+    ];
+    assert_eq!(window.rows(), expected);
+
+    // Without its own name it has that of the folder again.
+    let row = window.row();
+    for (name, shown) in [("Mine", "Mine @ web1"), ("", "link @ web1")] {
+        let expected = window.row().name;
+        window.act(Action::RenameSession(row.id, expected, name.into()));
+        window.until("not renamed", |window| window.row().label == shown);
+    }
+    // A file of the server comes into it.
+    window.open(&[&notes]);
+    assert_eq!(window.message(), "Opened notes.txt from web1");
+    assert_eq!(window.tabs(), ["notes.txt"]);
+    assert_eq!(window.row().id, row.id);
+    assert_eq!(setup.logins(), 2);
+    window.close();
+}
+
+/// C1: a folder that is named at launch opens in a session of its own, and
+/// nothing is left of the one that was made before the server was asked.
+#[test]
+fn a_folder_of_a_server_can_be_named_at_launch() {
+    let Some(setup) = Setup::new() else { return };
+    let site = setup.remote.path("site");
+    fs::create_dir(&site).unwrap();
+    let top = Path::new("/");
+    let home = setup.remote.files().home(&|| false).unwrap();
+    let home_name = folder::base_name(&home);
+    for (path, name, root) in [
+        (&*site, "site", &*site),
+        (Path::new(HOME), &*home_name, &*home),
+        (top, "/", top),
+    ] {
+        let mut window = setup.window();
+        window.launch(&[path]);
+        window.settled();
+        let told = [format!("Opened {name} in a new Session on web1")];
+        assert_eq!(window.told(), told);
+        assert_eq!(window.row().folder.as_deref(), Some(root));
+        assert_eq!(window.rows(), [format!("{name} @ web1 {}", root.display())]);
+        let session = window.session();
+        window.close_session(session);
+        window.close();
+    }
+
+    // One that comes late does not disturb.
+    let mut window = setup.window();
+    window.launch(&[&site]);
+    window.act(Action::New);
+    window.insert("text");
+    window.settled();
+    assert_eq!(window.told(), ["site is open in its Session on web1"]);
+    assert_eq!(window.text(), "text");
+    let rows = window.rows();
+    assert_eq!(rows.len(), 2);
+    assert!(rows[1].starts_with("site @ web1 "), "{rows:?}");
+
+    // Not together with files, which only the server can tell apart.
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    window.launch(&[&notes, &site]);
+    window.settled();
+    assert_eq!(window.told(), ["Open site on web1: not with files"]);
+    assert_eq!(window.tabs(), ["notes.txt"]);
     window.close();
 }
 
@@ -1205,6 +1343,7 @@ fn a_file_here_with_the_same_path_is_another_one() {
                 from: folder.join(name),
                 name: to.into(),
             },
+            server: None,
             location: None,
         }));
         window.until("not renamed", |_| folder.join(to).exists());
@@ -1220,7 +1359,7 @@ fn a_file_here_with_the_same_path_is_another_one() {
             id: 1,
             path: folder.clone(),
             root: setup.remote.path(""),
-            identity: identify(&folder).unwrap(),
+            entry: Confirmed::Here(identify(&folder).unwrap()),
             confirmed: None,
         }));
         window.until("not deleted", |_| !folder.exists());
