@@ -105,7 +105,20 @@ Linux x86_64, 4 cores, ext4, Rust from `rust-toolchain.toml`.
   `full_scan_ms` 402 and 360 before, 341 and 397 after. It searches for a word
   with 1,024 matches. The search for `x`, which writes the many results, is
   cancelled in it after a moment.
-- Criterion 4. Pending.
+- Criterion 4. A comparison on ten of GitHub's machines (kernel 7.0.0-1024-azure,
+  256 MB, no swap): a search for `x` in 256 MiB of `x` lines, for 12 seconds, by
+  turns with ede before (49c290b) and after the fix (72a52db).
+
+  | Disk | Before: out of memory | After: out of memory |
+  | --- | --- | --- |
+  | Slowed to 60 MB/s | 20 of 20 | 0 of 20 |
+  | Full speed | 2 of 20 | 0 of 20 |
+
+  Each time the kernel named `ede-search-scan` as the thread that ran out. It
+  killed the script that drove ede, which is a little larger; in the benchmark it
+  kills ede. A first comparison with 40 runs of each kind, before the changes
+  for a disk error (754a2b6), had 40 and 2 before the fix and none after it. The
+  benchmark itself passed with the fix.
 - Criterion 5. The sync is compiled for Linux only.
 - `cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings`
   and `cargo test --locked` passed.
