@@ -307,6 +307,7 @@ mod tests {
 
         /// Stop `command`, which then ends within `limit`. A machine that is
         /// busy gets more than one try.
+        #[track_caller]
         fn cancel(&self, command: &str, limit: Duration, is_running: impl Fn() -> bool) {
             let mut times = (0..5).map(|_| self.time_to_cancel(command, &is_running));
             assert!(times.any(|time| time < limit), "{command}");
@@ -314,6 +315,7 @@ mod tests {
 
         /// Run `command` until `is_running` holds, stop it, and wait until it
         /// does not hold any more.
+        #[track_caller]
         fn time_to_cancel(&self, command: &str, is_running: impl Fn() -> bool) -> Duration {
             let stop = AtomicBool::new(false);
             let commands = self.connection.commands();
@@ -324,6 +326,7 @@ mod tests {
                 });
                 // Also when the wait fails: the scope ends after the command.
                 let stops = Stops(&stop);
+                eprintln!("{:?} wait for: {command}", Instant::now());
                 wait_until(&is_running);
                 drop(stops);
                 let stopped = Instant::now();
@@ -358,6 +361,8 @@ mod tests {
             .output()
             .unwrap();
         let list = String::from_utf8_lossy(&list.stdout).into_owned();
+        // For the search on GitHub's Mac only.
+        eprintln!("ALL {:?}\n{list}\nEND", Instant::now());
         let mut known = vec![std::process::id().to_string()];
         let mut shown = String::new();
         for line in list.lines() {
@@ -395,10 +400,11 @@ mod tests {
         found.expect("sftp-server")
     }
 
+    #[track_caller]
     fn wait_until(is_so: impl Fn() -> bool) {
         let until = deadline();
         while !is_so() {
-            assert!(Instant::now() < until);
+            assert!(Instant::now() < until, "it runs:\n{}", what_runs());
             thread::sleep(Duration::from_millis(5));
         }
     }
