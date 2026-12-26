@@ -985,6 +985,34 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "external");
     }
 
+    /// A save can wait with the text of a document without changes. What others
+    /// wrote then comes into the document, and that text stays.
+    #[test]
+    fn a_refresh_leaves_the_text_that_a_save_waits_with() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file");
+        std::fs::write(&path, "old").unwrap();
+        let cancel = Cancellation::default();
+        let mut document = Document::open(&path, OpenOptions::default(), &cancel, |_| {}).unwrap();
+        std::fs::write(&path, "external").unwrap();
+        let prepared = document.prepare_refresh().unwrap().run(&cancel).unwrap();
+        // It came after the refresh had begun.
+        let old = document.keep_text(&[]);
+        assert!(matches!(
+            document.finish_refresh(prepared, &cancel),
+            Err(Error::StaleRevision)
+        ));
+        let prepared = document.prepare_refresh().unwrap().run(&cancel).unwrap();
+        document.finish_refresh(prepared, &cancel).unwrap();
+        document.compact(&cancel).unwrap();
+        let read = |snapshot: crate::document::Snapshot| {
+            let window = snapshot.read_window(ByteOffset(0), 64).unwrap();
+            window.text().to_owned()
+        };
+        assert_eq!(read(document.snapshot().unwrap()), "external");
+        assert_eq!(read(document.kept_text(old).unwrap()), "old");
+    }
+
     /// F03: the explicit old-text cap resets history rather than blocking a valid refresh.
     #[test]
     fn refresh_above_undo_budget_reports_history_reset() {

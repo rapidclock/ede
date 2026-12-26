@@ -1652,24 +1652,26 @@ fn opening_waits_for_the_server() {
     window.launch(&[&paths[0], &paths[1], &paths[2]]);
     window.settled();
     let (two, three) = (window.tab("two.txt"), window.tab("three.txt"));
-    // One is cut off while its text comes.
+    // One is cut off while its text comes. Nobody tries before the clock goes on.
+    window.connections.pass(Duration::ZERO);
     let files = window.connections.hold(&web1()).files().unwrap();
     let cut = files.clone();
+    let was_reading = Arc::<AtomicBool>::default();
+    let reads = was_reading.clone();
     files.at_each_step(move |step| {
         if step == Step::Read {
+            reads.store(true, Ordering::Release);
             cut.cut();
         }
         Ok(())
     });
-    setup.remote.server.go();
+    let waits = |window: &mut Window| window.message() == "Waiting for web1…";
     window.act(Action::Switch(two));
-    window.until("does not wait", |window| {
-        window.message() == "Waiting for web1…"
-    });
+    window.until("does not wait", waits);
+    assert!(was_reading.load(Ordering::Acquire));
+    setup.remote.server.go();
     window.act(Action::Switch(three));
-    window.until("does not wait", |window| {
-        window.message() == "Waiting for web1…"
-    });
+    window.until("does not wait", waits);
     assert!(window.local.tab.screen.loading);
     window.act(Action::RemoveTab(three));
     window.act(Action::Switch(two));
@@ -1838,9 +1840,10 @@ fn a_save_that_waits_does_not_keep_a_tab() {
             .iter()
             .any(|event| matches!(event, Event::Proceed(..)))
     });
+    // Nothing is left of it, also if the server is back before the tab has gone.
+    assert!(window.local.saves.is_empty());
     window.act(Action::RemoveTab(tab));
     window.until("not closed", |window| window.tabs() == ["one.txt"]);
-    assert!(window.local.saves.is_empty());
     window.come_back(&setup);
     window.settled();
     assert_eq!(fs::read(&two).unwrap(), b"two\n");
