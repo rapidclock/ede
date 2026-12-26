@@ -4956,9 +4956,6 @@ fn replace_all_scope(app: &AppState, request: &crate::editor::search::SearchRequ
 mod tests {
     use super::*;
 
-    /// O02: after Find closes, the footer does not keep the search fields'
-    /// idle instruction, which invalidating the search leaves behind; a
-    /// real result (such as a replacement count) still shows there.
     #[test]
     fn a_long_session_name_leaves_room_for_its_state() {
         let state = "  (reconnecting)";
@@ -4973,6 +4970,9 @@ mod tests {
         assert_eq!(session_row(name, state, 20), "The notes of a whol…");
     }
 
+    /// O02: after Find closes, the footer does not keep the search fields'
+    /// idle instruction, which invalidating the search leaves behind; a
+    /// real result (such as a replacement count) still shows there.
     #[test]
     fn closed_find_leaves_no_field_instruction_in_the_footer() {
         let mut app = AppState::new();

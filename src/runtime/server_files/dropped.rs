@@ -664,10 +664,13 @@ fn save_in_a_question_does_not_wait_for_the_server() {
     ede.click("[Save]");
     ede.lose(&desk);
     ede.sees("web1 is not connected, so this file cannot be saved now.");
-    ede.sees("[Discard]   >Cancel<");
-    ede.command(Command::FocusPrevious);
-    ede.command(Command::Activate);
-    ede.sees("other.txt on web1");
+    // Nothing is discarded before ede has asked again, a moment later.
+    let end = deadline();
+    while !ede.screen().contains("other.txt on web1") {
+        assert!(Instant::now() < end, "{}", ede.screen());
+        ede.click("[Discard]");
+        thread::sleep(SECOND);
+    }
     ede.sees("web1 is not connected, so this file cannot be saved now.");
     ede.press(KeyCode::Esc);
     ede.has_closed();
@@ -786,6 +789,7 @@ fn a_first_login_by_command_is_told() {
     ede.sees("Scratch checkpoint retained");
     drop(ede);
     let mut ede = desk.start();
+    ede.sees(">default<");
     ede.command(Command::Sessions);
     ede.sees("Session 1 @ web1");
     ede.press(KeyCode::Down);

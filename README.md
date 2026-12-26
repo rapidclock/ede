@@ -1283,9 +1283,12 @@ What needs the server waits meanwhile and goes on when it is back:
 - the check whether the file on screen changed on the server. It is done at once
   when the connection is back.
 
-A search over all tabs leaves out those that have not loaded and says so. To quit,
-ede does not wait: the question about unsaved changes then offers **[Discard]** and
-**[Cancel]** only.
+A search over all tabs leaves out those that have not loaded and says so.
+
+You can close a tab, a session or ede while a save waits. ede asks first, and
+**[Discard]** gives the save up. **[Save]** leaves it waiting, and the tab stays open.
+To quit there is no **[Save]**, because ede does not wait for the server then. A new
+tab that has no file yet keeps its text when you quit.
 
 When a save was cut off in its last step, nobody knows at first whether the server
 has done it (`Save of notes.txt was cut off. ede checks it when web1 is back.`).
@@ -1310,13 +1313,15 @@ the **Sessions** pane, next to **[Reconnect]**:
 
 | State | Meaning |
 | --- | --- |
-| no word | ede is connected, or nothing in the session has needed the server yet. |
+| no word | ede is connected, or has not reached the server since you started ede. |
 | `(reconnecting)` | ede tries by itself. |
 | `(paused)` | An hour has passed without a connection. |
 | `(needs you)` | ede can not log in alone. |
 | `(disconnected)` | You have disconnected. |
 
-In the last three nothing happens until you press **[Reconnect]**.
+With `(needs you)` and `(disconnected)` nothing happens until you press
+**[Reconnect]**. With `(paused)` each of the four causes above makes ede try again.
+In a window that is too narrow for the word, only the **Sessions** pane shows it.
 
 ede asks you nothing while it tries, so no dialog comes between you and your text.
 Where `ssh` would ask, or refuses to go on, ede stops trying and says why:
