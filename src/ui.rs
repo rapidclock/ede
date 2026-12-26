@@ -3142,7 +3142,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Some(Modal::PersistenceError(_)) => " Scratch persistence failed ",
             Some(Modal::FolderOptions) => " Folder Options ",
             Some(Modal::FolderMenu(_)) => "",
-            Some(Modal::FolderDelete(dialog)) => dialog.title(),
+            Some(Modal::FolderDelete(dialog)) => &dialog.title(),
             None => " Help ",
         };
         let mut block = Block::default().title(title).borders(Borders::ALL);

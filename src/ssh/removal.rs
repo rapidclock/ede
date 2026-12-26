@@ -84,10 +84,8 @@ struct List {
     memory: Vec<u8>,
 }
 
-/// A block of the list.
+/// A block of the list. The paths are relative to the entry.
 struct Block {
-    /// Relative to the entry. The entry itself has no name here.
-    folder: PathBuf,
     files: Vec<PathBuf>,
     folders: Vec<PathBuf>,
 }
@@ -196,11 +194,7 @@ impl Block {
                 folders.push(path);
             }
         }
-        Ok(Self {
-            folder,
-            files,
-            folders,
-        })
+        Ok(Self { files, folders })
     }
 }
 
@@ -245,6 +239,7 @@ impl Noted {
         self.attributes.is_link()
     }
 
+    #[cfg(test)]
     pub(crate) fn amount(&self) -> Amount {
         self.amount
     }
@@ -930,13 +925,8 @@ mod tests {
             let mut at = 20_000;
             for block in list.back() {
                 at -= 1;
-                let Block {
-                    folder,
-                    files,
-                    folders,
-                } = block.unwrap();
-                assert_eq!(folder, Path::new("folder"));
-                let path = folder.join(format!("{name}{at}"));
+                let Block { files, folders } = block.unwrap();
+                let path = Path::new("folder").join(format!("{name}{at}"));
                 let expected = (vec![path], Vec::new());
                 assert!(if at % 2 == 0 {
                     (folders, files) == expected

@@ -202,7 +202,7 @@ pub(crate) fn run(
             .config
             .user_directory()
             .map(std::path::Path::to_owned),
-        folder,
+        folder.clone(),
     )?;
     let highlighting = editor.highlighting_process();
     let mut app = AppState::new();
@@ -212,6 +212,7 @@ pub(crate) fn run(
     app.config_location = launch.config;
     app.ssh = Some(ssh.clone());
     app.connections = Some(connections);
+    app.working_folder = Some(folder);
     app.settings.startup(&app.config_location);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         event_loop_impl(&mut host, inbox, Some(&mut editor), Some(&picker), &mut app)

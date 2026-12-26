@@ -13,13 +13,13 @@ use std::{
 };
 
 /// Holds the work of one connection up at a step, until it is dropped.
-struct Gate {
+pub(super) struct Gate {
     came: Receiver<()>,
     _go: Sender<()>,
 }
 
 impl Gate {
-    fn at(window: &Window, step: Step) -> Self {
+    pub(super) fn at(window: &Window, step: Step) -> Self {
         let (coming, came) = channel();
         let (_go, going) = channel::<()>();
         let going = Mutex::new(going);
@@ -36,7 +36,7 @@ impl Gate {
 
     /// Until something waits there.
     #[track_caller]
-    fn reached(&self, window: &mut Window) {
+    pub(super) fn reached(&self, window: &mut Window) {
         window.until("never came there", |_| self.came.try_recv().is_ok());
     }
 }
@@ -44,7 +44,7 @@ impl Gate {
 impl Setup {
     /// A folder `site` on the server with some files, and a window that has it
     /// open.
-    fn site(&self) -> (PathBuf, Window) {
+    pub(super) fn site(&self) -> (PathBuf, Window) {
         let site = self.remote.path("site");
         fs::create_dir_all(site.join("logs/old")).unwrap();
         for name in ["notes.txt", "logs/a.txt", "logs/old/b.txt"] {
@@ -73,7 +73,7 @@ fn rename(from: impl AsRef<Path>, name: impl AsRef<OsStr>) -> EntryKind {
 }
 
 impl Window {
-    fn files(&self) -> Files {
+    pub(super) fn files(&self) -> Files {
         self.connections.hold(&web1()).files().unwrap()
     }
 
@@ -152,7 +152,7 @@ impl Window {
     }
 
     /// The session that is always there.
-    fn first(&self) -> Id {
+    pub(super) fn first(&self) -> Id {
         let profile = self.local.shared.as_ref().unwrap().profile();
         let sessions = profile.call(|registry| registry.page(None)).unwrap();
         sessions

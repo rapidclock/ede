@@ -36,6 +36,7 @@ use crate::{
 use std::{io, sync::atomic::AtomicU64};
 
 mod entries;
+mod removals;
 pub(crate) use entries::refused_without_connection;
 
 /// How many files are read from one server at the same time.
@@ -158,6 +159,8 @@ pub(super) struct Servers {
     new: Vec<NewTab>,
     /// What goes on in the folders that are open on servers.
     entries: Vec<entries::Entry>,
+    /// Deletions there that are not running yet.
+    removals: Vec<removals::Removal>,
 }
 
 impl Servers {
@@ -282,7 +285,7 @@ impl Coordinator {
     }
 
     /// Let go of the connections that nothing needs any more.
-    fn release_servers(&mut self) {
+    pub(super) fn release_servers(&mut self) {
         let here = self.session_server();
         let saving = self.saving.iter().map(|save| &save.intent);
         let saves = saving.chain(&self.saves);
@@ -293,6 +296,8 @@ impl Coordinator {
         needed.extend(saves.filter_map(|intent| intent.server.as_deref()));
         needed.extend(self.servers.looks.iter().map(|look| look.hold.server()));
         needed.extend(self.servers.entries.iter().map(|entry| &entry.order.server));
+        needed.extend(self.servers.removals.iter().map(|removal| &removal.server));
+        needed.extend(self.deletions.iter().filter_map(shared::Deletion::server));
         let is_needed = |hold: &Hold| {
             let server = hold.server();
             needed.iter().any(|other| server.has_same_login(other))
@@ -489,6 +494,7 @@ impl Coordinator {
         changed |= self.poll_downloads()?;
         changed |= self.poll_new_tabs()?;
         changed |= self.poll_entries()?;
+        changed |= self.poll_removals();
         Ok(changed)
     }
 
@@ -1004,6 +1010,7 @@ impl Servers {
         let looks = self.looks.into_iter().filter_map(|look| look.task);
         looks.for_each(Task::stop);
         Self::stop_entries(self.entries);
+        self.removals.into_iter().for_each(removals::Removal::stop);
         for download in self.downloads {
             if let Stage::Running(task) = download.stage {
                 task.stop();

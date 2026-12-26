@@ -5,8 +5,8 @@ use crate::{
     editor::{
         search::{Operation, SearchRequest},
         shared::{
-            CloseChoice, CloseCommand, DeleteRequest, EntryKind, EntryRequest, MoveRequest,
-            PlacementRequest, Shared, identify,
+            CloseChoice, CloseCommand, Confirmed, DeleteRequest, EntryKind, EntryRequest,
+            MoveRequest, PlacementRequest, Shared, identify,
         },
         tests::{contents, coordinator_with_profile},
     },
@@ -31,6 +31,7 @@ use crate::{
 use std::{fs, os::unix::fs::PermissionsExt, sync::mpsc::Receiver};
 
 mod entries;
+mod removals;
 
 /// A window of its own on a profile, and a server that it can use.
 pub(in crate::editor) struct Window {
@@ -1357,7 +1358,7 @@ fn a_file_here_with_the_same_path_is_another_one() {
             id: 1,
             path: folder.clone(),
             root: setup.remote.path(""),
-            identity: identify(&folder).unwrap(),
+            entry: Confirmed::Here(identify(&folder).unwrap()),
             confirmed: None,
         }));
         window.until("not deleted", |_| !folder.exists());

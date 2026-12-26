@@ -26,9 +26,12 @@ impl Registry {
         let catalog = self.catalog.verify()?;
         let mut rows = HashMap::new();
         let records = catalog.records();
+        // A path of a server is not one of this computer.
+        let is_there =
+            |session| super::retarget::is_same_computer(records.server(session), target.server());
         for tab in records.tabs() {
             if let TabKind::Named { path: file, .. } = &tab.kind
-                && records.server(tab.session).is_none()
+                && is_there(tab.session)
                 && target.contains(file)
             {
                 rows.insert(tab.id, file.clone());
@@ -38,8 +41,7 @@ impl Registry {
         self.scan_peers(
             |_| Ok(()),
             |_, claim| {
-                // A path of a server is not one of this computer.
-                if records.server(claim.at.session).is_some() {
+                if !is_there(claim.at.session) {
                     return Ok(());
                 }
                 if let Some(file) = rows.get(&claim.at.id) {

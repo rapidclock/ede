@@ -21,7 +21,8 @@ use crate::{
     editor::{
         Action, refused_without_connection,
         shared::{
-            DeleteReply, DeleteRequest, EntryKind, EntryRequest, MOVED, SessionRow, holds_root,
+            DeleteReply, DeleteRequest, EntryKind, EntryRequest, MOVED, ROOT_NOT_DELETED,
+            SessionRow, deleted_message, holds_root,
         },
     },
     recovery::{
@@ -1604,12 +1605,26 @@ impl AppState {
         }
         let path = panel.root.join(&relative);
         if panel.holds_root(&relative) {
-            self.message("The folder root cannot be deleted.");
+            self.message(ROOT_NOT_DELETED);
             return;
         }
-        panel.requests += 1;
-        let id = panel.requests;
-        panel.counter = Some(delete::Counter::start(id, path.clone()));
+        let id = panel.requests + 1;
+        let (counter, server) = match &panel.there {
+            None => (delete::Counter::start(id, path.clone()), None),
+            Some(there) => {
+                // It was there a moment ago.
+                let Some(State::LoggedIn(files, _)) = there.hold.as_ref().map(Hold::state) else {
+                    let text = refused_without_connection(&there.server.name);
+                    self.show_notice(StatusMessage::new(Severity::Warning, &text));
+                    return;
+                };
+                let (root, work) = (panel.root.clone(), self.working_folder.clone());
+                let counter = delete::Counter::start_there(id, path.clone(), root, files, work);
+                (counter, Some(there.server.clone()))
+            }
+        };
+        panel.requests = id;
+        panel.counter = Some(counter);
         let name = tree::display_name(relative.file_name().unwrap_or_default());
         let outside = panel.outside(&relative).map(|real| delete::Outside {
             root: folder::base_name(&panel.root),
@@ -1617,6 +1632,7 @@ impl AppState {
         });
         self.modal = Some(Modal::FolderDelete(Box::new(delete::Dialog {
             id,
+            server,
             outside,
             path,
             relative,
@@ -1653,6 +1669,13 @@ impl AppState {
         let survey = counter.snapshot();
         let slow = counter.slow();
         if dialog.survey != survey || dialog.slow != slow {
+            // The server knows better than what was listed.
+            if let Some(counted) = &survey.there {
+                dialog.outside = counted.is_outside.then(|| delete::Outside {
+                    root: folder::base_name(&panel.root),
+                    real: counted.noted.real().to_owned(),
+                });
+            }
             dialog.survey = survey;
             dialog.slow = slow;
             self.dirty = true;
@@ -1700,7 +1723,7 @@ impl AppState {
                     self.folder_delete_close();
                     return Some(None);
                 }
-                let identity = dialog.ready()?;
+                let entry = dialog.ready()?;
                 // Without its panel nothing can be sent, and a dialog left
                 // waiting for an answer could never be dismissed.
                 let Some(root) = self.folder.as_ref().map(|panel| panel.root.clone()) else {
@@ -1718,7 +1741,7 @@ impl AppState {
                     id: dialog.id,
                     path: dialog.path.clone(),
                     root,
-                    identity,
+                    entry,
                     confirmed,
                 };
                 self.focus = None;
@@ -1808,7 +1831,9 @@ impl AppState {
                         } else {
                             panel.reselect();
                         }
-                        self.message(&format!("Deleted {name}."));
+                        let server = panel.there.as_ref().map(|there| &there.server);
+                        let text = deleted_message(&name, server);
+                        self.message(&text);
                     }
                     Err(reason) => {
                         // Some of it may be gone: list what remains.
@@ -2959,7 +2984,10 @@ impl AppState {
 mod tests {
     use super::*;
     use crate::{
-        editor::{TabId, TabSummary},
+        editor::{
+            TabId, TabSummary,
+            shared::{Confirmed, Identity},
+        },
         input::Input,
         settings::Context,
     };
@@ -5655,6 +5683,13 @@ mod tests {
         app.focus = Some(Control::FolderTree);
     }
 
+    fn confirmed(request: &DeleteRequest) -> Identity {
+        match request.entry {
+            Confirmed::Here(identity) => identity,
+            ref other => panic!("{other:?}"),
+        }
+    }
+
     fn sent_delete(intent: Option<Intent>) -> DeleteRequest {
         match intent {
             Some(Intent::Editor(Action::FolderDelete(request))) => request,
@@ -5676,7 +5711,7 @@ mod tests {
                 request.path.file_name().unwrap().to_string_lossy()
             )
         );
-        if request.identity.folder {
+        if confirmed(request).folder {
             fs::remove_dir_all(&request.path).unwrap();
         } else {
             fs::remove_file(&request.path).unwrap();
@@ -5827,7 +5862,8 @@ mod tests {
         let confirm = layout.target_area(Control::FolderDeleteConfirm).unwrap();
         let request = sent_delete(press(&mut app, &layout, confirm.x + 1, confirm.y));
         assert_eq!(request.path, root.path().join("src"));
-        assert!(request.identity.folder && !request.identity.link);
+        let entry = confirmed(&request);
+        assert!(entry.folder && !entry.link);
         assert_eq!(request.confirmed, None);
         // Waiting for the editor: Escape and outside clicks wait too.
         let (layout, _) = frame(&mut app, 120, 24);

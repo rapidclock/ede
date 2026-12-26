@@ -35,7 +35,7 @@ use crate::{
 use std::collections::{HashMap, HashSet};
 
 /// How often the server is asked about paths that came up since it was asked.
-const LOOKS: u8 = 3;
+pub(super) const LOOKS: u8 = 3;
 
 /// One of these that goes on.
 pub(super) struct Entry {
@@ -68,7 +68,7 @@ enum What {
 enum Stage {
     Making(Task<Made>),
     /// The server says where the paths lead to. It was asked this often.
-    Looking(u8, Task<Result<Places, String>>),
+    Looking(u8, Looking),
     /// The next steps wait until no save on a server is at its last ones.
     Waiting(u8, Places),
     Renaming(Plan, ServerSaves, Task<Ended>),
@@ -112,13 +112,16 @@ enum Found {
     Lost,
 }
 
-/// What the server said about the entry to rename and the paths that may lead
-/// into it.
-struct Places {
+/// What the server said about an entry and the paths that may lead into it.
+pub(super) struct Places {
     is_link: bool,
-    asked: HashSet<PathBuf>,
-    leads_to: Arc<HashMap<PathBuf, PathBuf>>,
+    pub(super) asked: HashSet<PathBuf>,
+    /// Where each of these, and every folder above one of them, leads to.
+    pub(super) leads_to: Arc<HashMap<PathBuf, PathBuf>>,
 }
+
+/// The server says that.
+pub(super) type Looking = Task<Result<Places, String>>;
 
 /// A rename that nothing speaks against.
 struct Plan {
@@ -459,7 +462,7 @@ impl Coordinator {
                 let folder = from.parent().filter(|_| from != root);
                 let to = folder.ok_or(ROOT_STAYS)?.join(name);
                 let asked = self.paths_there(&server, &from, &root)?;
-                let stage = look_for(files, &from, asked, 1)?;
+                let stage = Stage::Looking(1, look_for(files, &from, asked)?);
                 (What::Rename { from, to }, stage)
             }
         };
@@ -485,17 +488,13 @@ impl Coordinator {
 
     /// The path of every tab of this window that has a file of `server`.
     pub(super) fn tabs_there(&self, server: &Server) -> Vec<(TabId, PathBuf)> {
-        let is_there = |tab: &&Tab| {
-            let own = tab.server.as_ref();
-            own.is_some_and(|own| own.has_same_login(server))
-        };
-        let tabs = self.tabs.iter().filter(is_there);
-        tabs.filter_map(|tab| Some((tab.id, self.tab_path(tab.id)?)))
+        let tabs = self.tabs.iter();
+        tabs.filter_map(|tab| Some((tab.id, self.path_on(tab, Some(server))?)))
             .collect()
     }
 
-    /// The paths on `server` that a rename of `from` can matter to.
-    fn paths_there(
+    /// The paths on `server` that a rename or a deletion of `from` can matter to.
+    pub(super) fn paths_there(
         &self,
         server: &Server,
         from: &Path,
@@ -656,7 +655,7 @@ impl Coordinator {
             }
             Planned::NotYet if looks < LOOKS => {
                 let asked = self.paths_there(&order.server, from, &order.root)?;
-                look_for(files, from, asked, looks + 1)
+                Ok(Stage::Looking(looks + 1, look_for(files, from, asked)?))
             }
             Planned::NotYet => Err(format!("Tabs in {} are opening. Try again.", name_of(from))),
         }
@@ -678,13 +677,12 @@ impl Coordinator {
         }
         let leads_to = |path: &Path| places.leads_to.get(path);
         let name = from.file_name().unwrap_or_default();
-        let folder = from.parent().and_then(leads_to);
-        let folder = folder.ok_or("The folder no longer exists.")?;
+        let real = reached(from, places).ok_or("The folder no longer exists.")?;
+        let folder = real.parent().unwrap_or(&real);
         let root = leads_to(&order.root).map(PathBuf::as_path);
         if !is_as_told(folder, order.location.as_deref(), root) {
             return Err(MOVED.into());
         }
-        let real = folder.join(name);
         // The same checks as for an entry of this computer. A link is renamed
         // itself, so that it matters to nothing that it leads to.
         if !places.is_link {
@@ -721,8 +719,8 @@ impl Coordinator {
         Ok(Planned::Yes(Plan {
             renamed,
             spellings,
-            from: real,
             to: folder.join(to.file_name().unwrap_or_default()),
+            from: real,
         }))
     }
 
@@ -851,16 +849,22 @@ impl Coordinator {
     }
 }
 
-fn look_for(
+/// Have the server say where these paths lead to, and whether `from` is there.
+pub(super) fn look_for(
     files: Files,
     from: &Path,
     asked: HashSet<PathBuf>,
-    looks: u8,
-) -> Result<Stage, String> {
+) -> Result<Looking, String> {
     let from = from.to_owned();
     let task = Task::start(move |cancel| Ok(look(&files, &from, asked, &|| cancel.is_cancelled())));
-    let task = task.map_err(|error| error.to_string())?;
-    Ok(Stage::Looking(looks, task))
+    task.map_err(|error| error.to_string())
+}
+
+/// Where the entry `path` really is, which can be a link itself. Nothing when
+/// its folder does not exist.
+pub(super) fn reached(path: &Path, places: &Places) -> Option<PathBuf> {
+    let folder = places.leads_to.get(path.parent()?)?;
+    Some(folder.join(path.file_name()?))
 }
 
 /// What the tabs of this window have for the entry can be missing in the

@@ -443,7 +443,21 @@ impl Coordinator {
 
     /// [`Self::tab_path`] of a tab whose file is on this computer.
     pub(super) fn local_path(&self, tab: &super::super::session::Tab) -> Option<PathBuf> {
-        self.tab_path(tab.id).filter(|_| tab.server.is_none())
+        self.path_on(tab, None)
+    }
+
+    /// [`Self::tab_path`] of a tab whose file is on `server`, or on this
+    /// computer.
+    pub(in crate::editor) fn path_on(
+        &self,
+        tab: &super::super::session::Tab,
+        server: Option<&Server>,
+    ) -> Option<PathBuf> {
+        let is_there = match (tab.server.as_deref(), server) {
+            (Some(own), Some(server)) => own.has_same_login(server),
+            (own, server) => own.is_none() && server.is_none(),
+        };
+        self.tab_path(tab.id).filter(|_| is_there)
     }
 
     pub(super) fn rename_entry(&mut self, from: &Path, name: &OsStr) -> Result<PathBuf, String> {
@@ -1771,7 +1785,7 @@ pub(in crate::editor::shared) mod tests {
                 id: 3,
                 path: docs.clone(),
                 root: root.path().to_path_buf(),
-                identity: super::super::identify(&docs).unwrap(),
+                entry: super::super::Confirmed::Here(super::super::identify(&docs).unwrap()),
                 confirmed: None,
             });
             assert!(

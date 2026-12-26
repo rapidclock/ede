@@ -25,11 +25,18 @@
 //! changes while it is being removed. Deletion cannot be cancelled once
 //! started. It stops at the first error and leaves the rest on disk.
 //!
+//! An entry of a server takes other ways: see
+//! [`servers::removals`](crate::editor::servers). What is checked before, and
+//! how the user hears of it, is the same.
+//!
 //! Open tabs are not touched: their files are simply gone. Clean tabs show
 //! the ordinary missing-file error when viewed; tabs with unsaved edits keep
 //! them, and Save reports the usual conflict instead of recreating the file.
 
 use super::*;
+use crate::{
+    editor::session::is_same_computer, recovery::catalog::registry::Resolved, ssh::removal::Noted,
+};
 use nix::{
     dir::{Dir, Type},
     errno::Errno,
@@ -95,6 +102,15 @@ pub(crate) fn identify(path: &Path) -> io::Result<Identity> {
     })
 }
 
+/// What the user confirmed deleting.
+#[derive(Clone, Debug)]
+pub(crate) enum Confirmed {
+    /// An entry of this computer.
+    Here(Identity),
+    /// An entry of a server, with the list of all that is in it.
+    There(Server, Arc<Noted>),
+}
+
 /// What a folder holds, as far as [`count`] got.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Count {
@@ -148,7 +164,7 @@ fn children(dir: &mut Dir) -> nix::Result<Vec<(CString, bool)>> {
 /// Open the parent of `path` and return it with the final component.
 fn parent_of(path: &Path) -> io::Result<(OwnedFd, CString)> {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-        return Err(io::Error::other("The folder root cannot be deleted."));
+        return Err(io::Error::other(ROOT_NOT_DELETED));
     };
     let parent = nix::fcntl::open(
         parent,
@@ -326,6 +342,22 @@ pub(crate) fn delete(
     Ok(remover.deleted)
 }
 
+/// Why the opened folder stays, and every folder that holds it.
+pub(crate) const ROOT_NOT_DELETED: &str = "The folder root cannot be deleted.";
+
+/// What the user reads when the entry `name` is gone.
+pub(crate) fn deleted_message(name: &str, server: Option<&Server>) -> String {
+    match server {
+        Some(server) => format!("Deleted {name} on {}.", server.name),
+        None => format!("Deleted {name}."),
+    }
+}
+
+/// The refusal of a delete while the file at `path` is being saved.
+fn wait_for_file(path: &Path) -> String {
+    super::entries::wait_for_save(&super::entries::shown(path.file_name().unwrap_or_default()))
+}
+
 /// The refusal of a save or copy into a folder that is being deleted.
 pub(crate) fn wait_for_delete() -> Error {
     Error::Io(io::Error::new(
@@ -345,51 +377,64 @@ pub(crate) struct Target {
     resolved: Option<PathBuf>,
     /// For a symlink: the link entry with its folder resolved.
     link: Option<PathBuf>,
-}
-
-/// `path` with its folder resolved and its last component kept as is, so
-/// a symlink is located without being followed.
-fn locate(path: &Path) -> Option<PathBuf> {
-    Some(
-        fs::canonicalize(path.parent()?)
-            .ok()?
-            .join(path.file_name()?),
-    )
-}
-
-/// Where `path` resolves to, following symlinks; for a path that does not
-/// exist yet, where its parent resolves to, joined with its name.
-fn resolve(path: &Path) -> Option<PathBuf> {
-    fs::canonicalize(path).ok().or_else(|| {
-        let parent = fs::canonicalize(path.parent()?).ok()?;
-        Some(parent.join(path.file_name()?))
-    })
+    /// What says where a path leads to.
+    paths: Resolved,
 }
 
 impl Target {
     /// The target at `path`. A symlink is matched by its own path only:
     /// removing it leaves what it points to.
     pub(crate) fn new(path: &Path, identity: Identity) -> Self {
-        Self {
-            path: path.to_path_buf(),
-            resolved: (!identity.link).then(|| resolve(path)).flatten(),
-            link: identity.link.then(|| locate(path)).flatten(),
-        }
+        Self::with(path, identity.link, Resolved::Here)
     }
 
-    /// Whether `path` is the target or lies inside it.
+    /// The same for an entry of a server, with where the paths that may lead
+    /// into it lead to.
+    pub(in crate::editor) fn with(path: &Path, is_link: bool, paths: Resolved) -> Self {
+        let mut target = Self {
+            path: path.to_path_buf(),
+            resolved: None,
+            link: None,
+            paths,
+        };
+        if is_link {
+            target.link = target.locate(path);
+        } else {
+            target.resolved = target.resolve(path);
+        }
+        target
+    }
+
+    /// The server that has the target. `None` is this computer.
+    pub(crate) fn server(&self) -> Option<&Server> {
+        self.paths.server()
+    }
+
+    /// `path` with its folder resolved and its last component kept as is, so
+    /// a symlink is located without being followed.
+    fn locate(&self, path: &Path) -> Option<PathBuf> {
+        Some(self.paths.real(path.parent()?)?.join(path.file_name()?))
+    }
+
+    /// Where `path` resolves to, following symlinks; for a path that does not
+    /// exist yet, where its parent resolves to, joined with its name.
+    fn resolve(&self, path: &Path) -> Option<PathBuf> {
+        self.paths.real(path).or_else(|| self.locate(path))
+    }
+
+    /// Whether `path`, of the same computer, is the target or lies inside it.
     pub(crate) fn contains(&self, path: &Path) -> bool {
         path.starts_with(&self.path)
-            || self
-                .resolved
-                .as_ref()
-                .is_some_and(|target| resolve(path).is_some_and(|path| path.starts_with(target)))
+            || self.resolved.as_ref().is_some_and(|target| {
+                self.resolve(path)
+                    .is_some_and(|path| path.starts_with(target))
+            })
             || self.link.as_ref().is_some_and(|link| {
                 // The link entry, or a path through it (a linked folder).
                 let name = link.file_name();
                 path.ancestors()
                     .filter(|ancestor| ancestor.file_name() == name)
-                    .any(|ancestor| locate(ancestor).as_ref() == Some(link))
+                    .any(|ancestor| self.locate(ancestor).as_ref() == Some(link))
             })
     }
 }
@@ -403,7 +448,7 @@ pub(crate) struct DeleteRequest {
     /// The folder session's root, for naming unsaved files.
     pub(crate) root: PathBuf,
     /// The entry as the confirmation saw it.
-    pub(crate) identity: Identity,
+    pub(crate) entry: Confirmed,
     /// The unsaved files the user agreed to lose, once asked: the paths of
     /// the [`DeleteReply::Unsaved`] files.
     pub(crate) confirmed: Option<Vec<PathBuf>>,
@@ -458,23 +503,33 @@ fn stopped_message(stopped: Stopped, name: &str) -> String {
             path,
             reason,
             deleted,
-        } => {
-            let path = super::entries::shown(path.as_os_str());
-            let deleted = match deleted {
-                0 => "Nothing was deleted.".to_owned(),
-                1 => "1 item was deleted.".to_owned(),
-                n => format!("{n} items were deleted."),
-            };
-            format!("Could not delete {path}: {reason}. {deleted}")
-        }
+        } => failed_message(&path, &reason, deleted),
     }
+}
+
+/// The message for a deletion that ended at `path` after `deleted` entries.
+pub(in crate::editor) fn failed_message(path: &Path, reason: &str, deleted: usize) -> String {
+    let path = super::entries::shown(path.as_os_str());
+    let deleted = match deleted {
+        0 => "Nothing was deleted.".to_owned(),
+        1 => "1 item was deleted.".to_owned(),
+        n => format!("{n} items were deleted."),
+    };
+    format!("Could not delete {path}: {reason}. {deleted}")
 }
 
 impl Coordinator {
     /// Check a confirmed delete and start it, or say why not.
     pub(in crate::editor) fn folder_delete(&mut self, request: DeleteRequest) {
         let id = request.id;
-        let reply = self.start_delete(request);
+        let reply = match request.entry {
+            Confirmed::Here(_) => self.start_delete(request),
+            // This one goes on in steps.
+            Confirmed::There(..) => match self.delete_on_server(request) {
+                Ok(()) => return,
+                Err(reason) => DeleteReply::Refused(reason),
+            },
+        };
         self.event(Event::FolderDelete(id, reply));
     }
 
@@ -483,48 +538,25 @@ impl Coordinator {
             id,
             path,
             root,
-            identity,
+            entry,
             confirmed,
         } = request;
+        let Confirmed::Here(identity) = entry else {
+            return DeleteReply::Refused("The entry is on a server.".into());
+        };
         let name = super::entries::shown(path.file_name().unwrap_or_default());
         // The opened folder, or a folder holding it, listed below a link
         // that leads above the root, is the root under another spelling.
         if path.parent().is_none() || super::entries::holds_root(&path, &root) {
-            return DeleteReply::Refused("The folder root cannot be deleted.".into());
+            return DeleteReply::Refused(ROOT_NOT_DELETED.into());
         }
         // Tabs at or under the path, by any spelling, including tabs opened
         // through a symlinked folder: removing the link removes their paths.
         let target = Target::new(&path, identity);
-        let inside = |tab: &Path| target.contains(tab);
-        // This window's saves, of any tab, that write inside the target.
-        if let Some(saving) = self
-            .save_destinations(None)
-            .into_iter()
-            .find(|destination| inside(destination))
-        {
-            let file = super::entries::shown(saving.file_name().unwrap_or_default());
-            return DeleteReply::Refused(format!("Wait for {file} to finish saving."));
-        }
-        let mut unsaved = BTreeSet::new();
-        // This window's tabs.
-        for entry in self.tabs.iter() {
-            let Some(tab) = self.local_path(entry).filter(|tab| inside(tab)) else {
-                continue;
-            };
-            let state = self.state_of(entry);
-            if self.saving_for(entry.id)
-                || self.queued_for(entry.id)
-                || state.is_some_and(|state| {
-                    state.uncertain.is_some() || state.pending_shared_save.is_some()
-                })
-            {
-                return DeleteReply::Refused(format!("Wait for {} to finish saving.", entry.label));
-            }
-            let claimed = entry.shared.as_ref().is_some_and(|shared| shared.claim);
-            if claimed || state.is_some_and(|state| state.screen.modified) {
-                unsaved.insert(tab);
-            }
-        }
+        let unsaved = match self.unsaved_in(&target) {
+            Ok(unsaved) => unsaved,
+            Err(reason) => return DeleteReply::Refused(reason),
+        };
         let lock_root = self.shared.as_ref().map(|shared| shared.root.clone());
         let lock = match lock_root
             .as_deref()
@@ -545,49 +577,116 @@ impl Coordinator {
             Ok(guard) => guard,
             Err(error) => return DeleteReply::Refused(error.to_string()),
         };
-        // Other windows, in any session.
-        if let Some(shared) = &self.shared {
-            let target = target.clone();
-            match shared
-                .profile
-                .call(move |registry| registry.delete_survey(&target))
-            {
-                Ok(survey) => {
-                    if let Some(saving) = survey.saving {
-                        let file = super::entries::shown(saving.file_name().unwrap_or_default());
-                        return DeleteReply::Refused(format!("Wait for {file} to finish saving."));
-                    }
-                    unsaved.extend(survey.dirty);
-                }
-                Err(error) => return DeleteReply::Refused(error.to_string()),
-            }
-        }
-        // One entry per file, however many tabs or spellings reach it.
-        let identity_of = |path: &Path| resolve(path).unwrap_or_else(|| path.to_path_buf());
-        let mut files: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
-        for tab in unsaved {
-            files.entry(identity_of(&tab)).or_insert(tab);
-        }
-        let accepted = confirmed.as_ref().is_some_and(|confirmed| {
-            let confirmed: BTreeSet<PathBuf> =
-                confirmed.iter().map(|path| identity_of(path)).collect();
-            files.keys().all(|file| confirmed.contains(file))
-        });
-        if !files.is_empty() && !accepted {
-            let mut files: Vec<UnsavedFile> = files
-                .into_values()
-                .map(|path| UnsavedFile {
-                    label: unsaved_label(&path, &root),
-                    path,
-                })
-                .collect();
-            files.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.path.cmp(&b.path)));
-            return DeleteReply::Unsaved(files);
+        if let Err(reply) = self.check_delete(&target, unsaved, &root, confirmed.as_deref()) {
+            return reply;
         }
         match identify(&path) {
             Ok(current) if current == identity => {}
             _ => return DeleteReply::Refused(format!("{name} changed. Review Delete again.")),
         }
+        let shown = name.clone();
+        self.run_delete(id, name, target, move |progress| {
+            delete(&path, identity, progress).map_err(|stopped| stopped_message(stopped, &shown))
+        })
+    }
+
+    /// The paths of this window's tabs in the target that have unsaved edits.
+    /// An error when something in it is saving.
+    pub(in crate::editor) fn unsaved_in(
+        &self,
+        target: &Target,
+    ) -> Result<BTreeSet<PathBuf>, String> {
+        let server = target.server();
+        // This window's saves, of any tab, that write inside the target.
+        if let Some(saving) = self
+            .save_destinations(server)
+            .into_iter()
+            .find(|destination| target.contains(destination))
+        {
+            return Err(wait_for_file(&saving));
+        }
+        let mut unsaved = BTreeSet::new();
+        // This window's tabs.
+        for entry in self.tabs.iter() {
+            let path = self.path_on(entry, server);
+            let Some(tab) = path.filter(|tab| target.contains(tab)) else {
+                continue;
+            };
+            let state = self.state_of(entry);
+            if self.saving_for(entry.id)
+                || self.queued_for(entry.id)
+                || state.is_some_and(|state| {
+                    state.uncertain.is_some() || state.pending_shared_save.is_some()
+                })
+            {
+                return Err(super::entries::wait_for_save(&entry.label));
+            }
+            let claimed = entry.shared.as_ref().is_some_and(|shared| shared.claim);
+            if claimed || state.is_some_and(|state| state.screen.modified) {
+                unsaved.insert(tab);
+            }
+        }
+        Ok(unsaved)
+    }
+
+    /// Whether nothing speaks against deleting the target. `unsaved` is what
+    /// this window has in it, and the user agreed to lose `confirmed`. The lock
+    /// for saves has to be held, so that no other window is part way through
+    /// one.
+    pub(in crate::editor) fn check_delete(
+        &self,
+        target: &Target,
+        mut unsaved: BTreeSet<PathBuf>,
+        root: &Path,
+        confirmed: Option<&[PathBuf]>,
+    ) -> Result<(), DeleteReply> {
+        // Other windows, in any session.
+        if let Some(shared) = &self.shared {
+            let target = target.clone();
+            let survey = shared
+                .profile
+                .call(move |registry| registry.delete_survey(&target))
+                .map_err(|error| DeleteReply::Refused(error.to_string()))?;
+            if let Some(saving) = survey.saving {
+                return Err(DeleteReply::Refused(wait_for_file(&saving)));
+            }
+            unsaved.extend(survey.dirty);
+        }
+        // One entry per file, however many tabs or spellings reach it.
+        let identity_of = |path: &Path| target.resolve(path).unwrap_or_else(|| path.to_path_buf());
+        let mut files: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+        for tab in unsaved {
+            files.entry(identity_of(&tab)).or_insert(tab);
+        }
+        let accepted = confirmed.is_some_and(|confirmed| {
+            let confirmed: BTreeSet<PathBuf> =
+                confirmed.iter().map(|path| identity_of(path)).collect();
+            files.keys().all(|file| confirmed.contains(file))
+        });
+        if files.is_empty() || accepted {
+            return Ok(());
+        }
+        let mut files: Vec<UnsavedFile> = files
+            .into_values()
+            .map(|path| UnsavedFile {
+                label: unsaved_label(&path, root),
+                path,
+            })
+            .collect();
+        files.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.path.cmp(&b.path)));
+        Err(DeleteReply::Unsaved(files))
+    }
+
+    /// Run `work`, which deletes the target, on a thread of its own. It gets
+    /// what has to hear of its progress, and returns how many entries it
+    /// removed, or the message for the user.
+    pub(in crate::editor) fn run_delete(
+        &mut self,
+        id: u64,
+        name: String,
+        target: Target,
+        work: impl FnOnce(&mut dyn FnMut(usize)) -> Result<usize, String> + Send + 'static,
+    ) -> DeleteReply {
         let running = Arc::new(Running::default());
         let worker = running.clone();
         let spawned = thread::Builder::new()
@@ -595,7 +694,7 @@ impl Coordinator {
             .spawn(move || {
                 let mut progress =
                     |deleted: usize| worker.deleted.store(deleted, Ordering::Relaxed);
-                let result = delete(&path, identity, &mut progress);
+                let result = work(&mut progress);
                 if let Ok(mut slot) = worker.result.lock() {
                     *slot = Some(result);
                 }
@@ -615,11 +714,12 @@ impl Coordinator {
         DeleteReply::Started
     }
 
-    /// Whether `path` lies inside a deletion that is still running.
-    pub(in crate::editor) fn deleting(&self, path: &Path) -> bool {
-        self.deletions
-            .iter()
-            .any(|deletion| deletion.target.contains(path))
+    /// Whether `path`, on `server` or on this computer, lies inside a deletion
+    /// that is still running.
+    pub(in crate::editor) fn deleting(&self, server: Option<&Server>, path: &Path) -> bool {
+        self.deletions.iter().any(|deletion| {
+            is_same_computer(deletion.target.server(), server) && deletion.target.contains(path)
+        })
     }
 
     /// Report running deletions: progress for a long one, then the result,
@@ -640,9 +740,8 @@ impl Coordinator {
             let (id, reply) = match result {
                 Some(result) => {
                     let deletion = self.deletions.remove(index);
-                    let result = result.map_err(|stopped| stopped_message(stopped, &deletion.name));
                     self.tab.screen.message = match &result {
-                        Ok(_) => format!("Deleted {}.", deletion.name),
+                        Ok(_) => deleted_message(&deletion.name, deletion.target.server()),
                         Err(reason) => reason.clone(),
                     };
                     finished = true;
@@ -671,6 +770,8 @@ impl Coordinator {
         // reports must not cancel an unrelated search every interval.
         if finished {
             self.search.invalidate_documents();
+            // One of them can have been the last that needed its server.
+            self.release_servers();
         }
         changed
     }
@@ -681,8 +782,9 @@ impl Coordinator {
 struct Running {
     /// Entries removed so far.
     deleted: AtomicUsize,
-    /// The result, once the thread has finished.
-    result: Mutex<Option<Result<usize, Stopped>>>,
+    /// The result, once the thread has finished: how many entries were
+    /// removed, or the message for the user.
+    result: Mutex<Option<Result<usize, String>>>,
 }
 
 /// A deletion running on its own thread, polled by the coordinator.
@@ -699,6 +801,11 @@ impl Deletion {
     /// The display name of the entry being deleted.
     pub(in crate::editor) fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The server that it is on. `None` is this computer.
+    pub(in crate::editor) fn server(&self) -> Option<&Server> {
+        self.target.server()
     }
 }
 
@@ -770,7 +877,7 @@ mod tests {
             id: 1,
             path: path.to_path_buf(),
             root: root.to_path_buf(),
-            identity: identify(path).unwrap(),
+            entry: Confirmed::Here(identify(path).unwrap()),
             confirmed,
         }
     }

@@ -480,6 +480,8 @@ pub(crate) struct AppState {
     /// The connections to servers, shared with the editor. `None` in tests that
     /// use no servers.
     pub(crate) connections: Option<crate::ssh::connections::Connections>,
+    /// Where a long list of what a server has goes, once the profile is open.
+    pub(crate) working_folder: Option<crate::working_folder::WorkingFolder>,
     /// The settings that the connections have, by their generation.
     configured: Option<u64>,
     /// The last change of the connections that was drawn.
@@ -615,6 +617,7 @@ impl AppState {
             settings_ui: None,
             ssh: None,
             connections: None,
+            working_folder: None,
             configured: None,
             connections_seen: 0,
             rows_away: Vec::new(),

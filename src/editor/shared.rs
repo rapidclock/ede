@@ -28,9 +28,11 @@ use crate::recovery::profile::{transact, transact_tab};
 
 mod checkpoint;
 mod delete;
+pub(super) use delete::failed_message;
 pub(crate) use delete::{
-    Count, DeleteReply, DeleteRequest, Deletion, Identity, Target as DeleteTarget, UNSAVED_SHOWN,
-    UnsavedFile, count, identify, wait_for_delete,
+    Confirmed, Count, DeleteReply, DeleteRequest, Deletion, Identity, ROOT_NOT_DELETED,
+    Target as DeleteTarget, UNSAVED_SHOWN, UnsavedFile, count, deleted_message, identify,
+    wait_for_delete,
 };
 mod entries;
 pub(crate) use entries::{EntryKind, EntryRequest, MOVED, holds_root};
