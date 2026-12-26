@@ -985,6 +985,7 @@ impl Results {
 #[cfg(target_os = "linux")]
 mod tests {
     use super::*;
+    use crate::test_support::unsynced;
 
     fn writer(matches: &Arc<Matches>) -> Writer {
         Writer::new(&Keep::In(matches.clone()))
@@ -1005,35 +1006,6 @@ mod tests {
         look();
         assert_eq!(part.is_none(), index.failed);
         part
-    }
-
-    /// How many bytes of `file` are in memory and not on the disk, or `None`
-    /// when the kernel cannot say (before Linux 6.5, or where a sandbox forbids
-    /// the question).
-    fn unsynced(file: &File) -> Option<u64> {
-        use nix::libc;
-        use std::os::fd::AsRawFd;
-        // `cachestat` has this number wherever ede runs, and libc has no name
-        // for it.
-        const CACHESTAT: libc::c_long = 451;
-        // Offset and length; no length stands for the whole file.
-        let range = [0_u64; 2];
-        // Pages in the cache, dirty, being written, evicted, recently evicted.
-        let mut pages = [0_u64; 5];
-        // SAFETY: The kernel reads `range` and writes `pages`. Both have the
-        // layout of its `cachestat_range` and `cachestat`, and outlive the call.
-        let result = unsafe {
-            libc::syscall(
-                CACHESTAT,
-                file.as_raw_fd(),
-                range.as_ptr(),
-                pages.as_mut_ptr(),
-                0,
-            )
-        };
-        // SAFETY: It takes no pointer.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        (result == 0).then(|| (pages[1] + pages[2]) * page as u64)
     }
 
     /// Linux counts what waits for the disk as memory of ede, and kills it when

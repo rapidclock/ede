@@ -1,0 +1,112 @@
+# Defect Spec: Linux kills ede during a Replace All with thousands of matches
+
+Fixed on the way to 0.5.0, in `feat/ssh-and-unlimited-tabs`. It has no version
+of its own. The review of
+[the same defect in the list of matches](search_results_memory.md) found it.
+
+## Observed behavior
+
+Where Linux limits the memory of a program (a container, a service), a Replace
+All with thousands of matches can end ede, also in a small file. Unsaved edits
+are lost.
+
+## Confirmed cause
+
+Linux counts what a program has written, and the disk does not have yet, as
+memory of the program, and cannot free it before the disk has taken it. Three
+writers never waited for the disk, or not enough:
+
+- The tree of a document (`document::tree`) gets new pages for each replacement,
+  about 32 to 64 KiB. They were written without ever waiting.
+- A change in the background works on a copy of the document's files. The copy
+  of the tree and of the history (`document::platform::copy_prefix`) did not wait
+  either, so the next change after a large one had all of it waiting again.
+- The file of staged replacements (`document::transaction`) waited after 8 MiB,
+  but counted anew for each replacement and left out the 32 bytes that each
+  brings. So many short ones never waited.
+
+Measured with `cachestat` for a file of `one two` lines, and `ONE` for each
+`one`, then `two` for each `ONE`, on ext4:
+
+| Matches | Waiting at the first | Waiting at the second | Size of the tree |
+| --- | --- | --- | --- |
+| 1,000 | 26 MB | 81 MB | 57 MB |
+| 5,000 | 151 MB | 459 MB | 307 MB |
+| 20,000 | 622 MB | 1,564 MB | 1,247 MB |
+
+## Expected behavior and acceptance criteria
+
+1. While the background changes a document (Replace All, Replace Next, a reload,
+   a compaction), no more than 8 MiB of each of its working files, and the page
+   that is being written, wait in memory for the disk on Linux.
+2. The same holds for the file of staged replacements, for whichever number of
+   replacements. That is so on macOS too, where one large insertion already did.
+3. When the disk reports an error while ede waits for it, the change fails, says
+   so, and leaves the text, its revision and Undo as they were. The kernel
+   reports such an error once, for all that was written before, and what is lost
+   reads as zeros without an error. So nothing of the change is used, and a
+   transaction with a failed sync takes no more replacements and cannot be
+   applied.
+4. Typing, also with 1,000 carets, never waits for the disk.
+5. A Replace All of 100 matches is as fast as before.
+6. A Replace All of 20,000 matches no longer ends ede on GitHub's machines with
+   256 MB.
+7. macOS does not wait for the tree and the copies. It has no such limit, and a
+   sync is much slower there.
+
+## Decision: only the background waits
+
+A letter typed with 1,000 carets writes about 30 MB of the tree. With a wait
+after every 8 MiB, on a disk that writes 100 MB/s, half of these letters took
+more than 274 ms instead of 117 ms, and one in twenty with 100 carets took
+130 ms instead of 11 ms. Someone who types looks at this. So typing does not
+wait, and a document that only the background has does
+(`Tree::uncached`).
+
+What then waits while someone types stays small in all but one case, because a
+tree of more than 64 MB is compacted at the next letter: 67 MB at most in 150
+letters with 100 carets. With 1,000 carets, it was 94 MB in the first 50
+letters, 202 MB after 100 and 412 MB after 150, because Undo needs that much of
+the tree. Such typing is as before, and slow for the same reason (0.5 s for each
+letter). It would take a tree that stores such a change in fewer pages.
+
+## Validation record
+
+Linux x86_64, 4 cores, ext4, Rust from `rust-toolchain.toml`.
+
+- Criterion 1, in `document::prepared_edit::tests`:
+  `little_of_a_background_edit_waits_for_the_disk` asks the kernel
+  (`cachestat`) before each write what waits in each working file, for four
+  changes of 1,000 lines after each other, and counts the syncs. Before the fix
+  it failed with "125730816 bytes wait". Where the system does not say what
+  waits (before Linux 6.5, and with the temporary folder on tmpfs or overlayfs)
+  it only counts. `a_compaction_waits_for_the_disk_only_in_the_background` counts
+  them for a compaction.
+- Criterion 2: `document::transaction::tests::staged_bytes_sync_periodically`.
+- Criterion 3: `a_disk_error_leaves_the_document_as_it_was`, once while pages are
+  written and once while the tree is copied, and
+  `document::transaction::tests::a_failed_sync_ends_the_transaction`. The second
+  one replaces a test in which the replacements from before a failed sync could
+  still be applied. Nothing in ede did that.
+- Criterion 4: `typing_does_not_wait_for_the_disk`, also with the compaction that
+  typing brings, and after a change in the background.
+- 16 faults planted one at a time were each noticed by one of these tests: no
+  wait (in pages, in copies, in a compaction, for text, for the 32 bytes), a
+  count that is not set back, that starts anew with each replacement or that
+  forgets the end of a copy, an error that is ignored, not noted, or noted and
+  not looked at (when staging and when applying), and a wait while typing or in
+  the compaction of typing.
+- Criterion 5. Without a memory limit, on a disk that writes 1.5 GB/s, median of
+  5 runs (3 for 20,000), the first and the second change as above:
+
+  | Matches | First, before | First, after | Second, before | Second, after |
+  | --- | --- | --- | --- | --- |
+  | 100 | 0.002 s | 0.002 s | 0.002 s | 0.002 s |
+  | 1,000 | 0.025 s | 0.036 s | 0.044 s | 0.072 s |
+  | 5,000 | 0.24 s | 0.31 s | 0.39 s | 0.56 s |
+  | 20,000 | 2.16 s | 2.52 s | 4.74 s | 5.36 s |
+
+  At most 10 MB waited in all files together at the first change, and 15 MB at
+  the second.
+- `cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings`
+  and `cargo test --locked` passed.

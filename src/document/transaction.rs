@@ -42,6 +42,11 @@ pub struct StagedTransaction {
     pub(super) count: u64,
     pub(super) last_end: u64,
     pub(super) length: u64,
+    /// How much was staged since the last sync, for whichever records.
+    pub(super) unsynced: u64,
+    /// A sync failed. The disk may have lost bytes of any record, and those
+    /// read as zeros.
+    pub(super) lost: bool,
     pub(super) max_buffer: usize,
     pub(super) reserve: u64,
     pub(super) resources: Arc<Resources>,
@@ -54,7 +59,8 @@ impl StagedTransaction {
     /// Append a sorted non-overlapping replacement, reading insertion bytes incrementally.
     ///
     /// Invalid UTF-8/NUL, overlap, read errors or cancellation discard this record;
-    /// previous records remain usable. No document content is changed until apply.
+    /// previous records remain usable. After a failed sync none is, and the
+    /// transaction can't be applied. No document content is changed until apply.
     pub fn replace(
         &mut self,
         range: TextRange,
@@ -71,6 +77,9 @@ impl StagedTransaction {
         mut text: impl Read,
         cancel: &Cancellation,
     ) -> Result<u64, Error> {
+        if self.lost {
+            return Err(Error::CorruptStorage);
+        }
         if self.count != 0 && range.start < self.last_end {
             return Err(Error::InvalidRange);
         }
@@ -81,7 +90,6 @@ impl StagedTransaction {
             let mut validator = Validator::new();
             let mut buffer = vec![0; self.max_buffer];
             let mut written: u64 = 0;
-            let mut dirty_bytes = 0;
             loop {
                 cancel.check()?;
                 let count = text.read(&mut buffer)?;
@@ -103,15 +111,7 @@ impl StagedTransaction {
                 // Insertions are logical bytes; a BOM here is text, never removed.
                 platform::reserve(&self.file, count as u64 + 32, self.reserve)?;
                 self.file.write_all(&buffer[..count])?;
-                dirty_bytes += count;
-                if dirty_bytes >= 8 << 20 {
-                    #[cfg(test)]
-                    if let Some(faults) = &self.faults {
-                        faults.check(super::IoPoint::Sync)?;
-                    }
-                    self.file.sync_data()?;
-                    dirty_bytes = 0;
-                }
+                self.wrote(count as u64)?;
                 written = written
                     .checked_add(count as u64)
                     .ok_or(Error::ResourceLimit("transaction length overflow"))?;
@@ -119,6 +119,7 @@ impl StagedTransaction {
             for value in [range.start, range.end, written, start] {
                 self.file.write_all(&value.to_le_bytes())?;
             }
+            self.wrote(32)?;
             Ok::<u64, Error>(written)
         })();
         match result {
@@ -136,6 +137,26 @@ impl StagedTransaction {
                 Err(error)
             }
         }
+    }
+
+    /// Count `bytes` that were staged, and wait for the disk each time that
+    /// [`platform::UNSYNCED_BYTES`] have come together, of one record or many.
+    fn wrote(&mut self, bytes: u64) -> std::io::Result<()> {
+        self.unsynced += bytes;
+        if self.unsynced < platform::UNSYNCED_BYTES {
+            return Ok(());
+        }
+        #[cfg(test)]
+        let checked = match &self.faults {
+            Some(faults) => faults.check(super::IoPoint::Sync),
+            None => Ok(()),
+        };
+        #[cfg(not(test))]
+        let checked = Ok(());
+        let synced = checked.and_then(|()| self.file.sync_data());
+        self.lost |= synced.is_err();
+        self.unsynced = 0;
+        synced
     }
 }
 
@@ -163,13 +184,10 @@ mod tests {
         }
     }
 
-    /// An insertion staged past 8 MiB syncs its spool file every 8 MiB, and
-    /// a failed sync discards only that record: the earlier one still applies.
-    #[test]
-    fn large_insertions_sync_periodically_and_a_failed_sync_drops_the_record() {
+    /// A document whose syncs are counted.
+    fn document(syncs: &Arc<Syncs>) -> (tempfile::TempDir, Document) {
         let directory = tempfile::tempdir().unwrap();
-        let syncs = Arc::new(Syncs::default());
-        let mut document = Document::new(OpenOptions {
+        let document = Document::new(OpenOptions {
             working_directory: Some(directory.path().to_owned()),
             limits: StorageLimits {
                 buffer_bytes: 4 << 20,
@@ -179,24 +197,81 @@ mod tests {
             ..OpenOptions::default()
         })
         .unwrap();
-        let cancel = Cancellation::default();
-        let large = (17 << 20) as u64;
-        let mut transaction = document.transaction(document.revision()).unwrap();
-        let staged = |transaction: &mut StagedTransaction, start, length: u64| {
-            let text = std::io::repeat(b'a').take(length);
-            transaction.replace_counted(TextRange::new(start, start).unwrap(), text, &cancel)
-        };
-        *syncs.count.lock().unwrap() = 0;
-        assert_eq!(staged(&mut transaction, 0, large).unwrap(), large);
-        assert_eq!(*syncs.count.lock().unwrap(), 2, "17 MiB carry two syncs");
+        (directory, document)
+    }
+    /// Stage `length` letters for `start`.
+    fn stage(transaction: &mut StagedTransaction, start: u64, length: u64) -> Result<u64, Error> {
+        let text = std::io::repeat(b'a').take(length);
+        let range = TextRange::new(start, start).unwrap();
+        transaction.replace_counted(range, text, &Cancellation::default())
+    }
 
+    /// The spool file is synced every 8 MiB, whether they come from one large
+    /// insertion or from many short ones, and the 32 bytes that each brings
+    /// count too.
+    #[test]
+    fn staged_bytes_sync_periodically() {
+        let syncs = Arc::new(Syncs::default());
+        let (_directory, document) = document(&syncs);
+        let staged = |lengths: &[(u64, u64)]| {
+            let mut transaction = document.transaction(document.revision()).unwrap();
+            *syncs.count.lock().unwrap() = 0;
+            for &(count, length) in lengths {
+                for _ in 0..count {
+                    assert_eq!(stage(&mut transaction, 0, length).unwrap(), length);
+                }
+            }
+            *syncs.count.lock().unwrap()
+        };
+        assert_eq!(staged(&[(1, 17 << 20)]), 2);
+        assert_eq!(staged(&[(17, 1 << 20)]), 2);
+        assert_eq!(staged(&[(1, 7 << 20), (1, 7 << 20), (1, 7 << 20)]), 2);
+        // Without text, only the 32 bytes are left.
+        let records = (8 << 20) / 32;
+        assert_eq!(staged(&[(records - 1, 0)]), 0);
+        assert_eq!(staged(&[(records, 0)]), 1);
+    }
+
+    /// The disk reports an error once, for all that was written before, and
+    /// what it did not take reads as zeros later. So a failed sync ends the
+    /// transaction, with what was staged before.
+    #[test]
+    fn a_failed_sync_ends_the_transaction() {
+        let syncs = Arc::new(Syncs::default());
+        let (_directory, mut document) = document(&syncs);
+        // While an insertion is read, and after its 32 bytes.
+        for length in [17 << 20, (8 << 20) - 3 - 64] {
+            let mut transaction = document.transaction(document.revision()).unwrap();
+            assert_eq!(stage(&mut transaction, 0, 3).unwrap(), 3);
+            syncs.fail.store(true, Ordering::Release);
+            let failed = stage(&mut transaction, 0, length);
+            assert!(matches!(failed, Err(Error::Io(_))), "{failed:?}");
+            assert_eq!((transaction.count, transaction.length), (1, 3 + 32));
+            assert_eq!(transaction.file.metadata().unwrap().len(), 3 + 32);
+            let next = stage(&mut transaction, 0, 3);
+            assert!(matches!(next, Err(Error::CorruptStorage)), "{next:?}");
+            let applied = document.apply_staged(transaction, &Cancellation::default());
+            assert!(matches!(applied, Err(Error::CorruptStorage)), "{applied:?}");
+            assert_eq!(document.info().unwrap().len, 0);
+        }
+    }
+
+    /// Any other failure takes only its own record: the earlier one still
+    /// applies.
+    #[test]
+    fn a_failed_record_leaves_the_earlier_ones() {
+        let syncs = Arc::new(Syncs::default());
+        let (_directory, mut document) = document(&syncs);
+        let cancel = Cancellation::default();
         let mut transaction = document.transaction(document.revision()).unwrap();
-        assert_eq!(staged(&mut transaction, 0, 3).unwrap(), 3);
-        syncs.fail.store(true, Ordering::Release);
-        let failed = staged(&mut transaction, 0, large);
-        assert!(matches!(failed, Err(Error::Io(_))), "{failed:?}");
+        assert_eq!(stage(&mut transaction, 0, 3).unwrap(), 3);
+        let failed = transaction.replace_counted(
+            TextRange::new(0, 0).unwrap(),
+            b"text\0".as_slice(),
+            &cancel,
+        );
+        assert!(failed.is_err());
         assert_eq!((transaction.count, transaction.length), (1, 3 + 32));
-        assert_eq!(transaction.file.metadata().unwrap().len(), 3 + 32);
         document.apply_staged(transaction, &cancel).unwrap();
         assert_eq!(document.info().unwrap().len, 3);
     }

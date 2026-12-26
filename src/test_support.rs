@@ -55,6 +55,36 @@ fn parse(value: Option<&str>) -> u64 {
         .unwrap_or(DEFAULT_SECS)
 }
 
+/// How many bytes of `file` are in memory and not on the disk, or `None` when
+/// the kernel cannot say (before Linux 6.5, or where a sandbox forbids the
+/// question). In the file systems of memory and of containers it is always 0.
+#[cfg(target_os = "linux")]
+pub(crate) fn unsynced(file: &fs::File) -> Option<u64> {
+    use nix::libc;
+    use std::os::fd::AsRawFd;
+    // `cachestat` has this number wherever ede runs, and libc has no name for
+    // it.
+    const CACHESTAT: libc::c_long = 451;
+    // Offset and length; no length stands for the whole file.
+    let range = [0_u64; 2];
+    // Pages in the cache, dirty, being written, evicted, recently evicted.
+    let mut pages = [0_u64; 5];
+    // SAFETY: The kernel reads `range` and writes `pages`. Both have the layout
+    // of its `cachestat_range` and `cachestat`, and outlive the call.
+    let result = unsafe {
+        libc::syscall(
+            CACHESTAT,
+            file.as_raw_fd(),
+            range.as_ptr(),
+            pages.as_mut_ptr(),
+            0,
+        )
+    };
+    // SAFETY: It takes no pointer.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    (result == 0).then(|| (pages[1] + pages[2]) * page as u64)
+}
+
 /// A disk that does not keep one change of the saved Tab list.
 ///
 /// The change gets into the file, but the disk confirms neither it nor a new
