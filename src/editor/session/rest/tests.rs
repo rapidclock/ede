@@ -7,6 +7,7 @@ use crate::{
     document::OpenOptions,
     editor::{
         search::{Operation, SearchRequest},
+        servers::tests::Setup,
         tests::{contents, coordinator, saved, stream},
     },
     search::Query,
@@ -343,7 +344,7 @@ const SAVING: &[Step] = &[
         let changed = contents(w).replacen("row", "disk", 3);
         fs::write(root.join("file"), changed).unwrap();
         until(w, "it was not refreshed", |w| {
-            w.tab.screen.message == "Refreshed from disk"
+            w.tab.screen.message.starts_with("Refreshed from ")
         });
     }),
     ("type more", |w, _| act(w, Action::Insert("more ".into()))),
@@ -365,6 +366,8 @@ enum Kind {
     Compacted,
     /// The text of a finished standard input.
     Stdin,
+    /// A file of a server.
+    Server,
     /// A scratch from an earlier start of ede. It sleeps only when the profile
     /// has its text.
     Restored,
@@ -385,7 +388,14 @@ fn run(kind: Kind, sleeping: bool) -> Vec<(String, Seen)> {
     let root = tempfile::tempdir().unwrap();
     let working = tempfile::tempdir().unwrap();
     let awake_tabs = if sleeping { 1 } else { 12 };
-    let mut worker = if kind == Kind::Restored {
+    let setup = (kind == Kind::Server).then(Setup::new).flatten();
+    let folder = setup.as_ref().map(|setup| setup.remote.path(""));
+    let folder = folder.as_deref().unwrap_or(root.path());
+    let mut worker = if let Some(setup) = &setup {
+        let mut worker = setup.window().local;
+        worker.awake_limit = awake_tabs;
+        worker
+    } else if kind == Kind::Restored {
         let mut before = window(root.path(), working.path());
         act(&mut before, Action::New);
         act(&mut before, Action::Insert(sample()));
@@ -397,7 +407,9 @@ fn run(kind: Kind, sleeping: bool) -> Vec<(String, Seen)> {
     } else {
         with_awake(awake_tabs)
     };
-    worker.start_file_monitor().unwrap();
+    if setup.is_none() {
+        worker.start_file_monitor().unwrap();
+    }
     act(
         &mut worker,
         Action::Size {
@@ -408,12 +420,12 @@ fn run(kind: Kind, sleeping: bool) -> Vec<(String, Seen)> {
             numbers: false,
         },
     );
-    let mut other = shown(&worker);
+    let mut other = worker.tab.screen.tab;
     let mut steps = EDITING.to_vec();
     let tab = if kind == Kind::Restored {
-        let restored = other;
+        let restored = shown(&worker);
         act(&mut worker, Action::New);
-        other = shown(&worker);
+        other = worker.tab.screen.tab;
         worker.switch_tab(restored).unwrap();
         until(&mut worker, "the scratch did not load", |worker| {
             !worker.tab.screen.loading
@@ -434,12 +446,22 @@ fn run(kind: Kind, sleeping: bool) -> Vec<(String, Seen)> {
         });
         tab
     } else {
-        fs::write(root.path().join("file"), sample()).unwrap();
-        worker.open_and_switch(&root.path().join("file")).unwrap();
+        fs::write(folder.join("file"), sample()).unwrap();
+        if let Some(setup) = &setup {
+            // The tab beside it is one of the same session.
+            fs::write(folder.join("other"), "other").unwrap();
+            for name in ["other", "file"] {
+                other = worker.tab.screen.tab;
+                setup.open(&mut worker, &folder.join(name));
+            }
+        } else {
+            worker.open_and_switch(&folder.join("file")).unwrap();
+        }
         steps.extend(SAVING);
         shown(&worker)
     };
 
+    let other = other.unwrap();
     let mut seen = Vec::new();
     let mut check = |worker: &mut Coordinator, name: &str| {
         if kind == Kind::Compacted {
@@ -473,7 +495,7 @@ fn run(kind: Kind, sleeping: bool) -> Vec<(String, Seen)> {
     };
     check(&mut worker, "opening");
     for (name, step) in &steps {
-        step(&mut worker, root.path());
+        step(&mut worker, folder);
         check(&mut worker, name);
     }
     for command in [Command::Undo, Command::Redo] {
@@ -495,28 +517,40 @@ fn run(kind: Kind, sleeping: bool) -> Vec<(String, Seen)> {
 /// and Undo and Redo go through the same texts and carets.
 #[test]
 fn a_sleep_after_every_step_changes_nothing() {
-    let kinds = [Kind::File, Kind::Compacted, Kind::Stdin, Kind::Restored];
-    for kind in kinds {
-        let (awake, slept) = (run(kind, false), run(kind, true));
-        for ((name, awake), (_, slept)) in awake.iter().zip(&slept) {
-            assert_eq!(slept, awake, "{kind:?}: {name}");
-        }
-        assert_eq!(awake.len(), slept.len());
-        // The steps did what they say.
-        let of = |wanted: &str| {
-            let mut all = slept.iter();
-            &all.find(|(name, _)| name == wanted).unwrap().1
-        };
-        assert_eq!(of("another occurrence").extra.len(), 1);
-        assert!(of("every occurrence").extra.len() > 50);
-        assert!(of("down with every caret").preferred.1.len() > 50);
-        assert!(of("scroll").scroll.0 > 0);
-        assert!(!of("replace all").text.contains("line"));
-        assert!(of("undo the replacement").text.contains("line"));
-        if matches!(kind, Kind::File | Kind::Compacted) {
-            assert!(of("change on disk").text.contains("disk"));
-            assert!(!of("save").modified && of("type more").modified);
-        }
+    for kind in [Kind::File, Kind::Compacted, Kind::Stdin, Kind::Restored] {
+        compare(kind);
+    }
+}
+
+/// C16 of the files of a server: the same for one of those.
+#[test]
+fn a_sleep_changes_nothing_in_a_file_of_a_server() {
+    if Setup::new().is_some() {
+        compare(Kind::Server);
+    }
+}
+
+/// Every step with and without a sleep.
+fn compare(kind: Kind) {
+    let (awake, slept) = (run(kind, false), run(kind, true));
+    for ((name, awake), (_, slept)) in awake.iter().zip(&slept) {
+        assert_eq!(slept, awake, "{kind:?}: {name}");
+    }
+    assert_eq!(awake.len(), slept.len());
+    // The steps did what they say.
+    let of = |wanted: &str| {
+        let mut all = slept.iter();
+        &all.find(|(name, _)| name == wanted).unwrap().1
+    };
+    assert_eq!(of("another occurrence").extra.len(), 1);
+    assert!(of("every occurrence").extra.len() > 50);
+    assert!(of("down with every caret").preferred.1.len() > 50);
+    assert!(of("scroll").scroll.0 > 0);
+    assert!(!of("replace all").text.contains("line"));
+    assert!(of("undo the replacement").text.contains("line"));
+    if matches!(kind, Kind::File | Kind::Compacted | Kind::Server) {
+        assert!(of("change on disk").text.contains("disk"));
+        assert!(!of("save").modified && of("type more").modified);
     }
 }
 

@@ -20,14 +20,14 @@ use crate::{
 use std::{fs, os::unix::fs::PermissionsExt, sync::mpsc::Receiver};
 
 /// A window of its own on a profile, and a server that it can use.
-struct Window {
-    local: Coordinator,
+pub(in crate::editor) struct Window {
+    pub local: Coordinator,
     inbox: Receiver<Event>,
     connections: Connections,
 }
 
-struct Setup {
-    remote: Remote,
+pub(in crate::editor) struct Setup {
+    pub remote: Remote,
     /// Logins that the test did not cause.
     logins: usize,
     profile: tempfile::TempDir,
@@ -38,7 +38,7 @@ fn web1() -> Server {
 }
 
 impl Setup {
-    fn new() -> Option<Self> {
+    pub fn new() -> Option<Self> {
         Some(Self::with(Remote::new()?))
     }
 
@@ -57,7 +57,20 @@ impl Setup {
         }
     }
 
-    fn window(&self) -> Window {
+    /// Open this file in a window of this setup, and wait for its text.
+    pub fn open(&self, local: &mut Coordinator, path: &Path) {
+        let hold = local.servers.connections.as_ref().unwrap().hold(&web1());
+        let open = Action::OpenOnServer(hold, vec![path.to_owned()]);
+        local.action(open).unwrap();
+        let until = deadline();
+        while local.tab.screen.path.as_deref() != Some(path) || local.tab.screen.loading {
+            assert!(Instant::now() < until, "{}", local.tab.screen.message);
+            local.poll_background();
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    pub fn window(&self) -> Window {
         let connections = Connections::new(self.remote.ssh.clone());
         let known = self.remote.fixture.home.join("known");
         connections.configure(&config([self.remote.server.target("web1", &known)]));

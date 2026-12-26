@@ -780,4 +780,4 @@ pub(super) fn server_error_message(server: &Server, path: &Path, error: &Error) 
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
