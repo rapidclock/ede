@@ -280,6 +280,11 @@ fn unsaved_edits_in_it_ask_again() {
     assert_eq!(window.text(), "mine one\n");
     assert_eq!(other.text(), "other one\n");
 
+    // The link that one of them came through.
+    let noted = window.noted(&site.join("way"));
+    window.confirm(&site.join("way"), &site, &noted, None);
+    assert_eq!(unsaved(window.reply()), expected[1..]);
+
     // One that comes up while the deletion waits for its turn.
     fs::create_dir(&logs).unwrap();
     fs::write(&a, "two\n").unwrap();
@@ -298,11 +303,6 @@ fn unsaved_edits_in_it_ask_again() {
     let asked = unsaved(window.reply());
     assert!(asked.iter().any(|(_, path)| *path == way), "{asked:?}");
     assert!(a.exists());
-
-    // The link that one of them came through.
-    let noted = window.noted(&site.join("way"));
-    window.confirm(&site.join("way"), &site, &noted, None);
-    assert_eq!(unsaved(window.reply()), expected[1..]);
 
     // The same path on this computer is another file.
     let free = site.join("free.txt");
