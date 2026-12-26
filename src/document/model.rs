@@ -395,13 +395,15 @@ impl Document {
         self.capture((self.revision, self.current), blocking)
     }
     /// Keep the text as it is now for a save that has to wait, and forget those
-    /// that are not `beside` it. A [`Snapshot`] would do for a moment. Held for
+    /// that are not `beside` it. Each save has one of its own, also when two of
+    /// them have the same text. A [`Snapshot`] would do for a moment. Held for
     /// longer it keeps the document from compacting, and so from editing.
-    pub(super) fn keep_text(&mut self, beside: &[Revision]) -> Revision {
-        self.kept.retain(|(revision, _)| beside.contains(revision));
-        if !beside.contains(&self.revision) {
-            self.kept.push((self.revision, self.current));
-        }
+    pub(super) fn keep_text(&mut self, mut beside: Vec<Revision>) -> Revision {
+        self.kept.retain(|(revision, _)| {
+            let wanted = beside.iter().position(|beside| beside == revision);
+            wanted.map(|at| beside.swap_remove(at)).is_some()
+        });
+        self.kept.push((self.revision, self.current));
         self.revision
     }
     /// The text of `revision`, which was [kept](Self::keep_text).

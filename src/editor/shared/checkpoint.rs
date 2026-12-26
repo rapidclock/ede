@@ -313,7 +313,8 @@ impl Coordinator {
                             .state_of(tab)
                             .is_some_and(|state| !state.screen.loading)
                         && !self.saving_for(tab.id)
-                        && !self.queued_for(tab.id)
+                        // A save can wait for its server for ever.
+                        && (!self.queued_for(tab.id) || self.waits_for_server(tab.id))
                 })
             })
             .map(|tab| tab.id)

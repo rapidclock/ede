@@ -1054,6 +1054,10 @@ impl AppState {
                 } else if matches!(self.modal, Some(Modal::Tabs(_))) {
                     // The button that had it does not apply to the target.
                     Some(Control::TabList)
+                } else if matches!(self.modal, Some(Modal::Confirm(..))) {
+                    // Save goes away with the connection to its server. What
+                    // the user presses next must not be Discard.
+                    Some(Control::ConfirmCancel)
                 } else {
                     layout.next(None, false)
                 };
@@ -1445,8 +1449,12 @@ impl AppState {
             }
             Event::GuardSaveStopped(sequence) => {
                 if self.guard_request == Some(sequence) {
+                    let plan = self.close_plan;
                     self.restore_guard_surface();
                     self.dirty = true;
+                    return plan.map(|plan| {
+                        Intent::Editor(Action::CloseSession(CloseCommand::Cancel(plan)))
+                    });
                 }
             }
             Event::Saved(tab, result, message) => {

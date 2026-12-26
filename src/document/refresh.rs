@@ -997,7 +997,7 @@ mod tests {
         std::fs::write(&path, "external").unwrap();
         let prepared = document.prepare_refresh().unwrap().run(&cancel).unwrap();
         // It came after the refresh had begun.
-        let old = document.keep_text(&[]);
+        let old = document.keep_text(vec![]);
         assert!(matches!(
             document.finish_refresh(prepared, &cancel),
             Err(Error::StaleRevision)

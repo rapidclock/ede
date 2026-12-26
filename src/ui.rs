@@ -56,6 +56,9 @@ const PICKER_PREVIOUS_LINK: &str = "‹ Prev ";
 const PICKER_NEXT_LINK: &str = " Next ›";
 /// The session button shows at most this many cells of the session name.
 const SESSION_LABEL_MAX: u16 = 20;
+/// What stays of a name in the Sessions pane before the state of its server
+/// is cut.
+const SESSION_ROW_NAME: u16 = 10;
 /// Display and focus order for the right-hand header cluster.
 const WORKSPACE_BUTTONS: [Control; 4] = [
     Control::Sessions,
@@ -2556,6 +2559,16 @@ fn session_label(
     fit_cells(&name, room.min(SESSION_LABEL_MAX)) + &word
 }
 
+/// A row of the Sessions pane in `cells` cells: `name`, and then `state`, which
+/// stays whole as long as enough of the name does.
+fn session_row(name: &str, state: &str, cells: u16) -> String {
+    let room = cells.saturating_sub(state.width() as u16);
+    if room < SESSION_ROW_NAME {
+        return fit_cells(&format!("{name}{state}"), cells);
+    }
+    fit_cells(name, room) + state
+}
+
 /// The sessions in the pane that offer Reconnect.
 fn reconnect_rows(
     app: &AppState,
@@ -3222,6 +3235,15 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                             "A save may have changed the destination. Discard acknowledges this."
                                 .into()
                         }
+                        // ede keeps the text of a tab without a file.
+                        Some(server)
+                            if !may_save(app, *after) && app.tab_path_hint(id).is_none() =>
+                        {
+                            format!(
+                                "{server} is not connected. Discard gives up the save and keeps the \
+                                 text."
+                            )
+                        }
                         Some(server) if !may_save(app, *after) => {
                             format!("{server} is not connected, so this file cannot be saved now.")
                         }
@@ -3445,10 +3467,13 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                     };
                     let word = row.server.as_ref().and_then(|server| app.away(server));
                     let word = word.map_or_else(String::new, |away| format!(" ({})", away.word()));
-                    (
-                        format!("{marker} {}{word}{note}", safe(&row.label)),
-                        index == dialog.highlight,
-                    )
+                    let button = layout.target_area(Control::SessionReconnect(id));
+                    let cells = button.map_or(u16::MAX, |button| {
+                        button.x.saturating_sub(target.area.x + 1)
+                    });
+                    let name = format!("{marker} {}", safe(&row.label));
+                    let state = format!("{word}{note}");
+                    (session_row(&name, &state, cells), index == dialog.highlight)
                 }),
             (Control::PickerOpenFolder, Some(Modal::Open(_))) => {
                 let cells = layout
@@ -3552,12 +3577,10 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 Style::default()
             };
             let mut area = target.area;
-            let mut label = label;
             if let Control::SessionRow(id) = target.control
                 && let Some(button) = layout.target_area(Control::SessionReconnect(id))
             {
                 area.width = button.x.saturating_sub(area.x + 1);
-                label = fit_cells(&label, area.width);
             }
             let label_width = label.width() as u16;
             frame.render_widget(Paragraph::new(label).style(style), target.area);

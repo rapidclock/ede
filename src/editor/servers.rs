@@ -376,15 +376,17 @@ impl Coordinator {
     /// Log in to `server` because the user asks for just that.
     pub(super) fn reconnect(&mut self, server: &Server) -> Result<(), Error> {
         let hold = self.servers.hold(server);
+        let hold = hold.cloned();
         let hold = hold.ok_or_else(|| Error::Server("SSH is not available".into()))?;
-        hold.reconnect();
         // The tab on screen says that its server is not connected.
         if let Some(shown) = self.tab.screen.tab
             && let Some(own) = self.is_unconnected(shown)
             && own.has_same_login(server)
         {
-            self.load(shown)?;
+            hold.reconnect();
+            return self.load(shown);
         }
+        hold.reconnect_and_tell();
         Ok(())
     }
 

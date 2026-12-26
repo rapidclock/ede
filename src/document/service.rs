@@ -1563,7 +1563,7 @@ fn execute(
             match request {
                 Request::Snapshot(_) => Ok(Response::Snapshot(document.snapshot()?)),
                 Request::KeepText { beside, .. } => {
-                    Ok(Response::TextKept(document.keep_text(&beside)))
+                    Ok(Response::TextKept(document.keep_text(beside)))
                 }
                 Request::KeptText { revision, .. } => {
                     Ok(Response::Snapshot(document.kept_text(revision)?))

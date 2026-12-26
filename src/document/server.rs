@@ -19,9 +19,11 @@ use crate::ssh::{
 };
 use std::{
     cell::Cell,
+    fs::File,
     io,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
+    thread,
     time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
@@ -31,6 +33,8 @@ const HEADROOM: u64 = 1024 * 1024;
 /// How long the last steps of a save may take, on a slow line too. Other saves
 /// to servers wait for them.
 const LAST_STEPS: Duration = Duration::from_secs(600);
+/// How often a save that waits for them looks again.
+const LOCK_RETRY: Duration = Duration::from_millis(5);
 /// How long the user waits for them after giving the save up.
 const GIVEN_UP: Duration = Duration::from_secs(5);
 /// Two times of a server that are no further apart can be the same moment.
@@ -278,6 +282,7 @@ impl ServerSave<'_> {
             compared => compared?,
         }
         let seen = (resolved, version);
+        self.files.step(Step::LookAgain)?;
         Ok((look()?.as_ref() == Some(&seen)).then(|| Baseline {
             state: self.state,
             supplied: supplied.clone(),
@@ -365,11 +370,7 @@ impl ServerSave<'_> {
             .profile
             .map(crate::recovery::open_server_save_lock)
             .transpose()?;
-        let _guard = lock
-            .as_ref()
-            .map(|lock| crate::recovery::lock_file(lock, self.cancel))
-            .transpose()
-            .map_err(|error| self.cancel.check().err().unwrap_or(Error::Io(error)))?;
+        let _guard = lock.as_ref().map(|lock| self.wait_for(lock)).transpose()?;
         let last = self.patience();
         let stop = &|| self.is_stopped() || last.is_at_its_end();
         files.step(Step::SameAgain)?;
@@ -391,6 +392,22 @@ impl ServerSave<'_> {
             new.replace(&baseline.resolved, stop)
         })?;
         self.confirm(&baseline.supplied, &baseline.resolved, &written, &last)
+    }
+
+    /// Wait until no other save on a server is at its last steps. A connection
+    /// that ends meanwhile ends that too: the new file has to be on the list of
+    /// what is removed before the next one is there.
+    fn wait_for<'b>(&self, lock: &'b File) -> Result<crate::recovery::Lock<'b>, Error> {
+        loop {
+            self.cancel.check()?;
+            if self.files.are_gone() {
+                return Err(files::Error::Gone.into());
+            }
+            if let Some(held) = crate::recovery::try_lock_file(lock)? {
+                return Ok(held);
+            }
+            thread::sleep(LOCK_RETRY);
+        }
     }
 
     /// Save to a path where nothing is.

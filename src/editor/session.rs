@@ -1622,7 +1622,8 @@ impl Coordinator {
         }
         let state = self.state(id).ok_or(Error::Closed)?;
         let mut queued = self.saves.iter().filter(|save| save.tab == id);
-        let pending = queued.any(|save| path.is_some() || !save.was_cut);
+        // One that was cut off is looked at first, and this one comes after it.
+        let pending = queued.any(|save| !save.was_cut);
         let running_as = self.running_save_as(id);
         let destination = if let Some(path) = path {
             if pending || running_as {
@@ -1662,7 +1663,9 @@ impl Coordinator {
                     None => Ok(()),
                 };
             }
-            if state.screen.path.is_none() && !running_as {
+            // The file of a Save As that was cut off is that of the tab.
+            let named = |save: &SaveIntent| save.tab == id && save.destination.is_some();
+            if state.screen.path.is_none() && !running_as && !self.saves.iter().any(named) {
                 self.event(Event::NeedSaveAs(self.active_sequence, id));
                 return Ok(());
             }
@@ -1878,12 +1881,28 @@ impl Coordinator {
         let result = self.queue_save_intent(id, path, None, close_membership);
         if result.is_err() {
             self.waiting_guard = None;
-        } else if matches!(after, After::Quit | After::QuitTab(_)) && self.waits_for_server(id) {
-            // Nobody can wait for that.
-            self.waiting_guard = None;
-            return self.check_guard(after, self.active_sequence);
         }
         result
+    }
+
+    /// Let go of a question whose answer waits for a server that is away: that
+    /// can take for ever. To quit, the user decides anew. A tab stays open, and
+    /// its save goes on waiting.
+    fn let_go_of_guard(&mut self) -> Result<(), Error> {
+        let waiting = self.waiting_guard.as_ref();
+        let waiting = waiting.filter(|guard| !matches!(guard.decision, WaitForSave::Discard(_)));
+        let waiting = waiting.map(|guard| guard.tab);
+        if !waiting.is_some_and(|id| self.waits_for_server(id)) {
+            return Ok(());
+        }
+        let guard = self.waiting_guard.take().expect("it was there");
+        let quits = matches!(guard.after, After::Quit | After::QuitTab(_));
+        if matches!(guard.decision, WaitForSave::Save) && !quits {
+            self.event(Event::GuardSaveStopped(guard.sequence));
+            return Ok(());
+        }
+        // A close that thought the tab was clean has to ask.
+        self.check_guard(guard.after, guard.sequence)
     }
 
     /// The first save in the queue that nothing holds up: no other save to the
@@ -1995,7 +2014,6 @@ impl Coordinator {
             let mut reservation = None;
             let mut in_place = None;
             let mut waiting = None;
-            let retry = intent.captured.is_some();
             let captured = intent.captured.take();
             let result = captured
                 .map_or_else(|| self.text_to_save(document, intent.kept), Ok)
@@ -2046,11 +2064,17 @@ impl Coordinator {
                         .map_err(|error| error.error)
                 });
             if let Some(snapshot) = waiting {
-                intent.captured = Some(snapshot);
+                // The document keeps the text of a save to a server. That can
+                // wait for longer than a snapshot may be held.
+                intent.captured = Some(snapshot).filter(|_| intent.kept.is_none());
                 // Say so once; a retry leaves any newer message alone.
-                if !retry && let Some(state) = self.state_mut(intent.tab) {
-                    state.screen.message = "Waiting for another save to finish".into();
+                let text = "Waiting for another save to finish";
+                if intent.told != text
+                    && let Some(state) = self.state_mut(intent.tab)
+                {
+                    state.screen.message = text.into();
                 }
+                intent.told = text.into();
                 held_up.push(intent.server.clone());
                 self.saves.insert(place, intent);
                 self.save_retry = Some(Instant::now() + SAVE_RETRY);
@@ -2093,7 +2117,7 @@ impl Coordinator {
                 }
             }
         }
-        Ok(())
+        self.let_go_of_guard()
     }
 
     /// Report that no save of tab `id` begins. Those that wait in the queue
@@ -2262,17 +2286,7 @@ impl Coordinator {
         if self.state(id).is_some() {
             self.refresh_tab(id, completion.document)?;
         }
-        self.start_next_save()?;
-        // Nobody can wait for it to quit, and a close that thought the tab was
-        // clean has to ask.
-        if let Some(guard) = self.waiting_guard.take_if(|guard| {
-            guard.tab == id
-                && (matches!(guard.decision, WaitForSave::Clean)
-                    || matches!(guard.after, After::Quit | After::QuitTab(_)))
-        }) {
-            self.check_guard(guard.after, guard.sequence)?;
-        }
-        Ok(())
+        self.start_next_save()
     }
 
     /// Apply the exact saved point and pathname only to the originating document.
@@ -2631,7 +2645,16 @@ impl Coordinator {
         };
         // As long as the user may go back to the tab, its save goes on waiting.
         let uncertain = self.state(id).and_then(|state| state.uncertain);
-        if uncertain.is_none() || uncertain == acknowledged || !self.waits_for_server(id) {
+        let waits = self.waits_for_server(id);
+        if uncertain.is_none() || uncertain == acknowledged || !waits {
+            // The next question can bring the user back to the tab.
+            let given_up = self.saves.iter().find(|save| save.tab == id && waits);
+            if let Some(name) = given_up.map(|save| self.name_of(save))
+                && let Some(state) = self.state_mut(id)
+            {
+                let text = format!("Save of {name} was given up");
+                state.screen.report_news(text);
+            }
             self.saves.retain(|save| save.tab != id);
         }
         if let Some(save) = self.saving.for_tab(id) {

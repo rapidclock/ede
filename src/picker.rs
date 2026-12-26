@@ -355,7 +355,9 @@ pub(crate) fn read(request: &Request, cancel: &Cancellation) -> io::Result<Outco
     loop {
         let at = request.place.at(cancel)?;
         let result = read_there(&at, request);
-        if result.is_ok() || !at.is_gone() {
+        // What is wrong with a path that is typed is not an error here.
+        let is_whole = !matches!(result, Err(_) | Ok(Outcome::Draft { .. }));
+        if is_whole || !at.is_gone() {
             return result;
         }
     }

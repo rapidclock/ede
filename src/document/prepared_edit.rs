@@ -411,9 +411,11 @@ mod tests {
         options.limits.undo_bytes = 128 << 10;
         let mut document = Document::new(options).unwrap();
         replace(&mut document, "first");
-        let first = document.keep_text(&[]);
-        assert_eq!(document.keep_text(&[first]), first);
-        assert_eq!(document.kept.len(), 1);
+        // Two saves of the same text, one of which is done.
+        let first = document.keep_text(vec![]);
+        assert_eq!(document.keep_text(vec![first]), first);
+        assert_eq!(document.kept.len(), 2);
+        document.kept.pop();
         // Enough that the document has to compact several times.
         let mut compacted = 0;
         for index in 0..100 {
@@ -424,7 +426,7 @@ mod tests {
         assert!(compacted > 1, "{compacted}");
         assert_eq!(kept(&document, first).unwrap(), "first");
         replace(&mut document, "second");
-        let second = document.keep_text(&[first]);
+        let second = document.keep_text(vec![first]);
         replace_first(&mut document, "z");
         assert_eq!(kept(&document, second).unwrap(), "second");
         document.compact(&cancel).unwrap();
@@ -436,7 +438,7 @@ mod tests {
         }
         // One that comes while a private copy is made is not lost.
         let task = document.prepare_edit().unwrap();
-        let third = document.keep_text(&[first, second]);
+        let third = document.keep_text(vec![first, second]);
         let prepared = task.compact(&cancel).unwrap();
         assert!(matches!(
             document.finish_edit(prepared, &cancel),
@@ -444,18 +446,21 @@ mod tests {
         ));
         assert_eq!(kept(&document, third).unwrap(), "zecond");
 
-        // Only the wanted ones stay, and one that was saved goes.
-        document.keep_text(&[second, third]);
+        // Only the wanted ones stay. One that was saved goes, but not that of
+        // another save of the same text.
+        document.keep_text(vec![second, third]);
         assert!(matches!(kept(&document, first), Err(Error::StaleRevision)));
         let folder = tempfile::tempdir().unwrap();
-        let path = folder.path().join("saved");
-        let snapshot = document.kept_text(second).unwrap();
-        let save = document.prepare_save(&snapshot, SaveTarget::New(path.clone()));
-        let report = document.finish_save(save.unwrap().run(&cancel, None));
-        assert_eq!(report.outcome, SaveOutcome::Saved, "{:?}", report.error);
-        assert_eq!(std::fs::read(path).unwrap(), b"second");
-        assert!(document.is_dirty());
-        assert_eq!(document.kept.len(), 1);
-        assert_eq!(kept(&document, third).unwrap(), "zecond");
+        for (revision, text, left) in [(second, "second", 2), (third, "zecond", 1)] {
+            let path = folder.path().join(text);
+            let snapshot = document.kept_text(revision).unwrap();
+            let save = document.prepare_save(&snapshot, SaveTarget::New(path.clone()));
+            let report = document.finish_save(save.unwrap().run(&cancel, None));
+            assert_eq!(report.outcome, SaveOutcome::Saved, "{:?}", report.error);
+            assert_eq!(std::fs::read(path).unwrap(), text.as_bytes());
+            assert_eq!(document.kept.len(), left);
+            assert_eq!(kept(&document, third).unwrap(), "zecond");
+        }
+        assert!(!document.is_dirty());
     }
 }

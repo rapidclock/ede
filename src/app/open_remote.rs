@@ -10,7 +10,7 @@ use crate::{
     picker::{Field, FieldEdit as Edit, Place, Request},
     ssh::{
         address::{self, Kind, Server},
-        connections::{Hold, State},
+        connections::{Asked, Hold, State},
         hosts::Host,
         schedule::Cause,
     },
@@ -30,6 +30,8 @@ pub(crate) struct Row {
 #[derive(Clone, Debug)]
 struct Login {
     generation: u64,
+    /// The login ends when nobody waits for it any more.
+    _asked: Arc<Asked>,
     place: Place,
     /// The file that the address names.
     path: Option<PathBuf>,
@@ -323,6 +325,10 @@ impl AppState {
 
     /// Log in to a server for step 2, or for the file that the address names.
     fn log_in(&mut self, server: &Server, path: Option<PathBuf>) -> Option<Intent> {
+        if let Some(Modal::OpenRemote(dialog)) = &mut self.modal {
+            // It can be for the same server.
+            dialog.login = None;
+        }
         let Some(connections) = &self.connections else {
             self.field_message("SSH is not available");
             return None;
@@ -330,7 +336,7 @@ impl AppState {
         // Whoever picks a server wants to log in to it, and answers what it
         // asks. That is so for one that ede was connected to before, too.
         let hold = connections.hold(server);
-        hold.reconnect();
+        let asked = Arc::new(hold.ask());
         let place = Place::server(hold.clone());
         self.picker_generation = self.picker_generation.wrapping_add(1);
         let generation = self.picker_generation;
@@ -341,6 +347,7 @@ impl AppState {
         dialog.hold = Some(hold);
         dialog.login = Some(Login {
             generation,
+            _asked: asked,
             place: place.clone(),
             path: path.clone(),
             result: None,

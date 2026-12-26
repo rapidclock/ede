@@ -101,7 +101,8 @@ impl Document {
             Some(baseline) => {
                 self.baseline = Some(baseline);
                 let saved = completion.report.revision;
-                self.kept.retain(|(revision, _)| *revision != saved);
+                let kept = self.kept.iter().position(|(kept, _)| *kept == saved);
+                kept.map(|at| self.kept.remove(at));
                 self.attention = false;
             }
             None if completion.report.outcome == SaveOutcome::CommittedDurabilityUncertain => {

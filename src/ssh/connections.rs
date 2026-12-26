@@ -73,6 +73,10 @@ struct Entry {
     stage: Stage,
     /// The connection was lost. This stays until another one holds.
     loss: Option<Loss>,
+    /// What there was before a login that only a dialog waits for.
+    before: Option<Stage>,
+    /// Nobody else tells how the login that goes on ends.
+    is_told: bool,
 }
 
 enum Stage {
@@ -307,6 +311,16 @@ impl fmt::Debug for Hold {
     }
 }
 
+/// A login that a dialog asked for. Dropping this ends it.
+#[derive(Debug)]
+pub(crate) struct Asked(Hold);
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        self.0.give_up();
+    }
+}
+
 impl PartialEq for Hold {
     fn eq(&self, other: &Self) -> bool {
         self.server().has_same_login(other.server())
@@ -387,6 +401,8 @@ impl Connections {
             held: Arc::downgrade(&new),
             stage: Stage::New,
             loss: None,
+            before: None,
+            is_told: false,
         });
         Hold(new)
     }
@@ -448,6 +464,8 @@ impl Connections {
         }
         if let Stage::LoggedIn(connection, _) = &entry.stage {
             connection.check();
+            // When it is gone, that is a drop of its own.
+            entry.loss = None;
         }
         self.restart(table, at, now, Cause::Wake);
     }
@@ -496,6 +514,31 @@ impl Connections {
             Err(down) => entry.failed(down, by_user, &mut table.news, now),
         }
         self.changed();
+    }
+
+    /// Log in for the user, unless that is done or under way. Returns what there
+    /// was before if it does.
+    fn reconnect(&self, table: &mut Table, at: usize) -> Option<Stage> {
+        let now = self.0.clock.now().0;
+        let entry = &mut table.entries[at];
+        // Whoever comes to a login that goes on needs it too.
+        entry.before = None;
+        if matches!(
+            entry.stage,
+            Stage::Waiting | Stage::LoggedIn(..) | Stage::LoggingIn { by_user: true, .. }
+        ) {
+            return None;
+        }
+        if let Some(loss) = &mut entry.loss {
+            loss.schedule.start_over(now);
+        }
+        // A try of ede ends with this.
+        let before = match std::mem::replace(&mut entry.stage, Stage::New) {
+            Stage::LoggingIn { .. } => Stage::Lost(Rest::Try),
+            stage => stage,
+        };
+        self.start(table, at, true);
+        Some(before)
     }
 
     /// Try at once to reach a server that ede is not connected to any more,
@@ -591,7 +634,12 @@ impl Entry {
             } else {
                 format!("Reconnected to {name} after {}", span(loss.lasts(now)))
             }));
+        } else if self.is_told {
+            let text = format!("Connected to {}", self.server.name);
+            news.push_back(News::Told(text));
         }
+        self.before = None;
+        self.is_told = false;
         self.stage = match std::mem::replace(&mut self.stage, Stage::New) {
             Stage::LoggingIn { connection, .. } => Stage::LoggedIn(connection, account),
             stage => stage,
@@ -646,11 +694,16 @@ impl Entry {
 
     /// A login did not succeed.
     fn failed(&mut self, down: Down, by_user: bool, news: &mut VecDeque<News>, now: Instant) {
+        self.before = None;
+        let is_told = std::mem::take(&mut self.is_told);
+        let name = &self.server.name;
         let Some(loss) = &mut self.loss else {
+            if is_told {
+                news.push_back(News::Told(down.line(name)));
+            }
             self.stage = Stage::Down(Arc::new(down));
             return;
         };
-        let name = &self.server.name;
         if by_user {
             news.push_back(News::Told(down.line(name)));
         }
@@ -712,7 +765,9 @@ impl Hold {
     /// comes back in its own way.
     pub(crate) fn login(&self) {
         self.with(|connections, table, at| {
-            if matches!(table.entries[at].stage, Stage::New | Stage::Down(_)) {
+            let entry = &mut table.entries[at];
+            entry.before = None;
+            if matches!(entry.stage, Stage::New | Stage::Down(_)) {
                 connections.start(table, at, true);
             }
         });
@@ -729,22 +784,53 @@ impl Hold {
     /// Log in because the user asks for just that. A try of ede that goes on
     /// ends, as this one can show questions.
     pub(crate) fn reconnect(&self) {
+        self.with(|connections, table, at| connections.reconnect(table, at));
+    }
+
+    /// The same, where nothing on the screen will show how a first login ends.
+    /// A line tells it then.
+    pub(crate) fn reconnect_and_tell(&self) {
+        self.with(|connections, table, at| {
+            let entry = &mut table.entries[at];
+            if entry.loss.is_none() && !matches!(entry.stage, Stage::LoggedIn(..)) {
+                entry.is_told = true;
+                let text = format!("Connecting to {}…", entry.server.name);
+                table.news.push_back(News::Told(text));
+            }
+            connections.reconnect(table, at);
+        });
+    }
+
+    /// The same for a dialog. The login ends with what this returns, unless
+    /// somebody else needs it by then.
+    pub(crate) fn ask(&self) -> Asked {
+        self.with(|connections, table, at| {
+            let before = connections.reconnect(table, at);
+            let entry = &mut table.entries[at];
+            if matches!(entry.stage, Stage::Waiting | Stage::LoggingIn { .. }) {
+                entry.before = before;
+            }
+        });
+        Asked(self.clone())
+    }
+
+    /// End the login of [`Self::ask`]. All is as it was before.
+    fn give_up(&self) {
         self.with(|connections, table, at| {
             let now = connections.0.clock.now().0;
-            let entry = &mut table.entries[at];
-            match entry.stage {
-                Stage::Waiting | Stage::LoggedIn(..) | Stage::LoggingIn { by_user: true, .. } => {
-                    return;
+            let Table { entries, news, .. } = &mut *table;
+            let entry = &mut entries[at];
+            let Some(before) = entry.before.take() else {
+                return;
+            };
+            match (before, &mut entry.loss) {
+                (Stage::Lost(Rest::Try | Rest::Paused), Some(loss)) => {
+                    loss.schedule.failed(now);
+                    entry.go_on(news);
                 }
-                Stage::New
-                | Stage::Down(_)
-                | Stage::Lost(_)
-                | Stage::LoggingIn { by_user: false, .. } => {}
+                (before, _) => entry.stage = before,
             }
-            if let Some(loss) = &mut entry.loss {
-                loss.schedule.start_over(now);
-            }
-            connections.start(table, at, true);
+            connections.changed();
         });
     }
 
@@ -761,6 +847,8 @@ impl Hold {
                 return;
             }
             let was_there = matches!(entry.stage, Stage::LoggedIn(..));
+            entry.before = None;
+            entry.is_told = false;
             // This ends `ssh`. A password that it is just about to remember is
             // not remembered any more, or is among those that are wiped.
             entry.stage = Stage::Lost(Rest::Disconnected);
