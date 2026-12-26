@@ -436,12 +436,12 @@ built. No approved rule and no decision of the user is changed.
 - **C9** cuts at each step through the hook of stage 07. Whether the swap
   happened is decided by the step at which the cut is made and by what the
   test then does with the file; no stand-in server is needed.
-- **Mutations.** 18 were added, and 19 for what the reviews found.
+- **Mutations.** 18 were added, and 28 for what the reviews found.
 
 ### After the reviews
 
-Two reviews of `9e784e4` by readers who had not written the code. What they
-found, and what changed:
+Two reviews of `9e784e4` by readers who had not written the code, and a
+third of what was changed after them. What they found, and what changed:
 
 - **Quit could discard by a drop.** Save disappears from the question when
   the connection drops. The focus went from Save to Discard, so that Enter
@@ -476,6 +476,30 @@ found, and what changed:
 - **The text of this file and the README** said that Paused ends with
   Reconnect only, which was never so.
 
+What the third found in those changes:
+
+- **Save in a Close question could be lost** when a Save As of the same Tab
+  waited before it. It was still bound to the close, and to what the Tab was
+  then. Once the Tab stays open it is a save like any other.
+- **A Save and a Save As that both wait** shared one text after another Save.
+  The second of them said that it had failed.
+- **A login that could not reach the server** was forgotten by the dialog
+  that waited for it. After the dialog was closed ede went on trying, also
+  for a server that the user had disconnected.
+- **Enter once more in Open Remote** began the login anew.
+- **Save As to the name of its own cut-off Save As** was refused as busy.
+  And a Save As that was refused took the waiting save with it.
+- **`Scratch checkpoint retained`** took the place of the text that a save
+  waits.
+
+One more came from a test on GitHub's Mac:
+
+- **A connection outlived the last Session on its server** when this window
+  itself had closed that Session, against the rule of
+  [stage 07](07_server_files.md#connections). ede only looked for the
+  servers in use when another window had changed the catalog. It went on
+  trying a server that nothing needed.
+
 ## Validation record
 
 Status: implemented on `stage/dropped_connections` at `0.5.0-dev.8`,
@@ -503,10 +527,10 @@ the real `ssh` or `sshd` are skipped where there is none.
 | C2 | connections: `a_connection_comes_back_by_itself`. editor: `a_dropped_connection_changes_nothing_about_a_tab` (text, undo, Find, the unsaved mark). window: `the_window_says_how_a_connection_stands`, `a_first_login_by_command_is_told`. |
 | C3 | connections: `a_silent_server_is_noticed_after_the_time_of_the_settings`. window: `a_silent_server_holds_up_no_key` (each key within 100 ms). |
 | C4 | connections: `a_silent_server_is_noticed_after_the_time_of_the_settings` (the general value, a target's own, an ssh config's, and one that changes while connected). |
-| C5 | connections: `a_server_that_is_gone_is_tried_for_an_hour`, `each_cause_begins_a_try_and_starts_over`, `causes_that_come_together_make_one_try`, `a_try_that_goes_on_is_the_one`, `a_connection_that_does_not_hold_follows_the_schedule`, `a_connection_that_holds_ends_the_schedule`, `an_answer_that_ede_does_not_understand_ends_the_tries`, `a_first_login_that_fails_is_not_repeated`, `the_end_of_a_first_login_is_told`, `a_login_of_a_dialog_ends_with_it`, `a_first_login_of_a_dialog_ends_with_it`. schedule: `restarts_are_held_back` (typing), `a_restart_during_a_try_begins_no_other`, `a_connection_that_does_not_hold_changes_nothing`. editor: `the_user_makes_ede_try_at_once` (typing, Save and switching to the Session), `a_save_fits_into_a_connection_that_does_not_hold`. |
+| C5 | connections: `a_server_that_is_gone_is_tried_for_an_hour`, `each_cause_begins_a_try_and_starts_over`, `causes_that_come_together_make_one_try`, `a_try_that_goes_on_is_the_one`, `a_connection_that_does_not_hold_follows_the_schedule`, `a_connection_that_holds_ends_the_schedule`, `an_answer_that_ede_does_not_understand_ends_the_tries`, `a_first_login_that_fails_is_not_repeated`, `the_end_of_a_first_login_is_told`, `a_login_of_a_dialog_ends_with_it`, `a_first_login_of_a_dialog_ends_with_it`, `a_dialog_that_asks_twice_has_one_login`. schedule: `restarts_are_held_back` (typing), `a_restart_during_a_try_begins_no_other`, `a_connection_that_does_not_hold_changes_nothing`. editor: `the_user_makes_ede_try_at_once` (typing, Save and switching to the Session), `a_save_fits_into_a_connection_that_does_not_hold`. |
 | C6 | connections: `a_login_that_needs_the_user_waits_for_the_user` (each reason, with a script for `ssh`), `a_real_server_that_changed_needs_the_user`. outcome: `every_result_has_a_short_reason`. window: `typing_goes_on_while_a_login_needs_the_user` (an unknown server and a changed key; then Reconnect). |
 | C7 | connections: `a_remembered_password_brings_the_connection_back`. |
-| C8 | editor: `saves_wait_for_the_server` (two Tabs in order), `a_second_save_takes_the_place_of_one_that_waits`, `a_save_that_waited_can_be_a_conflict`, `save_as_waits_for_the_server`, `a_save_that_waits_does_not_keep_a_tab`, `a_save_of_the_same_text_is_no_failure`, `a_new_tab_that_waits_is_stored`, `a_save_that_waits_twice_holds_up_no_typing`, `a_save_that_is_given_up_waits_no_more`. document: `a_text_that_a_save_waits_with_stays`, `a_refresh_leaves_the_text_that_a_save_waits_with`. window: `a_page_is_saved_when_the_server_is_back`, `a_session_with_a_waiting_save_can_be_closed`, `a_session_with_a_new_tab_that_waits_can_be_closed`, `save_in_a_question_does_not_wait_for_the_server`, `a_new_tab_that_waits_holds_up_nothing`. |
+| C8 | editor: `saves_wait_for_the_server` (two Tabs in order), `a_second_save_takes_the_place_of_one_that_waits`, `a_save_that_waited_can_be_a_conflict`, `save_as_waits_for_the_server`, `a_save_that_waits_does_not_keep_a_tab`, `a_save_of_the_same_text_is_no_failure`, `a_new_tab_that_waits_is_stored`, `a_save_that_waits_twice_holds_up_no_typing`, `a_save_that_is_given_up_waits_no_more`, `a_save_of_a_close_goes_on_without_it`, `a_save_and_a_save_as_wait_side_by_side`, `a_save_as_does_not_get_in_its_own_way`. document: `a_text_that_a_save_waits_with_stays`, `a_refresh_leaves_the_text_that_a_save_waits_with`. window: `a_page_is_saved_when_the_server_is_back`, `a_session_with_a_waiting_save_can_be_closed`, `a_session_with_a_new_tab_that_waits_can_be_closed`, `save_in_a_question_does_not_wait_for_the_server`, `a_new_tab_that_waits_holds_up_nothing`. |
 | C9 | document: `a_save_can_be_cut_at_every_step`, `a_save_that_was_cut_off_finds_out_what_became_of_it` (the three rows), `a_file_that_changes_during_the_look_is_a_conflict`. editor: `a_save_that_is_cut_off_goes_on` (each step, no file left over, no word of a result before the check), `a_save_that_is_cut_off_can_be_a_conflict`, `a_new_tab_is_saved_again_after_a_cut`, `a_save_that_waits_for_its_turn_leaves_no_file`. window: `a_session_with_a_cut_off_save_can_be_closed`. |
 | C10 | editor: `opening_waits_for_the_server` (also closing the Tab), `a_launch_goes_on_when_the_server_is_back`. window: `the_dialogs_wait_for_the_server`, `a_path_waits_for_the_server`, `a_login_ends_with_open_remote`. |
 | C11 | connections: `a_remembered_password_brings_the_connection_back` (Disconnect wipes it), `disconnect_ends_the_tries`. editor: `disconnect_leaves_the_text`. |
@@ -582,6 +606,15 @@ For what the reviews found:
 | A Save As takes the place of a cut-off save | `a_save_of_the_same_text_is_no_failure` |
 | A new Tab is asked for its name again | `a_new_tab_is_saved_again_after_a_cut` |
 | That a save was given up is not told | `a_save_that_is_given_up_waits_no_more` |
+| A save stays bound to the close that did not happen | `a_save_of_a_close_goes_on_without_it` |
+| A Save and a Save As get one text for both | `a_save_and_a_save_as_wait_side_by_side` |
+| A login that failed is no longer the dialog's | `a_login_of_a_dialog_ends_with_it`, `a_dialog_that_asks_twice_has_one_login`, `a_login_ends_with_open_remote` |
+| A second Enter ends the login of the first | `a_dialog_that_asks_twice_has_one_login` |
+| What was before the first Enter is forgotten at the second | The same |
+| The checkpoint hides that a save waits | `a_new_tab_that_waits_is_stored` |
+| The name of the Tab's own cut-off save is busy | `a_save_as_does_not_get_in_its_own_way` |
+| A refused Save As removes the save that waits | The same |
+| The servers in use are not read after this window closed a Session | `a_session_with_a_waiting_save_can_be_closed` |
 
 ### Regression
 

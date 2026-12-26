@@ -1320,7 +1320,7 @@ the **Sessions** pane, next to **[Reconnect]**:
 | `(disconnected)` | You have disconnected. |
 
 With `(needs you)` and `(disconnected)` nothing happens until you press
-**[Reconnect]**. With `(paused)` each of the four causes above makes ede try again.
+**[Reconnect]** or pick the server in **Open Remote**. With `(paused)` each of the four causes above makes ede try again.
 In a window that is too narrow for the word, only the **Sessions** pane shows it.
 
 ede asks you nothing while it tries, so no dialog comes between you and your text.
