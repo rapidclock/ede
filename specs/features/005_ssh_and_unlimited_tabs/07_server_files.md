@@ -1104,11 +1104,14 @@ The save includes the full read of the server's file before it.
 
 ### Regression
 
-RUN
+All tests, with 256 open files allowed (`ulimit -Sn 256`), after the last
+change of the code: 2,149 passed, none failed, 33 are ignored in ordinary
+runs. 1,828 of them are unit tests, 223 use a terminal.
 
 Clippy is clean for Linux and for the macOS target.
 
-The new unit tests ran six times side by side without a failure. The 8
+The new unit tests ran six times side by side without a failure, and those
+that came after the reviews did so again. The 8
 terminal tests with `ssh` in their name (the 7 of `tests/terminal/ssh.rs`
 and `settings_ssh_target_is_there_after_a_restart`) ran 20 times beside
 four busy loops without a failure. Both also ran as an ordinary user.
