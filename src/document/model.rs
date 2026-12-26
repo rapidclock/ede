@@ -38,6 +38,9 @@ pub(super) struct Baseline {
     pub resolved: PathBuf,
     pub version: Version,
     pub place: Place,
+    /// Whether something in `supplied` was renamed since the server said where
+    /// that leads to, so that `resolved` can be wrong.
+    pub moved: bool,
 }
 impl Baseline {
     /// Follow a rename of the save destination, or of a folder containing
@@ -49,12 +52,16 @@ impl Baseline {
     /// is refreshed too, and the next Save passes its baseline check. If the
     /// file changed in the meantime the old version is kept, and Save
     /// reports the conflict as it would for any external change.
+    ///
+    /// A server can not be asked here. When links are involved, only the next
+    /// look at the file tells where it is now, see [`Self::moved`].
     pub(super) fn retarget(&mut self, from: &Path, to: &Path) {
         let Some(supplied) = crate::recovery::catalog::registry::rebase(&self.supplied, from, to)
         else {
             return;
         };
         if self.place == Place::Server {
+            self.moved |= self.supplied.as_os_str() != self.resolved.as_os_str();
             if let Some(resolved) =
                 crate::recovery::catalog::registry::rebase(&self.resolved, from, to)
             {
@@ -84,7 +91,13 @@ impl Baseline {
     }
     /// The target and version that the file monitor compares with first.
     pub(super) fn observation(&self) -> super::FileObservation {
-        super::FileObservation::new(self.resolved.clone(), self.version.clone())
+        let (resolved, version) = (self.resolved.clone(), self.version.clone());
+        super::FileObservation::new(resolved, version).with_moved(self.moved)
+    }
+    /// The server has said, after a rename, that the file is at `resolved`.
+    pub(super) fn locate(&mut self, resolved: PathBuf) {
+        self.resolved = resolved;
+        self.moved = false;
     }
 }
 /// Whether a document needs saving: `current` is not what `baseline` has, there
@@ -197,6 +210,7 @@ impl Document {
             resolved,
             version,
             place: Place::Server,
+            moved: false,
         });
         Ok(document)
     }
@@ -296,6 +310,7 @@ impl Document {
                 resolved,
                 version,
                 place: Place::Here,
+                moved: false,
             }),
             None => None,
         };
@@ -365,6 +380,12 @@ impl Document {
     pub(super) fn retarget(&mut self, from: &Path, to: &Path) {
         if let Some(baseline) = &mut self.baseline {
             baseline.retarget(from, to);
+        }
+    }
+    /// The file was found again after a rename (see [`Baseline::locate`]).
+    pub(super) fn locate(&mut self, resolved: PathBuf) {
+        if let Some(baseline) = &mut self.baseline {
+            baseline.locate(resolved);
         }
     }
     /// Stable document identity.

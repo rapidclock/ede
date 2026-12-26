@@ -341,6 +341,13 @@ impl Coordinator {
                 }
                 return Ok(false);
             }
+            // The same for a rename on a server: the tabs have to follow it.
+            if let Some(what) = self.servers.unfinished() {
+                let message = format!("Waiting for {what} to finish before quitting");
+                let is_new = self.tab.screen.message != message;
+                self.tab.screen.message = message;
+                return Ok(is_new);
+            }
             self.finish_shared_quit(sequence)?;
             return Ok(true);
         }

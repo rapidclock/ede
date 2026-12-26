@@ -1,0 +1,877 @@
+//! New File, New Folder and Rename in the folder of a session on a server.
+//!
+//! On this computer [`shared`](crate::editor::shared) does these at once. A
+//! server can take its time, so here each of them goes on in steps while the
+//! user works, and the panel gets its answer at the end.
+//!
+//! Something new is made with one request. A rename takes more, as the tabs of
+//! every window have to go with it:
+//!
+//! 1. The server says where the paths of the tabs lead to.
+//! 2. Nothing in the entry may be saving. The lock for saves on servers is held
+//!    from here to the end, so that no save in any window comes to its last
+//!    steps in between, and this window begins no save on the server.
+//! 3. The server renames the entry, and replaces nothing.
+//! 4. The tabs follow. When they can not, the server renames the entry back.
+//!
+//! All of it needs a connection. Without one it is refused at once, and nothing
+//! is ever done later by itself. When a connection ends between the last request
+//! and its answer, nobody knows whether that was done. Then ede looks once the
+//! server is back, and says what it found.
+
+use super::{Task, *};
+use crate::{
+    editor::shared::{
+        EntryKind, EntryRequest, MOVED, ROOT_STAYS, leads_back, left_behind, not_followed, shown,
+        single_component, wait_for_save,
+    },
+    recovery::{
+        ServerSaves,
+        catalog::registry::{Renamed, Resolved},
+        profile::settle_first,
+    },
+    ssh::files::{Error as Failure, Step, Stop},
+};
+use std::collections::{HashMap, HashSet};
+
+/// How often the server is asked about paths that came up since it was asked.
+const LOOKS: u8 = 3;
+
+/// One of these that goes on.
+pub(super) struct Entry {
+    pub(super) order: Order,
+    stage: Stage,
+}
+
+/// What the user wants.
+pub(super) struct Order {
+    /// The number of the panel's request.
+    id: u64,
+    pub(super) server: Server,
+    /// The session of the panel. The user can have left it since.
+    session: Option<Id>,
+    /// Its opened folder.
+    root: PathBuf,
+    /// Where the folder of the entry was when the user was asked.
+    location: Option<PathBuf>,
+    what: What,
+    /// Whether the connection ended before the answer.
+    was_lost: bool,
+}
+
+#[derive(Clone)]
+enum What {
+    New { path: PathBuf, directory: bool },
+    Rename { from: PathBuf, to: PathBuf },
+}
+
+enum Stage {
+    Making(Task<Made>),
+    /// The server says where the paths lead to. It was asked this often.
+    Looking(u8, Task<Result<Places, String>>),
+    /// The next steps wait until no save on a server is at its last ones.
+    Waiting(u8, Places),
+    Renaming(Plan, ServerSaves, Task<Ended>),
+    /// The tabs could not follow, for this reason.
+    GoingBack(io::Error, ServerSaves, Task<Ended>),
+    /// Nobody knows whether the last request was done. The server is not back.
+    Unclear(Asked),
+    /// The server says it.
+    Checking(Asked, Option<ServerSaves>, Task<Found>),
+}
+
+/// The last request, which had no answer.
+enum Asked {
+    /// To make what has this path.
+    New(PathBuf),
+    Rename(Plan),
+}
+
+/// Something new, with the path that it really has.
+struct Made {
+    path: PathBuf,
+    ended: Ended,
+}
+
+/// How a request to change something ended.
+enum Ended {
+    Done,
+    /// Nothing has changed.
+    Refused(String),
+    /// The connection ended before the answer.
+    Lost,
+}
+
+/// What the server says about a request that had no answer.
+enum Found {
+    Done,
+    NotDone,
+    /// It does not tell.
+    Unknown(String),
+    /// The connection ended again.
+    Lost,
+}
+
+/// What the server said about the entry to rename and the paths that may lead
+/// into it.
+struct Places {
+    is_link: bool,
+    asked: HashSet<PathBuf>,
+    leads_to: Arc<HashMap<PathBuf, PathBuf>>,
+}
+
+/// A rename that nothing speaks against.
+struct Plan {
+    renamed: Renamed,
+    /// What the tabs of every window have for the entry, each with what takes
+    /// its place.
+    spellings: Vec<(PathBuf, PathBuf)>,
+    /// The old and the new name, in the folder that they really are in.
+    from: PathBuf,
+    to: PathBuf,
+}
+
+enum Planned {
+    Yes(Plan),
+    /// There are paths that the server was not asked about.
+    NotYet,
+}
+
+impl Entry {
+    fn stop(self) {
+        match self.stage {
+            Stage::Making(task) => task.stop(),
+            Stage::Looking(_, task) => task.stop(),
+            Stage::Renaming(_, _, task) | Stage::GoingBack(_, _, task) => task.stop(),
+            Stage::Checking(_, _, task) => task.stop(),
+            Stage::Waiting(..) | Stage::Unclear(_) => {}
+        }
+    }
+
+    /// Whether a save on `server` that begins now could go to a path that is
+    /// about to change.
+    fn holds_saves(&self, server: &Server) -> bool {
+        let renames = match &self.stage {
+            Stage::Renaming(..) | Stage::GoingBack(..) => true,
+            Stage::Unclear(asked) | Stage::Checking(asked, ..) => {
+                matches!(asked, Asked::Rename(_))
+            }
+            Stage::Making(_) | Stage::Looking(..) | Stage::Waiting(..) => false,
+        };
+        renames && self.order.server.has_same_login(server)
+    }
+
+    /// What the program has to wait for before it ends, if anything.
+    fn unfinished(&self) -> Option<String> {
+        match (&self.order.what, &self.stage) {
+            (_, Stage::Looking(..) | Stage::Waiting(..) | Stage::Unclear(_)) => None,
+            (What::New { path, .. }, _) => Some(format!("the new {}", name_of(path))),
+            (What::Rename { from, .. }, _) => Some(format!("the rename of {}", name_of(from))),
+        }
+    }
+}
+
+impl Servers {
+    /// Whether saves on this server wait because something there gets another
+    /// name.
+    pub(in crate::editor) fn renames_on(&self, server: &Server) -> bool {
+        self.entries.iter().any(|entry| entry.holds_saves(server))
+    }
+
+    /// What the program has to wait for before it ends, if anything.
+    pub(in crate::editor) fn unfinished(&self) -> Option<String> {
+        self.entries.iter().find_map(Entry::unfinished)
+    }
+
+    /// Stop what goes on in the folders of servers.
+    pub(super) fn stop_entries(entries: Vec<Entry>) {
+        entries.into_iter().for_each(Entry::stop);
+    }
+}
+
+fn name_of(path: &Path) -> String {
+    shown(path.file_name().unwrap_or_default())
+}
+
+/// Why nothing in the folder of a session on `server` can be changed now.
+pub(crate) fn refused_without_connection(server: &str) -> String {
+    format!("Not connected to {server}")
+}
+
+/// Why the server did not do something with an entry.
+fn reason(error: &Failure, server: &str) -> String {
+    match error {
+        Failure::NoSuchFile => "The folder no longer exists.".into(),
+        Failure::Denied => "Permission denied.".into(),
+        Failure::Refused(text) => format!("{server}: {text}"),
+        Failure::Gone | Failure::Stopped => refused_without_connection(server),
+        Failure::Here(error) => error.to_string(),
+    }
+}
+
+fn already_there(path: &Path) -> String {
+    format!("{} already exists.", name_of(path))
+}
+
+/// The end of a request that changes something. One that nobody waits for any
+/// more could still be done, so that nobody knows.
+fn ended(result: Result<(), Failure>) -> Result<Ended, Failure> {
+    match result {
+        Ok(()) => Ok(Ended::Done),
+        Err(Failure::Gone | Failure::Stopped) => Ok(Ended::Lost),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether the folder at `real` is the one that the user was told. When the
+/// panel did not know that, it has to be in the opened folder `root`.
+fn is_as_told(real: &Path, told: Option<&Path>, root: Option<&Path>) -> bool {
+    match told {
+        Some(told) => real.as_os_str() == told.as_os_str(),
+        None => root.is_some_and(|root| real.starts_with(root)),
+    }
+}
+
+/// Make an empty file or folder.
+fn make(
+    files: &Files,
+    path: &Path,
+    directory: bool,
+    told: Option<&Path>,
+    root: &Path,
+    stop: Stop,
+) -> Made {
+    let refused = |reason: String| Made {
+        path: path.to_owned(),
+        ended: Ended::Refused(reason),
+    };
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+        return refused("Invalid name.".into());
+    };
+    let server = files.server();
+    let place = files.resolve(folder, stop).and_then(|real| {
+        let root = match told {
+            Some(_) => None,
+            None => Some(files.resolve(root, stop)?),
+        };
+        Ok((real, root))
+    });
+    let (folder, root) = match place {
+        Ok(place) => place,
+        Err(error) => return refused(reason(&error, server)),
+    };
+    if !is_as_told(&folder, told, root.as_deref()) {
+        return refused(MOVED.into());
+    }
+    let path = folder.join(name);
+    let made = if directory {
+        files.make_folder(&path, 0o777, stop)
+    } else {
+        files.make_file(&path, 0o666, stop)
+    };
+    let ended = ended(made).unwrap_or_else(|error| {
+        // Servers do not say that the name is taken.
+        let is_taken = files.look(&path, stop).is_ok();
+        Ended::Refused(if is_taken {
+            already_there(&path)
+        } else {
+            reason(&error, server)
+        })
+    });
+    Made { path, ended }
+}
+
+/// Where `asked`, and every folder above one of them, leads to, and what `from`
+/// is.
+fn look(files: &Files, from: &Path, asked: HashSet<PathBuf>, stop: Stop) -> Result<Places, String> {
+    let failed = |error: Failure| match error {
+        Failure::NoSuchFile => format!("{} no longer exists.", name_of(from)),
+        error => reason(&error, files.server()),
+    };
+    let entry = files.look(from, stop).map_err(failed)?;
+    let all: HashSet<&Path> = asked.iter().flat_map(|path| path.ancestors()).collect();
+    let all: Vec<PathBuf> = all.into_iter().map(Path::to_owned).collect();
+    let mut leads_to = HashMap::new();
+    let mut found = |at: usize, real: Result<PathBuf, Failure>| {
+        // What does not exist leads nowhere.
+        if let Ok(real) = real {
+            leads_to.insert(all[at].clone(), real);
+        }
+    };
+    let result = files.resolve_all(&all, &mut found, stop);
+    result.map_err(failed)?;
+    Ok(Places {
+        is_link: entry.is_link(),
+        asked,
+        leads_to: Arc::new(leads_to),
+    })
+}
+
+/// Whether two names differ in nothing but capital letters.
+fn is_respelled(from: &Path, to: &Path) -> bool {
+    let plain = |path: &Path| Some(path.file_name()?.to_string_lossy().to_lowercase());
+    from.file_name() != to.file_name() && plain(from) == plain(to)
+}
+
+/// Which of these two names the folder that they are in lists, letter by letter.
+fn listed(files: &Files, one: &Path, other: &Path, stop: Stop) -> Result<(bool, bool), Failure> {
+    let mut found = (false, false);
+    let folder = one.parent().unwrap_or(Path::new("/"));
+    let mut each = |entry: files::Name| {
+        found.0 |= Some(entry.name.as_os_str()) == one.file_name();
+        found.1 |= Some(entry.name.as_os_str()) == other.file_name();
+        true
+    };
+    files.list(folder, &mut each, stop)?;
+    Ok(found)
+}
+
+/// Give the entry `from` the path `to`, which is in the same folder. Nothing is
+/// replaced.
+fn rename(files: &Files, from: &Path, to: &Path, stop: Stop) -> Ended {
+    let taken = || Ended::Refused(already_there(to));
+    let refused = |error: &Failure| {
+        Ended::Refused(match error {
+            Failure::NoSuchFile => format!("{} no longer exists.", name_of(from)),
+            error => reason(error, files.server()),
+        })
+    };
+    let there = files.step(Step::Look).and_then(|()| files.look(to, stop));
+    match there {
+        Err(Failure::NoSuchFile) => {}
+        Err(error) => return refused(&error),
+        // A server that takes both names for the same has only one of them. The
+        // plain rename makes a link of the new name and removes the old one,
+        // which fails there.
+        Ok(_) if is_respelled(from, to) => {
+            let names = files.step(Step::LookAgain);
+            return match names.and_then(|()| listed(files, from, to, stop)) {
+                Err(error) => refused(&error),
+                Ok((_, true) | (false, _)) => taken(),
+                Ok((true, false)) => match files.can_replace() {
+                    Ok(true) => {
+                        ended(files.respell(from, to, stop)).unwrap_or_else(|error| refused(&error))
+                    }
+                    Ok(false) => Ended::Refused(format!(
+                        "{} cannot change only the capitals of a name",
+                        files.server()
+                    )),
+                    Err(error) => refused(&error),
+                },
+            };
+        }
+        Ok(_) => return taken(),
+    }
+    ended(files.rename(from, to, stop)).unwrap_or_else(|error| {
+        // Servers do not say that the name is taken.
+        if files.look(to, stop).is_ok() {
+            taken()
+        } else {
+            refused(&error)
+        }
+    })
+}
+
+/// Whether a request that had no answer was done.
+fn check(files: &Files, asked: &Question, stop: Stop) -> Found {
+    let is_there = |path: &Path| match files.look(path, stop) {
+        Ok(_) => Ok(true),
+        Err(Failure::NoSuchFile) => Ok(false),
+        Err(error) => Err(error),
+    };
+    let done = match asked {
+        Question::IsThere(path) => is_there(path),
+        // A server that takes both names for the same finds each of them.
+        Question::IsRenamed(from, to) if is_respelled(from, to) => {
+            listed(files, from, to, stop).map(|names| names == (false, true))
+        }
+        Question::IsRenamed(from, to) => {
+            is_there(from).and_then(|is_there_still| Ok(!is_there_still && is_there(to)?))
+        }
+    };
+    match done {
+        Ok(true) => Found::Done,
+        Ok(false) => Found::NotDone,
+        Err(Failure::Gone | Failure::Stopped) => Found::Lost,
+        Err(error) => Found::Unknown(reason(&error, files.server())),
+    }
+}
+
+enum Question {
+    IsThere(PathBuf),
+    IsRenamed(PathBuf, PathBuf),
+}
+
+impl Asked {
+    fn question(&self) -> Question {
+        match self {
+            Self::New(path) => Question::IsThere(path.clone()),
+            Self::Rename(plan) => Question::IsRenamed(plan.from.clone(), plan.to.clone()),
+        }
+    }
+}
+
+impl Coordinator {
+    /// The panel asks for something new, or for another name, on a server.
+    pub(in crate::editor) fn entry_on_server(&mut self, request: EntryRequest) {
+        let id = request.id;
+        match self.begin_entry(request) {
+            Ok(entry) => self.servers.entries.push(entry),
+            Err(reason) => self.event(Event::FolderEntry(id, Err(reason))),
+        }
+    }
+
+    fn begin_entry(&self, request: EntryRequest) -> Result<Entry, String> {
+        let EntryRequest {
+            id,
+            kind,
+            server,
+            location,
+        } = request;
+        let server = server.ok_or("No server")?;
+        let files = self.files_now(&server)?;
+        let root = self.session_row().and_then(|row| row.folder);
+        let root = root.ok_or("No folder is open.")?;
+        let failed = |error: io::Error| error.to_string();
+        let (what, stage) = match kind {
+            EntryKind::Create {
+                folder,
+                name,
+                directory,
+            } => {
+                if !single_component(&name) {
+                    return Err("Invalid name.".into());
+                }
+                let path = folder.join(name);
+                let (new, told, root) = (path.clone(), location.clone(), root.clone());
+                let task = Task::start(move |cancel| {
+                    let stop: Stop = &|| cancel.is_cancelled();
+                    let told = told.as_deref();
+                    Ok(make(&files, &new, directory, told, &root, stop))
+                });
+                let stage = Stage::Making(task.map_err(failed)?);
+                (What::New { path, directory }, stage)
+            }
+            EntryKind::Rename { from, name } => {
+                if !single_component(&name) {
+                    return Err("Invalid name.".into());
+                }
+                let folder = from.parent().filter(|_| from != root);
+                let to = folder.ok_or(ROOT_STAYS)?.join(name);
+                let asked = self.paths_there(&server, &from, &root)?;
+                let stage = look_for(files, &from, asked, 1)?;
+                (What::Rename { from, to }, stage)
+            }
+        };
+        let order = Order {
+            id,
+            server,
+            session: self.session_scope(),
+            root,
+            location,
+            what,
+            was_lost: false,
+        };
+        Ok(Entry { order, stage })
+    }
+
+    /// The files of a server that ede is connected to at this moment.
+    pub(super) fn files_now(&self, server: &Server) -> Result<Files, String> {
+        match self.servers.state(server) {
+            State::LoggedIn(files, _) => Ok(files),
+            _ => Err(refused_without_connection(&server.name)),
+        }
+    }
+
+    /// The path of every tab of this window that has a file of `server`.
+    pub(super) fn tabs_there(&self, server: &Server) -> Vec<(TabId, PathBuf)> {
+        let is_there = |tab: &&Tab| {
+            let own = tab.server.as_ref();
+            own.is_some_and(|own| own.has_same_login(server))
+        };
+        let tabs = self.tabs.iter().filter(is_there);
+        tabs.filter_map(|tab| Some((tab.id, self.tab_path(tab.id)?)))
+            .collect()
+    }
+
+    /// The paths on `server` that a rename of `from` can matter to.
+    fn paths_there(
+        &self,
+        server: &Server,
+        from: &Path,
+        root: &Path,
+    ) -> Result<HashSet<PathBuf>, String> {
+        let mut paths = HashSet::from([from.to_owned(), root.to_owned()]);
+        paths.extend(self.tabs_there(server).into_iter().map(|(_, path)| path));
+        paths.extend(self.save_destinations(Some(server)));
+        if let Some(shared) = &self.shared {
+            let server = server.clone();
+            let known = shared
+                .profile()
+                .call(move |registry| registry.paths_on(&server));
+            paths.extend(known.map_err(|error| error.to_string())?);
+        }
+        Ok(paths)
+    }
+
+    /// Go on with what was asked for in the folders of servers.
+    pub(super) fn poll_entries(&mut self) -> Result<bool, Error> {
+        let mut changed = false;
+        let mut at = 0;
+        while at < self.servers.entries.len() {
+            // The others stay where everybody sees them.
+            let Entry { mut order, stage } = self.servers.entries.remove(at);
+            if let Some(stage) = self.go_on_with_entry(&mut order, stage)? {
+                self.servers.entries.insert(at, Entry { order, stage });
+                at += 1;
+            } else {
+                changed = true;
+            }
+        }
+        if changed {
+            // Saves can have waited for it.
+            self.start_next_save()?;
+            self.release_servers();
+        }
+        Ok(changed)
+    }
+
+    /// The next step of this one. Nothing when it has ended.
+    fn go_on_with_entry(
+        &mut self,
+        order: &mut Order,
+        stage: Stage,
+    ) -> Result<Option<Stage>, Error> {
+        let next = match stage {
+            Stage::Making(mut task) => {
+                let Some(made) = task.result() else {
+                    return Ok(Some(Stage::Making(task)));
+                };
+                let Made { path, ended } = made?;
+                match ended {
+                    Ended::Done => return self.is_made(order, &path).map(|()| None),
+                    Ended::Refused(reason) => return Ok(self.refuse_entry(order, reason)),
+                    Ended::Lost => {
+                        order.was_lost = true;
+                        self.lost_entry(order);
+                        Stage::Unclear(Asked::New(path))
+                    }
+                }
+            }
+            Stage::Looking(looks, mut task) => match task.result() {
+                None => Stage::Looking(looks, task),
+                Some(Err(error)) => return Ok(self.refuse_entry(order, error.to_string())),
+                Some(Ok(Err(reason))) => return Ok(self.refuse_entry(order, reason)),
+                Some(Ok(Ok(places))) => Stage::Waiting(looks, places),
+            },
+            Stage::Waiting(looks, places) => match self.begin_rename(order, looks, places) {
+                Ok(stage) => stage,
+                Err(reason) => return Ok(self.refuse_entry(order, reason)),
+            },
+            Stage::Renaming(plan, lock, mut task) => match task.result() {
+                None => Stage::Renaming(plan, lock, task),
+                Some(Ok(Ended::Done)) => match self.is_renamed(order, plan, lock) {
+                    Some(stage) => stage,
+                    None => return Ok(None),
+                },
+                Some(Ok(Ended::Refused(reason))) => return Ok(self.refuse_entry(order, reason)),
+                Some(Ok(Ended::Lost)) => {
+                    order.was_lost = true;
+                    self.lost_entry(order);
+                    Stage::Unclear(Asked::Rename(plan))
+                }
+                Some(Err(error)) => return Ok(self.refuse_entry(order, error.to_string())),
+            },
+            Stage::GoingBack(error, lock, mut task) => match task.result() {
+                None => Stage::GoingBack(error, lock, task),
+                Some(result) => {
+                    let What::Rename { from, to } = &order.what else {
+                        return Ok(None);
+                    };
+                    let name = |path: &Path| path.file_name().unwrap_or_default().to_owned();
+                    let reason = match result {
+                        Ok(Ended::Done) => not_followed(&error, &name(from), &name(to)),
+                        _ => left_behind(&error),
+                    };
+                    return Ok(self.refuse_entry(order, reason));
+                }
+            },
+            Stage::Unclear(asked) => self.ask_again(order, asked)?,
+            Stage::Checking(asked, lock, mut task) => match (task.result(), asked) {
+                (None, asked) => Stage::Checking(asked, lock, task),
+                (Some(Ok(Found::Lost)), asked) => Stage::Unclear(asked),
+                (Some(Ok(Found::Done)), Asked::New(path)) => {
+                    return self.is_made(order, &path).map(|()| None);
+                }
+                (Some(Ok(Found::Done)), Asked::Rename(plan)) => {
+                    let lock = lock.ok_or(Error::CorruptStorage)?;
+                    match self.is_renamed(order, plan, lock) {
+                        Some(stage) => stage,
+                        None => return Ok(None),
+                    }
+                }
+                (Some(Ok(Found::NotDone)), _) => {
+                    let text = match &order.what {
+                        What::New { path, .. } => format!("{} was not created", name_of(path)),
+                        What::Rename { from, .. } => format!("{} was not renamed", name_of(from)),
+                    };
+                    return Ok(self.refuse_entry(order, text));
+                }
+                (Some(Ok(Found::Unknown(reason))), _) => {
+                    let text = match &order.what {
+                        What::New { path, .. } => {
+                            format!("Unable to check whether {} was created", name_of(path))
+                        }
+                        What::Rename { from, .. } => {
+                            format!("Unable to check whether {} was renamed", name_of(from))
+                        }
+                    };
+                    return Ok(self.refuse_entry(order, format!("{text}: {reason}")));
+                }
+                (Some(Err(error)), _) => return Ok(self.refuse_entry(order, error.to_string())),
+            },
+        };
+        Ok(Some(next))
+    }
+
+    /// Rename, if the lock for it is free and nothing speaks against it.
+    fn begin_rename(&mut self, order: &Order, looks: u8, places: Places) -> Result<Stage, String> {
+        let What::Rename { from, to } = &order.what else {
+            return Err("Nothing to rename.".into());
+        };
+        let files = self.files_now(&order.server)?;
+        let failed = |error: io::Error| error.to_string();
+        let profile = self.shared.as_ref().map(|shared| shared.root().to_owned());
+        let lock = ServerSaves::try_hold(profile.as_deref()).map_err(failed)?;
+        let Some(lock) = lock else {
+            return Ok(Stage::Waiting(looks, places));
+        };
+        match self.plan_rename(order, from, to, &places)? {
+            Planned::Yes(plan) => {
+                let (old, new) = (plan.from.clone(), plan.to.clone());
+                let task = Task::start(move |cancel| {
+                    Ok(rename(&files, &old, &new, &|| cancel.is_cancelled()))
+                });
+                Ok(Stage::Renaming(plan, lock, task.map_err(failed)?))
+            }
+            Planned::NotYet if looks < LOOKS => {
+                let asked = self.paths_there(&order.server, from, &order.root)?;
+                look_for(files, from, asked, looks + 1)
+            }
+            Planned::NotYet => Err(format!("Tabs in {} are opening. Try again.", name_of(from))),
+        }
+    }
+
+    /// Whether every tab can follow the rename, with what is known of the
+    /// server's folders. From here on nothing in the entry may be saved.
+    fn plan_rename(
+        &mut self,
+        order: &Order,
+        from: &Path,
+        to: &Path,
+        places: &Places,
+    ) -> Result<Planned, String> {
+        let server = &order.server;
+        let paths = self.paths_there(server, from, &order.root)?;
+        if !paths.is_subset(&places.asked) {
+            return Ok(Planned::NotYet);
+        }
+        let leads_to = |path: &Path| places.leads_to.get(path);
+        let name = from.file_name().unwrap_or_default();
+        let folder = from.parent().and_then(leads_to);
+        let folder = folder.ok_or("The folder no longer exists.")?;
+        let root = leads_to(&order.root).map(PathBuf::as_path);
+        if !is_as_told(folder, order.location.as_deref(), root) {
+            return Err(MOVED.into());
+        }
+        let real = folder.join(name);
+        // The same checks as for an entry of this computer. A link is renamed
+        // itself, so that it matters to nothing that it leads to.
+        if !places.is_link {
+            if root.is_none_or(|root| root.starts_with(&real)) {
+                return Err(ROOT_STAYS.into());
+            }
+            let mut above = from.ancestors().skip(1).filter_map(leads_to);
+            if above.any(|above| above.starts_with(&real)) {
+                return Err(leads_back(name));
+            }
+        }
+        let leads_to = Resolved::There(server.clone(), places.leads_to.clone());
+        let renamed = Renamed::on_server(from, places.is_link, leads_to);
+        let affected = self.tabs_in(server, &renamed, to);
+        self.check_tabs_rest(affected.iter().map(|&(id, _)| id), name)?;
+        let destinations = self.save_destinations(Some(server));
+        if destinations.iter().any(|path| renamed.reaches(path)) {
+            return Err(wait_for_save(&shown(name)));
+        }
+        let mut spellings = match &self.shared {
+            Some(shared) => {
+                let (check, check_to) = (renamed.clone(), to.to_owned());
+                let checked = shared.profile().call(move |registry| {
+                    // The paths have to be those that an earlier rename left.
+                    settle_first(registry)?;
+                    registry.check_retarget(&check, &check_to)
+                });
+                let new = to.file_name().unwrap_or_default();
+                checked.map_err(|error| not_followed(&error, name, new))?
+            }
+            None => vec![(from.to_owned(), to.to_owned())],
+        };
+        add_spellings(&mut spellings, &affected);
+        Ok(Planned::Yes(Plan {
+            renamed,
+            spellings,
+            from: real,
+            to: folder.join(to.file_name().unwrap_or_default()),
+        }))
+    }
+
+    /// The tabs of this window in the entry that gets the path `to`, each with
+    /// what it has for the entry and what takes its place.
+    fn tabs_in(
+        &self,
+        server: &Server,
+        renamed: &Renamed,
+        to: &Path,
+    ) -> Vec<(TabId, (PathBuf, PathBuf))> {
+        let tabs = self.tabs_there(server).into_iter();
+        tabs.filter_map(|(id, path)| Some((id, renamed.spelling(&path, to)?)))
+            .collect()
+    }
+
+    /// The server has renamed the entry, and the tabs follow. When they can not,
+    /// it gets its old name back, which is the next stage.
+    fn is_renamed(&mut self, order: &Order, plan: Plan, lock: ServerSaves) -> Option<Stage> {
+        let What::Rename { from, to } = &order.what else {
+            return None;
+        };
+        // A tab can have been opened since.
+        let affected = self.tabs_in(&order.server, &plan.renamed, to);
+        let mut spellings = plan.spellings;
+        add_spellings(&mut spellings, &affected);
+        match self.publish_rename(spellings, Some(order.server.clone())) {
+            Ok(unconfirmed) => {
+                drop(lock);
+                self.follow_rename(affected, unconfirmed);
+                self.event(Event::FolderEntry(order.id, Ok(to.clone())));
+                if order.was_lost || self.session_scope() != order.session {
+                    self.event(Event::Notice(format!(
+                        "Renamed {} to {} on {}",
+                        name_of(from),
+                        name_of(to),
+                        order.server.name
+                    )));
+                }
+                None
+            }
+            Err(error) => {
+                let back = self.files_now(&order.server).ok().and_then(|files| {
+                    let (new, old) = (plan.to, plan.from);
+                    let task = Task::start(move |cancel| {
+                        Ok(rename(&files, &new, &old, &|| cancel.is_cancelled()))
+                    });
+                    task.ok()
+                });
+                match back {
+                    Some(task) => Some(Stage::GoingBack(error, lock, task)),
+                    None => {
+                        self.refuse_entry(order, left_behind(&error));
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    /// The server has made what was asked for. A file is shown, unless the user
+    /// has gone on to something else.
+    fn is_made(&mut self, order: &Order, real: &Path) -> Result<(), Error> {
+        let What::New { path, directory } = &order.what else {
+            return Ok(());
+        };
+        let is_expected = !order.was_lost && self.session_scope() == order.session;
+        if !is_expected {
+            self.event(Event::Notice(format!(
+                "Created {} on {}",
+                name_of(path),
+                order.server.name
+            )));
+        } else if !directory {
+            match self.open_on(&order.server, path, real, &mut None) {
+                Ok(tab) => self.switch_tab(tab)?,
+                Err(error) => self.server_open_error(&order.server, path, &error),
+            }
+        }
+        self.event(Event::FolderEntry(order.id, Ok(path.clone())));
+        Ok(())
+    }
+
+    /// Nothing has changed on the server, for this reason.
+    fn refuse_entry(&self, order: &Order, reason: String) -> Option<Stage> {
+        self.event(Event::FolderEntry(order.id, Err(reason.clone())));
+        // The panel that would say it is gone, or has gone on.
+        if order.was_lost || self.session_scope() != order.session {
+            self.event(Event::Notice(reason));
+        }
+        None
+    }
+
+    /// The connection ended before the server said whether it has done it.
+    fn lost_entry(&self, order: &Order) {
+        let server = &order.server.name;
+        let what = match &order.what {
+            What::New { path, .. } => format!("{} was created", name_of(path)),
+            What::Rename { from, .. } => format!("{} was renamed", name_of(from)),
+        };
+        self.event(Event::FolderEntryLost(
+            order.id,
+            format!("Connection to {server} lost. ede checks later whether {what}."),
+        ));
+    }
+
+    /// The server may be back, and can say whether the last request was done.
+    fn ask_again(&self, order: &Order, asked: Asked) -> Result<Stage, Error> {
+        let Ok(files) = self.files_now(&order.server) else {
+            return Ok(Stage::Unclear(asked));
+        };
+        let lock = match &asked {
+            Asked::New(_) => None,
+            Asked::Rename(_) => {
+                let profile = self.shared.as_ref().map(|shared| shared.root().to_owned());
+                match ServerSaves::try_hold(profile.as_deref())? {
+                    Some(lock) => Some(lock),
+                    None => return Ok(Stage::Unclear(asked)),
+                }
+            }
+        };
+        let question = asked.question();
+        let task =
+            Task::start(move |cancel| Ok(check(&files, &question, &|| cancel.is_cancelled())))?;
+        Ok(Stage::Checking(asked, lock, task))
+    }
+}
+
+fn look_for(
+    files: Files,
+    from: &Path,
+    asked: HashSet<PathBuf>,
+    looks: u8,
+) -> Result<Stage, String> {
+    let from = from.to_owned();
+    let task = Task::start(move |cancel| Ok(look(&files, &from, asked, &|| cancel.is_cancelled())));
+    let task = task.map_err(|error| error.to_string())?;
+    Ok(Stage::Looking(looks, task))
+}
+
+/// What the tabs of this window have for the entry can be missing in the
+/// catalog, when that has not heard of them yet.
+fn add_spellings(
+    spellings: &mut Vec<(PathBuf, PathBuf)>,
+    affected: &[(TabId, (PathBuf, PathBuf))],
+) {
+    for (_, spelling) in affected {
+        if !spellings.contains(spelling) {
+            spellings.push(spelling.clone());
+        }
+    }
+}

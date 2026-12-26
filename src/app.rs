@@ -1277,6 +1277,7 @@ impl AppState {
             Event::Closed(plan, result) => self.close_reply(plan, result),
             Event::Sessions(rows, next) => return self.sessions_reply(rows, next),
             Event::FolderEntry(id, result) => return self.folder_entry_done(id, result),
+            Event::FolderEntryLost(id, message) => self.folder_entry_lost(id, &message),
             Event::FolderDelete(id, reply) => self.folder_delete_reply(id, reply),
             Event::FolderPanelUnsaved(id) => self.folder_unsaved(id),
             Event::ScratchConflict(conflict, message) => {

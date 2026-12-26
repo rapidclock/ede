@@ -498,7 +498,7 @@ impl Coordinator {
         let inside = |tab: &Path| target.contains(tab);
         // This window's saves, of any tab, that write inside the target.
         if let Some(saving) = self
-            .save_destinations()
+            .save_destinations(None)
             .into_iter()
             .find(|destination| inside(destination))
         {

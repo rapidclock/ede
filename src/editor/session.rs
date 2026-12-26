@@ -1801,19 +1801,19 @@ impl Coordinator {
     }
 
     /// Where this window's running and queued saves, and a running export
-    /// or remote-tab copy, write to on this computer: a Save As destination, or
-    /// the tab's own path.
-    pub(super) fn save_destinations(&self) -> Vec<PathBuf> {
+    /// or remote-tab copy, write to on `server`, or on this computer: a Save As
+    /// destination, or the tab's own path.
+    pub(super) fn save_destinations(&self, server: Option<&Server>) -> Vec<PathBuf> {
         let export = self
             .export
             .as_ref()
-            .filter(|export| export.server.is_none())
+            .filter(|export| is_same_computer(export.server.as_deref(), server))
             .map(|export| export.written().to_path_buf());
         self.saving
             .iter()
             .map(|save| &save.intent)
             .chain(self.saves.iter())
-            .filter(|intent| intent.server.is_none())
+            .filter(|intent| intent.goes_to(server))
             .filter_map(|intent| match &intent.destination {
                 Some((path, _)) => Some(path.to_path_buf()),
                 None => self
@@ -2017,6 +2017,14 @@ impl Coordinator {
                     continue;
                 }
             };
+            // Its file, or a folder above that, may be getting another name.
+            if let Some(server) = &intent.server
+                && self.servers.renames_on(server)
+            {
+                held_up.push(intent.server.clone());
+                self.saves.insert(place, intent);
+                continue;
+            }
             let Some(document) = self
                 .state(intent.tab)
                 .and_then(|state| state.screen.document)

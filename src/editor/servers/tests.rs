@@ -30,6 +30,8 @@ use crate::{
 };
 use std::{fs, os::unix::fs::PermissionsExt, sync::mpsc::Receiver};
 
+mod entries;
+
 /// A window of its own on a profile, and a server that it can use.
 pub(in crate::editor) struct Window {
     pub local: Coordinator,
@@ -1339,6 +1341,7 @@ fn a_file_here_with_the_same_path_is_another_one() {
                 from: folder.join(name),
                 name: to.into(),
             },
+            server: None,
             location: None,
         }));
         window.until("not renamed", |_| folder.join(to).exists());

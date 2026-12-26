@@ -39,6 +39,7 @@ pub(crate) mod remote_copy;
 use refresh::{Monitor, Watch};
 pub(crate) mod search;
 mod servers;
+pub(crate) use servers::refused_without_connection;
 mod session;
 pub(crate) mod shared;
 mod streams;
@@ -688,6 +689,9 @@ pub(crate) enum Event {
     /// The answer to [`Action::FolderEntry`] with its request id: the new
     /// entry's absolute path, or why nothing changed.
     FolderEntry(u64, Result<PathBuf, String>),
+    /// The connection to the server ended before that was known, with the text
+    /// that says so. The answer comes once the server is back.
+    FolderEntryLost(u64, String),
     /// [`Action::SaveFolderPanel`] for this session failed in storage
     /// after the window dispatched it: the window keeps the panel state
     /// unsaved, so Quit or the next change saves it again.

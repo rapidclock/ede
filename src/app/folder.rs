@@ -19,8 +19,10 @@ use super::{AppState, Intent, Modal};
 use crate::{
     command::{Command, Movement},
     editor::{
-        Action,
-        shared::{DeleteReply, DeleteRequest, EntryKind, EntryRequest, SessionRow, holds_root},
+        Action, refused_without_connection,
+        shared::{
+            DeleteReply, DeleteRequest, EntryKind, EntryRequest, MOVED, SessionRow, holds_root,
+        },
     },
     recovery::{
         Id,
@@ -477,7 +479,7 @@ impl Panel {
     fn not_connected(&self) -> Option<String> {
         let there = self.there.as_ref()?;
         (there.standing != Standing::Connected)
-            .then(|| format!("Not connected to {}", there.server.name))
+            .then(|| refused_without_connection(&there.server.name))
     }
 
     /// The server to connect before the panel can show anything.
@@ -1403,6 +1405,16 @@ impl AppState {
                 .is_some_and(|panel| panel.edit.is_some())
     }
 
+    /// Say that nothing in the folder can be changed while its server is not
+    /// connected. Returns whether that is so.
+    fn folder_not_connected(&mut self) -> bool {
+        let Some(message) = self.folder.as_ref().and_then(Panel::not_connected) else {
+            return false;
+        };
+        self.message(&message);
+        true
+    }
+
     /// Report why the tree cannot be changed while the root is missing.
     /// Returns whether it is missing.
     fn folder_root_missing(&mut self) -> bool {
@@ -1416,7 +1428,7 @@ impl AppState {
     /// Start New File or New Folder for `target` (the menu's), or for the
     /// selected row: inside a folder, next to a file, or in the root.
     fn folder_begin_new(&mut self, target: Option<Option<(PathBuf, Kind)>>, directory: bool) {
-        if self.folder_root_missing() {
+        if self.folder_not_connected() || self.folder_root_missing() {
             return;
         }
         let Some(panel) = self.folder.as_mut() else {
@@ -1516,7 +1528,7 @@ impl AppState {
     /// Start Rename for `target` (the menu's), or for the selected row. The
     /// root cannot be renamed, under any spelling.
     fn folder_begin_rename(&mut self, target: Option<Option<(PathBuf, Kind)>>) {
-        if self.folder_root_missing() {
+        if self.folder_not_connected() || self.folder_root_missing() {
             return;
         }
         let Some(panel) = self.folder.as_mut() else {
@@ -1570,7 +1582,7 @@ impl AppState {
     /// the confirmation and start surveying the entry. The root cannot be
     /// deleted, under any spelling.
     fn folder_begin_delete(&mut self, target: Option<Option<(PathBuf, Kind)>>) {
-        if self.folder_root_missing() {
+        if self.folder_not_connected() || self.folder_root_missing() {
             return;
         }
         let Some(panel) = self.folder.as_mut() else {
@@ -1861,6 +1873,8 @@ impl AppState {
     pub(super) fn folder_commit(&mut self) -> Option<Intent> {
         let panel = self.folder.as_mut()?;
         let root = panel.root.clone();
+        let server = panel.there.as_ref().map(|there| there.server.clone());
+        let not_connected = panel.not_connected();
         let edit = panel.edit.as_mut()?;
         if edit.request.is_some() {
             return None;
@@ -1887,6 +1901,12 @@ impl AppState {
                 return None;
             }
         };
+        if not_connected.is_some() {
+            edit.error = not_connected;
+            panel.sync_draft();
+            self.dirty = true;
+            return None;
+        }
         // A link in the folder's path changed while the name was edited:
         // show where the action would now happen, and act only on the next
         // Enter.
@@ -1972,6 +1992,7 @@ impl AppState {
         Some(Intent::Editor(Action::FolderEntry(EntryRequest {
             id,
             kind,
+            server,
             location,
         })))
     }
@@ -2023,6 +2044,26 @@ impl AppState {
         (intent, Some(hit))
     }
 
+    /// The connection ended before the server said whether it has done what the
+    /// panel asked for. The name field goes, as it could no longer be right,
+    /// and the panel waits for the answer, which comes after the reconnect.
+    pub(super) fn folder_entry_lost(&mut self, id: u64, message: &str) {
+        let Some(panel) = self.folder.as_mut() else {
+            return;
+        };
+        if panel.sent.as_ref().is_none_or(|(sent, _)| *sent != id) {
+            return;
+        }
+        panel.menu_after_entry = false;
+        let edit = panel.edit.take_if(|edit| edit.request == Some(id));
+        panel.sync_draft();
+        if edit.is_some() && self.focus == Some(Control::FolderName) {
+            self.focus = Some(Control::FolderTree);
+        }
+        self.message(message);
+        self.dirty = true;
+    }
+
     /// The editor's answer to a create or rename request.
     pub(super) fn folder_entry_done(
         &mut self,
@@ -2038,6 +2079,12 @@ impl AppState {
             }
         };
         panel.tree.set_renaming(None);
+        // Only a new listing tells where the folder is now.
+        if panel.is_on_server() && matches!(&result, Err(error) if error == MOVED) {
+            for folder in panel.tree.asked() {
+                panel.request(folder);
+            }
+        }
         // A deferred Shift+F10 survives only a successful answer that arrives
         // while nothing else has taken over; every other path drops it.
         let deferred_menu = std::mem::take(&mut panel.menu_after_entry);

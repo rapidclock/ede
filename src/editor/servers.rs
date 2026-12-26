@@ -35,6 +35,9 @@ use crate::{
 };
 use std::{io, sync::atomic::AtomicU64};
 
+mod entries;
+pub(crate) use entries::refused_without_connection;
+
 /// How many files are read from one server at the same time.
 const DOWNLOADS: usize = 3;
 
@@ -153,6 +156,8 @@ pub(super) struct Servers {
     looks: Vec<Look>,
     downloads: Vec<Download>,
     new: Vec<NewTab>,
+    /// What goes on in the folders that are open on servers.
+    entries: Vec<entries::Entry>,
 }
 
 impl Servers {
@@ -287,6 +292,7 @@ impl Coordinator {
         needed.extend(self.tabs.iter().filter_map(|tab| tab.server.as_deref()));
         needed.extend(saves.filter_map(|intent| intent.server.as_deref()));
         needed.extend(self.servers.looks.iter().map(|look| look.hold.server()));
+        needed.extend(self.servers.entries.iter().map(|entry| &entry.order.server));
         let is_needed = |hold: &Hold| {
             let server = hold.server();
             needed.iter().any(|other| server.has_same_login(other))
@@ -482,6 +488,7 @@ impl Coordinator {
         changed |= self.poll_looks()?;
         changed |= self.poll_downloads()?;
         changed |= self.poll_new_tabs()?;
+        changed |= self.poll_entries()?;
         Ok(changed)
     }
 
@@ -996,6 +1003,7 @@ impl Servers {
     pub(super) fn shutdown(self) {
         let looks = self.looks.into_iter().filter_map(|look| look.task);
         looks.for_each(Task::stop);
+        Self::stop_entries(self.entries);
         for download in self.downloads {
             if let Stage::Running(task) = download.stage {
                 task.stop();
