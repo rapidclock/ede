@@ -687,7 +687,7 @@ fn a_path_on_a_server() {
     }
     for (text, expected) in [
         ("~/missing.txt", "missing.txt: Entry does not exist"),
-        ("nothing/at/all", "nothing: Entry does not exist"),
+        ("nothing/at/all", "nothing: No such file"),
     ] {
         ede.replace(text);
         ede.press(KeyCode::Enter);
@@ -859,42 +859,253 @@ fn a_folder_with_very_many_files() {
     ede.sees("Opened wanted.txt in a new Session on web1");
 }
 
-/// C18: Save As in a server's Session writes on that server.
+/// Open this file by its address, from any session.
+#[track_caller]
+fn open(ede: &mut Program, desk: &Desk, name: &str) {
+    ede.command(Command::OpenUrl);
+    ede.until("no dialog", |_| ede.has_dialog());
+    if ede.screen().contains("[Change]") {
+        ede.click("[Change]");
+    }
+    ede.sees("ede target");
+    ede.write(&format!("ssh://web1{}", desk.remote.path(name).display()));
+    ede.press(KeyCode::Enter);
+    ede.has_closed();
+    ede.sees(&format!("Opened {name} in a new Session on web1"));
+}
+
+/// C18: Save As in a server's session writes on that server.
 #[test]
 fn save_as_on_a_server() {
     let Some(desk) = Desk::new() else { return };
-    let notes = desk.remote.write("notes.txt", b"one\n");
+    desk.remote.write("notes.txt", b"one\n");
     desk.remote.write("other.txt", b"other\n");
     fs::create_dir(desk.remote.path("site")).unwrap();
     let mut ede = desk.start();
-    ede.command(Command::OpenUrl);
-    ede.sees("web1");
-    ede.write(&format!("ssh://web1{}", notes.display()));
-    ede.press(KeyCode::Enter);
-    ede.sees("Opened notes.txt in a new Session on web1");
+    open(&mut ede, &desk, "notes.txt");
     ede.write("more ");
     ede.command(Command::SaveAs);
     ede.sees("other.txt");
-    println!("{}", ede.screen());
-    ede.write("copy.txt");
-    println!("{}", ede.screen());
-    ede.press(KeyCode::Enter);
-    ede.has_closed();
-    println!("{}", ede.screen());
-    ede.command(Command::SaveAs);
-    ede.sees("other.txt");
+    let dialog = ede.dialog();
+    assert_eq!(
+        dialog[..5],
+        [
+            " Save As (new path) ──────────────────────────────────────────────────",
+            "",
+            "> site/",
+            "  notes.txt",
+            "  other.txt",
+        ]
+    );
+    let end = dialog.len() - 4;
+    assert_eq!(
+        dialog[end..end + 3],
+        [
+            "Server web1  ACCOUNT",
+            "Path   HOME/",
+            "[Up]                                                   [Save] [Cancel]",
+        ]
+    );
+    // A name that is there is refused, and nothing is written.
     ede.write("other.txt");
     ede.press(KeyCode::Enter);
-    thread::sleep(Duration::from_millis(500));
-    println!("{}", ede.screen());
+    ede.sees("other.txt: Destination exists. Enter a new name");
+    assert_eq!(fs::read(desk.remote.path("other.txt")).unwrap(), b"other\n");
+    ede.replace("~/site/copy.txt");
+    ede.press(KeyCode::Enter);
+    ede.has_closed();
+    ede.sees("Saved copy.txt to web1");
+    let copy = desk.remote.path("site/copy.txt");
+    assert_eq!(fs::read(&copy).unwrap(), b"more one\n");
+    assert_eq!(fs::read(desk.remote.path("notes.txt")).unwrap(), b"one\n");
+    // The tab is that file now.
+    ede.write("and ");
+    ede.command(Command::Save);
+    ede.until("not saved again", |_| {
+        fs::read(&copy).unwrap() == b"more and one\n"
+    });
+    // An untitled tab starts in the home folder.
+    ede.command(Command::New);
+    ede.write("new");
+    ede.command(Command::Save);
+    ede.sees("Save As");
+    ede.until("not the home folder", |_| ede.row("Path") == "HOME/");
+    ede.write("new.txt");
+    ede.press(KeyCode::Enter);
+    ede.has_closed();
+    ede.sees("Saved new.txt to web1");
+    assert_eq!(fs::read(desk.remote.path("new.txt")).unwrap(), b"new");
+}
+
+/// C18: a copy goes to this computer and changes nothing about the tab.
+#[test]
+fn a_copy_on_this_computer() {
+    let Some(desk) = Desk::new() else { return };
+    let notes = desk.remote.write("notes.txt", b"one\n");
+    fs::write(desk.here().join("there.txt"), "there\n").unwrap();
+    let mut ede = desk.start();
+    open(&mut ede, &desk, "notes.txt");
+    ede.write("more ");
+    ede.command(Command::SaveCopy);
+    ede.sees("there.txt");
+    let (title, first) = ede.head();
+    assert_eq!(title, "Save Copy to This Computer");
+    assert_eq!(first, "On this computer. The Tab stays where it is.");
+    assert!(!ede.screen().contains("Server web1"));
+    assert_eq!(ede.row("Path"), "HERE/");
+    ede.write("there.txt");
+    ede.press(KeyCode::Enter);
+    ede.sees("there.txt: Destination exists. Enter a new name");
+    ede.click("Path ");
+    ede.replace("copy.txt");
+    ede.press(KeyCode::Enter);
+    ede.has_closed();
+    ede.sees("Saved a copy of notes.txt to ");
+    let copy = desk.here().join("copy.txt");
+    assert_eq!(fs::read(&copy).unwrap(), b"more one\n");
+    assert_eq!(fs::read(&notes).unwrap(), b"one\n");
+    // The tab still is the server's file, with unsaved changes.
+    ede.sees("│* notes.txt ×│");
+    ede.command(Command::Save);
+    ede.sees("Saved notes.txt to web1");
+    assert_eq!(fs::read(&notes).unwrap(), b"more one\n");
+    assert_eq!(fs::read(&copy).unwrap(), b"more one\n");
+}
+
+/// C2 and C18: Open is always about this computer.
+#[test]
+fn open_in_a_session_on_a_server() {
+    let Some(desk) = Desk::new() else { return };
+    desk.remote.write("notes.txt", b"one\n");
+    fs::write(desk.here().join("todo.txt"), "here\n").unwrap();
+    let mut ede = desk.start();
+    open(&mut ede, &desk, "notes.txt");
+    ede.command(Command::Open);
+    ede.sees("todo.txt");
+    let expected = "On this computer. A file opens in a new local Session.";
+    assert_eq!(ede.first_line(), expected);
+    assert_eq!(ede.row("Path"), "HERE/");
+    ede.press(KeyCode::Enter);
+    ede.has_closed();
+    ede.sees("Opened todo.txt in a new Session on this computer");
+    ede.sees("1 here");
+    assert!(!ede.screen().contains("@ web1"));
+    // There Save As is about this computer, and there is no copy to make.
+    ede.command(Command::SaveAs);
+    ede.until("not here", |_| ede.row("Path") == "HERE/");
     ede.press(KeyCode::Esc);
+    ede.has_closed();
+    ede.command(Command::SaveCopy);
+    assert!(!ede.has_dialog(), "{}", ede.screen());
+    // From here a file of the server opens in one more session there.
+    open(&mut ede, &desk, "notes.txt");
+    ede.sees("[Session 3 @ web1]");
+}
+
+/// C18: the files of a server in small windows.
+#[test]
+fn the_files_of_a_server_in_a_small_window() {
+    let Some(desk) = Desk::new() else { return };
+    desk.remote.write("notes.txt", b"one\n");
+    let mut ede = desk.start();
+    open(&mut ede, &desk, "notes.txt");
+    ede.resize(NARROW);
+    for (command, title, server, buttons) in [
+        (Command::OpenUrl, "Open Remote", true, "[Open] [Cancel]"),
+        (Command::SaveAs, "Save As (new path)", true, "[Save] [Cancel]"),
+        (Command::SaveCopy, "Save Copy to This Computer", false, "[Save] [Cancel]"),
+    ] {
+        ede.command(command);
+        ede.sees(buttons);
+        let place = if server { "HOME/" } else { "HERE/" };
+        ede.until("no folder", |_| ede.row("Path") == place);
+        assert_eq!(ede.head().0, title);
+        let dialog = ede.dialog();
+        let has_server = dialog.iter().any(|line| line.trim().starts_with("Server web1  ACCOUNT"));
+        assert_eq!(has_server, server);
+        assert_eq!(ede.screen().contains("[Change]"), command == Command::OpenUrl);
+        ede.press(KeyCode::Esc);
+        ede.has_closed();
+    }
+    // Here is only one line for all that can be done.
+    ede.resize(SMALL);
+    ede.command(Command::OpenUrl);
+    ede.sees("notes.txt");
+    let expected = ["", "> notes.txt", "Path   HOME/", "[Up]      [Change] [Open] [Cancel]"];
+    assert_eq!(ede.dialog()[1..5], expected);
+    ede.click("[Change]");
+    ede.sees("ede target");
+    ede.press(KeyCode::Esc);
+    ede.command(Command::SaveAs);
+    ede.sees("notes.txt");
+    let expected = ["", "> notes.txt", "Path   HOME/", "[Up]               [Save] [Cancel]"];
+    assert_eq!(ede.dialog()[1..5], expected);
     ede.press(KeyCode::Esc);
     ede.command(Command::SaveCopy);
-    thread::sleep(Duration::from_millis(500));
-    println!("{}", ede.screen());
-    ede.press(KeyCode::Esc);
-    ede.command(Command::Open);
-    thread::sleep(Duration::from_millis(500));
-    println!("{}", ede.screen());
-    println!("{:?}", desk.remote.names());
+    ede.sees("[Save]");
+    assert_eq!(ede.first_line(), "On this computer. The Tab stays w…");
+}
+
+/// C18: a folder of more than one page, and names that are not text.
+#[test]
+fn a_folder_of_a_server_in_pages() {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(desk) = Desk::new() else { return };
+    for number in 0..300 {
+        desk.remote.write(format!("{number:03}.txt"), b"some\n");
+    }
+    let folder = desk.remote.path("0");
+    fs::create_dir(&folder).unwrap();
+    let strange = std::ffi::OsStr::from_bytes(b"a\xff\x1b[1m\n.txt");
+    if fs::write(folder.join(strange), "strange\n").is_err() {
+        return; // A Mac has no such names.
+    }
+    let mut ede = desk.start();
+    ede.command(Command::OpenUrl);
+    ede.sees("web1");
+    ede.press(KeyCode::Enter);
+    ede.sees("000.txt");
+    ede.click("Next ›");
+    ede.until("no second page", |screen| !screen.contains(" 000.txt"));
+    ede.click("‹ Prev");
+    ede.sees("000.txt");
+    ede.click("0/");
+    ede.click("[Open]");
+    ede.sees("�");
+    assert_eq!(ede.files(), ["> a�<U+001B>[1m<U+000A>.txt"]);
+    ede.press(KeyCode::Enter);
+    ede.has_closed();
+    ede.sees("1 strange");
+    ede.write("very ");
+    ede.command(Command::Save);
+    ede.sees("Saved ");
+    assert_eq!(fs::read(folder.join(strange)).unwrap(), b"very strange\n");
+}
+
+/// Until stage 11: a session on a server that comes back is not connected.
+/// Enter in one of its tabs connects it.
+#[test]
+fn a_tab_that_is_not_connected() {
+    let Some(desk) = Desk::new() else { return };
+    desk.remote.write("notes.txt", b"one\n");
+    let mut ede = desk.start();
+    open(&mut ede, &desk, "notes.txt");
+    drop(ede);
+    let mut ede = desk.start();
+    let note = "Not connected to web1. Press Enter to connect.";
+    assert!(!ede.screen().contains("web1"));
+    ede.command(Command::Sessions);
+    ede.sees("Session 1 @ web1");
+    ede.press(KeyCode::Down);
+    ede.press(KeyCode::Enter);
+    ede.sees(note);
+    ede.write("text");
+    ede.sees(note);
+    ede.press(KeyCode::Enter);
+    ede.sees("1 one");
+    assert!(!ede.screen().contains(note));
+    ede.write("more ");
+    ede.command(Command::Save);
+    ede.sees("Saved notes.txt to web1");
+    assert_eq!(fs::read(desk.remote.path("notes.txt")).unwrap(), b"more one\n");
 }
