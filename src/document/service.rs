@@ -12,6 +12,7 @@ use super::{
     sleep::Sleeping,
     types::identity,
 };
+use crate::ssh::files::Files;
 use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
@@ -29,6 +30,9 @@ use std::{
 pub enum Request {
     /// Prepare a named document, reporting provisional progress through its Job.
     Open(PathBuf),
+    /// Take over a file of a server that was read into the working folder.
+    #[doc(hidden)]
+    OpenFetched(Box<super::Fetched>),
     /// Restore a validated recovery object as an unnamed document with fresh history.
     Restore {
         /// Immutable recovery-object path, never a named save destination.
@@ -177,6 +181,7 @@ impl Request {
     fn document(&self) -> Option<DocumentId> {
         match self {
             Self::Open(_)
+            | Self::OpenFetched(_)
             | Self::Restore { .. }
             | Self::RestorePinned { .. }
             | Self::New
@@ -396,9 +401,19 @@ struct Envelope {
     cancel: Cancellation,
     detect_line_ending: bool,
     save_copy: bool,
+    /// The connection to save over, when the target is on a server.
+    files: Option<Files>,
     closed: Arc<AtomicBool>,
     progress: Arc<Mutex<Progress>>,
     admission: Admission,
+}
+/// What comes with a request besides its content.
+#[derive(Default)]
+struct Admit {
+    authority: Option<Cancellation>,
+    detect_line_ending: bool,
+    save_copy: bool,
+    files: Option<Files>,
 }
 /// The only worker-owned mutable document state and its resident metadata reservation.
 struct OwnedDocument {
@@ -541,9 +556,10 @@ impl Documents {
 
     /// Let go of the documents that were closed, except of the one with a
     /// running save.
-    fn dispose_closed(&mut self, saving: Option<DocumentId>) {
+    fn dispose_closed(&mut self, saving: &[PendingSave]) {
+        let saves = |id| saving.iter().any(|save| save.envelope.document == id);
         self.held.retain(|id, held| {
-            matches!(held, Held::Asleep { .. }) || !held.is_closed() || saving == Some(*id)
+            matches!(held, Held::Asleep { .. }) || !held.is_closed() || saves(*id)
         });
         // An open document goes to the reclaimer by itself. The folders of
         // sleeping ones go there together, with the one reservation that
@@ -752,10 +768,13 @@ impl StorageService {
         authority: Option<Cancellation>,
         detect_line_ending: bool,
     ) -> Result<Job, SubmissionError> {
-        match self.admit(request_id, request, authority, detect_line_ending, false) {
-            Ok(job) => Ok(job),
-            Err((error, request)) => Err(SubmissionError { error, request }),
-        }
+        let options = Admit {
+            authority,
+            detect_line_ending,
+            ..Admit::default()
+        };
+        self.admit(request_id, request, options)
+            .map_err(|(error, request)| SubmissionError { error, request })
     }
     /// Publish an immutable snapshot at a create-only path without rebinding its document.
     pub(crate) fn submit_save_copy(
@@ -763,18 +782,31 @@ impl StorageService {
         request_id: u64,
         snapshot: Snapshot,
         path: PathBuf,
+        files: Option<Files>,
     ) -> Result<Job, Error> {
-        self.admit(
-            request_id,
-            Request::Save {
-                snapshot,
-                target: SaveTarget::New(path),
-            },
-            None,
-            false,
-            true,
-        )
-        .map_err(|(error, _)| error)
+        let target = SaveTarget::New(path);
+        let options = Admit {
+            save_copy: true,
+            files,
+            ..Admit::default()
+        };
+        self.admit(request_id, Request::Save { snapshot, target }, options)
+            .map_err(|(error, _)| error)
+    }
+    /// Save a snapshot to the server of this connection.
+    pub(crate) fn submit_save_on_server(
+        &mut self,
+        request_id: u64,
+        snapshot: Snapshot,
+        target: SaveTarget,
+        files: Files,
+    ) -> Result<Job, Error> {
+        let options = Admit {
+            files: Some(files),
+            ..Admit::default()
+        };
+        self.admit(request_id, Request::Save { snapshot, target }, options)
+            .map_err(|(error, _)| error)
     }
 
     /// Reserve entry and payload capacity before sending an envelope to its owner.
@@ -782,9 +814,7 @@ impl StorageService {
         &mut self,
         request_id: u64,
         request: Request,
-        authority: Option<Cancellation>,
-        detect_line_ending: bool,
-        save_copy: bool,
+        options: Admit,
     ) -> Result<Job, (Error, Box<Request>)> {
         if self
             .entries
@@ -832,7 +862,7 @@ impl StorageService {
             Err(error) => return Err((error, Box::new(request))),
         };
         let mut cancel = Cancellation::linked(closed.clone(), self.stopping.clone());
-        if let Some(authority) = authority {
+        if let Some(authority) = options.authority {
             cancel = cancel.with_authority(authority);
         }
         let progress_permit = match self
@@ -854,8 +884,9 @@ impl StorageService {
             document,
             request,
             cancel: cancel.clone(),
-            detect_line_ending,
-            save_copy,
+            detect_line_ending: options.detect_line_ending,
+            save_copy: options.save_copy,
+            files: options.files,
             closed: closed.clone(),
             progress: progress.clone(),
             admission,
@@ -962,6 +993,27 @@ struct PendingSave {
     envelope: Envelope,
     snapshot: Snapshot,
 }
+impl PendingSave {
+    /// Whether a save to `files` has to wait for this one. Saves on this
+    /// computer run one after another, and so do those over one connection.
+    /// None of them waits for a server that another one uses.
+    fn holds_up(&self, files: Option<&Files>) -> bool {
+        match (&self.envelope.files, files) {
+            (None, None) => true,
+            (Some(running), Some(files)) => running.is_same(files),
+            _ => false,
+        }
+    }
+
+    /// Wait for the end of the save, and tell the document.
+    fn settle(self, documents: &mut Documents) {
+        if let Ok(saved) = self.worker.join()
+            && let Ok(document) = documents.open(self.envelope.document)
+        {
+            document.finish_save(saved);
+        }
+    }
+}
 
 /// Source validation runs independently; unwinding still cancels and joins its reader.
 struct RefreshCheckWorker {
@@ -1017,6 +1069,16 @@ fn prepare_opens(
                 Request::Open(path) => (
                     Document::open_shared(
                         &path,
+                        options.clone(),
+                        resources.clone(),
+                        &envelope.cancel,
+                        progress,
+                    )?,
+                    None,
+                ),
+                Request::OpenFetched(fetched) => (
+                    Document::open_fetched(
+                        *fetched,
                         options.clone(),
                         resources.clone(),
                         &envelope.cancel,
@@ -1150,7 +1212,7 @@ fn worker(
     // that identity while allowing unrelated documents to keep making progress.
     let mut opening: HashMap<DocumentId, VecDeque<Envelope>> = HashMap::new();
     let mut ready = VecDeque::new();
-    let mut saving: Option<PendingSave> = None;
+    let mut saving: Vec<PendingSave> = Vec::new();
     let mut checking: Option<PendingRefreshCheck> = None;
     loop {
         if checking
@@ -1207,15 +1269,12 @@ fn worker(
                 break;
             }
         }
-        if saving
-            .as_ref()
-            .is_some_and(|save| save.worker.is_finished())
-        {
+        if let Some(done) = saving.iter().position(|save| save.worker.is_finished()) {
             let PendingSave {
                 envelope,
                 snapshot,
                 worker,
-            } = saving.take().expect("finished save");
+            } = saving.remove(done);
             let result = match worker.join() {
                 Ok(saved) => documents
                     .open(envelope.document)
@@ -1232,7 +1291,7 @@ fn worker(
                 break;
             }
         }
-        documents.dispose_closed(saving.as_ref().map(|save| save.envelope.document));
+        documents.dispose_closed(&saving);
         // Nothing but this loop notices that a file has been read.
         let wait = Duration::from_millis(if opening.is_empty() { 10 } else { 1 });
         let mut envelope = match ready
@@ -1242,23 +1301,14 @@ fn worker(
         {
             Ok(message) => message,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                if let Some(PendingSave {
-                    envelope,
-                    snapshot: _snapshot,
-                    worker,
-                }) = saving.take()
-                    && let Ok(saved) = worker.join()
-                    && let Ok(document) = documents.open(envelope.document)
-                {
-                    document.finish_save(saved);
-                }
-                break;
-            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         if matches!(
             envelope.request,
-            Request::Open(_) | Request::Restore { .. } | Request::RestorePinned { .. }
+            Request::Open(_)
+                | Request::OpenFetched(_)
+                | Request::Restore { .. }
+                | Request::RestorePinned { .. }
         ) {
             let document = envelope.document;
             // All envelopes share the admission bound, including this open.
@@ -1328,12 +1378,14 @@ fn worker(
             request => request,
         };
         let request = if let Request::Save { snapshot, target } = request {
-            let task = if saving.is_some() {
+            let files = envelope.files.clone();
+            let task = if saving.iter().any(|save| save.holds_up(files.as_ref())) {
                 Err(Error::Busy)
             } else {
                 documents
                     .open(envelope.document)
                     .and_then(|document| document.prepare_save(&snapshot, target))
+                    .map(|task| task.on_server(files))
             };
             if let Ok(task) = task {
                 let cancel = envelope.cancel.clone();
@@ -1354,7 +1406,7 @@ fn worker(
                             handle: Some(handle),
                             cancel: envelope.cancel.clone(),
                         };
-                        saving = Some(PendingSave {
+                        saving.push(PendingSave {
                             envelope,
                             snapshot,
                             worker,
@@ -1408,15 +1460,8 @@ fn worker(
         }
     }
     // Result receiver loss is another shutdown path; never detach a publishing save.
-    if let Some(PendingSave {
-        envelope,
-        snapshot: _snapshot,
-        worker,
-    }) = saving.take()
-        && let Ok(saved) = worker.join()
-        && let Ok(document) = documents.open(envelope.document)
-    {
-        document.finish_save(saved);
+    for save in saving {
+        save.settle(&mut documents);
     }
 }
 /// Captured revision for stale viewport checks; Ready gets its revision in its response.
@@ -1549,6 +1594,7 @@ fn execute(
                 | Request::LocateLine { .. }
                 | Request::Save { .. }
                 | Request::Open(_)
+                | Request::OpenFetched(_)
                 | Request::Restore { .. }
                 | Request::RestorePinned { .. }
                 | Request::Adopt(_)

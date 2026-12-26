@@ -372,6 +372,11 @@ impl Files {
         Commands(self.0.clone())
     }
 
+    /// Whether these are the files of the same connection.
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// Do this at each step from now on.
     #[cfg(test)]
     pub(crate) fn at_each_step(

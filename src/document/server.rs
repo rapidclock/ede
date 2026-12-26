@@ -7,6 +7,7 @@
 use super::{
     Cancellation, Error,
     history::State,
+    index::Validator,
     model::{Baseline, Place},
     platform::{self, Version},
     save::SaveTarget,
@@ -79,13 +80,26 @@ pub(crate) fn fetch(
         files.step(Step::Read)?;
         let mut done = 0;
         progress(0, version.len);
+        let mut unreadable = None;
         let mut take = |place: u64, piece: &[u8]| {
+            // A file that is no text can be a very long one.
+            if place == 0 {
+                let is_all = piece.len() as u64 == version.len;
+                unreadable = Validator::new().feed(piece, is_all).err();
+                if unreadable.is_some() {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+            }
             file.as_file().write_all_at(piece, place)?;
             done += piece.len() as u64;
             progress(done, version.len);
             Ok(())
         };
-        let is_whole = files.read(&resolved, version.len, &mut take, stop)?;
+        let is_whole = files.read(&resolved, version.len, &mut take, stop);
+        if let Some(error) = unreadable {
+            return Err(error);
+        }
+        let is_whole = is_whole?;
         files.step(Step::LookAgain)?;
         let now = look()?;
         if is_whole && now == version {
@@ -440,7 +454,8 @@ mod tests {
     use super::*;
     use crate::{
         document::{
-            ByteOffset, Document, Edit, OpenOptions, SaveOutcome, SaveReport, TextRange,
+            ByteOffset, Completion, Document, DocumentId, Edit, Job, OpenOptions, Request,
+            Response, SaveOutcome, SaveReport, Snapshot, StorageService, TextRange,
             resources::Resources,
         },
         ssh::files::tests::Remote,
@@ -451,7 +466,7 @@ mod tests {
         os::unix::fs::{MetadataExt, PermissionsExt, symlink},
         process::Command,
         sync::{
-            Mutex,
+            Arc, Mutex,
             atomic::{AtomicUsize, Ordering},
             mpsc,
         },
@@ -634,6 +649,9 @@ mod tests {
         };
         fs::create_dir(there.remote.path("folder")).unwrap();
         there.remote.write("binary", b"a\0b");
+        there
+            .remote
+            .write("late", &[&*vec![b'x'; 200_000], b"\0"].concat());
         let denied = there.remote.write("denied", b"text");
         fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).unwrap();
         let fifo = there.remote.path("fifo");
@@ -643,6 +661,7 @@ mod tests {
             ("folder", "Cannot open this file type"),
             ("fifo", "Cannot open this file type"),
             ("binary", "Cannot open binary file"),
+            ("late", "Cannot open binary file"),
         ];
         // The administrator can read everything.
         if !nix::unistd::getuid().is_root() {
@@ -1126,15 +1145,119 @@ mod tests {
         assert_eq!(there.remote.names(), ["file"]);
     }
 
-    /// The last steps of a save on a server hold up no save here.
+    /// The storage service with a server's file and a local one in it.
+    struct Service {
+        service: StorageService,
+        request: u64,
+        done: Vec<Completion>,
+    }
+
+    impl Service {
+        fn new(there: &There) -> Self {
+            let options = OpenOptions {
+                working_directory: Some(there.work.path().to_owned()),
+                ..OpenOptions::default()
+            };
+            let profile = Arc::from(there.profile.path());
+            let service =
+                StorageService::with_stop_flag(options, Arc::default(), Some(profile)).unwrap();
+            Self {
+                service,
+                request: 0,
+                done: Vec::new(),
+            }
+        }
+
+        fn answer(&mut self, job: &Job) -> Result<Response, Error> {
+            let deadline = deadline();
+            loop {
+                if let Some(at) = self.done.iter().position(|done| done.job == job.id) {
+                    return self.done.remove(at).result;
+                }
+                self.done.extend(self.service.try_recv().unwrap());
+                assert!(Instant::now() < deadline, "no answer");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        fn submit(&mut self, request: Request) -> Job {
+            self.request += 1;
+            self.service.submit(self.request, request).unwrap()
+        }
+
+        fn ask(&mut self, request: Request) -> Result<Response, Error> {
+            let job = self.submit(request);
+            self.answer(&job)
+        }
+
+        fn open(&mut self, request: Request) -> DocumentId {
+            match self.ask(request) {
+                Ok(Response::Ready { document, .. }) => document,
+                other => panic!("{:?}", other.err()),
+            }
+        }
+
+        fn write(&mut self, document: DocumentId, text: &str) -> Snapshot {
+            let expected = self.snapshot(document).revision();
+            let range = TextRange::new(0, 0).unwrap();
+            let text = text.into();
+            self.ask(Request::Replace {
+                document,
+                expected,
+                range,
+                text,
+            })
+            .unwrap();
+            self.snapshot(document)
+        }
+
+        fn snapshot(&mut self, document: DocumentId) -> Snapshot {
+            match self.ask(Request::Snapshot(document)) {
+                Ok(Response::Snapshot(snapshot)) => snapshot,
+                other => panic!("{:?}", other.err()),
+            }
+        }
+
+        fn save_there(&mut self, snapshot: Snapshot, files: Files) -> Job {
+            self.request += 1;
+            self.service
+                .submit_save_on_server(self.request, snapshot, SaveTarget::Current, files)
+                .unwrap()
+        }
+
+        fn saved(&mut self, job: &Job) {
+            match self.answer(job) {
+                Ok(Response::Saved(report)) => saved(&report),
+                other => panic!("{:?}", other.err()),
+            }
+        }
+    }
+
+    /// A save on a server that waits holds up no save here, and no save on
+    /// another server; only the next one over the same connection.
     #[test]
-    fn a_server_that_waits_holds_up_nothing_here() {
-        let Some(there) = There::new() else {
+    fn a_server_that_waits_holds_up_nothing_else() {
+        let (Some(there), Some(other)) = (There::new(), There::new()) else {
             return;
         };
         there.remote.write("file", b"text");
-        let mut document = there.open("file");
-        write(&mut document, "new ");
+        there.remote.write("next", b"text");
+        other.remote.write("file", b"text");
+        let here = there.work.path().join("local");
+        fs::write(&here, "text").unwrap();
+        let mut service = Service::new(&there);
+        let mut fetched = |there: &There, name: &str| {
+            let fetched = there.fetch(&there.remote.path(name)).unwrap();
+            let document = service.open(Request::OpenFetched(Box::new(fetched)));
+            service.write(document, "new ")
+        };
+        let file = fetched(&there, "file");
+        let next = fetched(&there, "next");
+        // The two have a lock file each, as they would on two computers.
+        let far = fetched(&other, "file");
+        let local = service.open(Request::Open(here.clone()));
+        let local = service.write(local, "new ");
+
         let (arrive, arrived) = mpsc::channel();
         let (go, gate) = mpsc::channel::<()>();
         let gate = Mutex::new(gate);
@@ -1146,36 +1269,71 @@ mod tests {
             }
             Ok(())
         });
-        let here = there.work.path().join("local");
-        fs::write(&here, "text").unwrap();
-        let mut local = Document::open(
-            &here,
-            OpenOptions::default(),
-            &Cancellation::default(),
-            |_| {},
-        )
-        .unwrap();
-        write(&mut local, "new ");
-        let snapshot = document.snapshot().unwrap();
-        let task = document
-            .prepare_save(&snapshot, SaveTarget::Current)
-            .unwrap()
-            .on_server(Some(there.remote.files()));
-        let profile = there.profile.path().to_owned();
-        let save = thread::spawn(move || task.run(&Cancellation::default(), Some(&profile)));
+        let save = service.save_there(file, there.remote.files());
         arrived.recv_timeout(Duration::from_secs(20)).unwrap();
 
-        let snapshot = local.snapshot().unwrap();
-        let task = local.prepare_save(&snapshot, SaveTarget::Current).unwrap();
-        let profile = there.profile.path().to_owned();
-        let (done, result) = mpsc::channel();
-        thread::spawn(move || {
-            let _ = done.send(task.run(&Cancellation::default(), Some(&profile)));
-        });
-        let result = result.recv_timeout(Duration::from_secs(5));
+        let target = SaveTarget::Current;
+        let snapshot = local;
+        let job = service.submit(Request::Save { snapshot, target });
+        service.saved(&job);
+        assert_eq!(fs::read(&here).unwrap(), b"new text");
+        let busy = service.snapshot(next.document());
+        let job = service.save_there(busy, there.remote.files());
+        assert!(matches!(service.answer(&job), Err(Error::Busy)));
+        let far = service.save_there(far, other.remote.files());
+
         go.send(()).unwrap();
-        saved(&local.finish_save(result.expect("the local save waits")));
-        saved(&document.finish_save(save.join().unwrap()));
+        service.saved(&save);
+        service.saved(&far);
+        assert_eq!(there.read("file"), b"new text");
+        go.send(()).unwrap();
+        let job = service.save_there(next, there.remote.files());
+        service.saved(&job);
+        assert_eq!(there.read("next"), b"new text");
+    }
+
+    /// The end of ede during a save gives the old or the new file, and waits
+    /// for no longer than the connection stays.
+    #[test]
+    fn a_save_ends_with_the_service() {
+        let Some(there) = There::new() else {
+            return;
+        };
+        there.remote.write("file", b"text");
+        let mut service = Service::new(&there);
+        let fetched = there.fetch(&there.remote.path("file")).unwrap();
+        let document = service.open(Request::OpenFetched(Box::new(fetched)));
+        let snapshot = service.write(document, "new ");
+        let (arrive, arrived) = mpsc::channel();
+        there.remote.files().at_each_step(move |step| {
+            if step == Step::Write {
+                arrive.send(()).unwrap();
+                thread::sleep(Duration::from_millis(100));
+            }
+            Ok(())
+        });
+        let _save = service.save_there(snapshot, there.remote.files());
+        arrived.recv_timeout(Duration::from_secs(20)).unwrap();
+        service.service.shutdown().wait().unwrap();
+        assert_eq!(there.read("file"), b"text");
+        assert_eq!(there.remote.names(), ["file"]);
+        assert!(there.is_work_empty());
+    }
+
+    /// Whoever cancels the open of a file that is here already leaves nothing.
+    #[test]
+    fn a_fetched_file_that_nobody_wants_goes() {
+        let Some(there) = There::new() else {
+            return;
+        };
+        there.remote.write("file", b"text");
+        let mut service = Service::new(&there);
+        let fetched = there.fetch(&there.remote.path("file")).unwrap();
+        let job = service.submit(Request::OpenFetched(Box::new(fetched)));
+        service.service.close(job.document);
+        assert!(service.answer(&job).is_err());
+        service.service.shutdown().wait().unwrap();
+        assert!(there.is_work_empty());
     }
 
     #[test]
@@ -1329,6 +1487,23 @@ mod tests {
             |_, _| {},
         );
         assert!(matches!(result, Err(Error::ResourceLimit(_))));
+    }
+
+    /// Only the beginning of a file that is no text is read.
+    #[test]
+    fn a_big_file_that_is_no_text_is_refused_soon() {
+        let Some(there) = There::new() else {
+            return;
+        };
+        let path = there.remote.write("file", &vec![0; 40_000_000]);
+        let mut most = 0;
+        let files = there.remote.files();
+        let cancel = Cancellation::default();
+        let folder = there.work.path();
+        let result = fetch(&files, &path, folder, 0, &cancel, |done, _| most = done);
+        assert!(matches!(result, Err(Error::Binary)));
+        assert!(most < 40_000_000);
+        assert!(there.is_work_empty());
     }
 
     /// Nothing is told about the text before all of it is here.
