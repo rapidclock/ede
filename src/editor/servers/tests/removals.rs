@@ -285,7 +285,9 @@ fn unsaved_edits_in_it_ask_again() {
     window.confirm(&site.join("way"), &site, &noted, None);
     assert_eq!(unsaved(window.reply()), expected[1..]);
 
-    // One that comes up while the deletion waits for its turn.
+    // One that comes up while the deletion waits for its turn, through a link
+    // that nobody has asked the server about.
+    symlink("logs", site.join("by")).unwrap();
     fs::create_dir(&logs).unwrap();
     fs::write(&a, "two\n").unwrap();
     fs::write(logs.join("late.txt"), "three\n").unwrap();
@@ -295,13 +297,13 @@ fn unsaved_edits_in_it_ask_again() {
     window.until("does not wait", |window| {
         window.local.servers.removals[0].waits_for_lock()
     });
-    let way = site.join("way/late.txt");
-    other.open_on(&web1(), &[&way]);
+    let late = site.join("by/late.txt");
+    other.open_on(&web1(), &[&late]);
     other.insert("late ");
     other.settled();
     drop(lock);
     let asked = unsaved(window.reply());
-    assert!(asked.iter().any(|(_, path)| *path == way), "{asked:?}");
+    assert!(asked.iter().any(|(_, path)| *path == late), "{asked:?}");
     assert!(a.exists());
 
     // The same path on this computer is another file.
