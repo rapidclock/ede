@@ -1,0 +1,76 @@
+# Temporary, removed before the merge: searches with very many matches in 256 MB,
+# by turns with ede before and after the change.
+name: Compare huge searches
+on:
+  pull_request:
+    paths: [".github/workflows/diagnose.yml"]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: diagnose-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: cargo build --release --locked
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ede-after
+          path: target/release/ede
+          retention-days: 7
+  compare:
+    name: Compare ${{ matrix.disk || 'full speed' }} ${{ matrix.n }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5]
+        disk: ["", "60M"]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Fetch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name ede-after --dir "$RUNNER_TEMP/after"
+          gh run download 51928096713 --repo "$GITHUB_REPOSITORY" --name terminal-bench --dir "$RUNNER_TEMP/b"
+          mkdir "$RUNNER_TEMP/before"
+          tar -xf "$RUNNER_TEMP/b/terminal-bench.tar" -C "$RUNNER_TEMP/before"
+          cp "$RUNNER_TEMP/before/target/release/ede" "$RUNNER_TEMP/ede-before"
+          cp "$RUNNER_TEMP/after/ede" "$RUNNER_TEMP/ede-after"
+          chmod +x "$RUNNER_TEMP"/ede-*
+      - name: Compare
+        shell: bash
+        run: |
+          set +e +o pipefail
+          uname -r
+          text=$RUNNER_TEMP/dense
+          python3 -c "
+          import os
+          with open('$text', 'wb') as f:
+              for _ in range(256): f.write(b'x\n' * (1 << 19))
+              os.fsync(f.fileno())"
+          limit=()
+          if [ -n "${{ matrix.disk }}" ]; then limit=(--property="IOWriteBandwidthMax=/ ${{ matrix.disk }}"); fi
+          for i in $(seq 8); do
+            for build in before after; do
+              sudo systemd-run --wait --pipe --collect --quiet \
+                --property=MemoryMax=256M --property=MemorySwapMax=0 "${limit[@]}" \
+                --setenv="TMPDIR=$RUNNER_TEMP" --uid="$(id -u)" \
+                python3 "$GITHUB_WORKSPACE/.github/diagnose/one.py" "$RUNNER_TEMP/ede-$build" "$text" 12 > out 2>&1
+              code=$?
+              killed=$(sudo journalctl -k --since "-40s" --no-pager | grep -c "Killed process .*(ede)")
+              echo "RESULT ${{ matrix.disk || 'full' }} $build exit=$code recent_kills=$killed $(tr '\n' ' ' < out | cut -c1-200)"
+              sleep 2
+            done
+          done
