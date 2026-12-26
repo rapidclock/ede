@@ -407,6 +407,9 @@ built. No approved rule and no decision of the user is changed.
   as in stage 07. Built the same way without a Connection: the dialog says
   `Waiting for web1…` and can be cancelled. The first text spoke of a
   waiting open.
+- **A Tab that was loading when the Connection dropped** has the notice of
+  the drop in the status line until the user's next key, as every notice
+  stays there. `Waiting for web1…` stands behind it.
 - **Find across the Session** skips Tabs whose text is still on the
   server. The first text did not have the case.
 - **Closing a Session** whose saves wait asks instead of refusing. Stage
@@ -640,6 +643,10 @@ of `src/ssh/`, of the window, the editor and the documents that this stage
 touches also ran as an ordinary user with 256 open files allowed (`ulimit
 -Sn 256`): 359 passed, none failed. `ssh_connection_comes_back` ran 20 times
 beside four busy loops without a failure.
+
+One test failed once on GitHub's Mac: the test server was asked to stop
+answering and was not given the time. `Server::freeze()` now waits until the
+server has stopped. All tests that use this server ran again after that.
 
 ### Not run
 

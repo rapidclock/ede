@@ -38,14 +38,22 @@ const LOOK: Duration = Duration::from_millis(5);
 pub struct Server {
     folder: tempfile::TempDir,
     address: SocketAddr,
-    is_over: Arc<AtomicBool>,
-    /// How many connections there are.
-    open: Arc<AtomicUsize>,
-    /// Cut them.
-    cuts: Arc<AtomicBool>,
-    /// How the server is now: one of [`THERE`], [`FROZEN`] and [`GONE`].
-    is: Arc<AtomicU8>,
+    shared: Arc<Shared>,
     listens: Option<JoinHandle<()>>,
+}
+
+/// What a test and the thread that listens tell each other.
+#[derive(Default)]
+struct Shared {
+    is_over: AtomicBool,
+    /// How many connections there are.
+    open: AtomicUsize,
+    /// Cut them.
+    cuts: AtomicBool,
+    /// How the server is to be: one of [`THERE`], [`FROZEN`] and [`GONE`].
+    is: AtomicU8,
+    /// How it is.
+    was: AtomicU8,
 }
 
 /// The name of the user who runs the test, as whom every login is.
@@ -83,21 +91,13 @@ impl Server {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
-        let is_over = Arc::new(AtomicBool::new(false));
-        let open = Arc::new(AtomicUsize::new(0));
-        let cuts = Arc::new(AtomicBool::new(false));
-        let is = Arc::new(AtomicU8::new(THERE));
-        let shared = (is_over.clone(), open.clone(), cuts.clone(), is.clone());
-        let listens = thread::spawn(move || {
-            listen(&listener, &path, &shared.0, &shared.1, &shared.2, &shared.3);
-        });
+        let shared = Arc::<Shared>::default();
+        let told = shared.clone();
+        let listens = thread::spawn(move || listen(&listener, &path, &told));
         Some(Self {
             folder,
             address,
-            is_over,
-            open,
-            cuts,
-            is,
+            shared,
             listens: Some(listens),
         })
     }
@@ -146,30 +146,34 @@ impl Server {
 
     /// Cut all connections, as when the server goes down.
     pub fn stop_connections(&self) {
-        self.cuts.store(true, Ordering::Release);
+        self.shared.cuts.store(true, Ordering::Release);
     }
 
     /// Answer nothing from now on, on no connection, as when the network is
     /// gone.
     pub fn freeze(&self) {
-        self.is.store(FROZEN, Ordering::Release);
-        thread::sleep(3 * LOOK);
+        self.shared.is.store(FROZEN, Ordering::Release);
+        let until = deadline();
+        while self.shared.was.load(Ordering::Acquire) != FROZEN {
+            assert!(Instant::now() < until, "The server does not freeze");
+            thread::sleep(LOOK);
+        }
     }
 
     /// Cut all connections, and refuse new ones.
     pub fn go(&self) {
-        self.is.store(GONE, Ordering::Release);
+        self.shared.is.store(GONE, Ordering::Release);
         self.stop_connections();
     }
 
     /// Be there again, also for the connections that waited.
     pub fn come_back(&self) {
-        self.is.store(THERE, Ordering::Release);
+        self.shared.is.store(THERE, Ordering::Release);
     }
 
     /// How many connections there are now.
     pub fn connections(&self) -> usize {
-        self.open.load(Ordering::Acquire)
+        self.shared.open.load(Ordering::Acquire)
     }
 
     /// Wait until every connection has ended.
@@ -184,7 +188,7 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.is_over.store(true, Ordering::Release);
+        self.shared.is_over.store(true, Ordering::Release);
         if let Some(listens) = self.listens.take() {
             let _ = listens.join();
         }
@@ -215,14 +219,7 @@ pub fn make_key(file: &Path, passphrase: &str) {
     assert!(made.success());
 }
 
-fn listen(
-    listener: &TcpListener,
-    folder: &Path,
-    is_over: &AtomicBool,
-    open: &AtomicUsize,
-    cuts: &AtomicBool,
-    is: &AtomicU8,
-) {
+fn listen(listener: &TcpListener, folder: &Path, shared: &Shared) {
     let mut was = THERE;
     let log = File::options()
         .create(true)
@@ -230,15 +227,16 @@ fn listen(
         .open(folder.join("log"))
         .unwrap();
     let mut children: Vec<Child> = Vec::new();
-    while !is_over.load(Ordering::Acquire) {
-        if cuts.swap(false, Ordering::AcqRel) {
+    while !shared.is_over.load(Ordering::Acquire) {
+        let now = shared.is.load(Ordering::Acquire);
+        // Before anything goes on, so that a frozen connection says nothing more.
+        if shared.cuts.swap(false, Ordering::AcqRel) || now == GONE {
             children
                 .iter()
                 .for_each(|child| send(child, Signal::SIGKILL));
         }
         children.retain_mut(|child| child.try_wait().unwrap().is_none());
-        open.store(children.len(), Ordering::Release);
-        let now = is.load(Ordering::Acquire);
+        shared.open.store(children.len(), Ordering::Release);
         if now != was {
             let stops = now == FROZEN;
             let signal = if stops {
@@ -248,6 +246,7 @@ fn listen(
             };
             children.iter().for_each(|child| send(child, signal));
             was = now;
+            shared.was.store(now, Ordering::Release);
         }
         // Who comes to a frozen server waits in the queue of the socket.
         let next = (now != FROZEN).then(|| listener.accept().ok()).flatten();
