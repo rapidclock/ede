@@ -12,7 +12,7 @@
 
 use super::{
     Ssh,
-    address::Server,
+    address::{self, Kind, Server},
     connect::{Connection, Event, Login, Question},
     files::Files,
     options::{self, Config},
@@ -204,6 +204,13 @@ impl Connections {
     }
 
     /// The settings that a login uses, once they were read.
+    /// What a server's name is now: a target, a host of the ssh config, or
+    /// neither. `None` until the settings are there.
+    pub(crate) fn kind(&self, name: &str) -> Option<Kind> {
+        let config = self.config()?;
+        Some(address::kind(name, &config, &self.0.ssh.hosts()))
+    }
+
     pub(crate) fn config(&self) -> Option<Config> {
         self.table().config.clone()
     }

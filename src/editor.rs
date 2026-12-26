@@ -12,7 +12,7 @@ use crate::{
     },
     recovery::catalog::registry::KeptElsewhere,
     spool::Spool,
-    ssh::connections::{Connections, Hold},
+    ssh::connections::Hold,
     syntax,
     text::{
         self, Checkpoints, MAX_SELECTIONS, Position, Reveal, Selections, Text, View, ViewRequest,
@@ -1023,6 +1023,7 @@ impl Editor {
                             coordinator = coordinator.with_retention(store);
                         }
                         coordinator.shared = shared;
+                        coordinator.servers = servers::Servers::new(startup.connections.clone());
                         if coordinator.shared.is_some()
                             && let Err(error) = coordinator.start_file_monitor()
                         {
@@ -1363,6 +1364,8 @@ struct Coordinator {
     retention: Option<Retention>,
     shared: Option<shared::Shared>,
     monitor: Option<Monitor>,
+    /// The same for the file of a server that is on screen.
+    server_monitor: Option<Monitor>,
     /// Folder-panel deletions running on their own threads.
     deletions: Vec<shared::Deletion>,
     clipboard: Option<Arc<Spool>>,
@@ -1416,14 +1419,19 @@ enum Replacement<'a> {
 
 impl Coordinator {
     fn start_file_monitor(&mut self) -> Result<(), Error> {
-        let monitor = self
-            .service
-            .reserve_interaction(1 << 20)
-            .and_then(|permit| Ok(Monitor::new(permit)?))
-            .map_err(|error| {
-                std::io::Error::other(format!("Cannot start the file monitor: {error}"))
-            })?;
+        let start = |on_server| {
+            let permit = self.service.reserve_interaction(1 << 20)?;
+            Ok::<_, Error>(Monitor::new(permit, on_server)?)
+        };
+        let started = start(false).and_then(|monitor| {
+            let on_server = self.servers.are_there().then(|| start(true)).transpose()?;
+            Ok((monitor, on_server))
+        });
+        let (monitor, on_server) = started.map_err(|error| {
+            std::io::Error::other(format!("Cannot start the file monitor: {error}"))
+        })?;
         self.monitor = Some(monitor);
+        self.server_monitor = on_server;
         Ok(())
     }
 
@@ -1475,6 +1483,7 @@ impl Coordinator {
             retention: None,
             shared: None,
             monitor: None,
+            server_monitor: None,
             deletions: Vec::new(),
             clipboard: None,
             cut_clipboard: None,
@@ -1508,10 +1517,14 @@ impl Coordinator {
     /// Process lifecycle commands and asynchronous results in admission order.
     fn run(mut self, launch_directory: PathBuf, startup: crate::stream::Startup) {
         self.launch_directory = launch_directory.clone();
-        if let Err(error) = self.attach_startup(
-            startup.source.is_some() || !startup.paths.is_empty() || !startup.urls.is_empty(),
-            startup.folder.clone(),
-        ) {
+        let attached = match startup.on_server {
+            Some(files) => self.start_on_server(files),
+            None => self.attach_startup(
+                startup.source.is_some() || !startup.paths.is_empty() || !startup.urls.is_empty(),
+                startup.folder,
+            ),
+        };
+        if let Err(error) = attached {
             self.event(Event::ProfileUnavailable(error.to_string()));
             self.stop.store(true, Ordering::Release);
             self.close();
@@ -1588,11 +1601,14 @@ impl Coordinator {
         // the bound abandons.
         self.capture_threads
             .wait(std::time::Instant::now() + CAPTURE_EXIT_WAIT);
+        std::mem::take(&mut self.servers).shutdown();
         let shutdown = self.service.shutdown();
         self.syntax.shutdown(&self.view_cancel.syntax);
         self.search.shutdown();
-        if let Some(monitor) = self.monitor.take() {
-            monitor.shutdown();
+        for monitor in [self.monitor.take(), self.server_monitor.take()] {
+            if let Some(monitor) = monitor {
+                monitor.shutdown();
+            }
         }
         if let Some(retention) = self.retention.take()
             && let Some(worker) = retention.service.shutdown()
@@ -4342,10 +4358,8 @@ mod tests {
             Editor::with_options(
                 directory.path().to_path_buf(),
                 crate::stream::Startup {
-                    folder: None,
-                    urls: Vec::new(),
                     paths: vec![path.clone()],
-                    source: None,
+                    ..Default::default()
                 },
                 crate::recovery::Store::open(crate::recovery::Options {
                     root: profile.clone(),

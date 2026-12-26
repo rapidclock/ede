@@ -36,6 +36,7 @@ mod notice;
 pub(crate) mod question;
 pub(crate) mod recovery;
 pub(crate) mod search;
+mod servers;
 pub(crate) mod sessions;
 pub(crate) mod settings_ui;
 pub(crate) mod tab_menu;
@@ -470,6 +471,11 @@ pub(crate) struct AppState {
     /// Runs the system's `ssh`. `None` in tests that have none: nothing about
     /// SSH is asked or checked then.
     pub(crate) ssh: Option<crate::ssh::Ssh>,
+    /// The connections to servers, shared with the editor. `None` in tests that
+    /// use no servers.
+    pub(crate) connections: Option<crate::ssh::connections::Connections>,
+    /// The settings that the connections have, by their generation.
+    configured: Option<u64>,
     pub(crate) settings_generation: u64,
     clipboard_epoch: u64,
     pub(crate) desktop_clipboard: Option<Arc<Backend>>,
@@ -598,6 +604,8 @@ impl AppState {
             settings: settings::Service::default(),
             settings_ui: None,
             ssh: None,
+            connections: None,
+            configured: None,
             settings_generation: 0,
             clipboard_epoch: 0,
             desktop_clipboard: None,
@@ -2480,6 +2488,7 @@ impl AppState {
             self.dirty = true;
         }
         self.poll_ssh();
+        self.poll_servers();
         self.poll_questions();
         self.save_line_numbers();
         let save_state = self.settings.save_state();

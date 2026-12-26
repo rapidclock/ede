@@ -152,7 +152,13 @@ fn copy_report(name: &str, path: &str, result: thread::Result<document::SaveRepo
     let error = report.error.unwrap_or(Error::CorruptStorage);
     match report.outcome {
         SaveOutcome::Saved => done,
-        SaveOutcome::NotCommitted => format!("Could not save a copy of {name}: {error}"),
+        SaveOutcome::NotCommitted => {
+            let reason = match error {
+                Error::SaveConflict => format!("{path} already exists"),
+                error => error.to_string(),
+            };
+            format!("Could not save a copy of {name}: {reason}")
+        }
         SaveOutcome::CommittedDurabilityUncertain => {
             format!("{done}; durability uncertain: {error}")
         }

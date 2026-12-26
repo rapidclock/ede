@@ -108,6 +108,16 @@ pub(crate) struct Address {
     pub path: Option<PathBuf>,
 }
 
+/// Its server, as it was typed.
+impl fmt::Display for Address {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.server(Kind::Other).fmt(f)
+    }
+}
+
+/// What an address without a path gets.
+pub(crate) const NO_PATH: &str = "No path given. Opening a server folder comes in a later version.";
+
 impl Address {
     pub(crate) fn server(&self, kind: Kind) -> Server {
         Server {

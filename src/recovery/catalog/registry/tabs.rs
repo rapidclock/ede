@@ -14,6 +14,7 @@ use crate::{
         },
         check_cancel, document_error, private_open,
     },
+    ssh::address::Server,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -266,6 +267,22 @@ impl Registry {
         let absent = sessions.iter().copied();
         let absent = absent.filter(|id| rows.session(*id).is_none()).collect();
         Ok((absent, present(rows, ids)))
+    }
+
+    /// The servers that sessions are on, each once.
+    pub(crate) fn servers(&self) -> io::Result<Vec<Server>> {
+        let catalog = self.catalog.observe()?;
+        let mut servers: Vec<Server> = Vec::new();
+        for server in catalog
+            .records()
+            .sessions()
+            .filter_map(|session| session.server.as_ref())
+        {
+            if !servers.iter().any(|known| known.is_same(server)) {
+                servers.push(server.clone());
+            }
+        }
+        Ok(servers)
     }
 
     /// Return the session allocated by this generation, even after a later rename.

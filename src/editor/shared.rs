@@ -186,6 +186,9 @@ struct Observation {
     /// Parked sessions that no longer exist, and the current rows of their
     /// local tabs. Only checked when the catalog changed.
     departed: (Vec<Id>, Vec<CatalogTab>),
+    /// The servers that sessions are on. Only read when the catalog changed
+    /// and this window uses one.
+    servers: Option<Vec<Server>>,
 }
 
 /// The startup refusal for a recovery profile. It names the root, since
@@ -323,7 +326,7 @@ impl Shared {
     /// Observe the catalog again soon, and follow all of it even if its
     /// generation was seen before: the row a publication returned is as old as
     /// that publication, and a peer may have placed the tab elsewhere since.
-    fn refresh_after_publication(&mut self) {
+    pub(super) fn refresh_after_publication(&mut self) {
         self.observation = None;
         self.generation = None;
         self.due = Instant::now();
@@ -1707,8 +1710,12 @@ impl Coordinator {
                 Ok(Observation {
                     view,
                     departed: (absent, rows),
+                    servers,
                 }) => {
                     shared.failures = 0;
+                    if let Some(servers) = servers {
+                        self.keep_servers(&servers);
+                    }
                     changed |= self.follow_parked_renames(&rows)?;
                     changed |= self.release_departed(&absent, rows)?;
                     if let Some(view) = view
@@ -1785,6 +1792,7 @@ impl Coordinator {
             let (parked, rows) = self.parked_rows();
             let shared = self.shared.as_mut().expect("the profile remains loaded");
             let mut generation = shared.generation;
+            let uses_servers = self.servers.are_used();
             let events = self.events.clone();
             shared.observation = Some(shared.profile.submit(move |registry| {
                 if !settle(registry)? {
@@ -1801,7 +1809,12 @@ impl Coordinator {
                 } else {
                     Default::default()
                 };
-                Ok(Observation { view, departed })
+                let read = view.is_some() && uses_servers;
+                Ok(Observation {
+                    view,
+                    departed,
+                    servers: read.then(|| registry.servers()).transpose()?,
+                })
             })?);
             shared.due = Instant::now() + POLL;
         }

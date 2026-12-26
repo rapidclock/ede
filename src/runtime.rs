@@ -188,9 +188,14 @@ pub(crate) fn run(
         ingress,
     };
     let urls = launch.documents.urls.clone();
+    let connections = crate::ssh::connections::Connections::new(ssh.clone());
+    let documents = crate::stream::Startup {
+        connections: Some(connections.clone()),
+        ..launch.documents
+    };
     let mut editor = Editor::new(
         launch.directory.clone(),
-        launch.documents,
+        documents,
         launch.recovery,
         launch.syntax_program,
         launch
@@ -206,6 +211,7 @@ pub(crate) fn run(
     app.desktop_clipboard = launch.desktop_clipboard;
     app.config_location = launch.config;
     app.ssh = Some(ssh.clone());
+    app.connections = Some(connections);
     app.settings.startup(&app.config_location);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         event_loop_impl(&mut host, inbox, Some(&mut editor), Some(&picker), &mut app)
@@ -960,12 +966,7 @@ mod tests {
         .unwrap();
         let mut editor = Editor::new(
             root.path().to_owned(),
-            crate::stream::Startup {
-                folder: None,
-                urls: Vec::new(),
-                paths: Vec::new(),
-                source: None,
-            },
+            crate::stream::Startup::default(),
             store,
             None,
             None,
@@ -1010,12 +1011,7 @@ mod tests {
         .unwrap();
         Editor::new(
             root.to_owned(),
-            crate::stream::Startup {
-                folder: None,
-                urls: Vec::new(),
-                paths: Vec::new(),
-                source: None,
-            },
+            crate::stream::Startup::default(),
             store,
             None,
             None,
@@ -1468,12 +1464,7 @@ mod tests {
             .unwrap();
             let mut editor = Editor::with_options(
                 root.path().to_owned(),
-                crate::stream::Startup {
-                    folder: None,
-                    urls: Vec::new(),
-                    paths: Vec::new(),
-                    source: None,
-                },
+                crate::stream::Startup::default(),
                 store,
                 None,
                 None,
@@ -1583,12 +1574,7 @@ mod tests {
         .unwrap();
         let mut editor = Editor::new(
             root.path().to_owned(),
-            crate::stream::Startup {
-                folder: None,
-                urls: Vec::new(),
-                paths: Vec::new(),
-                source: None,
-            },
+            crate::stream::Startup::default(),
             store,
             None,
             None,
@@ -2495,8 +2481,6 @@ mod tests {
         let mut bridge = Editor::with_options(
             root.path().into(),
             crate::stream::Startup {
-                folder: None,
-                urls: Vec::new(),
                 paths: vec![path, other],
                 ..Default::default()
             },

@@ -22,6 +22,7 @@ use crate::{
         connections::{Connections, Hold, State},
         files::{self, Files},
     },
+    stream::OnServer,
 };
 use std::{io, sync::atomic::AtomicU64};
 
@@ -51,6 +52,16 @@ impl<T: Send + 'static> Task<T> {
     fn result(&mut self) -> Option<Result<T, Error>> {
         let worker = self.worker.take_if(|worker| worker.is_finished())?;
         Some(worker.join().unwrap_or(Err(Error::CorruptStorage)))
+    }
+}
+
+impl<T> Task<T> {
+    /// End it, and wait until it has given up what it uses.
+    fn stop(mut self) {
+        self.cancel.cancel();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -145,7 +156,12 @@ impl Servers {
         self.holds.get(place)
     }
 
-    fn state(&self, server: &Server) -> State {
+    /// Whether the window can use servers at all.
+    pub(super) fn are_there(&self) -> bool {
+        self.connections.is_some()
+    }
+
+    pub(super) fn state(&self, server: &Server) -> State {
         let mut holds = self.holds.iter();
         let hold = holds.find(|hold| hold.server().is_same(server));
         hold.map_or(State::New, Hold::state)
@@ -155,15 +171,9 @@ impl Servers {
         self.downloads.iter().find(|download| download.tab == tab)
     }
 
-    /// Let go of the servers that no session is on any more.
-    pub(super) fn keep(&mut self, servers: &[Server]) {
-        let looks = &self.looks;
-        self.holds.retain(|hold| {
-            servers.iter().any(|server| hold.server().is_same(server))
-                || looks.iter().any(|look| look.hold == *hold)
-        });
-        let holds = &self.holds;
-        self.connected.retain(|hold| holds.contains(hold));
+    /// Whether the window uses one now.
+    pub(super) fn are_used(&self) -> bool {
+        !self.holds.is_empty()
     }
 }
 
@@ -196,14 +206,30 @@ fn amount(done: u64, total: u64) -> String {
     };
     let tenths = |bytes: u64| bytes * 10 / unit;
     let whole = |tenths: u64| format!("{}.{}", tenths / 10, tenths % 10);
-    let total = match total.div_ceil(unit) {
-        total if total < 10 => whole(tenths(unit * total)),
-        total => total.to_string(),
+    let total = if total < 10 * unit {
+        // A small one that is not empty is not 0.0.
+        whole((total * 10).div_ceil(unit))
+    } else {
+        total.div_ceil(unit).to_string()
     };
     format!("{} of {total} {name}", whole(tenths(done)))
 }
 
 impl Coordinator {
+    /// Let go of the connections that nothing needs any more: `servers` are
+    /// those that sessions are on.
+    pub(super) fn keep_servers(&mut self, servers: &[Server]) {
+        let here = self.session_server();
+        let saving = self.saving.iter().map(|save| &save.intent);
+        let saves = saving.chain(&self.saves);
+        let mut needed: Vec<&Server> = servers.iter().chain(here.as_deref()).collect();
+        needed.extend(saves.filter_map(|intent| intent.server.as_deref()));
+        needed.extend(self.servers.looks.iter().map(|look| look.hold.server()));
+        let is_needed = |hold: &Hold| needed.iter().any(|server| hold.server().is_same(server));
+        self.servers.holds.retain(is_needed);
+        self.servers.connected.retain(is_needed);
+    }
+
     /// The server that the session on screen is on.
     pub(super) fn session_server(&self) -> Option<Arc<Server>> {
         Some(Arc::new(self.shared.as_ref()?.server()?.clone()))
@@ -272,6 +298,26 @@ impl Coordinator {
         };
         self.log_in(&server)?;
         self.load(id)
+    }
+
+    /// Begin on a new session for the files of a server that were named at
+    /// launch, and open them.
+    pub(super) fn start_on_server(&mut self, files: OnServer) -> Result<(), Error> {
+        let connections = self.servers.connections.clone();
+        let connections = connections.ok_or(Error::InvalidRange)?;
+        // The settings are being read, and say what the server's name means.
+        let kind = loop {
+            match connections.kind(&files.address.name) {
+                Some(kind) => break kind,
+                None if self.stop.load(Ordering::Acquire) => return Err(Error::Closed),
+                None => thread::sleep(Duration::from_millis(1)),
+            }
+        };
+        let server = files.address.server(kind);
+        self.create_and_attach(String::new(), None, Some(server.clone()))?;
+        let made = self.session_scope();
+        self.open_on_server(connections.hold(&server), files.paths, made);
+        Ok(())
     }
 
     /// Open files of a server for the user. They come into the session on
@@ -709,6 +755,19 @@ impl Coordinator {
     }
 }
 
+impl Servers {
+    /// Stop everything that runs. The connections end with their holds.
+    pub(super) fn shutdown(self) {
+        let looks = self.looks.into_iter().filter_map(|look| look.task);
+        looks.for_each(Task::stop);
+        for download in self.downloads {
+            if let Stage::Running(task) = download.stage {
+                task.stop();
+            }
+        }
+    }
+}
+
 /// Where `path` leads to on a server, if that is a file.
 fn find(files: &Files, path: &Path, cancel: &Cancellation) -> Result<PathBuf, Error> {
     let stop: files::Stop = &|| cancel.is_cancelled();
@@ -727,3 +786,6 @@ pub(super) fn server_error_message(server: &Server, path: &Path, error: &Error) 
         server.name
     )
 }
+
+#[cfg(test)]
+mod tests;

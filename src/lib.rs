@@ -39,6 +39,7 @@ mod text;
 mod ui;
 mod working_folder;
 
+use ssh::address;
 use std::{
     fmt, io,
     panic::{self, AssertUnwindSafe},
@@ -157,6 +158,7 @@ pub fn run_launch_with_config(
             code: 2,
         });
     }
+    let startup = split_startup(&paths, follow.as_deref())?;
     let folder = startup_folder(&paths, follow.as_deref(), terminal_input)?;
     terminal::validate_output()?;
     let (terminal, source) = if terminal_input {
@@ -188,12 +190,11 @@ pub fn run_launch_with_config(
     let (_sender, inbox) = status::mailbox();
     let startup = match folder {
         Some(folder) => stream::Startup {
-            paths: Vec::new(),
-            urls: Vec::new(),
             source,
             folder: Some(folder),
+            ..stream::Startup::default()
         },
-        None => split_startup(paths, source),
+        None => stream::Startup { source, ..startup },
     };
     run_validated(inbox, startup, executable, terminal, safe)
 }
@@ -214,7 +215,9 @@ fn startup_folder(
         code: 2,
     };
     let is_folder = |path: &Path| {
-        !is_url_argument(path.as_os_str()) && std::fs::metadata(path).is_ok_and(|m| m.is_dir())
+        !is_url_argument(path.as_os_str())
+            && !address::is_address(path.as_os_str())
+            && std::fs::metadata(path).is_ok_and(|m| m.is_dir())
     };
     let folder_usage = || usage("a folder cannot be opened with piped input or --follow");
     if follow.is_some_and(is_folder) {
@@ -253,20 +256,54 @@ fn is_url_argument(argument: &std::ffi::OsStr) -> bool {
         })
 }
 
-/// Separate URL arguments from local paths, preserving each group's order.
-fn split_startup(arguments: Vec<PathBuf>, source: Option<stream::Source>) -> stream::Startup {
-    let (urls, paths): (Vec<_>, Vec<_>) = arguments
-        .into_iter()
-        .partition(|path| is_url_argument(path.as_os_str()));
-    stream::Startup {
-        folder: None,
-        paths,
-        urls: urls
-            .into_iter()
-            .map(|url| url.to_string_lossy().into_owned())
-            .collect(),
-        source,
+/// Separate HTTP(S) addresses, files of a server and files of this computer,
+/// each in the order in which they came. The files have to be on one computer.
+fn split_startup(arguments: &[PathBuf], follow: Option<&Path>) -> Result<stream::Startup, Failure> {
+    let refuse = |message: String| Failure { message, code: 2 };
+    if follow.is_some_and(|path| address::is_address(path.as_os_str())) {
+        let message = "following a file on a server comes in a later version";
+        return Err(refuse(message.into()));
     }
+    let mut startup = stream::Startup::default();
+    for argument in arguments {
+        if is_url_argument(argument.as_os_str()) {
+            startup.urls.push(argument.to_string_lossy().into_owned());
+            continue;
+        }
+        if !address::is_address(argument.as_os_str()) {
+            startup.paths.push(argument.clone());
+            continue;
+        }
+        let mut address = address::parse(argument.as_os_str()).map_err(refuse)?;
+        let path = address.path.take();
+        let path = path.ok_or_else(|| refuse(address::NO_PATH.into()))?;
+        match &mut startup.on_server {
+            None => {
+                startup.on_server = Some(stream::OnServer {
+                    address,
+                    paths: vec![path],
+                });
+            }
+            Some(on_server) if on_server.address == address => on_server.paths.push(path),
+            Some(on_server) => {
+                return Err(refuse(format!(
+                    "files on {} and on {address} cannot be opened together; start ede once for each",
+                    on_server.address
+                )));
+            }
+        }
+    }
+    if let Some(on_server) = startup
+        .on_server
+        .as_ref()
+        .filter(|_| !startup.paths.is_empty())
+    {
+        return Err(refuse(format!(
+            "files on this computer and on {} cannot be opened together; start ede once for each",
+            on_server.address
+        )));
+    }
+    Ok(startup)
 }
 
 /// Raise the process's soft limit toward [`DESCRIPTOR_TARGET`], when permitted,
@@ -296,10 +333,8 @@ fn run_session(
     run_validated(
         inbox,
         stream::Startup {
-            urls: Vec::new(),
             paths,
-            source: None,
-            folder: None,
+            ..stream::Startup::default()
         },
         executable,
         UnixTerminal::default(),
@@ -392,23 +427,60 @@ mod tests {
     /// URL arguments are detected by scheme; `./` keeps a URL-like name local.
     #[test]
     fn startup_separates_url_arguments_from_paths() {
-        let startup = split_startup(
-            [
-                "a.txt",
-                "HTTPS://example.com/x.rs",
-                "./http://not-a-url",
-                "http://h/",
-                "ftp://f",
-            ]
-            .map(PathBuf::from)
-            .to_vec(),
-            None,
-        );
+        let arguments = [
+            "a.txt",
+            "HTTPS://example.com/x.rs",
+            "./http://not-a-url",
+            "http://h/",
+            "ftp://f",
+        ];
+        let startup = split_startup(&arguments.map(PathBuf::from), None).unwrap();
         assert_eq!(
             startup.paths,
             ["a.txt", "./http://not-a-url", "ftp://f"].map(PathBuf::from)
         );
         assert_eq!(startup.urls, ["HTTPS://example.com/x.rs", "http://h/"]);
+    }
+
+    /// C4: the files that are named together are on one computer, and an address
+    /// that is wrong is refused before anything starts.
+    #[test]
+    fn startup_takes_the_files_of_one_server() {
+        let split = |arguments: &[&str]| {
+            let arguments: Vec<_> = arguments.iter().map(PathBuf::from).collect();
+            split_startup(&arguments, None)
+        };
+        let startup = split(&["ssh://rt@web1/a", "https://h/", "SSH://rt@web1/b c"]).unwrap();
+        let on_server = startup.on_server.unwrap();
+        assert_eq!(on_server.address.to_string(), "rt@web1");
+        assert_eq!(on_server.paths, ["/a", "/b c"].map(PathBuf::from));
+        assert_eq!(startup.urls, ["https://h/"]);
+        let together = "cannot be opened together; start ede once for each";
+        for (arguments, expected) in [
+            (
+                &["a.txt", "ssh://web1/a"][..],
+                format!("files on this computer and on web1 {together}"),
+            ),
+            (
+                &["ssh://web1/a", "ssh://db1:2222/a"],
+                format!("files on web1 and on db1:2222 {together}"),
+            ),
+            (
+                &["ssh://web1/a", "ssh://rt@web1/a"],
+                format!("files on web1 and on rt@web1 {together}"),
+            ),
+            (
+                &["ssh://web1:0/a"],
+                "Not an ssh:// address: the port must be 1 to 65535".into(),
+            ),
+            (&["ssh://web1"], address::NO_PATH.into()),
+        ] {
+            let refused = split(arguments).err().unwrap();
+            assert_eq!((refused.message, refused.code), (expected, 2));
+        }
+        let follow = split_startup(&[], Some(Path::new("ssh://web1/log"))).err();
+        let expected = "following a file on a server comes in a later version";
+        assert_eq!(follow.unwrap().message, expected);
     }
 
     /// Force restoration failures to verify diagnostics preserve the primary cause and exit code.
