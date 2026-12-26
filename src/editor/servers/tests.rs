@@ -1923,7 +1923,7 @@ fn a_save_of_the_same_text_is_no_failure() {
         (true, Some(2)),
     ] {
         let what = format!("{is_cut} {name:?}");
-        let path = name.map(|name| setup.remote.path(&format!("copy{name}.txt")));
+        let path = name.map(|name| setup.remote.path(format!("copy{name}.txt")));
         window.connections.pass(Duration::from_secs(60));
         window.local.poll_background();
         window.results();

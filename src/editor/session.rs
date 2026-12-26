@@ -2066,7 +2066,7 @@ impl Coordinator {
             if let Some(snapshot) = waiting {
                 // The document keeps the text of a save to a server. That can
                 // wait for longer than a snapshot may be held.
-                intent.captured = Some(snapshot).filter(|_| intent.kept.is_none());
+                intent.captured = intent.kept.is_none().then_some(snapshot);
                 // Say so once; a retry leaves any newer message alone.
                 let text = "Waiting for another save to finish";
                 if intent.told != text

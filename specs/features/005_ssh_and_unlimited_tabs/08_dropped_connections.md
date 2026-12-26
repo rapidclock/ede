@@ -559,6 +559,30 @@ Added to those that the stage asks for:
 | A closing Session keeps the mark of a cut-off save | `a_session_with_a_new_tab_that_waits_can_be_closed` |
 | A save says that it waits before the drop is told | `a_session_with_a_cut_off_save_can_be_closed`, in 2 of 40 runs: the two moments are close |
 
+For what the reviews found:
+
+| Fault | Tests that failed |
+| --- | --- |
+| The focus goes from Save to Discard when the connection drops | `a_drop_during_the_quit_question_discards_nothing` |
+| A question waits for the server | `save_in_a_question_does_not_wait_for_the_server`, `a_new_tab_that_waits_holds_up_nothing` |
+| The plan to close a Session stays after its question | `a_save_that_stops_the_close_gives_up_its_plan` (`src/app/closing.rs`) |
+| A path that is typed does not wait | `a_path_waits_for_the_server` |
+| The login of a closed dialog goes on | `a_login_of_a_dialog_ends_with_it`, `a_first_login_of_a_dialog_ends_with_it`, `a_login_ends_with_open_remote` |
+| It ends also when somebody else needs it | `a_login_of_a_dialog_ends_with_it` |
+| The schedule does not go on after it | The same |
+| The end of a first login is not told | `the_end_of_a_first_login_is_told`, `a_first_login_by_command_is_told` |
+| A drop in the sleep goes on with the old schedule | `a_sleep_soon_after_a_reconnect_starts_over` |
+| A new Tab with a waiting save is not stored | `a_new_tab_that_waits_is_stored` |
+| A long name hides the state | `a_long_session_name_leaves_room_for_its_state` |
+| A Tab without a file has the words of one with a file | `a_new_tab_that_waits_holds_up_nothing` |
+| Saves of the same text share it | `a_save_of_the_same_text_is_no_failure`, `a_text_that_a_save_waits_with_stays` |
+| A save that waits for its turn does not notice the drop | `a_save_that_waits_for_its_turn_leaves_no_file` |
+| It holds the document | `a_save_that_waits_twice_holds_up_no_typing` |
+| The file is not looked at again after the comparison | `a_file_that_changes_during_the_look_is_a_conflict` |
+| A Save As takes the place of a cut-off save | `a_save_of_the_same_text_is_no_failure` |
+| A new Tab is asked for its name again | `a_new_tab_is_saved_again_after_a_cut` |
+| That a save was given up is not told | `a_save_that_is_given_up_waits_no_more` |
+
 ### Regression
 
 REGRESSION
