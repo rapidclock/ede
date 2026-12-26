@@ -320,6 +320,9 @@ impl Program {
     fn words(&self, line: &str) -> String {
         let mut line = line.to_owned();
         for (text, word) in &self.words {
+            // What stands at the other end of the line keeps its place.
+            let width = text.chars().count();
+            line = line.replace(&format!("{text}  "), &format!("{word:<width$}  "));
             line = line.replace(text, word);
         }
         line
@@ -642,7 +645,7 @@ fn open_remote_opens_a_file_that_is_saved_there() {
         dialog[end..end + 4],
         [
             "──────────────────────────────────────────────────────────────────────",
-            " Server web1  ACCOUNT                           [Change]",
+            " Server web1  ACCOUNT                                        [Change]",
             " Path   HOME/",
             " [Up]                                                 [Open] [Cancel]",
         ]
