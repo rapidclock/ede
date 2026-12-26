@@ -785,7 +785,7 @@ impl<'a> Attempt<'a> {
     /// Send what `ssh` takes now. True when more is left.
     fn send(&mut self, client: &mut Client) -> bool {
         while let Some(input) = &self.input {
-            let bytes = client.to_send();
+            let bytes = client.outgoing();
             if bytes.is_empty() {
                 return false;
             }

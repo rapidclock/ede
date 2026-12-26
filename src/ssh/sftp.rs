@@ -334,7 +334,7 @@ impl Client {
 
     /// The bytes that the server has to be sent next. Empty when there is
     /// nothing to send now.
-    pub(super) fn to_send(&mut self) -> &[u8] {
+    pub(super) fn outgoing(&mut self) -> &[u8] {
         if self.sent == self.packets.len() {
             self.packets.clear();
             self.sent = 0;
@@ -362,7 +362,7 @@ impl Client {
         &self.packets[self.sent..]
     }
 
-    /// The first `count` bytes of [`Self::to_send`] are on their way.
+    /// The first `count` bytes of [`Self::outgoing`] are on their way.
     pub(super) fn sent(&mut self, count: usize) {
         self.sent += count;
         self.moved = Instant::now();
@@ -547,7 +547,8 @@ impl<'a> Reader<'a> {
         }
         if flags & HAS_MORE != 0 {
             for _ in 0..self.number()? {
-                (self.text()?, self.text()?);
+                self.text()?;
+                self.text()?;
             }
         }
         Ok(attributes)
@@ -766,7 +767,7 @@ mod tests {
     fn send_all(client: &mut Client) -> Vec<u8> {
         let mut all = Vec::new();
         loop {
-            let some = client.to_send().to_vec();
+            let some = client.outgoing().to_vec();
             if some.is_empty() {
                 return all;
             }

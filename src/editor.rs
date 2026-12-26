@@ -1605,10 +1605,9 @@ impl Coordinator {
         let shutdown = self.service.shutdown();
         self.syntax.shutdown(&self.view_cancel.syntax);
         self.search.shutdown();
-        for monitor in [self.monitor.take(), self.server_monitor.take()] {
-            if let Some(monitor) = monitor {
-                monitor.shutdown();
-            }
+        let monitors = [self.monitor.take(), self.server_monitor.take()];
+        for monitor in monitors.into_iter().flatten() {
+            monitor.shutdown();
         }
         if let Some(retention) = self.retention.take()
             && let Some(worker) = retention.service.shutdown()
