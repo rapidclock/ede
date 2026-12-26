@@ -1,6 +1,7 @@
 //! Folders of a server: how they are opened, and the panel that shows them.
 
 use super::{dropped::SECOND, *};
+use crate::ssh::files::Step;
 
 impl Program {
     /// The lines of the folder panel, without the blanks at their ends: the
@@ -311,4 +312,261 @@ fn the_panel_of_a_saved_session_asks_first() {
     fs::rename(&away, &site).unwrap();
     ede.click("[Retry]");
     ede.sees_tree(&tree);
+}
+
+impl Program {
+    /// Give the name field this text and send it.
+    fn name_it(&mut self, name: &str) {
+        let all = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        self.give(Input::Key(all));
+        self.write(name);
+        self.press(KeyCode::Enter);
+    }
+}
+
+/// C5, C6, C7 and C15: new entries, another name and Delete, from the panel.
+#[test]
+fn the_panel_changes_a_folder_of_a_server() {
+    changes_a_folder(WIDE);
+}
+
+#[test]
+fn a_narrow_panel_changes_a_folder_of_a_server() {
+    changes_a_folder(NARROW);
+}
+
+fn changes_a_folder(size: (u16, u16)) {
+    let Some(desk) = Desk::new() else { return };
+    let site = desk.remote.path("site");
+    fs::create_dir_all(site.join("logs/old")).unwrap();
+    fs::create_dir_all(desk.remote.path("outside")).unwrap();
+    for file in ["logs/a", "logs/old/b", "logs/old/c", "z"] {
+        desk.remote.write(&format!("site/{file}"), b"text\n");
+    }
+    desk.remote.write("outside/kept", b"");
+    std::os::unix::fs::symlink("../outside", site.join("way")).unwrap();
+    let mut ede = desk.start_in(size);
+    ede.open_site(&desk);
+    ede.sees_tree(&["> logs", "> way →", "- z"]);
+
+    // Something new comes to where the selected entry is.
+    ede.click_row("z", 1);
+    ede.command(Command::NewFolderFile);
+    ede.name_it("logs");
+    ede.sees("logs already e");
+    ede.name_it("a.txt");
+    ede.sees_tree(&["> logs", "> way →", "- a.txt", "- z"]);
+    ede.sees("a.txt");
+    ede.until("not opened", |_| ede.lines()[0].contains("a.txt"));
+    assert_eq!(fs::read(site.join("a.txt")).unwrap(), b"");
+    ede.command(Command::FocusFolderPanel);
+    ede.click_row("a.txt", 1);
+    ede.command(Command::RenameFolderEntry);
+    ede.name_it("notes.txt");
+    ede.sees_tree(&["> logs", "> way →", "- notes.txt", "- z"]);
+    ede.until("does not follow", |_| ede.lines()[0].contains("notes.txt"));
+    ede.command(Command::NewFolderDirectory);
+    ede.name_it("docs");
+    ede.sees_tree(&["v docs", "> logs", "> way →", "- notes.txt", "- z"]);
+    assert!(site.join("docs").is_dir() && site.join("notes.txt").is_file());
+
+    // Each kind of entry has its question, and Cancel is the answer that
+    // Enter gives.
+    for (row, expected) in [
+        (
+            "logs",
+            &[
+                "Delete the folder logs with 3 files and 1 folder?",
+                "HOME/site/logs",
+                "This cannot be undone.",
+            ][..],
+        ),
+        (
+            "notes.txt",
+            &[
+                "Delete the file notes.txt?",
+                "HOME/site/notes.txt",
+                "This cannot be undone.",
+            ],
+        ),
+        (
+            "way →",
+            &[
+                "Delete the link way?",
+                "HOME/site/way",
+                "Its target is not touched.",
+                "This cannot be undone.",
+            ],
+        ),
+    ] {
+        ede.click_row(row, 1);
+        ede.command(Command::DeleteFolderEntry);
+        ede.sees("[Delete]");
+        assert_eq!(ede.head().0, "Delete on web1");
+        let text = ede.dialog();
+        assert_eq!(&text[1..=expected.len()], expected);
+        assert!(ede.screen().contains(">Cancel<"), "{}", ede.screen());
+        ede.press(KeyCode::Enter);
+        ede.has_closed();
+    }
+    assert!(site.join("logs/old/b").exists());
+
+    // What is outside of the opened folder is said.
+    ede.click_row("way →", 2);
+    ede.sees_tree(&[
+        "v docs",
+        "> logs",
+        "v way →",
+        "  - kept",
+        "- notes.txt",
+        "- z",
+    ]);
+    ede.click_row("kept", 1);
+    ede.command(Command::DeleteFolderEntry);
+    ede.sees("[Delete]");
+    assert_eq!(ede.dialog()[2], "It is outside site, at HOME/outside/kept");
+    ede.click("[Delete]");
+    ede.sees("Deleted kept on web1.");
+    assert_eq!(
+        fs::read_dir(desk.remote.path("outside")).unwrap().count(),
+        0
+    );
+
+    ede.click_row("logs", 1);
+    ede.command(Command::DeleteFolderEntry);
+    ede.sees("[Delete]");
+    ede.click("[Delete]");
+    ede.sees("Deleted logs on web1.");
+    ede.sees_tree(&["v docs", "v way →", "- notes.txt", "- z"]);
+    assert!(!site.join("logs").exists());
+
+    // A tab with unsaved edits has the second question.
+    ede.click_row("notes.txt", 2);
+    ede.mouse(MouseEventKind::Down(MouseButton::Left), (50, 9));
+    ede.mouse(MouseEventKind::Up(MouseButton::Left), (50, 9));
+    ede.write("mine");
+    ede.sees("1 mine");
+    ede.click_row("notes.txt", 1);
+    ede.command(Command::DeleteFolderEntry);
+    ede.sees("[Delete]");
+    ede.click("[Delete]");
+    ede.sees("[Delete Anyway]");
+    let (title, line) = ede.head();
+    assert_eq!(title, "Unsaved edits");
+    assert_eq!(line, "Unsaved edits will be lost in 1 file:");
+    assert_eq!(ede.dialog()[2], "notes.txt in site");
+    ede.click("[Delete Anyway]");
+    ede.sees("Deleted notes.txt on web1.");
+    ede.sees("1 mine");
+    assert_eq!(fs::read_dir(&site).unwrap().count(), 3);
+}
+
+/// C2, C8 and C9: nothing is changed without a connection, and what had no
+/// answer is told. The window goes on all the while.
+#[test]
+fn the_panel_says_what_a_lost_connection_leaves() {
+    let Some(desk) = Desk::new() else { return };
+    let site = desk.remote.path("site");
+    fs::create_dir_all(site.join("logs")).unwrap();
+    for at in 0..300 {
+        desk.remote.write(&format!("site/logs/{at}"), b"");
+    }
+    desk.remote.write("site/notes.txt", b"\n");
+    let mut ede = desk.start();
+    ede.open_site(&desk);
+    ede.sees_tree(&["> logs", "- notes.txt"]);
+    ede.click_row("notes.txt", 1);
+
+    // A silent server was not asked for the folder yet. Keys do not wait.
+    desk.remote.server.freeze();
+    ede.command(Command::NewFolderDirectory);
+    ede.name_it("docs");
+    let key = Instant::now();
+    ede.press(KeyCode::Char('x'));
+    assert!(key.elapsed() < SECOND, "{:?}", key.elapsed());
+    ede.lose(&desk);
+    ede.sees_tree(&["> docs", "Not connected to web1", "> logs", "- notes.txt"]);
+    ede.press(KeyCode::Esc);
+    let refused = [
+        Command::NewFolderFile,
+        Command::NewFolderDirectory,
+        Command::RenameFolderEntry,
+        Command::DeleteFolderEntry,
+    ];
+    let refuses = |ede: &mut Program| {
+        for command in refused {
+            ede.command(Command::ToggleFolderPanel);
+            ede.command(Command::ToggleFolderPanel);
+            ede.command(command);
+            ede.sees("Not connected to web1");
+            assert!(!ede.has_dialog(), "{command:?}");
+            assert_eq!(ede.panel()[2..], ["> logs", "- notes.txt"]);
+        }
+    };
+    refuses(&mut ede);
+    desk.remote.server.come_back();
+    ede.connections.pass(ede.hold().next_try());
+    ede.until("not back", |_| ede.away().is_none());
+
+    // The answer is lost.
+    let files = ede.hold().files().unwrap();
+    let cut = files.clone();
+    files.at_each_step(move |step| {
+        if step == Step::Change {
+            cut.cut();
+        }
+        Ok(())
+    });
+    ede.click_row("notes.txt", 1);
+    ede.command(Command::NewFolderDirectory);
+    ede.name_it("docs");
+    ede.sees("Connection to web1 lost. ede checks later whether docs was");
+    ede.sees_tree(&["> logs", "- notes.txt"]);
+    desk.remote.server.go();
+    ede.tries_later();
+    desk.remote.server.come_back();
+    ede.connections.pass(ede.hold().next_try());
+    ede.sees("docs was not created");
+
+    // The connection ends in the middle of a deletion.
+    ede.click_row("logs", 1);
+    ede.command(Command::DeleteFolderEntry);
+    ede.sees("Delete the folder logs with 300 files and 0 folders?");
+    let files = ede.hold().files().unwrap();
+    let (cut, rounds) = (files.clone(), Mutex::new(0));
+    files.at_each_step(move |step| {
+        if step == Step::Check {
+            let mut rounds = rounds.lock().unwrap();
+            *rounds += 1;
+            if *rounds == 3 {
+                cut.cut();
+            }
+        }
+        Ok(())
+    });
+    ede.click("[Delete]");
+    ede.sees("Delete of logs was cut off after 64 entries. The rest is still on");
+    desk.remote.server.go();
+    ede.tries_later();
+    refuses(&mut ede);
+    desk.remote.server.come_back();
+    ede.connections.pass(ede.hold().next_try());
+    ede.until("not back", |_| ede.away().is_none());
+    ede.click_row("logs", 1);
+    ede.command(Command::DeleteFolderEntry);
+    ede.sees("Delete the folder logs with 236 files and 0 folders?");
+
+    // It ends while the dialog is open.
+    desk.remote.server.go();
+    ede.tries_later();
+    ede.click("[Delete]");
+    ede.sees("Not connected to web1");
+    ede.has_closed();
+    assert_eq!(fs::read_dir(site.join("logs")).unwrap().count(), 236);
+
+    // The user has disconnected it.
+    ede.command(Command::DisconnectServer);
+    ede.sees("(disconnected)");
+    refuses(&mut ede);
+    desk.remote.server.come_back();
 }

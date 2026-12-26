@@ -248,6 +248,7 @@ impl Window {
     fn told(&self) -> Vec<String> {
         let texts = self.inbox.try_iter().filter_map(|event| match event {
             Event::Notice(text)
+            | Event::Outcome(text)
             | Event::Failure(text)
             | Event::OpenFailed(text)
             | Event::Exported(text)

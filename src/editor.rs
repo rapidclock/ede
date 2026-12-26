@@ -692,6 +692,8 @@ pub(crate) enum Event {
     /// The connection to the server ended before that was known, with the text
     /// that says so. The answer comes once the server is back.
     FolderEntryLost(u64, String),
+    /// What became of a change on a server that the user no longer waits for.
+    Outcome(String),
     /// [`Action::SaveFolderPanel`] for this session failed in storage
     /// after the window dispatched it: the window keeps the panel state
     /// unsaved, so Quit or the next change saves it again.

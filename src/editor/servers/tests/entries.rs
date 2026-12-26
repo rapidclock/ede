@@ -108,7 +108,10 @@ impl Window {
                         assert_eq!(id, 7);
                         assert!(answer.replace(result).is_none());
                     }
-                    Event::Notice(text) | Event::OpenFailed(text) | Event::Failure(text) => {
+                    Event::Outcome(text)
+                    | Event::Notice(text)
+                    | Event::OpenFailed(text)
+                    | Event::Failure(text) => {
                         told.push(text);
                     }
                     _ => {}

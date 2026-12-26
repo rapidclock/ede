@@ -1258,6 +1258,9 @@ impl AppState {
         }
         match event {
             Event::ProfileUnavailable(message) | Event::Notice(message) => self.message(&message),
+            Event::Outcome(message) => {
+                self.show_outcome(StatusMessage::new(Severity::Info, &message));
+            }
             Event::MoveWaiting(gate, error) => {
                 if let Some(Modal::Sessions(dialog)) = &mut self.modal
                     && dialog

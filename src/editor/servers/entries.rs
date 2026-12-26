@@ -753,7 +753,7 @@ impl Coordinator {
                 self.follow_rename(affected, unconfirmed);
                 self.event(Event::FolderEntry(order.id, Ok(to.clone())));
                 if order.was_lost || self.session_scope() != order.session {
-                    self.event(Event::Notice(format!(
+                    self.event(Event::Outcome(format!(
                         "Renamed {} to {} on {}",
                         name_of(from),
                         name_of(to),
@@ -789,7 +789,7 @@ impl Coordinator {
         };
         let is_expected = !order.was_lost && self.session_scope() == order.session;
         if !is_expected {
-            self.event(Event::Notice(format!(
+            self.event(Event::Outcome(format!(
                 "Created {} on {}",
                 name_of(path),
                 order.server.name
@@ -809,7 +809,7 @@ impl Coordinator {
         self.event(Event::FolderEntry(order.id, Err(reason.clone())));
         // The panel that would say it is gone, or has gone on.
         if order.was_lost || self.session_scope() != order.session {
-            self.event(Event::Notice(reason));
+            self.event(Event::Outcome(reason));
         }
         None
     }

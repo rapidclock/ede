@@ -1848,7 +1848,13 @@ impl AppState {
                         for folder in listed {
                             panel.relist(&folder);
                         }
-                        self.show_notice(StatusMessage::new(Severity::Warning, &reason));
+                        let is_on_server = panel.is_on_server();
+                        let notice = StatusMessage::new(Severity::Warning, &reason);
+                        if is_on_server {
+                            self.show_outcome(notice);
+                        } else {
+                            self.show_notice(notice);
+                        }
                     }
                 }
             }
@@ -2085,7 +2091,7 @@ impl AppState {
         if edit.is_some() && self.focus == Some(Control::FolderName) {
             self.focus = Some(Control::FolderTree);
         }
-        self.message(message);
+        self.show_outcome(StatusMessage::new(Severity::Info, message));
         self.dirty = true;
     }
 

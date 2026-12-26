@@ -18,7 +18,7 @@ impl Program {
         self.connections.hold(&web1())
     }
 
-    fn away(&self) -> Option<Away> {
+    pub(super) fn away(&self) -> Option<Away> {
         self.connections.away(&web1())
     }
 

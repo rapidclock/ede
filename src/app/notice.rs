@@ -47,6 +47,10 @@ pub(super) struct Notices {
     /// Holds the row until the user's next deliberate input, news from the
     /// editor or another notice.
     notice: Option<StatusMessage>,
+    /// The notice says what became of something on a server. News of the
+    /// connection does not take its place: a connection that has dropped is back
+    /// after a moment, and nobody would have read it.
+    is_outcome: bool,
     /// What the editor said last, until a frame has shown it or, once another
     /// message has taken its place, until the user goes on from it.
     news: Option<News>,
@@ -126,6 +130,7 @@ impl Notices {
         self.news
             .take_if(|news| news.shown || news.status.text() == notice.text());
         self.notice = Some(notice);
+        self.is_outcome = false;
     }
 
     /// The user has gone on from what the row showed.
@@ -158,6 +163,20 @@ impl AppState {
     pub(crate) fn show_notice(&mut self, notice: StatusMessage) {
         self.notices.show(notice);
         self.refresh_status();
+    }
+
+    /// Show what became of something on a server that the user asked for.
+    pub(super) fn show_outcome(&mut self, notice: StatusMessage) {
+        self.show_notice(notice);
+        self.notices.is_outcome = true;
+    }
+
+    /// Show news of a connection, unless the row tells of something that was
+    /// done with it.
+    pub(super) fn connection_message(&mut self, text: &str) {
+        if self.notices.notice.is_none() || !self.notices.is_outcome {
+            self.message(text);
+        }
     }
 
     /// Whether the window's own notice is `text`.
@@ -278,6 +297,29 @@ mod tests {
         }
         app.input(Input::Text("x".into()), &layout);
         assert_eq!(app.status.text(), "Refreshed from disk");
+    }
+
+    /// What became of something on a server stays while the connection drops
+    /// and comes back, until the user goes on.
+    #[test]
+    fn an_outcome_outlasts_news_of_the_connection() {
+        let (mut app, layout) = window("Ready");
+        app.message("Opened site in a new Session on web1");
+        app.connection_message("Connection to web1 lost");
+        assert_eq!(app.status.text(), "Connection to web1 lost");
+        app.show_outcome(StatusMessage::new(Severity::Warning, NOTICE));
+        for text in ["Connection to web1 lost", "Reconnected to web1"] {
+            app.connection_message(text);
+            assert_eq!(app.status.text(), NOTICE);
+        }
+        app.input(Input::Text("x".into()), &layout);
+        app.connection_message("Reconnected to web1");
+        assert_eq!(app.status.text(), "Reconnected to web1");
+        // Everything else takes its place at once.
+        app.show_outcome(StatusMessage::new(Severity::Warning, NOTICE));
+        app.message("Saved notes.txt to web1");
+        app.connection_message("Reconnected to web1");
+        assert_eq!(app.status.text(), "Reconnected to web1");
     }
 
     /// N1: progress, `Ready` and the state of a live tab leave it.
