@@ -295,7 +295,7 @@ pub(super) struct SaveIntent {
     close_membership: Option<(u64, TabAuthority)>,
     /// The text captured when the save was first admitted but had to wait
     /// for the profile's file-save lock; the save writes this revision.
-    pub(super) captured: Option<Snapshot>,
+    captured: Option<Snapshot>,
     /// The tab's content was not at hand when the save was asked for: it waits
     /// until the tab has loaded.
     loads: bool,
@@ -1614,16 +1614,21 @@ impl Coordinator {
         }
         let loads = self.settling(id);
         let server = self.tabs.with_id(id).and_then(|tab| tab.server.clone());
+        // The file of a Save As that was cut off is that of the tab.
+        let mut queued = self.saves.iter().filter(|save| save.tab == id);
+        let named = queued.find_map(|save| save.destination.as_ref().filter(|_| save.was_cut));
+        let named = named.map(|(path, _)| path.clone());
+        let path = path.map(|path| absolute(&self.launch_directory, &path));
+        let path = path.filter(|path| !named.as_deref().is_some_and(|it| same_path(it, path)));
         let is_away = |server: &Server| self.servers.away(server).is_some();
-        if path.is_some() && server.as_deref().is_some_and(is_away) {
-            // It can wait for long. The new name takes the place of the old.
-            self.saves
-                .retain(|save| save.tab != id || !save.is_replaceable());
-        }
+        let is_away = server.as_deref().is_some_and(is_away);
+        // That can wait for long. The new name takes the place of the old.
+        let replaces = path.is_some() && is_away;
+        let is_replaced = |save: &SaveIntent| replaces && save.tab == id && save.is_replaceable();
         let state = self.state(id).ok_or(Error::Closed)?;
         let mut queued = self.saves.iter().filter(|save| save.tab == id);
         // One that was cut off is looked at first, and this one comes after it.
-        let pending = queued.any(|save| !save.was_cut);
+        let pending = queued.any(|save| !save.was_cut && !is_replaced(save));
         let running_as = self.running_save_as(id);
         let destination = if let Some(path) = path {
             if pending || running_as {
@@ -1631,8 +1636,12 @@ impl Coordinator {
                     "tab already has a queued save or running Save As",
                 ));
             }
-            let path = absolute(&self.launch_directory, &path);
-            if self.reserved(server.as_deref(), &path)
+            let goes_there = |save: &SaveIntent| {
+                let there = save.destination.as_ref();
+                there.is_some_and(|(there, _)| same_path(there, &path))
+            };
+            let mut replaced = self.saves.iter().filter(|save| is_replaced(save));
+            if (self.reserved(server.as_deref(), &path) && !replaced.any(goes_there))
                 || self.tabs.iter().any(|tab| {
                     tab.id != id
                         && is_same_computer(tab.server.as_deref(), server.as_deref())
@@ -1647,6 +1656,7 @@ impl Coordinator {
                 ));
             }
             let charge = self.reserve_path(&path)?;
+            self.saves.retain(|save| !is_replaced(save));
             Some((path.into(), charge))
         } else {
             if pending {
@@ -1663,9 +1673,7 @@ impl Coordinator {
                     None => Ok(()),
                 };
             }
-            // The file of a Save As that was cut off is that of the tab.
-            let named = |save: &SaveIntent| save.tab == id && save.destination.is_some();
-            if state.screen.path.is_none() && !running_as && !self.saves.iter().any(named) {
+            if state.screen.path.is_none() && !running_as && named.is_none() {
                 self.event(Event::NeedSaveAs(self.active_sequence, id));
                 return Ok(());
             }
@@ -1705,20 +1713,21 @@ impl Coordinator {
         let result = self.log_in(server).and_then(|hold| {
             hold.restart(Cause::Save);
             let document = self.state(id).and_then(|state| state.screen.document);
-            document.map(|it| self.keep_text(id, it)).transpose()
+            // One that loads has no text yet.
+            let Some(document) = document else {
+                return Ok(());
+            };
+            // A Save and a Save As can both wait.
+            while let Some(place) = self.saves.iter().position(is_new) {
+                self.saves[place].kept = Some(self.keep_text(id, document)?);
+            }
+            Ok(())
         });
-        match result {
-            Ok(kept) => {
-                for save in self.saves.iter_mut().filter(|save| is_new(save)) {
-                    save.kept = kept;
-                }
-                self.start_next_save()
-            }
-            Err(error) => {
-                self.saves.retain(|save| !is_new(save));
-                Err(error)
-            }
+        if let Err(error) = result {
+            self.saves.retain(|save| !is_new(save));
+            return Err(error);
         }
+        self.start_next_save()
     }
 
     /// Have the `document` of tab `id` keep its text as it is now for a save to
@@ -1898,6 +1907,10 @@ impl Coordinator {
         let guard = self.waiting_guard.take().expect("it was there");
         let quits = matches!(guard.after, After::Quit | After::QuitTab(_));
         if matches!(guard.decision, WaitForSave::Save) && !quits {
+            // It is a save like any other now.
+            for save in self.saves.iter_mut().filter(|save| save.tab == guard.tab) {
+                save.close_membership = None;
+            }
             self.event(Event::GuardSaveStopped(guard.sequence));
             return Ok(());
         }

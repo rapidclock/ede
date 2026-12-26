@@ -65,6 +65,8 @@ struct Table {
     entries: Vec<Entry>,
     news: VecDeque<News>,
     watch: Watch,
+    /// How often a dialog has asked for a login.
+    asked: u64,
 }
 
 struct Entry {
@@ -73,8 +75,9 @@ struct Entry {
     stage: Stage,
     /// The connection was lost. This stays until another one holds.
     loss: Option<Loss>,
-    /// What there was before a login that only a dialog waits for.
-    before: Option<Stage>,
+    /// What there was before a login that only a dialog waits for, and which of
+    /// those that asked for one it is.
+    before: Option<(u64, Stage)>,
     /// Nobody else tells how the login that goes on ends.
     is_told: bool,
 }
@@ -313,11 +316,11 @@ impl fmt::Debug for Hold {
 
 /// A login that a dialog asked for. Dropping this ends it.
 #[derive(Debug)]
-pub(crate) struct Asked(Hold);
+pub(crate) struct Asked(Hold, u64);
 
 impl Drop for Asked {
     fn drop(&mut self) {
-        self.0.give_up();
+        self.0.give_up(self.1);
     }
 }
 
@@ -694,8 +697,8 @@ impl Entry {
 
     /// A login did not succeed.
     fn failed(&mut self, down: Down, by_user: bool, news: &mut VecDeque<News>, now: Instant) {
-        self.before = None;
         let is_told = std::mem::take(&mut self.is_told);
+        let before = self.before.take();
         let name = &self.server.name;
         let Some(loss) = &mut self.loss else {
             if is_told {
@@ -711,6 +714,8 @@ impl Entry {
             Down::Gone => format!("{name} is no longer a target in Settings > SSH"),
             Down::Failed(outcome) if outcome.is_final(by_user) => outcome.need(name),
             Down::Failed(_) | Down::Lost(_) => {
+                // The dialog waits on while ede tries again.
+                self.before = before;
                 loss.schedule.failed(now);
                 return self.go_on(news);
             }
@@ -804,29 +809,44 @@ impl Hold {
     /// The same for a dialog. The login ends with what this returns, unless
     /// somebody else needs it by then.
     pub(crate) fn ask(&self) -> Asked {
-        self.with(|connections, table, at| {
+        let number = self.with(|connections, table, at| {
+            table.asked += 1;
+            // This can be the same dialog, whose login goes on.
+            let own = table.entries[at].before.take();
             let before = connections.reconnect(table, at);
+            let before = own.map(|(_, stage)| stage).or(before);
             let entry = &mut table.entries[at];
-            if matches!(entry.stage, Stage::Waiting | Stage::LoggingIn { .. }) {
-                entry.before = before;
-            }
+            let has_ended = matches!(
+                entry.stage,
+                Stage::LoggedIn(..) | Stage::Down(_) | Stage::Lost(Rest::NeedsUser(_))
+            );
+            let before = before.filter(|_| !has_ended);
+            entry.before = before.map(|stage| (table.asked, stage));
+            table.asked
         });
-        Asked(self.clone())
+        Asked(self.clone(), number)
     }
 
     /// End the login of [`Self::ask`]. All is as it was before.
-    fn give_up(&self) {
+    fn give_up(&self, number: u64) {
         self.with(|connections, table, at| {
             let now = connections.0.clock.now().0;
             let Table { entries, news, .. } = &mut *table;
             let entry = &mut entries[at];
-            let Some(before) = entry.before.take() else {
+            let Some((_, before)) = entry.before.take_if(|(asked, _)| *asked == number) else {
                 return;
             };
+            let is_asked = matches!(
+                entry.stage,
+                Stage::Waiting | Stage::LoggingIn { by_user: true, .. }
+            );
             match (before, &mut entry.loss) {
                 (Stage::Lost(Rest::Try | Rest::Paused), Some(loss)) => {
-                    loss.schedule.failed(now);
-                    entry.go_on(news);
+                    // ede can be trying by itself again.
+                    if is_asked {
+                        loss.schedule.failed(now);
+                        entry.go_on(news);
+                    }
                 }
                 (before, _) => entry.stage = before,
             }

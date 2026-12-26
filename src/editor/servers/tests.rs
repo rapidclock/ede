@@ -5,7 +5,8 @@ use crate::{
     editor::{
         search::{Operation, SearchRequest},
         shared::{
-            DeleteRequest, EntryKind, EntryRequest, MoveRequest, PlacementRequest, Shared, identify,
+            CloseChoice, CloseCommand, DeleteRequest, EntryKind, EntryRequest, MoveRequest,
+            PlacementRequest, Shared, identify,
         },
         tests::{contents, coordinator_with_profile},
     },
@@ -94,14 +95,14 @@ impl Setup {
     }
 
     pub fn window(&self) -> Window {
+        self.window_with(OpenOptions::default())
+    }
+
+    fn window_with(&self, options: OpenOptions) -> Window {
         let connections = Connections::new(self.remote.ssh.clone());
         let known = self.remote.fixture.home.join("known");
         let target = |name: &str| self.remote.server.target(name, &known);
         connections.configure(&config([target("web1"), target("web2")]));
-        let options = OpenOptions {
-            working_directory: None,
-            ..OpenOptions::default()
-        };
         let shared = Shared::new(self.options()).unwrap();
         let options = OpenOptions {
             working_directory: Some(shared.work().to_owned()),
@@ -1108,23 +1109,33 @@ impl Window {
 
     #[track_caller]
     fn close_session(&mut self, session: Id) {
-        self.act(Action::SelectSession(session));
-        let tabs: Vec<_> = {
-            let tabs = self.local.tabs.iter();
-            tabs.filter(|tab| tab.scope == Some(session))
-                .map(|tab| tab.id)
-                .collect()
-        };
-        for tab in tabs {
-            self.act(Action::RemoveTab(tab));
-        }
-        self.local.attach_session(None).unwrap();
-        self.local.discard_created(session);
-        self.local
-            .shared
-            .as_mut()
-            .unwrap()
-            .refresh_after_publication();
+        let close = |command| Action::CloseSession(command);
+        self.act(close(CloseCommand::Survey(session)));
+        let mut plan = None;
+        self.until("no answer", |window| {
+            let events = window.inbox.try_iter();
+            plan = plan.or(events.fold(None, |found, event| match event {
+                Event::CloseSurvey(summary) => Some(summary.plan),
+                _ => found,
+            }));
+            plan.is_some()
+        });
+        self.act(close(CloseCommand::Choose(
+            plan.unwrap(),
+            CloseChoice::Close,
+        )));
+        let mut result = None;
+        self.until("not closed", |window| {
+            let events = window.inbox.try_iter();
+            result = result
+                .take()
+                .or(events.fold(None, |found, event| match event {
+                    Event::Closed(_, result) => Some(result),
+                    _ => found,
+                }));
+            result.is_some()
+        });
+        assert!(result.unwrap().is_ok());
     }
 }
 
@@ -2036,7 +2047,11 @@ fn a_new_tab_that_waits_is_stored() {
         setup.remote.server.go();
         window.insert("second ");
         assert!(window.local.awaits_checkpoint(tab));
+        // What it says of the save is not told again.
+        let said = "Save of a file waits for web1";
+        window.local.tab.screen.message = said.into();
         window.until("not stored", |window| !window.local.awaits_checkpoint(tab));
+        assert_eq!(window.message(), said);
         // The save writes the text of its moment, and the tab goes on.
         window.come_back(&setup);
         window.saved();
@@ -2083,7 +2098,10 @@ fn a_save_that_waits_for_its_turn_leaves_no_file() {
 fn a_save_that_waits_twice_holds_up_no_typing() {
     let Some(setup) = Setup::new() else { return };
     let notes = setup.remote.write("notes.txt", b"one\n");
-    let mut window = setup.window();
+    let mut options = OpenOptions::default();
+    options.limits.undo_transactions = 1;
+    options.limits.undo_bytes = 128 << 10;
+    let mut window = setup.window_with(options);
     window.open(&[&notes]);
     let lock = crate::recovery::open_file_save_lock(&setup.options().root).unwrap();
     let turn = crate::recovery::lock_file(&lock, &Cancellation::default()).unwrap();
@@ -2095,13 +2113,13 @@ fn a_save_that_waits_twice_holds_up_no_typing() {
     window.until("does not wait", |window| {
         window.message() == "Save of notes.txt waits for web1"
     });
-    assert!(
-        window
-            .local
-            .saves
-            .iter()
-            .all(|save| save.captured.is_none())
-    );
+    // So much that the document has to tidy up several times.
+    for text in ["a", "b"].repeat(40) {
+        window.act(Action::Command(Command::SelectAll));
+        window.insert(&text.repeat(64 << 10));
+        window.local.poll_background();
+    }
+    assert_eq!(window.text(), "b".repeat(64 << 10));
     window.come_back(&setup);
     window.saved();
     assert_eq!(fs::read(&notes).unwrap(), b"new one\n");
@@ -2137,5 +2155,150 @@ fn a_save_that_is_given_up_waits_no_more() {
     window.saved();
     assert_eq!(fs::read(&paths[0]).unwrap(), b"text\n");
     assert_eq!(fs::read(&paths[1]).unwrap(), b"new text\n");
+    window.close();
+}
+
+/// Cut the save of the tab on screen to `path` at its last step, when the server
+/// has the file.
+#[track_caller]
+fn cut_off(window: &mut Window, setup: &Setup, path: &Path) {
+    window.connections.pass(Duration::ZERO);
+    let files = window.connections.hold(&web1()).files().unwrap();
+    let cut = files.clone();
+    files.at_each_step(move |step| {
+        if step == Step::Confirm {
+            cut.cut();
+        }
+        Ok(())
+    });
+    window.act(Action::Save(Some(path.to_owned())));
+    window.until("not cut", |window| {
+        window.away().is_some() && window.local.saving.is_none()
+    });
+    setup.remote.server.go();
+}
+
+/// Close, answered with Save, leaves the tab open while the server is away. Then
+/// that save is one like any other, also when one before it changes what the tab
+/// is.
+#[test]
+fn a_save_of_a_close_goes_on_without_it() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    for is_new in [true, false] {
+        let mut window = setup.window();
+        window.open(&[&notes]);
+        if is_new {
+            window.act(Action::New);
+            window.settled();
+        }
+        window.insert("first ");
+        let path = setup
+            .remote
+            .path(if is_new { "new.txt" } else { "named.txt" });
+        cut_off(&mut window, &setup, &path);
+        window.insert("second ");
+        let close = After::Close(window.local.tab.screen.tab.unwrap());
+        window.act(Action::Guard(close));
+        window.act(Action::SaveGuard(close, None));
+        window.local.poll_background();
+        assert!(window.local.waiting_guard.is_none());
+        window.come_back(&setup);
+        window.saved();
+        assert_eq!(fs::read_to_string(&path).unwrap(), window.text());
+        assert!(window.text().starts_with("first second "));
+        assert!(!window.local.tab.screen.modified);
+        window.close();
+    }
+}
+
+/// A Save and a Save As of one tab can both wait. Another Save gives both the
+/// newer text, and each writes it.
+#[test]
+fn a_save_and_a_save_as_wait_side_by_side() {
+    let Some(setup) = Setup::new() else { return };
+    for as_first in [true, false] {
+        let notes = setup.remote.write("notes.txt", b"one\n");
+        let copy = setup.remote.path(if as_first { "a.txt" } else { "b.txt" });
+        let mut window = setup.window();
+        window.open(&[&notes]);
+        window.connections.pass(Duration::ZERO);
+        let files = window.connections.hold(&web1()).files().unwrap();
+        let cut = files.clone();
+        let (go, wait) = mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        files.at_each_step(move |step| {
+            if step == Step::Create {
+                let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(20));
+                cut.cut();
+            }
+            Ok(())
+        });
+        window.insert("a ");
+        let saves = [Some(copy.clone()), None];
+        let order = if as_first { [0, 1] } else { [1, 0] };
+        for at in order {
+            window.act(Action::Save(saves[at].clone()));
+        }
+        assert_eq!(window.local.saves.len(), 1, "one runs");
+        go.send(()).unwrap();
+        window.until("not cut", |window| {
+            window.away().is_some() && window.local.saving.is_none()
+        });
+        setup.remote.server.go();
+        assert_eq!(window.local.saves.len(), 2);
+        window.insert("b ");
+        window.ask_to_save();
+        window.results();
+        window.come_back(&setup);
+        window.saved();
+        let results = window.results();
+        assert_eq!(results.len(), 2, "{results:?}");
+        for (_, result) in results {
+            assert_eq!(result, SaveResult::Saved);
+        }
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "a b one\n");
+        assert!(!window.local.tab.screen.modified);
+        window.close();
+    }
+}
+
+/// Save As to the name of a Save As that was cut off is another save of the same
+/// file. One that is refused leaves the save that waits.
+#[test]
+fn a_save_as_does_not_get_in_its_own_way() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    let mut window = setup.window();
+    window.open(&[&notes]);
+    window.act(Action::New);
+    window.settled();
+    window.insert("first ");
+    let path = setup.remote.path("new.txt");
+    cut_off(&mut window, &setup, &path);
+    window.insert("second ");
+    window.told();
+    window.act(Action::Save(Some(path.clone())));
+    assert_eq!(window.told(), [""; 0]);
+    window.act(Action::Switch(window.tab("notes.txt")));
+    window.insert("x ");
+    window.ask_to_save();
+    let busy = "Save As destination is busy in another tab or save";
+    window.act(Action::Save(Some(path.clone())));
+    assert!(window.told().iter().any(|told| told.contains(busy)));
+    assert_eq!(window.local.saves.len(), 3);
+    // The same name twice while both wait.
+    let other = setup.remote.path("other.txt");
+    for text in ["y ", "z "] {
+        window.insert(text);
+        window.act(Action::Save(Some(other.clone())));
+        assert_eq!(window.told(), [""; 0]);
+        assert_eq!(window.local.saves.len(), 3);
+    }
+    window.come_back(&setup);
+    window.saved();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "first second ");
+    assert_eq!(fs::read_to_string(&other).unwrap(), "x y z one\n");
+    assert_eq!(fs::read(&notes).unwrap(), b"one\n");
     window.close();
 }

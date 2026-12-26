@@ -325,10 +325,6 @@ impl AppState {
 
     /// Log in to a server for step 2, or for the file that the address names.
     fn log_in(&mut self, server: &Server, path: Option<PathBuf>) -> Option<Intent> {
-        if let Some(Modal::OpenRemote(dialog)) = &mut self.modal {
-            // It can be for the same server.
-            dialog.login = None;
-        }
         let Some(connections) = &self.connections else {
             self.field_message("SSH is not available");
             return None;

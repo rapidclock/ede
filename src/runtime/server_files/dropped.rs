@@ -493,6 +493,7 @@ fn a_session_with_a_waiting_save_can_be_closed() {
     ede.sees("Closed Session 1 @ web1");
     ede.sees("No open tabs");
     // Nobody needs the server any more, so nothing is tried when it is back.
+    ede.until("still needed", |_| ede.connections.find(&web1()).is_none());
     desk.remote.server.come_back();
     let logins = desk.remote.server.logins();
     for _ in 0..5 {
@@ -664,12 +665,17 @@ fn save_in_a_question_does_not_wait_for_the_server() {
     ede.click("[Save]");
     ede.lose(&desk);
     ede.sees("web1 is not connected, so this file cannot be saved now.");
-    // Nothing is discarded before ede has asked again, a moment later.
+    // Nothing is discarded before ede has asked again, a moment later. The next
+    // question must not get a click that was meant for this one.
+    let is_next = |ede: &Program| ede.screen().contains("other.txt on web1");
     let end = deadline();
-    while !ede.screen().contains("other.txt on web1") {
+    while !is_next(&ede) {
         assert!(Instant::now() < end, "{}", ede.screen());
         ede.click("[Discard]");
-        thread::sleep(SECOND);
+        let end = Instant::now() + 5 * SECOND;
+        while !is_next(&ede) && Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
+        }
     }
     ede.sees("web1 is not connected, so this file cannot be saved now.");
     ede.press(KeyCode::Esc);
@@ -773,6 +779,18 @@ fn a_login_ends_with_open_remote() {
     ede.write("text ");
     ede.sees("1 text one");
     assert!(!ede.has_dialog());
+    ede.sees("[Session 1 @ web1 (disconnected)] ");
+    // The same when the server could not be reached, and the dialog waits on.
+    desk.remote.server.go();
+    ede.command(Command::OpenUrl);
+    ede.click("[Change]");
+    ede.sees("ede target");
+    ede.press(KeyCode::Enter);
+    ede.tries_later();
+    ede.sees("Waiting for web1");
+    ede.press(KeyCode::Esc);
+    ede.press(KeyCode::Esc);
+    ede.has_closed();
     ede.sees("[Session 1 @ web1 (disconnected)] ");
 }
 

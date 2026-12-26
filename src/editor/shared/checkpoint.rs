@@ -559,9 +559,13 @@ impl Coordinator {
                 }
             }
         }
+        // That a save waits is told only once.
+        let waits = self.waits_for_server(tab);
         if let Some(state) = self.state_mut(tab) {
             state.attention = false;
-            state.screen.report_routine("Scratch checkpoint retained");
+            if !waits {
+                state.screen.report_routine("Scratch checkpoint retained");
+            }
         }
         let shared = self.shared.as_mut().expect("shared profile");
         shared.refresh_after_publication();

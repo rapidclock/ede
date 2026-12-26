@@ -1240,6 +1240,22 @@ fn a_login_of_a_dialog_ends_with_it() {
     is_as_before(&needs);
     line.hold.disconnect();
     is_as_before(&Away::Disconnected);
+    // The same when the server can not be reached, and the dialog waits on.
+    line.does(GONE);
+    for is_trying in [false, true] {
+        let asked = line.hold.ask();
+        let next = line.hold.next_try();
+        line.does(SILENT);
+        if is_trying {
+            line.connections.pass(next);
+            assert!(line.is_trying());
+        }
+        drop(asked);
+        assert_eq!(line.hold.away(), Away::Disconnected);
+        line.connections.told();
+        line.is_quiet_for(HOUR);
+        line.does(GONE);
+    }
 
     // Somebody else came to it.
     line.does(&format!("sleep 0.2; {THERE}"));
@@ -1260,6 +1276,37 @@ fn a_first_login_of_a_dialog_ends_with_it() {
     line.hold.login();
     drop(asked);
     line.hold.logged_in();
+}
+
+/// Enter once more in the same dialog begins no other login, and the login still
+/// ends with the dialog.
+#[test]
+fn a_dialog_that_asks_twice_has_one_login() {
+    let line = Line::connected();
+    line.hold.disconnect();
+    line.does(SILENT);
+    let mut asked = line.hold.ask();
+    line.until_tries(2);
+    for _ in 0..3 {
+        asked = line.hold.ask();
+    }
+    assert_eq!(line.tries(), 2);
+    assert!(line.is_trying());
+    drop(asked);
+    assert_eq!(line.hold.away(), Away::Disconnected);
+    // When the first one has failed there is another one, and it ends in the
+    // same way.
+    line.does(GONE);
+    let first = line.hold.ask();
+    line.hold.next_try();
+    line.does(SILENT);
+    let tries = line.tries();
+    let second = line.hold.ask();
+    drop(first);
+    line.until_tries(tries + 1);
+    assert!(line.is_trying());
+    drop(second);
+    assert_eq!(line.hold.away(), Away::Disconnected);
 }
 
 /// Reconnect before the first login: nothing on the screen may show how that

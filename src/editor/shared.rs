@@ -188,9 +188,10 @@ struct Observation {
     /// Parked sessions that no longer exist, and the current rows of their
     /// local tabs. Only checked when the catalog changed.
     departed: (Vec<Id>, Vec<CatalogTab>),
-    /// The servers that sessions are on. Only read when the catalog changed
-    /// and this window uses one.
-    servers: Option<Vec<Server>>,
+    /// The servers that sessions are on, and the generation of the catalog that
+    /// says so. Only read when that is another one than the last time, and
+    /// this window uses a server.
+    servers: Option<(Vec<Server>, Option<u64>)>,
 }
 
 /// The startup refusal for a recovery profile. It names the root, since
@@ -210,6 +211,9 @@ pub(super) struct Shared {
     root: PathBuf,
     selected: Option<Session>,
     generation: Option<u64>,
+    /// The generation that the servers were read from. What this window has
+    /// published itself is no change for `generation`.
+    servers_at: Option<u64>,
     focus: HashMap<Id, Option<TabId>>,
     /// Groups of each visited session, with this window's collapsed state.
     groups: HashMap<Id, placement::SessionGroups>,
@@ -275,6 +279,7 @@ impl Shared {
             profile: Profile::new(options)?,
             selected: None,
             generation: None,
+            servers_at: None,
             focus: HashMap::new(),
             groups: HashMap::new(),
             observation: None,
@@ -1721,7 +1726,10 @@ impl Coordinator {
                     changed |= self.follow_parked_renames(&rows)?;
                     changed |= self.release_departed(&absent, rows)?;
                     // The tabs of a session that is gone need no server.
-                    if let Some(servers) = servers {
+                    if let Some((servers, at)) = servers {
+                        if let Some(shared) = &mut self.shared {
+                            shared.servers_at = at;
+                        }
                         self.keep_servers(servers);
                     }
                     if let Some(view) = view
@@ -1799,6 +1807,7 @@ impl Coordinator {
             let shared = self.shared.as_mut().expect("the profile remains loaded");
             let mut generation = shared.generation;
             let uses_servers = self.servers.are_used();
+            let is_other = generation != shared.servers_at;
             let events = self.events.clone();
             shared.observation = Some(shared.profile.submit(move |registry| {
                 if !settle(registry)? {
@@ -1815,11 +1824,18 @@ impl Coordinator {
                 } else {
                     Default::default()
                 };
-                let read = view.is_some() && uses_servers;
+                let read = uses_servers && (view.is_some() || is_other);
+                let at = view
+                    .as_ref()
+                    .map_or(generation, |view| Some(view.generation));
                 Ok(Observation {
                     view,
                     departed,
-                    servers: read.then(|| registry.servers()).transpose()?,
+                    servers: if read {
+                        Some((registry.servers()?, at))
+                    } else {
+                        None
+                    },
                 })
             })?);
             shared.due = Instant::now() + POLL;
