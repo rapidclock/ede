@@ -32,6 +32,7 @@ jobs:
       - name: Run
         shell: bash
         run: |
+          set +e +o pipefail
           uname -r; cat /sys/kernel/mm/lru_gen/enabled; df -h "$RUNNER_TEMP" /tmp /home | cat; cat /proc/sys/vm/dirty_*
           for i in 1 2 3 4; do
             echo "=== round $i"
