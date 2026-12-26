@@ -17,13 +17,22 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 const SSHD: &str = "/usr/sbin/sshd";
+
+const THERE: u8 = 0;
+/// Nothing answers any more, as when a cable was pulled.
+const FROZEN: u8 = 1;
+/// Everything is refused.
+const GONE: u8 = 2;
+
+/// How often the thread that listens looks around.
+const LOOK: Duration = Duration::from_millis(5);
 
 /// A server that knows one key.
 pub struct Server {
@@ -34,6 +43,8 @@ pub struct Server {
     open: Arc<AtomicUsize>,
     /// Cut them.
     cuts: Arc<AtomicBool>,
+    /// How the server is now: one of [`THERE`], [`FROZEN`] and [`GONE`].
+    is: Arc<AtomicU8>,
     listens: Option<JoinHandle<()>>,
 }
 
@@ -75,9 +86,10 @@ impl Server {
         let is_over = Arc::new(AtomicBool::new(false));
         let open = Arc::new(AtomicUsize::new(0));
         let cuts = Arc::new(AtomicBool::new(false));
-        let shared = (is_over.clone(), open.clone(), cuts.clone());
+        let is = Arc::new(AtomicU8::new(THERE));
+        let shared = (is_over.clone(), open.clone(), cuts.clone(), is.clone());
         let listens = thread::spawn(move || {
-            listen(&listener, &path, &shared.0, &shared.1, &shared.2);
+            listen(&listener, &path, &shared.0, &shared.1, &shared.2, &shared.3);
         });
         Some(Self {
             folder,
@@ -85,6 +97,7 @@ impl Server {
             is_over,
             open,
             cuts,
+            is,
             listens: Some(listens),
         })
     }
@@ -134,6 +147,24 @@ impl Server {
     /// Cut all connections, as when the server goes down.
     pub fn stop_connections(&self) {
         self.cuts.store(true, Ordering::Release);
+    }
+
+    /// Answer nothing from now on, on no connection, as when the network is
+    /// gone.
+    pub fn freeze(&self) {
+        self.is.store(FROZEN, Ordering::Release);
+        thread::sleep(3 * LOOK);
+    }
+
+    /// Cut all connections, and refuse new ones.
+    pub fn go(&self) {
+        self.is.store(GONE, Ordering::Release);
+        self.stop_connections();
+    }
+
+    /// Be there again, also for the connections that waited.
+    pub fn come_back(&self) {
+        self.is.store(THERE, Ordering::Release);
     }
 
     /// How many connections there are now.
@@ -190,7 +221,9 @@ fn listen(
     is_over: &AtomicBool,
     open: &AtomicUsize,
     cuts: &AtomicBool,
+    is: &AtomicU8,
 ) {
+    let mut was = THERE;
     let log = File::options()
         .create(true)
         .append(true)
@@ -199,14 +232,32 @@ fn listen(
     let mut children: Vec<Child> = Vec::new();
     while !is_over.load(Ordering::Acquire) {
         if cuts.swap(false, Ordering::AcqRel) {
-            children.iter().for_each(cut);
+            children
+                .iter()
+                .for_each(|child| send(child, Signal::SIGKILL));
         }
         children.retain_mut(|child| child.try_wait().unwrap().is_none());
         open.store(children.len(), Ordering::Release);
-        let Ok((socket, _)) = listener.accept() else {
-            thread::sleep(Duration::from_millis(5));
+        let now = is.load(Ordering::Acquire);
+        if now != was {
+            let stops = now == FROZEN;
+            let signal = if stops {
+                Signal::SIGSTOP
+            } else {
+                Signal::SIGCONT
+            };
+            children.iter().for_each(|child| send(child, signal));
+            was = now;
+        }
+        // Who comes to a frozen server waits in the queue of the socket.
+        let next = (now != FROZEN).then(|| listener.accept().ok()).flatten();
+        let Some((socket, _)) = next else {
+            thread::sleep(LOOK);
             continue;
         };
+        if now == GONE {
+            continue;
+        }
         socket.set_nonblocking(false).unwrap();
         let input = OwnedFd::from(socket);
         let output = input.try_clone().unwrap();
@@ -222,13 +273,13 @@ fn listen(
         children.push(child);
     }
     for mut child in children {
-        cut(&child);
+        send(&child, Signal::SIGKILL);
         let _ = child.wait();
     }
 }
 
-/// End an `sshd` that was not waited for yet, with the second process that it
-/// has after a login. That one would keep the connection.
-fn cut(child: &Child) {
-    let _ = killpg(Pid::from_raw(child.id().cast_signed()), Signal::SIGKILL);
+/// Send this to an `sshd` that was not waited for yet, and to the second process
+/// that it has after a login. That one would keep the connection.
+fn send(child: &Child, signal: Signal) {
+    let _ = killpg(Pid::from_raw(child.id().cast_signed()), signal);
 }
