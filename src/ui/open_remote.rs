@@ -3,7 +3,7 @@
 
 use super::{
     Control, LayoutSnapshot, PICKER_ERROR_STYLE, PICKER_RULED_HEIGHT, button, dialog_buttons,
-    fit_cells, groups::DIM, render_text_field,
+    fit_cells, fit_rows, groups::DIM, render_text_field, wrapped_rows,
 };
 use crate::{
     app::{
@@ -13,7 +13,12 @@ use crate::{
     ssh::address::Kind,
     text::safe,
 };
-use ratatui::{Frame, layout::Rect, style::Style, widgets::Paragraph};
+use ratatui::{
+    Frame,
+    layout::Rect,
+    style::Style,
+    widgets::{Paragraph, Wrap},
+};
 use unicode_width::UnicodeWidthStr;
 
 const ADDRESS: &str = "Address ";
@@ -37,13 +42,36 @@ pub(super) fn padded(overlay: Rect, y: u16) -> Rect {
     Rect::new(overlay.x + edge, y, overlay.width - 2 * edge, 1)
 }
 
+/// The most rows for the message, which moves the list down.
+const MESSAGE_ROWS: u16 = 3;
+
+/// The rows of the message and of the list. `ssh` can have a lot to say about
+/// a login, and the reason stands at the end.
+fn rows(app: &AppState, overlay: Rect) -> (u16, u16) {
+    // Rows: border, message, list, [rule], Address, buttons, border.
+    let is_ruled = overlay.height >= PICKER_RULED_HEIGHT;
+    let rows = overlay.height.saturating_sub(4 + u16::from(is_ruled));
+    let error = app.field_error.as_ref().map_or(1, |error| {
+        wrapped_rows(&safe(error), padded(overlay, 0).width) as u16
+    });
+    // One row at least is for the list.
+    let message = error
+        .clamp(1, MESSAGE_ROWS)
+        .min(rows.saturating_sub(1).max(1));
+    (message, rows.saturating_sub(message))
+}
+
 impl LayoutSnapshot {
-    pub(super) fn add_open_remote(&mut self, overlay: Rect, dialog: &Dialog) {
-        // Rows: border, message, list, [rule], Address, buttons, border.
+    pub(super) fn add_open_remote(&mut self, app: &AppState, overlay: Rect, dialog: &Dialog) {
         let is_ruled = overlay.height >= PICKER_RULED_HEIGHT;
-        let rows = overlay.height.saturating_sub(5 + u16::from(is_ruled));
+        let (message, rows) = rows(app, overlay);
         self.list_rows = rows;
-        let list = Rect::new(overlay.x + 1, overlay.y + 2, overlay.width - 2, rows);
+        let list = Rect::new(
+            overlay.x + 1,
+            overlay.y + 1 + message,
+            overlay.width - 2,
+            rows,
+        );
         let bottom = overlay.bottom() - 2;
         self.picker_rule = is_ruled.then_some(bottom - 2);
         if !dialog.rows.is_empty() {
@@ -78,8 +106,9 @@ pub(super) fn render(
     dialog: &Dialog,
     overlay: Rect,
 ) {
-    let pad = " ".repeat(usize::from(padding(overlay)));
+    let (message, _) = rows(app, overlay);
     let inner = padded(overlay, overlay.y + 1);
+    let edges = Rect::new(overlay.x + 1, inner.y, overlay.width - 2, 1);
     let (text, style) = if let Some(error) = &app.field_error {
         (safe(error), PICKER_ERROR_STYLE)
     } else if let Some(name) = dialog.connecting() {
@@ -87,13 +116,11 @@ pub(super) fn render(
     } else {
         (HELP.into(), DIM)
     };
-    let text = format!("{pad}{}", fit_cells(&text, inner.width));
-    let edges = Rect::new(overlay.x + 1, inner.y, overlay.width - 2, 1);
-    frame.render_widget(Paragraph::new(text).style(style), edges);
+    render_message(frame, &text, style, inner, message);
     if dialog.rows.is_empty() {
         let text = if dialog.is_read { NO_SERVERS } else { READING };
         let row = Rect {
-            y: inner.y + 1,
+            y: inner.y + message,
             ..inner
         };
         frame.render_widget(Paragraph::new(fit_cells(text, inner.width)).style(DIM), row);
@@ -114,6 +141,29 @@ pub(super) fn render(
             frame.render_widget(Paragraph::new("Opens read-only.").style(DIM), below);
         }
     }
+}
+
+/// Draw a message from the row `first` on, in at most `rows` rows.
+pub(super) fn render_message(
+    frame: &mut Frame<'_>,
+    text: &str,
+    style: Style,
+    first: Rect,
+    rows: u16,
+) {
+    let text = if rows > 1 {
+        fit_rows(text, first.width, rows)
+    } else {
+        fit_cells(text, first.width)
+    };
+    let message = Paragraph::new(text).wrap(Wrap { trim: false });
+    frame.render_widget(
+        message.style(style),
+        Rect {
+            height: rows,
+            ..first
+        },
+    );
 }
 
 /// One line of the list: the name, the address, and where the server is from.

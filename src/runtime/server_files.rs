@@ -174,6 +174,16 @@ impl Desk {
     }
 
     fn start_in(&self, size: (u16, u16)) -> Program {
+        self.launch(size, |_| Vec::new())
+    }
+
+    /// Start with what `change` puts into the startup. It returns the addresses
+    /// over HTTP(S).
+    fn launch(
+        &self,
+        size: (u16, u16),
+        change: impl FnOnce(&mut Startup) -> Vec<String>,
+    ) -> Program {
         crate::provide_descriptor_headroom();
         let shown = Arc::<Mutex<Shown>>::default();
         let is_over = Arc::<AtomicBool>::default();
@@ -186,13 +196,15 @@ impl Desk {
             started: Instant::now(),
         };
         let here = self.here();
+        let mut startup = Startup::default();
+        let urls = change(&mut startup);
         let root = self.root.path().to_owned();
         let ssh = self.remote.ssh.clone();
         let run = move || {
             let connections = Connections::new(ssh.clone());
             let startup = Startup {
                 connections: Some(connections.clone()),
-                ..Startup::default()
+                ..startup
             };
             let recovery = crate::recovery::Options {
                 root: root.join("state"),
@@ -205,6 +217,7 @@ impl Desk {
             let picker = crate::picker::Picker::new().unwrap();
             let mut app = AppState::new();
             app.set_launch_directory(here);
+            app.startup_urls = urls;
             app.config_location = crate::settings::Location::isolated(root.join("config"));
             app.ssh = Some(ssh);
             app.connections = Some(connections);
@@ -772,10 +785,14 @@ fn a_login_for_the_dialog() {
     ede.press(KeyCode::Down);
     ede.press(KeyCode::Enter);
     ede.sees("Connection refused");
-    assert_eq!(ede.selected(), "closed");
     let expected = "Could not reach closed: ssh: connect to host 127.0.0.1";
     assert!(ede.first_line().starts_with(expected));
-    assert!(ede.status().ends_with("Connection refused"));
+    // All of it is there, above the list.
+    assert!(ede.dialog()[2].ends_with("Connection refused"));
+    assert_eq!(ede.selected(), "closed");
+    // The list still is where it is seen.
+    ede.click("silent ");
+    assert_eq!(ede.selected(), "silent");
     // A letter takes the error away.
     ede.write("x");
     assert!(ede.first_line().starts_with("Pick an SSH server"));
@@ -1216,4 +1233,108 @@ fn save_copy_in_the_menu() {
     ede.press(KeyCode::Enter);
     ede.sees("[Save]");
     assert_eq!(ede.head().0, "Save Copy to This Computer");
+}
+
+/// C16: the clipboard belongs to the window, not to a session.
+#[test]
+fn text_is_copied_between_computers() {
+    let Some(desk) = Desk::new() else { return };
+    let notes = desk.remote.write("notes.txt", b"there\n");
+    let mut ede = desk.start();
+    ede.command(Command::New);
+    ede.write("here ");
+    ede.command(Command::SelectAll);
+    ede.command(Command::Copy);
+    open(&mut ede, &desk, "notes.txt");
+    ede.command(Command::Paste);
+    ede.sees("1 here there");
+    ede.command(Command::Save);
+    ede.sees("Saved notes.txt to web1");
+    assert_eq!(fs::read(&notes).unwrap(), b"here there\n");
+    ede.command(Command::TogglePinTab);
+    ede.command(Command::SelectAll);
+    ede.command(Command::Copy);
+    ede.command(Command::Sessions);
+    ede.sees("  default");
+    ede.press(KeyCode::Up);
+    ede.press(KeyCode::Enter);
+    ede.has_closed();
+    ede.sees("1 here ");
+    ede.press(KeyCode::Right);
+    ede.command(Command::Paste);
+    ede.sees("1 here here there");
+}
+
+/// C17: a session whose target is gone from Settings starts no login, and says
+/// what to do.
+#[test]
+fn a_session_whose_target_is_gone() {
+    let Some(desk) = Desk::new() else { return };
+    desk.remote.write("notes.txt", b"one\n");
+    let mut ede = desk.start();
+    open(&mut ede, &desk, "notes.txt");
+    drop(ede);
+    let logins = desk.remote.server.logins();
+    fs::write(desk.root.path().join("config/config.toml"), "").unwrap();
+    let mut ede = desk.start();
+    ede.command(Command::Sessions);
+    ede.sees("Session 1 @ web1");
+    ede.press(KeyCode::Down);
+    ede.press(KeyCode::Enter);
+    ede.sees("Not connected to web1. Press Enter to connect.");
+    ede.press(KeyCode::Enter);
+    // The whole text is in the place of the file's.
+    ede.sees("to connect, or close this Session.");
+    let lines = ede.lines();
+    assert!(lines[2].starts_with("Not connected to web1. Press Enter to connect."));
+    let expected = "web1 is no longer a target in Settings > SSH. Add it again to connect, or";
+    assert!(lines[4].starts_with(expected), "{}", ede.screen());
+    // Open Remote says the same, and another server can be picked.
+    ede.command(Command::OpenUrl);
+    ede.sees("[Change]");
+    ede.until("it does not say why", |_| {
+        ede.first_line().starts_with("web1 is no longer a target")
+    });
+    ede.click("[Change]");
+    ede.sees("No SSH servers yet.");
+    assert_eq!(desk.remote.server.logins(), logins);
+}
+
+/// C4: a launch with addresses, one of them over HTTP(S).
+#[test]
+fn a_launch_with_the_files_of_a_server() {
+    let Some(desk) = Desk::new() else { return };
+    let names = ["one.txt", "two.txt"];
+    let paths = names.map(|name| desk.remote.write(name, b"text\n"));
+    desk.configure(
+        "[remote]\nenabled = true\n[remote.http]\nprotocols = [\"http\"]\n\
+         allowed_domains = [\"127.0.0.1\"]\n",
+    );
+    let logins = desk.remote.server.logins();
+    let web = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/page.txt", web.local_addr().unwrap());
+    let answer = thread::spawn(move || {
+        use std::io::{Read, Write};
+        let (mut client, _) = web.accept().unwrap();
+        let _ = client.read(&mut [0; 4096]);
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\npage\n";
+        client.write_all(head.as_bytes()).unwrap();
+    });
+    let ede = desk.launch(WIDE, |startup| {
+        let mut all = paths.iter().map(|path| {
+            let text = format!("ssh://web1{}", path.display());
+            crate::ssh::address::parse(text.as_ref()).unwrap()
+        });
+        let first = all.next().unwrap();
+        startup.on_server = Some(crate::stream::OnServer {
+            address: first.clone(),
+            paths: paths.to_vec(),
+        });
+        vec![address.clone()]
+    });
+    ede.sees("two.txt");
+    ede.sees("page.txt");
+    println!("{}", ede.screen());
+    answer.join().unwrap();
+    assert_eq!(desk.remote.server.logins(), logins + 1);
 }

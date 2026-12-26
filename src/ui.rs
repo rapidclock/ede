@@ -818,7 +818,12 @@ impl LayoutSnapshot {
             Some(Modal::SyntaxTheme { row, .. }) => (14, *row as u64),
             // The box widens with the line count in its title.
             Some(Modal::GoTo(_)) => (2, app.active_line_count().unwrap_or(0)),
-            Some(Modal::OpenRemote(dialog)) => (30, dialog.highlight as u64),
+            Some(Modal::OpenRemote(dialog)) => {
+                // The lines of the message push the list down.
+                let mut row = DefaultHasher::new();
+                app.field_error.hash(&mut row);
+                (30, row.finish().rotate_left(16) ^ dialog.highlight as u64)
+            }
             Some(Modal::Confirm(after, _)) => (3, after.target().map_or(0, |tab| tab.0)),
             // The buttons depend on the named tab's state, which can
             // arrive after the dialog opened.
@@ -1313,7 +1318,7 @@ impl LayoutSnapshot {
                 }
                 result.add(Control::PathCancel, Rect::new(overlay.x + 1, y, 10, 1));
             }
-            Some(Modal::OpenRemote(dialog)) => result.add_open_remote(overlay, dialog),
+            Some(Modal::OpenRemote(dialog)) => result.add_open_remote(app, overlay, dialog),
             Some(Modal::GoTo(_)) => {
                 // Field, then `[Go]` at the right of the field row; `[×]` on
                 // the top border's right end, where Find keeps its own.
@@ -2687,9 +2692,9 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Paragraph::new("Preparing tab view"),
             Rect::new(content.x, content.y, content.width, 1),
         );
-    } else if let Some(text) = &app.screen.unconnected {
-        let row = Rect::new(content.x, content.y, content.width, 1);
-        frame.render_widget(Paragraph::new(fit_cells(&safe(text), row.width)), row);
+    } else if let Some(lines) = &app.screen.unconnected {
+        let lines: Vec<_> = lines.iter().map(|line| Line::raw(safe(line))).collect();
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), content);
     } else if let Some(preview) = &app.screen.preview {
         let lines = preview.lines().take(usize::from(content.height));
         // The preview starts at the file's first line: number its rows too,
@@ -4194,8 +4199,11 @@ fn render_picker_body(
     let cells = width.saturating_sub(2 * pad);
     let message = Rect::new(inner.x, inner.y, width, 1);
     if let Some(error) = &app.field_error {
-        let error = format!("{edge}{}", fit_cells(&safe(error), cells));
-        frame.render_widget(Paragraph::new(error).style(PICKER_ERROR_STYLE), message);
+        // Without a list there is room for all that `ssh` had to say.
+        let is_empty = dialog.remote().is_some() && dialog.count() == 0;
+        let rows = if is_empty { 1 + layout.list_rows } else { 1 };
+        let first = Rect::new(inner.x + pad, inner.y, cells, 1);
+        open_remote::render_message(frame, &safe(error), PICKER_ERROR_STYLE, first, rows);
     } else if let Some(note) = picker_note(app, dialog, cells) {
         frame.render_widget(
             Paragraph::new(format!("{edge}{note}")).style(groups::DIM),

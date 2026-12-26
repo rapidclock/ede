@@ -283,6 +283,19 @@ impl Coordinator {
         (!is_there).then_some(server)
     }
 
+    /// What tab `id` says in place of a text that is on a server which is not
+    /// connected, line by line.
+    pub(super) fn unconnected_text(&self, id: TabId) -> Option<Vec<String>> {
+        let server = self.is_unconnected(id)?;
+        let mut lines = vec![not_connected(&server)];
+        // The status line has no room for all of a longer reason.
+        if let State::Down(down) = self.servers.state(&server) {
+            lines.push(String::new());
+            lines.extend(down.lines(&server.name));
+        }
+        Some(lines)
+    }
+
     /// Log in to the server of tab `id`, and load the tab.
     pub(super) fn connect(&mut self, id: TabId) -> Result<(), Error> {
         let Some(server) = self.is_unconnected(id) else {

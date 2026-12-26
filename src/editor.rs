@@ -736,7 +736,7 @@ pub(crate) struct Screen {
     pub path: Option<PathBuf>,
     /// What the tab shows in place of its text while its server is not
     /// connected.
-    pub(crate) unconnected: Option<String>,
+    pub(crate) unconnected: Option<Vec<String>>,
     pub modified: bool,
     pub loading: bool,
     /// What the status row says for this tab.
@@ -1652,8 +1652,7 @@ impl Coordinator {
         self.tab.screen.can_replace = self.tab.capability == crate::search::Capability::Editable;
         self.tab.screen.exporting = self.export.is_some();
         let shown = self.tab.screen.tab;
-        let unconnected = shown.and_then(|tab| self.is_unconnected(tab));
-        self.tab.screen.unconnected = unconnected.map(|server| servers::not_connected(&server));
+        self.tab.screen.unconnected = shown.and_then(|tab| self.unconnected_text(tab));
         self.tab.screen.search = Arc::new(self.search.status.clone());
         self.summarize();
         if let Ok(mut slot) = self.output.lock() {

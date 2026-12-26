@@ -3,6 +3,7 @@
 use super::*;
 use crate::{
     editor::{
+        search::{Operation, SearchRequest},
         shared::{MoveRequest, PlacementRequest, Shared},
         tests::{contents, coordinator},
     },
@@ -10,6 +11,7 @@ use crate::{
         Options,
         catalog::{Placement, registry::PlaceTo},
     },
+    search::Query,
     ssh::{
         address::{self, Kind},
         files::tests::Remote,
@@ -323,9 +325,8 @@ fn a_session_that_comes_back_waits_for_the_user() {
     }
     window.local.publish();
     let screen = &window.local.tab.screen;
-    let unconnected = screen.unconnected.as_deref();
     let expected = "Not connected to web1. Press Enter to connect.";
-    assert_eq!(unconnected, Some(expected));
+    assert_eq!(screen.unconnected, Some(vec![expected.to_owned()]));
     assert_eq!((window.told(), setup.logins()), (Vec::new(), 1));
     window.act(Action::Connect(shown));
     window.settled();
@@ -516,6 +517,47 @@ fn a_change_on_the_server_reaches_the_tab_on_screen() {
     window.close();
 }
 
+/// C16: Replace All changes the files of a server like any others, also one
+/// that is not loaded.
+#[test]
+fn replace_all_changes_the_files_of_a_server() {
+    let Some(setup) = Setup::new() else { return };
+    let paths = ["a.txt", "b.txt", "c.txt"].map(|name| setup.remote.write(name, b"one two one\n"));
+    let mut window = setup.window();
+    window.open(&[&paths[0], &paths[1], &paths[2]]);
+    window.close();
+    let mut window = setup.window();
+    window.act(Action::SelectSession(window.other_session()));
+    window.connect();
+    for operation in [Operation::First, Operation::ReplaceAll] {
+        window.act(Action::Search(SearchRequest {
+            replacement_scope: None,
+            navigation: None,
+            query: Query {
+                literal: "one".into(),
+                ..Query::default()
+            },
+            replacement: "1".into(),
+            all: true,
+            operation,
+            browse: true,
+            expected: None,
+            folder: None,
+            count: None,
+        }));
+        window.until("it did not end", |window| !window.local.search.busy());
+    }
+    assert_eq!(window.local.search.status.changed, 3);
+    for (name, path) in ["a.txt", "b.txt", "c.txt"].iter().zip(&paths) {
+        window.act(Action::Switch(window.tab(name)));
+        window.settled();
+        assert_eq!(window.text(), "1 two 1\n");
+        window.save(None);
+        assert_eq!(fs::read(path).unwrap(), b"1 two 1\n");
+    }
+    window.close();
+}
+
 /// C13: a tab moves only to a session on the computer that has its file.
 #[test]
 fn tabs_move_between_sessions_of_one_server() {
@@ -622,6 +664,21 @@ fn the_last_session_ends_the_connection() {
 }
 
 impl Window {
+    /// The other one of two sessions.
+    fn other_session(&self) -> Id {
+        let profile = self.local.shared.as_ref().unwrap().profile();
+        let sessions = profile.call(|registry| registry.page(None)).unwrap();
+        let mut others = sessions.iter().filter(|other| other.id != self.session());
+        others.next().unwrap().id
+    }
+
+    /// Enter in a tab that is not connected.
+    #[track_caller]
+    fn connect(&mut self) {
+        self.act(Action::Connect(self.local.tab.screen.tab.unwrap()));
+        self.settled();
+    }
+
     /// Move these tabs to another session. Returns why they did not.
     fn move_to(&mut self, to: Id, labels: &[&str]) -> String {
         let tabs = labels.iter().map(|label| self.tab(label)).collect();
