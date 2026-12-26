@@ -32,18 +32,25 @@ The kernel's report of one kill (run 51927532879, job "Dense stage6 3", kernel
   So all results that had been written were still in memory.
 - ede's own memory was 2.4 MB.
 
-Opening a file and replacing in it wait for the disk after every 8 MiB
-(`document::source`, `document::transaction`). Only the list of matches did
-not.
+The text of a document waits for the disk after every 8 MiB when it is opened
+(`document::source`). The list of matches did not.
+
+Replace All has the same weakness in two other files: the tree of a document
+(`document::tree`) never waits, and the file of staged replacements
+(`document::transaction`) only within one replacement. The review measured
+645 MB waiting after 20,000 replacements. That is a defect of its own and not
+part of this one.
 
 ## Expected behavior and acceptance criteria
 
 1. While a search lists its matches, no more than 8 MiB of them wait in memory
    for the disk on Linux. That holds for all tabs of a search together, because
    they share the file.
-2. When the disk reports an error while ede waits for it, the list is given up
-   as it is when a write fails: the search and its count go on, and nothing
-   that may be lost is listed.
+2. When the disk reports an error while ede waits for it, the search and its
+   count go on, and the list says that it is incomplete. The kernel reports such
+   an error once, for all that was written before, and what is lost reads as
+   zeros without an error. So the results of all tabs in the file go, not only
+   those of the tab that was being searched.
 3. A search with fewer than about half a million matches (8 MiB) is as fast as
    before. `full_scan_ms` of the benchmark does not change.
 4. The benchmark is no longer killed on GitHub's machines.
@@ -63,12 +70,18 @@ has: of 32 MB written there, 32 MB were still waiting after it, and none after
 Linux x86_64, 4 cores, ext4, Rust from `rust-toolchain.toml`.
 
 - Criterion 1. `editor::search::results::tests::few_results_wait_for_the_disk`
-  asks the kernel (`cachestat`) what waits, while one tab gets 24 MiB of results
-  and 64 tabs get 24 MiB between them. It failed before the fix ("8454144 bytes
-  wait") and passes with it. It skips itself, and says so, on a kernel before
-  Linux 6.5.
-- Criterion 2. `results_that_cannot_be_synced_are_not_listed` writes to a file
-  that takes every write and cannot be synced. It failed before the fix.
+  asks the kernel (`cachestat`) after each write what waits, while one tab gets
+  24 MiB of results and 64 tabs get 24 MiB between them. No part but the first
+  begins or ends at a multiple of a page. It failed before the fix ("8454144
+  bytes wait"). It tests nothing where the system does not say what waits: before
+  Linux 6.5, and with the temporary folder on tmpfs or overlayfs.
+- Criterion 2. `a_failed_sync_loses_the_results_of_all_tabs` and
+  `editor::search::tests::a_disk_error_empties_the_list_and_not_the_count`, with
+  an injected error.
+- Seven faults planted one at a time were each noticed by one of these tests: no
+  sync, the count of what waits not set back, the loss not noted, a lost file
+  still read, its parts still listed, a later tab still written to it, and the
+  error of the sync ignored.
 - Criterion 3. Without a memory limit, on a disk that writes 1.5 GB/s, from
   Enter until the count shows, median of 5:
 
@@ -90,3 +103,5 @@ Linux x86_64, 4 cores, ext4, Rust from `rust-toolchain.toml`.
 - Criterion 5. The sync is compiled for Linux only.
 - `cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings`
   and `cargo test --locked` passed.
+- A separate review of the first version found criterion 2 only met for the last
+  tab, two weak tests, and the open defect of Replace All named above.

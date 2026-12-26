@@ -8,7 +8,13 @@
 use super::folder::{self, FileMatches, Hit};
 use super::unread::Unread;
 use super::*;
-use std::{fs::File, os::unix::fs::FileExt, path::Path, sync::atomic::AtomicU64};
+use std::{
+    fs::File,
+    io,
+    os::unix::fs::FileExt,
+    path::Path,
+    sync::atomic::{AtomicBool, AtomicU64},
+};
 
 /// Maximum number of previews prepared at once.
 pub(crate) const PAGE_SIZE: usize = 16;
@@ -99,32 +105,60 @@ pub(super) struct Matches {
     /// Where the part of the next tab begins. Tabs are written one after
     /// another.
     end: AtomicU64,
+    /// How much was written since the last sync, for whichever tabs.
+    unsynced: AtomicU64,
+    /// The disk did not take something. That may be of any tab, and reads as
+    /// if it were right.
+    lost: AtomicBool,
+    /// Tests only: the next sync fails.
+    #[cfg(test)]
+    pub(super) sync_fails: AtomicBool,
 }
 
 impl Matches {
     /// A new file in `folder`, or `None` when it cannot be made, which only
     /// loses the list and not the search.
     pub(super) fn new(folder: &Path) -> Option<Arc<Self>> {
-        let file = tempfile::tempfile_in(folder).ok()?;
-        let end = AtomicU64::new(0);
-        Some(Arc::new(Self { file, end }))
+        Some(Arc::new(Self {
+            file: tempfile::tempfile_in(folder).ok()?,
+            end: AtomicU64::new(0),
+            unsynced: AtomicU64::new(0),
+            lost: AtomicBool::new(false),
+            #[cfg(test)]
+            sync_fails: AtomicBool::new(false),
+        }))
     }
 
-    /// Write `bytes` at `at`, and wait for the disk each time that the file
-    /// grows over another [`UNSYNCED_BYTES`]. That counts for all tabs
-    /// together, so that many with few matches do not pile up either.
+    /// Write `bytes` at `at`, and wait for the disk each time that
+    /// [`UNSYNCED_BYTES`] have come together, of one tab or of many.
     ///
     /// Only Linux needs it, and it is much slower on macOS, where a sync also
     /// empties the cache of the disk. `sync_file_range` would be a little
     /// faster than this, but does nothing in the file system of a container
     /// (overlayfs).
-    fn write(&self, bytes: &[u8], at: u64) -> std::io::Result<()> {
+    fn write(&self, bytes: &[u8], at: u64) -> io::Result<()> {
         self.file.write_all_at(bytes, at)?;
-        let end = at + bytes.len() as u64;
-        if cfg!(target_os = "linux") && at / UNSYNCED_BYTES != end / UNSYNCED_BYTES {
-            self.file.sync_data()?;
+        let unsynced = self.unsynced.load(Ordering::Acquire) + bytes.len() as u64;
+        self.unsynced.store(unsynced, Ordering::Release);
+        if cfg!(target_os = "linux") && unsynced >= UNSYNCED_BYTES {
+            self.sync()
+                .inspect_err(|_| self.lost.store(true, Ordering::Release))?;
+            self.unsynced.store(0, Ordering::Release);
         }
         Ok(())
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if self.sync_fails.swap(false, Ordering::AcqRel) {
+            return Err(io::Error::other("injected sync failure"));
+        }
+        self.file.sync_data()
+    }
+
+    /// Whether nothing that was read from the file can be relied on.
+    fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
     }
 }
 
@@ -167,16 +201,17 @@ impl Writer {
             Keep::In(matches) => Some(matches.clone()),
             Keep::Nothing | Keep::Failed => None,
         };
+        let lost = matches.as_ref().is_some_and(|matches| matches.is_lost());
         Self {
             start: matches
                 .as_ref()
                 .map_or(0, |matches| matches.end.load(Ordering::Acquire)),
-            matches,
+            matches: matches.filter(|_| !lost),
             written: 0,
             buffer: Vec::new(),
             count: 0,
             first_match: 0,
-            failed: matches!(keep, Keep::Failed),
+            failed: lost || matches!(keep, Keep::Failed),
         }
     }
 
@@ -279,6 +314,9 @@ pub(super) struct Index {
 
 impl Index {
     fn range(&self, row: u64) -> Result<Range<u64>, Error> {
+        if self.matches.is_lost() {
+            return Err(Error::CorruptStorage);
+        }
         let mut record = [0; 16];
         let offset = (self.first + row)
             .checked_mul(16)
@@ -579,12 +617,14 @@ impl Results {
         })
     }
 
-    /// Drop the results of tabs that were closed or have another text now.
+    /// Drop the results of tabs that were closed or have another text now, and
+    /// those in a file that the disk did not take ([`Matches`]).
     pub(super) fn prune(&mut self, owner: &Coordinator) -> bool {
         let before = self.live.len() + self.changes.len();
         for indices in [&mut self.live, &mut self.changes] {
             indices.retain(|index| {
-                owner.state(index.tab).is_some_and(|state| match index.of {
+                let state = owner.state(index.tab).filter(|_| !index.matches.is_lost());
+                state.is_some_and(|state| match index.of {
                     Origin::Unread(_) => state.screen.document.is_none(),
                     Origin::Document(document, revision) => {
                         !state.screen.loading
@@ -923,15 +963,25 @@ impl Results {
 mod tests {
     use super::*;
 
-    /// More ranges than fit into what may wait for the disk.
-    const MANY: u64 = 3 * UNSYNCED_BYTES / 16;
-
     fn writer(matches: &Arc<Matches>) -> Writer {
         Writer::new(&Keep::In(matches.clone()))
     }
 
-    fn origin() -> Origin {
-        Origin::Document(DocumentId(1), document::Revision(1))
+    /// Have `count` ranges in `matches` for another tab, and look at the file
+    /// after each write.
+    fn list(matches: &Arc<Matches>, count: u64, mut look: impl FnMut()) -> Option<Index> {
+        let mut index = writer(matches);
+        for at in 0..count {
+            index.push(&(at..at + 1));
+            if index.buffer.is_empty() {
+                look();
+            }
+        }
+        let of = Origin::Document(DocumentId(1), document::Revision(1));
+        let part = index.finish(TabId(1), of, None);
+        look();
+        assert_eq!(part.is_none(), index.failed);
+        part
     }
 
     /// How many bytes of `file` are in memory and not on the disk, or `None`
@@ -940,8 +990,8 @@ mod tests {
     fn unsynced(file: &File) -> Option<u64> {
         use nix::libc;
         use std::os::fd::AsRawFd;
-        /// `cachestat` has this number on every architecture, and libc has no
-        /// name for it.
+        // `cachestat` has this number wherever ede runs, and libc has no name
+        // for it.
         const CACHESTAT: libc::c_long = 451;
         // Offset and length; no length stands for the whole file.
         let range = [0_u64; 2];
@@ -969,45 +1019,42 @@ mod tests {
     fn few_results_wait_for_the_disk() {
         let folder = tempfile::tempdir().unwrap();
         let matches = Matches::new(folder.path()).unwrap();
-        if unsynced(&matches.file).is_none() {
-            eprintln!("skipped: this kernel does not say what waits for the disk");
+        matches.file.write_all_at(&[1; WRITE_BYTES], 0).unwrap();
+        // The file systems of memory and of containers do not say it either.
+        if unsynced(&matches.file).is_none_or(|waiting| waiting == 0) {
+            eprintln!("skipped: the system does not say what waits for the disk");
             return;
         }
-        // One tab with many matches, and then many tabs with few: they share
-        // the file, and so what may wait.
-        let few = MANY / 64;
-        for (tab, count) in std::iter::once(MANY).chain([few; 64]).enumerate() {
-            let mut index = writer(&matches);
-            for at in 0..count {
-                index.push(&(at..at + 1));
-                if at % 4096 == 0 {
-                    let waiting = unsynced(&matches.file).unwrap();
-                    assert!(waiting <= UNSYNCED_BYTES, "{waiting} bytes wait");
-                }
+        // One match, so that no later part begins or ends at a round place,
+        // with one tab that has many, and then many tabs with few.
+        let many = 3 * UNSYNCED_BYTES / 16;
+        for counts in [vec![1, many], vec![many / 64 + 1; 64]] {
+            let mut most = 0;
+            for count in counts {
+                let look = || most = most.max(unsynced(&matches.file).unwrap());
+                let part = list(&matches, count, look).expect("a list, with 513 MiB free");
+                assert_eq!(part.range(0).unwrap(), 0..1);
+                assert_eq!(part.range(count - 1).unwrap(), count - 1..count);
             }
-            assert!(!index.failed);
-            let index = index.finish(TabId(tab as u64), origin(), None).unwrap();
-            assert_eq!(index.range(0).unwrap(), 0..1);
-            assert_eq!(index.range(count - 1).unwrap(), count - 1..count);
+            // The kernel counts whole pages.
+            let bound = UNSYNCED_BYTES + WRITE_BYTES as u64;
+            assert!(most <= bound, "{most} bytes wait");
+            assert!(most > bound / 2, "synced more often than it has to be");
         }
     }
 
-    /// What could not be brought to the disk may be gone from memory too, so it
-    /// must not be listed.
+    /// The disk reports an error once, for all that was written before, and
+    /// what it did not take reads as zeros later. So nothing of the file is
+    /// listed any more, of whichever tab.
     #[test]
-    fn results_that_cannot_be_synced_are_not_listed() {
-        // It takes every write and cannot be synced.
-        let file = File::options().write(true).open("/dev/null").unwrap();
-        let end = AtomicU64::new(0);
-        let matches = Arc::new(Matches { file, end });
-        let mut index = writer(&matches);
-        let below = UNSYNCED_BYTES / 16 - 1;
-        for at in 0..below {
-            index.push(&(at..at + 1));
-        }
-        assert!(!index.failed, "nothing had to be synced yet");
-        index.push(&(below..below + 1));
-        assert!(index.failed);
-        assert!(index.finish(TabId(0), origin(), None).is_none());
+    fn a_failed_sync_loses_the_results_of_all_tabs() {
+        let folder = tempfile::tempdir().unwrap();
+        let matches = Matches::new(folder.path()).unwrap();
+        let before = list(&matches, 3, || {}).unwrap();
+        assert_eq!(before.range(2).unwrap(), 2..3);
+        matches.sync_fails.store(true, Ordering::Release);
+        assert!(list(&matches, UNSYNCED_BYTES / 16, || {}).is_none());
+        assert!(matches!(before.range(2), Err(Error::CorruptStorage)));
+        assert!(list(&matches, 3, || {}).is_none());
     }
 }

@@ -357,6 +357,9 @@ pub(super) struct State {
     /// Tests only: folder scan limits in place of the defaults.
     #[cfg(test)]
     pub(super) limits: Option<folder::Limits>,
+    /// Tests only: the disk does not take the results of the next searches.
+    #[cfg(test)]
+    sync_fails: bool,
 }
 
 /// The folder scan behind the current results.
@@ -1105,6 +1108,10 @@ impl State {
         if run.request.browse && run.request.operation != Operation::Decorate {
             let folder = owner.working_folder()?;
             run.keep = Matches::new(folder).map_or(Keep::Failed, Keep::In);
+            #[cfg(test)]
+            if let Keep::In(matches) = &run.keep {
+                matches.sync_fails.store(self.sync_fails, Ordering::Release);
+            }
         }
         if run.request.operation == Operation::ReplaceAll && run.request.all {
             let room = owner.room_for_unsaved()?;
@@ -3732,6 +3739,42 @@ mod tests {
             assert!(Instant::now() < deadline, "row was not revealed");
             worker.poll_background();
             thread::yield_now();
+        }
+    }
+
+    /// When the disk does not take the results of one tab, those of the tabs
+    /// before it may be gone too. The search goes on and counts them, and says
+    /// that the list is incomplete.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_disk_error_empties_the_list_and_not_the_count() {
+        let dir = tempfile::tempdir().unwrap();
+        // The second tab has more than may wait for the disk.
+        for (name, count) in [("a", 3), ("b", 600_000), ("c", 2)] {
+            fs::write(dir.path().join(name), "one\n".repeat(count)).unwrap();
+        }
+        let mut worker = coordinator(OpenOptions::default());
+        for name in ["a", "b", "c"] {
+            worker.open_and_switch(&dir.path().join(name)).unwrap();
+        }
+        for (fails, listed) in [(true, 0), (false, 600_005)] {
+            worker.search.sync_fails = fails;
+            let request = SearchRequest {
+                folder: None,
+                ..find(dir.path(), Operation::First)
+            };
+            worker.action(Action::Search(request)).unwrap();
+            settle(&mut worker);
+            let status = &worker.search.status;
+            assert_eq!(status.total(), 600_005);
+            assert_eq!(status.rows.count, listed);
+            assert_eq!(
+                status.rows.error.is_some(),
+                fails,
+                "{:?}",
+                status.rows.error
+            );
+            assert!(status.current.is_some(), "the first match is still chosen");
         }
     }
 
