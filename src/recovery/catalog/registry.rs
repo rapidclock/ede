@@ -34,7 +34,7 @@ mod deletion;
 mod maintenance;
 pub(super) use maintenance::refuse_older;
 mod movement;
-pub(crate) use movement::{MoveBatch, MoveItem, MovedGroup, blocked_move, wrong_computer};
+pub(crate) use movement::{MoveBatch, MoveItem, MovedGroup, blocked_move};
 mod placement;
 pub(crate) use placement::{PlaceBatch, PlaceTab, PlaceTo, PlacementError, Section, Tabs};
 mod retarget;

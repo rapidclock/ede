@@ -401,6 +401,11 @@ impl Coordinator {
         }
     }
 
+    /// [`Self::tab_path`] of a tab whose file is on this computer.
+    pub(super) fn local_path(&self, tab: &super::super::session::Tab) -> Option<PathBuf> {
+        self.tab_path(tab.id).filter(|_| tab.server.is_none())
+    }
+
     pub(super) fn rename_entry(&mut self, from: &Path, name: &OsStr) -> Result<PathBuf, String> {
         if !single_component(name) {
             return Err("Invalid name.".into());
@@ -432,7 +437,7 @@ impl Coordinator {
         let affected: Vec<(TabId, (PathBuf, PathBuf))> = self
             .tabs
             .iter()
-            .filter_map(|tab| Some((tab.id, renamed.spelling(&self.tab_path(tab.id)?, &to)?)))
+            .filter_map(|tab| Some((tab.id, renamed.spelling(&self.local_path(tab)?, &to)?)))
             .collect();
         for &(id, _) in &affected {
             let label = self

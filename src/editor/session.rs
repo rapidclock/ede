@@ -671,14 +671,17 @@ impl Coordinator {
         if *groups != *self.tab.screen.groups {
             self.tab.screen.groups = groups.into();
         }
+        let here = self.shared.as_ref().and_then(|shared| shared.server());
         let reserved = self
             .saves
             .iter()
             .chain(self.saving.iter().map(|save| &save.intent))
+            .filter(|intent| intent.goes_to(here))
             .filter_map(|intent| intent.destination.as_ref().map(|(path, _)| path.clone()))
             .chain(
                 self.export
                     .as_ref()
+                    .filter(|export| is_same_computer(export.server.as_deref(), here))
                     .and_then(|export| export.destination())
                     .cloned(),
             );
