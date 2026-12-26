@@ -3,7 +3,7 @@ use super::{
     Cancellation, Document, DocumentInfo, Error, KeptText, OpenOptions, Snapshot,
     StagedTransaction,
     history::History,
-    model::Baseline,
+    model::{Baseline, Kept},
     source::{HISTORY, Store, private_file},
 };
 use std::{
@@ -17,6 +17,7 @@ use std::{
 pub struct EditTask {
     before: Snapshot,
     baseline: Option<Baseline>,
+    kept: Vec<Kept>,
     history: History,
     options: OpenOptions,
     attention: bool,
@@ -41,6 +42,7 @@ struct Candidate {
     publish: bool,
     compacted: bool,
     baseline: Option<Baseline>,
+    kept: Vec<Kept>,
     keep_before: bool,
 }
 impl super::cleanup::Garbage for Candidate {
@@ -82,6 +84,7 @@ impl EditTask {
             store: Arc::new(Mutex::new(store)),
             current: *self.before.state,
             baseline: self.baseline.clone(),
+            kept: self.kept.clone(),
             attention: self.attention,
             history,
             id: self.before.document(),
@@ -112,6 +115,7 @@ impl EditTask {
                 publish: true,
                 compacted: true,
                 baseline: self.baseline,
+                kept: self.kept,
                 keep_before: false,
             }),
         })
@@ -150,6 +154,7 @@ impl EditTask {
                 publish: changed,
                 compacted: false,
                 baseline: None,
+                kept: Vec::new(),
                 keep_before: false,
             }),
         })
@@ -226,6 +231,7 @@ impl Document {
         Ok(EditTask {
             before,
             baseline: self.baseline.clone(),
+            kept: self.kept.clone(),
             history: self.history.reader()?,
             options,
             attention: self.attention,
@@ -258,11 +264,12 @@ impl Document {
             {
                 return Err(Error::Busy);
             }
-            if self.baseline != prepared.baseline {
+            if self.baseline != prepared.baseline || self.kept != prepared.kept {
                 return Err(Error::StaleRevision);
             }
         } else {
             prepared.candidate.baseline = self.baseline.clone();
+            prepared.candidate.kept = self.kept.clone();
         }
         prepared.candidate.attention = self.attention;
         let info = if prepared.publish {

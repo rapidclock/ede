@@ -9,6 +9,10 @@
 //! A tab whose server is not connected has no text. It says so, and the user
 //! connects it ([`Coordinator::connect`]). ede connects by itself only for
 //! something that the user asked for: a file to open, or a save.
+//!
+//! A connection that was there and dropped comes back by itself (see
+//! [`connections`](crate::ssh::connections)). Until then everything that needs
+//! it waits, and then goes on.
 
 use super::{
     session::{Rest, Tab, same_path},
@@ -19,8 +23,9 @@ use crate::{
     recovery::{Id, catalog::TabKind},
     ssh::{
         address::Server,
-        connections::{Connections, Hold, State},
+        connections::{Away, Connections, Hold, State},
         files::{self, Files},
+        schedule::Cause,
     },
     stream::OnServer,
 };
@@ -159,12 +164,8 @@ impl Servers {
         self.holds.get(place)
     }
 
-    /// Keep this connection. A dialog can have logged in already, and its end
-    /// is told like that of any other.
+    /// Keep this connection. A dialog can have logged in already.
     fn keep(&mut self, hold: Hold) {
-        if !self.connected.contains(&hold) && matches!(hold.state(), State::LoggedIn(..)) {
-            self.connected.push(hold.clone());
-        }
         if !self.holds.contains(&hold) {
             self.holds.push(hold);
         }
@@ -175,10 +176,30 @@ impl Servers {
         self.connections.is_some()
     }
 
-    pub(super) fn state(&self, server: &Server) -> State {
+    fn find(&self, server: &Server) -> Option<&Hold> {
         let mut holds = self.holds.iter();
-        let hold = holds.find(|hold| hold.server().has_same_login(server));
-        hold.map_or(State::New, Hold::state)
+        holds.find(|hold| hold.server().has_same_login(server))
+    }
+
+    pub(super) fn state(&self, server: &Server) -> State {
+        self.find(server).map_or(State::New, Hold::state)
+    }
+
+    /// Whether ede was connected to this server and is not now, and how that
+    /// stands.
+    pub(super) fn away(&self, server: &Server) -> Option<Away> {
+        match self.find(server)?.state() {
+            State::Away(away) => Some(away),
+            _ => None,
+        }
+    }
+
+    /// The user is back at something of this server. A connection that dropped
+    /// is worth a try now.
+    pub(super) fn try_again(&self, server: &Server, cause: Cause) {
+        if let Some(hold) = self.find(server) {
+            hold.restart(cause);
+        }
     }
 
     fn download(&self, tab: TabId) -> Option<&Download> {
@@ -278,18 +299,19 @@ impl Coordinator {
     }
 
     /// The files of a server, for a save that asked to [log in](Self::log_in).
-    /// `None` while the login goes on, and an error when it failed.
+    /// `None` while the login goes on and while a connection that dropped is
+    /// not back, and an error when the login failed.
     pub(super) fn files_of(&self, server: &Server) -> Result<Option<Files>, String> {
         match self.servers.state(server) {
             State::LoggedIn(files, _) => Ok(Some(files)),
-            State::LoggingIn => Ok(None),
+            State::LoggingIn | State::Away(_) => Ok(None),
             State::Down(down) => Err(down.line(&server.name)),
             State::New => Err(format!("Not connected to {}", server.name)),
         }
     }
 
     /// Log in to a server for something that the user wants, unless ede is
-    /// connected to it.
+    /// connected to it, or was and tries again by itself.
     pub(super) fn log_in(&mut self, server: &Server) -> Result<Hold, Error> {
         let hold = self.servers.hold(server);
         let hold = hold.ok_or_else(|| Error::Server("SSH is not available".into()))?;
@@ -303,7 +325,7 @@ impl Coordinator {
         let server = self.file_server(id).filter(|_| rests)?;
         let is_there = matches!(
             self.servers.state(&server),
-            State::LoggedIn(..) | State::LoggingIn
+            State::LoggedIn(..) | State::LoggingIn | State::Away(_)
         );
         (!is_there).then_some(server)
     }
@@ -319,6 +341,21 @@ impl Coordinator {
             lines.extend(down.lines(&server.name));
         }
         Some(lines)
+    }
+
+    /// Log in to `server` because the user asks for just that.
+    pub(super) fn reconnect(&mut self, server: &Server) -> Result<(), Error> {
+        let hold = self.servers.hold(server);
+        let hold = hold.ok_or_else(|| Error::Server("SSH is not available".into()))?;
+        hold.reconnect();
+        // The tab on screen says that its server is not connected.
+        if let Some(shown) = self.tab.screen.tab
+            && let Some(own) = self.is_unconnected(shown)
+            && own.has_same_login(server)
+        {
+            self.load(shown)?;
+        }
+        Ok(())
     }
 
     /// Log in to the server of tab `id`, and load the tab.
@@ -404,24 +441,15 @@ impl Coordinator {
 
     /// Something about the connections is new.
     fn follow_connections(&mut self) -> Result<(), Error> {
-        let mut lost = Vec::new();
-        self.servers.connected.retain(|hold| match hold.state() {
-            State::LoggedIn(..) => true,
-            State::Down(down) => {
-                lost.push(down.line(&hold.server().name));
-                false
-            }
-            State::New | State::LoggingIn => false,
-        });
-        for line in lost {
-            self.event(Event::Notice(line));
+        let is_there = |hold: &Hold| matches!(hold.state(), State::LoggedIn(..));
+        let connected = self.servers.holds.iter().filter(|hold| is_there(hold));
+        let connected: Vec<_> = connected.cloned().collect();
+        let mut new = connected.iter();
+        if new.any(|hold| !self.servers.connected.contains(hold)) {
+            // Others can have changed the file meanwhile.
+            self.look_at_file_now();
         }
-        for hold in &self.servers.holds {
-            if matches!(hold.state(), State::LoggedIn(..)) && !self.servers.connected.contains(hold)
-            {
-                self.servers.connected.push(hold.clone());
-            }
-        }
+        self.servers.connected = connected;
         self.start_next_save()?;
         // The tab on screen was not connected, and now it can load.
         if let Some(shown) = self.tab.screen.tab
@@ -443,7 +471,7 @@ impl Coordinator {
             let result = match &mut look.task {
                 Some(task) => task.result(),
                 None => match look.hold.state() {
-                    State::LoggingIn => None,
+                    State::LoggingIn | State::Away(_) => None,
                     State::LoggedIn(files, _) => {
                         let paths = look.paths.clone();
                         look.task = Some(Task::start(move |cancel| {
@@ -771,8 +799,9 @@ impl Coordinator {
                 }
                 State::LoggedIn(..) => {}
                 State::LoggingIn => said = Some(format!("Connecting to {}…", server.name)),
-                State::Down(down) => failed = Some((down.line(&server.name), Error::Disconnected)),
-                State::New => failed = Some((not_connected(&server), Error::Disconnected)),
+                State::Away(away) => said = Some(away.waits(&server.name)),
+                State::Down(down) => failed = Some((Error::Server(down.line(&server.name)), true)),
+                State::New => failed = Some((Error::Server(not_connected(&server)), true)),
             },
             Stage::Running(task) => match task.result() {
                 None => {
@@ -787,14 +816,18 @@ impl Coordinator {
                     download.stage = Stage::Here(fetched);
                     return Ok(true);
                 }
-                Some(Err(error)) => {
-                    failed = Some((format!("The connection to {} ended", server.name), error));
+                // It begins again when the server is back.
+                Some(Err(Error::Disconnected)) => {
+                    download.stage = Stage::Waiting;
+                    download.progress = Arc::default();
+                    return Ok(true);
                 }
+                Some(Err(error)) => failed = Some((error, false)),
             },
         }
-        if let Some((reason, error)) = failed {
+        if let Some((error, is_unconnected)) = failed {
             self.cancel_download(id);
-            self.download_failed(id, &reason, &error)?;
+            self.download_failed(id, &error, is_unconnected)?;
             return Ok(true);
         }
         let Some(said) = said else {
@@ -808,11 +841,14 @@ impl Coordinator {
         Ok(is_new)
     }
 
-    /// No file came for tab `id`. Without a connection, `reason` tells why.
-    fn download_failed(&mut self, id: TabId, reason: &str, error: &Error) -> Result<(), Error> {
-        let is_gone = matches!(error, Error::Disconnected);
-        let told = Error::Server(reason.into());
-        let error = if is_gone { &told } else { error };
+    /// No file came for tab `id`, for this reason: there is no connection, or
+    /// something about the file.
+    fn download_failed(
+        &mut self,
+        id: TabId,
+        error: &Error,
+        is_unconnected: bool,
+    ) -> Result<(), Error> {
         if self.give_up_new(id, error)? {
             return Ok(());
         }
@@ -824,11 +860,11 @@ impl Coordinator {
         let has_text = self
             .state(id)
             .is_some_and(|state| state.screen.document.is_some());
-        if is_gone && !has_text {
+        if is_unconnected && !has_text {
             // It can be loaded once the server is there again.
             self.unload(id);
             if let Some(state) = self.state_mut(id) {
-                state.screen.message = reason.into();
+                state.screen.message = error.to_string();
             }
         } else {
             self.shared_open_failed(id, error);

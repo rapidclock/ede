@@ -215,6 +215,9 @@ pub(super) struct ServerSave<'a> {
     pub cancel: &'a Cancellation,
     /// The folder of the profile, which has the lock for the last steps.
     pub profile: Option<&'a Path>,
+    /// Whether an earlier try had no answer to its swap, so that the text can
+    /// be there already.
+    pub was_cut: bool,
 }
 
 impl ServerSave<'_> {
@@ -226,6 +229,14 @@ impl ServerSave<'_> {
         baseline: Option<&Baseline>,
         committed: &mut bool,
     ) -> Result<Baseline, Error> {
+        if self.was_cut {
+            // As long as nobody could look, the text can be there.
+            let arrived = self.arrived(target, baseline);
+            *committed = arrived.is_err();
+            if let Some(saved) = arrived? {
+                return Ok(saved);
+            }
+        }
         let saved = match (target, baseline) {
             (SaveTarget::New(path), _) => self.create(path, committed),
             (SaveTarget::Current, Some(baseline)) if baseline.place == Place::Server => {
@@ -239,6 +250,41 @@ impl ServerSave<'_> {
             }
             error => error,
         })
+    }
+
+    /// The file as the earlier try left it, if that has put the text there.
+    fn arrived(
+        &self,
+        target: &SaveTarget,
+        baseline: Option<&Baseline>,
+    ) -> Result<Option<Baseline>, Error> {
+        let supplied = match (target, baseline) {
+            (SaveTarget::New(path), _) => path,
+            (SaveTarget::Current, Some(baseline)) => &baseline.supplied,
+            (SaveTarget::Current, None) => return Ok(None),
+        };
+        let stop = &|| self.is_stopped();
+        self.files.step(Step::Arrived)?;
+        let look = || match observe(self.files, supplied, stop) {
+            Err(Error::UnsupportedType) => Ok(None),
+            Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            found => found.map(Some),
+        };
+        let Some((resolved, version)) = look()? else {
+            return Ok(None);
+        };
+        match self.compare(&resolved, self.state, stop) {
+            Err(Error::SaveConflict) => return Ok(None),
+            compared => compared?,
+        }
+        let seen = (resolved, version);
+        Ok((look()?.as_ref() == Some(&seen)).then(|| Baseline {
+            state: self.state,
+            supplied: supplied.clone(),
+            resolved: seen.0,
+            version: seen.1,
+            place: Place::Server,
+        }))
     }
 
     fn text(&self) -> Text<'_> {
@@ -645,7 +691,7 @@ mod tests {
             let task = document.prepare_save(&snapshot, target).unwrap();
             let files = Some(self.remote.files());
             let done = task
-                .on_server(files)
+                .on_server(files, false)
                 .run(&Cancellation::default(), Some(self.profile.path()));
             document.finish_save(done)
         }
@@ -1226,7 +1272,7 @@ mod tests {
         let snapshot = document.snapshot().unwrap();
         let task = document.prepare_save(&snapshot, SaveTarget::Current);
         let files = there.remote.files();
-        let task = task.unwrap().on_server(Some(files.clone()));
+        let task = task.unwrap().on_server(Some(files.clone()), false);
         let began = Instant::now();
         let done = task.run(&cancel, Some(there.profile.path()));
         assert!(began.elapsed() >= GIVEN_UP);
@@ -1562,7 +1608,7 @@ mod tests {
             let task = document
                 .prepare_save(&snapshot, SaveTarget::Current)
                 .unwrap()
-                .on_server(Some(files.clone()));
+                .on_server(Some(files.clone()), false);
             let profile = there.profile.path().to_owned();
             thread::spawn(move || task.run(&Cancellation::default(), Some(&profile)))
         };
@@ -1655,7 +1701,7 @@ mod tests {
         fn save_there(&mut self, snapshot: Snapshot, files: Files) -> Job {
             self.request += 1;
             self.service
-                .submit_save_on_server(self.request, snapshot, SaveTarget::Current, files)
+                .submit_save_on_server(self.request, snapshot, SaveTarget::Current, files, false)
                 .unwrap()
         }
 

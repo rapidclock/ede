@@ -19,10 +19,13 @@ impl AppState {
         }
         self.dirty |= connections.poll();
         while let Some(news) = connections.news() {
-            self.ask(match news {
-                News::Asked(question) => About::Question(question),
-                News::KeyChanged { name, changed } => About::KeyChanged { name, changed },
-            });
+            match news {
+                News::Asked(question) => self.ask(About::Question(question)),
+                News::KeyChanged { name, changed } => {
+                    self.ask(About::KeyChanged { name, changed });
+                }
+                News::Told(text) => self.message(&text),
+            }
         }
     }
 }

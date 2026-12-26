@@ -6,7 +6,7 @@
 use super::{
     ByteOffset, Cancellation, DocumentInfo, Error, OpenOptions, OpenProgress, Revision, Snapshot,
     history::{History, State},
-    model::{Baseline, Document, Place},
+    model::{Baseline, Document, Kept, Place},
     platform::{self, Version},
     resources::Resources,
     source::{HISTORY, Store, private_file},
@@ -83,6 +83,7 @@ pub(crate) fn open_observed(path: &Path) -> Result<(std::fs::File, FileObservati
 pub struct RefreshTask {
     before: Snapshot,
     baseline: Option<Baseline>,
+    kept: Vec<Kept>,
     history: History,
     info: DocumentInfo,
     options: OpenOptions,
@@ -272,6 +273,7 @@ impl RefreshTask {
                 store: Arc::new(Mutex::new(store)),
                 current: *self.before.state,
                 baseline: self.baseline.clone(),
+                kept: self.kept.clone(),
                 attention: false,
                 history,
                 id: self.before.document(),
@@ -498,6 +500,7 @@ impl Document {
         Ok(RefreshTask {
             before,
             baseline,
+            kept: self.kept.clone(),
             history: self.history.reader()?,
             info,
             options,
@@ -536,6 +539,11 @@ impl Document {
             return Err(Error::StaleRevision);
         }
         if let Some(mut replacement) = prepared.replacement.take() {
+            // Texts that saves wait with came or went meanwhile.
+            let revisions = |kept: &[Kept]| kept.iter().map(|kept| kept.0).collect::<Vec<_>>();
+            if revisions(&replacement.kept) != revisions(&self.kept) {
+                return Err(Error::StaleRevision);
+            }
             // Keep one session-wide lease budget across all still-live generations.
             replacement.leases = self.leases.clone();
             replacement.blocking_leases = self.blocking_leases.clone();

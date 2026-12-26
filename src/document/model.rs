@@ -95,11 +95,16 @@ pub(super) fn is_dirty(current: &State, baseline: Option<&Baseline>, attention: 
             saved.state.identity != current.identity || saved.state.format != current.format
         })
 }
+/// A text of a document, and the revision that had it.
+pub(super) type Kept = (Revision, State);
+
 /// Mutable document owner. All methods performing I/O must run on a storage worker.
 pub struct Document {
     pub(super) store: Arc<Mutex<Store>>,
     pub(super) current: State,
     pub(super) baseline: Option<Baseline>,
+    /// Texts that saves wait with, for as long as it takes.
+    pub(super) kept: Vec<Kept>,
     pub(super) attention: bool,
     pub(super) history: History,
     pub(super) id: DocumentId,
@@ -325,6 +330,7 @@ impl Document {
             store: Arc::new(Mutex::new(store)),
             current,
             baseline,
+            kept: Vec::new(),
             attention: false,
             history,
             id: DocumentId(identity()?),
@@ -386,6 +392,24 @@ impl Document {
         self.capture_snapshot(false)
     }
     pub(super) fn capture_snapshot(&self, blocking: bool) -> Result<Snapshot, Error> {
+        self.capture((self.revision, self.current), blocking)
+    }
+    /// Keep the text as it is now for a save that has to wait, and forget those
+    /// that are not `beside` it. A [`Snapshot`] would do for a moment. Held for
+    /// longer it keeps the document from compacting, and so from editing.
+    pub(super) fn keep_text(&mut self, beside: &[Revision]) -> Revision {
+        self.kept.retain(|(revision, _)| beside.contains(revision));
+        if !beside.contains(&self.revision) {
+            self.kept.push((self.revision, self.current));
+        }
+        self.revision
+    }
+    /// The text of `revision`, which was [kept](Self::keep_text).
+    pub(super) fn kept_text(&self, revision: Revision) -> Result<Snapshot, Error> {
+        let kept = self.kept.iter().find(|kept| kept.0 == revision);
+        self.capture(*kept.ok_or(Error::StaleRevision)?, true)
+    }
+    fn capture(&self, (revision, state): Kept, blocking: bool) -> Result<Snapshot, Error> {
         let store = self.store.lock().map_err(|_| Error::CorruptStorage)?;
         let limit = store.source.limits.leases;
         let mut reader = store.reader()?;
@@ -404,10 +428,10 @@ impl Document {
         }
         Ok(Snapshot {
             store: Some(self.store.clone()),
-            state: Box::new(self.current),
+            state: Box::new(state),
             reader,
             document: self.id,
-            revision: self.revision,
+            revision,
             leases: self.leases.clone(),
             blocking_leases: blocking.then(|| self.blocking_leases.clone()),
         })
@@ -565,6 +589,7 @@ impl Document {
                     .as_ref()
                     .map_or(0, |b| b.state.root.entry.bytes),
             )
+            .saturating_add(self.kept.iter().map(|kept| kept.1.root.entry.bytes).sum())
             .saturating_add(store.source.limits.undo_bytes.saturating_mul(2));
         Ok(store.source.length > live_upper.saturating_add(1 << 20)
             || store

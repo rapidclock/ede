@@ -348,8 +348,20 @@ impl Drop for Picker {
 }
 
 /// Dispatch filesystem operations on the picker thread.
+///
+/// What a connection that drops has cut off begins again when the server is
+/// back.
 pub(crate) fn read(request: &Request, cancel: &Cancellation) -> io::Result<Outcome> {
-    let at = &request.place.at(cancel)?;
+    loop {
+        let at = request.place.at(cancel)?;
+        let result = read_there(&at, request);
+        if result.is_ok() || !at.is_gone() {
+            return result;
+        }
+    }
+}
+
+fn read_there(at: &At, request: &Request) -> io::Result<Outcome> {
     let opens = match &request.operation {
         Operation::LogIn(path) => path.is_some(),
         Operation::Activate(_, mode) | Operation::Inspect { mode, .. } => *mode == Mode::Open,
@@ -687,10 +699,7 @@ impl Dialog {
 
     /// The server that the dialog lists.
     pub fn remote(&self) -> Option<&Remote> {
-        match &self.place {
-            Place::Here => None,
-            Place::Server(remote) => Some(remote),
-        }
+        self.place.remote()
     }
 
     /// Whether carrying this out goes to another folder.

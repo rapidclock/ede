@@ -138,7 +138,9 @@ pub(crate) enum Step {
     Read,
     /// Whether the file stayed the same meanwhile.
     LookAgain,
-    /// Saving: whether it is still the file that was opened.
+    /// Saving: whether a save that was cut off has put its text there.
+    Arrived,
+    /// Whether it is still the file that was opened.
     Same,
     /// Whether a new file can take its place without a loss.
     Faithful,
@@ -390,6 +392,12 @@ impl Files {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
+    /// Whether the connection has ended. Nothing that is asked gets an answer
+    /// any more.
+    pub(crate) fn are_gone(&self) -> bool {
+        lock(&self.0.files.jobs).is_none()
+    }
+
     /// End the connection because its server does not answer any more.
     pub(crate) fn give_up(&self) {
         self.0.set_silent();
@@ -407,7 +415,7 @@ impl Files {
     /// End the connection, as when the network is gone.
     #[cfg(test)]
     pub(crate) fn cut(&self) {
-        self.0.end();
+        self.0.lose();
         // Nothing that is asked from now on reaches the server.
         while lock(&self.0.files.jobs).is_some() {
             std::thread::sleep(std::time::Duration::from_millis(1));

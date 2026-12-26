@@ -12,6 +12,7 @@ use crate::{
         address::{self, Kind, Server},
         connections::{Hold, State},
         hosts::Host,
+        schedule::Cause,
     },
 };
 use std::{ffi::OsStr, sync::OnceLock};
@@ -65,14 +66,15 @@ impl Dialog {
     /// What the dialog waits for.
     pub(crate) fn waits_for(&self) -> Option<String> {
         let login = self.login.as_ref()?;
-        let hold = login.place.hold()?;
-        let server = &hold.server().name;
-        Some(match &login.path {
-            Some(path) if matches!(hold.state(), State::LoggedIn(..)) => {
+        let remote = login.place.remote()?;
+        let server = remote.name();
+        Some(match (remote.waits_for(), &login.path) {
+            (Some(text), _) => text,
+            (None, Some(path)) => {
                 let name = path.file_name().unwrap_or(path.as_os_str());
                 format!("Opening {} from {server}…", name.to_string_lossy())
             }
-            _ => format!("Connecting to {server}…"),
+            (None, None) => format!("Connecting to {server}…"),
         })
     }
 
@@ -144,10 +146,12 @@ impl AppState {
         self.screen.session.as_ref()?.server.as_ref()
     }
 
-    /// The files of this server for a dialog. Logs in, unless ede is connected.
+    /// The files of this server for a dialog. Logs in, unless ede is connected,
+    /// or was and tries again by itself.
     fn place_on(&self, server: &Server) -> Option<Place> {
         let hold = self.connections.as_ref()?.hold(server);
         hold.login();
+        hold.restart(Cause::Session);
         Some(Place::server(hold))
     }
 
@@ -244,8 +248,22 @@ impl AppState {
         rows.chain(hosts).collect()
     }
 
-    /// List the hosts of the ssh config once they are read.
+    /// Notice a login that leads nowhere, and list the hosts of the ssh config
+    /// once they are read.
     pub(super) fn poll_open_remote(&mut self) {
+        let Some(Modal::OpenRemote(dialog)) = &mut self.modal else {
+            return;
+        };
+        // A server that ede was connected to before: the worker would wait for
+        // a Reconnect. Open is that here.
+        if let Some(hold) = dialog.login.as_ref().and_then(|login| login.place.hold())
+            && let State::Away(away) = hold.state()
+            && away.rests()
+        {
+            let text = format!("Not connected to {}: {}", hold.server().name, away.text());
+            dialog.gave_up |= dialog.give_up();
+            self.field_message(&text);
+        }
         let Some(Modal::OpenRemote(dialog)) = &self.modal else {
             return;
         };
@@ -305,17 +323,22 @@ impl AppState {
 
     /// Log in to a server for step 2, or for the file that the address names.
     fn log_in(&mut self, server: &Server, path: Option<PathBuf>) -> Option<Intent> {
-        let Some(place) = self.place_on(server) else {
+        let Some(connections) = &self.connections else {
             self.field_message("SSH is not available");
             return None;
         };
+        // Whoever picks a server wants to log in to it, and answers what it
+        // asks. That is so for one that ede was connected to before, too.
+        let hold = connections.hold(server);
+        hold.reconnect();
+        let place = Place::server(hold.clone());
         self.picker_generation = self.picker_generation.wrapping_add(1);
         let generation = self.picker_generation;
         let Some(Modal::OpenRemote(dialog)) = &mut self.modal else {
             return None;
         };
         dialog.gave_up = false;
-        dialog.hold = place.hold().cloned();
+        dialog.hold = Some(hold);
         dialog.login = Some(Login {
             generation,
             place: place.clone(),

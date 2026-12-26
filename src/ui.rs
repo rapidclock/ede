@@ -4222,7 +4222,7 @@ fn render_picker_body(
     }
     if let Some(remote) = dialog.remote() {
         let x = inner.x + pad;
-        if dialog.reading && !remote.is_connecting() {
+        if dialog.reading && remote.waits_for().is_none() {
             let row = Rect::new(x, inner.y + 1, cells, u16::from(layout.list_rows > 0));
             frame.render_widget(Paragraph::new("Reading…").style(groups::DIM), row);
         }
@@ -4290,10 +4290,8 @@ fn render_server(frame: &mut Frame<'_>, remote: &picker::Remote, area: Rect) {
 /// guarded Save target, what the dialog is for, then `Loading…`.
 fn picker_note(app: &AppState, dialog: &picker::Dialog, width: u16) -> Option<String> {
     let fit = |text: &str| Some(fit_cells(text, width));
-    if let Some(remote) = dialog.remote()
-        && remote.is_connecting()
-    {
-        return fit(&format!("Connecting to {}…", safe(remote.name())));
+    if let Some(text) = dialog.remote().and_then(|remote| remote.waits_for()) {
+        return fit(&safe(&text));
     }
     if dialog.field.native_only {
         return fit("Native path. Select row or type to replace.");

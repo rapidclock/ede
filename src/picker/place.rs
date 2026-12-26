@@ -104,6 +104,13 @@ impl Place {
         }
     }
 
+    pub(crate) fn remote(&self) -> Option<&Remote> {
+        match self {
+            Self::Here => None,
+            Self::Server(remote) => Some(remote),
+        }
+    }
+
     /// Whether these are the files of `server`, or of this computer when that
     /// is `None`.
     pub(crate) fn is_of(&self, server: Option<&Server>) -> bool {
@@ -129,7 +136,8 @@ impl Place {
         }
     }
 
-    /// The means to look there. Waits for a login that goes on.
+    /// The means to look there. Waits for a login that goes on, and for a
+    /// connection that dropped.
     pub(super) fn at<'a>(&'a self, cancel: &'a Cancellation) -> io::Result<At<'a>> {
         let server = match self {
             Self::Here => None,
@@ -148,9 +156,13 @@ impl Remote {
         self.folders.lock().unwrap_or_else(|lock| lock.into_inner())
     }
 
-    /// Whether the login still goes on.
-    pub(crate) fn is_connecting(&self) -> bool {
-        matches!(self.hold.state(), State::LoggingIn)
+    /// What the dialog says while there is no connection yet, or none any more.
+    pub(crate) fn waits_for(&self) -> Option<String> {
+        match self.hold.state() {
+            State::LoggingIn => Some(format!("Connecting to {}…", self.name())),
+            State::Away(away) => Some(away.waits(self.name())),
+            _ => None,
+        }
     }
 
     /// `USER@HOST[:PORT]` as `ssh` reports them, once ede is logged in.
@@ -205,6 +217,13 @@ impl<'a> At<'a> {
 
     pub(super) fn is_remote(&self) -> bool {
         self.server.is_some()
+    }
+
+    /// Whether the connection to the server has ended meanwhile.
+    pub(super) fn is_gone(&self) -> bool {
+        self.server
+            .as_ref()
+            .is_some_and(|(_, files)| files.are_gone())
     }
 
     fn stop(&self) -> impl Fn() -> bool {
