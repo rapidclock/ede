@@ -117,7 +117,12 @@ pub(super) enum Request {
     Fsetstat(Vec<u8>, Attributes),
     OpenDir(Vec<u8>),
     ReadDir(Vec<u8>),
+    /// Take a file or a link away.
     Remove(Vec<u8>),
+    /// Make a folder with these permissions, and fail when the name exists.
+    MakeFolder(Vec<u8>, u32),
+    /// Take an empty folder away.
+    RemoveFolder(Vec<u8>),
     /// Fails when the second name exists.
     Rename(Vec<u8>, Vec<u8>),
     /// Takes the place of a file with the second name, in one step.
@@ -613,6 +618,8 @@ fn write_request(packets: &mut Vec<u8>, number: u32, request: &Request) -> Expec
         Request::OpenDir(_) => (11, Expected::Handle),
         Request::ReadDir(_) => (12, Expected::Names),
         Request::Remove(_) => (13, Expected::Done),
+        Request::MakeFolder(..) => (14, Expected::Done),
+        Request::RemoveFolder(_) => (15, Expected::Done),
         Request::RealPath(_) => (16, Expected::Path),
         Request::Stat(_) => (17, Expected::Attributes),
         Request::Rename(..) => (18, Expected::Done),
@@ -646,7 +653,15 @@ fn write_request(packets: &mut Vec<u8>, number: u32, request: &Request) -> Expec
         | Request::OpenDir(text)
         | Request::ReadDir(text)
         | Request::Remove(text)
+        | Request::RemoveFolder(text)
         | Request::RealPath(text) => packet.text(text),
+        Request::MakeFolder(path, mode) => {
+            packet.text(path);
+            packet.attributes(&Attributes {
+                mode: Some(*mode),
+                ..Attributes::default()
+            });
+        }
         Request::Read(handle, offset, length) => {
             packet.text(handle);
             packet.0.extend(offset.to_be_bytes());
@@ -1177,6 +1192,20 @@ mod tests {
         assert_eq!(
             written(Request::Rename(b"/a".into(), b"/b".into())),
             packet(&[&[18], &nine, &text(b"/a"), &text(b"/b")])
+        );
+        assert_eq!(
+            written(Request::MakeFolder(b"/a".into(), 0o777)),
+            packet(&[
+                &[14],
+                &nine,
+                &text(b"/a"),
+                &number(HAS_MODE),
+                &number(0o777)
+            ])
+        );
+        assert_eq!(
+            written(Request::RemoveFolder(b"/a".into())),
+            packet(&[&[15], &nine, &text(b"/a")])
         );
         assert_eq!(
             written(Request::Replace(b"/a".into(), b"/b".into())),

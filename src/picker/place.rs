@@ -412,7 +412,7 @@ impl<'a> At<'a> {
             .filter(|place| names[*place].1.is_none())
             .collect();
         let paths: Vec<_> = asked.iter().map(|at| path.join(&names[*at].0)).collect();
-        let mut found = |place: usize, attributes| names[asked[place]].1 = attributes;
+        let mut found = |place: usize, found: Result<_, _>| names[asked[place]].1 = found.ok();
         files
             .look_through_all(&paths, &mut found, &self.stop())
             .map_err(failure)?;
