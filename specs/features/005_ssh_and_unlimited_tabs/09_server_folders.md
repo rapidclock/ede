@@ -432,4 +432,24 @@ Added to these:
 | Find searches this computer for the folder's path | `find_says_that_a_folder_of_a_server_is_not_searched` |
 | Save As of a Tab of another Session starts in the folder | `a_folder_of_a_server_is_for_the_tabs_of_its_session` |
 
-REGRESSION
+### Regression
+
+All tests, after the last change of the code: 2,301 passed, none failed, 33
+are ignored in ordinary runs. 1,977 of them are unit tests, 226 use a
+terminal.
+
+Clippy is clean for Linux and for the macOS target.
+
+The new unit tests ran six times side by side. Two of them were too strict
+about time and were corrected. The unit tests of `src/ssh/`, of the window,
+the editor, the panel and the catalog also ran as an ordinary user with 256
+open files allowed (`ulimit -Sn 256`): 1,101 passed, none failed. The two
+new terminal tests ran 20 times beside four busy loops without a failure.
+
+### Not run
+
+- The runs side by side and the planted faults on a Mac.
+- A server that ignores capital letters, on Linux.
+  `capitals_of_a_name_can_change` acts like one there, and has a real one
+  where the test's file system is such (GitHub's Mac).
+- The live checks of [stage 12](12_final_checks.md).
