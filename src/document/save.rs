@@ -112,10 +112,13 @@ impl Document {
 
 impl Snapshot {
     /// Publish the retained bytes to a new path without acquiring a saved baseline.
+    /// `files` are those of the server where the path is, if it is on one, or
+    /// why they are not at hand.
     pub(crate) fn export_retained(
         &self,
         path: PathBuf,
         sources: [Option<&Path>; 2],
+        files: Result<Option<Files>, Error>,
         cancel: &Cancellation,
     ) -> SaveReport {
         let result = (|| {
@@ -130,7 +133,7 @@ impl Snapshot {
                 baseline: None,
                 target: SaveTarget::New(path),
                 excluded: sources.map(|source| source.map(Path::to_owned)),
-                files: None,
+                files: files?,
             })
         })();
         match result {
@@ -657,6 +660,7 @@ mod tests {
         let report = snapshot.export_retained(
             target.clone(),
             [Some(&alias.join("source.log")), None],
+            Ok(None),
             &cancel,
         );
         assert_eq!(report.outcome, SaveOutcome::NotCommitted);
@@ -677,6 +681,7 @@ mod tests {
         let report = snapshot.export_retained(
             target.clone(),
             [Some(&alias), None],
+            Ok(None),
             &Cancellation::default(),
         );
         assert!(matches!(report.error, Some(Error::SaveConflict)));

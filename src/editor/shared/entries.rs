@@ -1969,7 +1969,7 @@ pub(in crate::editor::shared) mod tests {
         let lock = crate::recovery::open_file_save_lock(&options.root).unwrap();
         let guard = crate::recovery::lock_file(&lock, &Cancellation::default()).unwrap();
         local.queue_save(tab, Some(target.clone())).unwrap();
-        assert!(local.reserved(&target), "the Save As waits for the lock");
+        assert!(local.reserved(None, &target), "the Save As waits for the lock");
         let result = local.create_entry(root.path(), OsStr::new("new.txt"), false);
         assert!(
             result

@@ -64,6 +64,9 @@ pub(in crate::editor) const LOAD_WAIT: Duration = Duration::from_millis(100);
 /// was no room for it.
 const SHOW_AGAIN: Duration = Duration::from_secs(1);
 
+/// What a tab says that nobody has needed yet.
+pub(in crate::editor) const WAITING: &str = "Waiting to load";
+
 /// Whether a tab's content is at hand.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(in crate::editor) enum Rest {
@@ -254,7 +257,10 @@ impl Coordinator {
     /// user was told.
     pub(in crate::editor) fn need(&mut self, id: TabId) -> Result<(), Error> {
         match self.state(id).map(|state| state.rest) {
-            Some(Rest::NotLoaded) => self.load(id),
+            Some(Rest::NotLoaded) => match self.is_unconnected(id) {
+                Some(server) => Err(Error::Server(servers::not_connected(&server))),
+                None => self.load(id),
+            },
             Some(Rest::Asleep) => self.wake(id),
             Some(Rest::Awake) => {
                 self.used(id);
@@ -300,7 +306,7 @@ impl Coordinator {
 
     /// Whether the text of tab `id` is on its way: its first load, or the newer
     /// text of a scratch that another window has changed.
-    pub(super) fn settling(&self, id: TabId) -> bool {
+    pub(in crate::editor) fn settling(&self, id: TabId) -> bool {
         let state = self.state(id);
         state.is_some_and(|state| state.screen.loading)
             || self.opening.as_ref().is_some_and(|job| job.tab == id)
@@ -534,11 +540,18 @@ impl Coordinator {
     /// Have the content of the tab that was just shown, and draw it. A failure
     /// is that tab's own: it stays on screen with the reason, and
     /// [`Self::poll_shown`] tries again.
-    pub(super) fn show_content(&mut self) -> Result<(), Error> {
+    pub(in crate::editor) fn show_content(&mut self) -> Result<(), Error> {
         self.show_due = None;
         let Some(id) = self.tab.screen.tab else {
             return Ok(());
         };
+        if let Some(server) = self.is_unconnected(id) {
+            // The user connects it. A login that failed has said why.
+            if self.tab.screen.message == WAITING {
+                self.tab.screen.message = format!("Not connected to {}", server.name);
+            }
+            return Ok(());
+        }
         match self.need(id) {
             Ok(()) => {}
             // The user was told, and the tab offers Retry.

@@ -143,7 +143,9 @@ struct Held {
 
 impl fmt::Debug for Connections {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("Connections").finish_non_exhaustive()
+        formatter
+            .debug_struct("Connections")
+            .finish_non_exhaustive()
     }
 }
 
@@ -439,13 +441,11 @@ mod tests {
         #[track_caller]
         pub(crate) fn logged_in(&self) -> Files {
             self.login();
-            self.0
-                .connections
-                .until("no login", || match self.state() {
-                    State::LoggedIn(files, _) => Some(files),
-                    State::Down(down) => panic!("{down:?}"),
-                    State::New | State::LoggingIn => None,
-                })
+            self.0.connections.until("no login", || match self.state() {
+                State::LoggedIn(files, _) => Some(files),
+                State::Down(down) => panic!("{down:?}"),
+                State::New | State::LoggingIn => None,
+            })
         }
 
         #[track_caller]

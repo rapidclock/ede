@@ -16,6 +16,7 @@ use crate::recovery::{
         transact_tab_made,
     },
 };
+use crate::ssh::address::Server;
 use std::{
     collections::{HashMap, HashSet},
     io,
@@ -299,6 +300,11 @@ impl Shared {
     }
 
     /// Where this Instance keeps its working files.
+    /// The server that the session on screen is on.
+    pub(super) fn server(&self) -> Option<&Server> {
+        self.selected.as_ref()?.server.as_ref()
+    }
+
     pub(super) fn work(&self) -> &Path {
         &self.profile.work
     }
@@ -445,7 +451,7 @@ impl Coordinator {
     }
 
     pub(super) fn create_session(&mut self, name: String) -> Result<(), Error> {
-        self.create_and_attach(name, None)
+        self.create_and_attach(name, None, None)
     }
 
     /// Open `path` as a new folder session and switch this window to it.
@@ -457,7 +463,7 @@ impl Coordinator {
         let root = folder::normalize_root(path, &self.launch_directory);
         folder::check_root(&root)
             .map_err(|reason| io::Error::other(format!("{}: {reason}", root.display())))?;
-        self.create_and_attach(String::new(), Some(root))
+        self.create_and_attach(String::new(), Some(root), None)
     }
 
     /// Create a session and switch this window to it.
@@ -468,12 +474,17 @@ impl Coordinator {
     /// startup. If the attach still fails, the new session is taken back
     /// (see [`Self::discard_created`]) so a failed New session or Open
     /// Folder leaves nothing behind.
-    fn create_and_attach(&mut self, name: String, folder: Option<PathBuf>) -> Result<(), Error> {
+    pub(super) fn create_and_attach(
+        &mut self,
+        name: String,
+        folder: Option<PathBuf>,
+        server: Option<Server>,
+    ) -> Result<(), Error> {
         self.cancel.check()?;
         let shared = self.shared.as_ref().ok_or(Error::InvalidRange)?;
         let id = shared
             .profile
-            .call(move |registry| create_session(registry, name, folder, None))?;
+            .call(move |registry| create_session(registry, name, folder, server))?;
         let result = self.attach_retrying(Some(id));
         if result.is_err() {
             self.discard_created(id);
@@ -500,7 +511,7 @@ impl Coordinator {
     /// closed; the catalog also refuses the close if its membership moved
     /// since the survey. Anything else keeps the session, which is then
     /// visible in the Sessions pane.
-    fn discard_created(&mut self, id: Id) {
+    pub(super) fn discard_created(&mut self, id: Id) {
         let Some(shared) = self.shared.as_ref() else {
             return;
         };
@@ -588,6 +599,7 @@ impl Coordinator {
             Ok(view)
         })?;
         let id = view.session.id;
+        let server = view.session.server.clone().map(Arc::new);
         let shared_focus = view.session.focus;
         let generation = view.generation;
         let mut staged = Vec::new();
@@ -601,7 +613,7 @@ impl Coordinator {
                         TabKind::Named { path, .. } => Some(path.clone()),
                         _ => None,
                     };
-                    let local = self.admit_tab_in_scope(path, Some(id))?;
+                    let local = self.admit_tab_in_scope(path, Some(id), server.clone())?;
                     staged.push(local);
                     self.configure_shared_row(local, row.clone(), true)?;
                 }
@@ -997,6 +1009,8 @@ impl Coordinator {
                 .and_then(|entry| entry.shared.as_ref())
                 .map(|tab| tab.row());
             sources.push(match row.map(|row| (row, &row.kind)) {
+                // It comes from the server first.
+                _ if entry.is_some_and(|tab| self.file_on_server(tab).is_some()) => None,
                 Some((_, TabKind::Named { path, .. })) => Some(Source::File(path.clone())),
                 Some((row, TabKind::Scratch { content, .. })) => {
                     stored.push((sources.len(), TabAuthority::from(row), *content));
@@ -1184,6 +1198,11 @@ impl Coordinator {
     }
 
     pub(super) fn shared_open_failed(&mut self, id: TabId, error: &Error) {
+        match self.give_up_new(id, error) {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) => self.event(Event::Failure(error.to_string())),
+        }
         let path = if let Some(state) = self.state_mut(id) {
             state.screen.loading = false;
             // A report left for this load (a remote copy's) no longer applies.
@@ -1483,6 +1502,7 @@ impl Coordinator {
             return Err(Error::Io(kind.into()));
         }
         let session = view.session.id;
+        let server = view.session.server.clone().map(Arc::new);
         self.reconcile_departures(&view)?;
         let mut refused = Vec::new();
         let standing = self.standing(session, staged);
@@ -1496,7 +1516,7 @@ impl Coordinator {
                 TabKind::Named { path, .. } => Some(path.clone()),
                 _ => None,
             };
-            match self.admit_tab_in_scope(path.clone(), self.session_scope()) {
+            match self.admit_tab_in_scope(path.clone(), Some(session), server.clone()) {
                 Ok(id) => self.configure_shared_row(id, row, true)?,
                 Err(error @ Error::ResourceLimit(_)) => refused.push((path, error)),
                 Err(error) => return Err(error),
@@ -1506,6 +1526,14 @@ impl Coordinator {
         // tab, and a peer may have pinned or grouped any of them.
         self.adopt_groups(session, &view.groups);
         self.arrange(session, &standing);
+        // One without a file can have come from a session on another computer.
+        for tab in self
+            .tabs
+            .iter_mut()
+            .filter(|tab| tab.scope == Some(session))
+        {
+            tab.server.clone_from(&server);
+        }
         if let Some(shared) = &mut self.shared {
             shared.generation = Some(view.generation);
             shared.selected = Some(view.session);
@@ -1634,7 +1662,7 @@ impl Coordinator {
             // It could not be opened as it was. Its new row may fare better.
             state.rest = Rest::NotLoaded;
             state.open_failed = false;
-            state.screen.message = "Waiting to load".into();
+            state.screen.message = super::session::WAITING.into();
             if self.tab.screen.tab == Some(id) {
                 self.show_due = Some(Instant::now());
             }

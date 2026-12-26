@@ -662,6 +662,10 @@ impl StorageService {
     pub(crate) fn working_directory(&self) -> Option<&Path> {
         self.working_directory.as_deref()
     }
+    /// How much disk space a file that is read must leave free.
+    pub(crate) fn disk_reserve(&self) -> u64 {
+        self.limits.disk_reserve_bytes
+    }
     /// Share document resource pools with independent stream owners.
     pub(crate) fn captures(&self) -> super::CaptureFactory {
         self.captures.clone()

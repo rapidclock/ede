@@ -1247,7 +1247,7 @@ mod tests {
         // So does an export or a remote tab's local copy into it.
         let tab = local.tab.screen.tab.unwrap();
         let refused = local
-            .start_export(tab, folder.join("copy.txt"), None)
+            .start_export(tab, folder.join("copy.txt"), None, None)
             .unwrap_err();
         assert_eq!(refused.to_string(), "Wait for the delete to finish.");
         assert!(local.export.is_none());

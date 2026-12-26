@@ -290,10 +290,7 @@ impl Coordinator {
                 && state.watch.observed.as_ref() == Some(&preparing.observation)
                 && !self.view_cancel.receiving_for(preparing.tab)
         }) && !self.saves.iter().any(|save| save.tab == preparing.tab)
-            && !self
-                .saving
-                .as_ref()
-                .is_some_and(|save| save.intent.tab == preparing.tab)
+            && !self.saving_for(preparing.tab)
     }
 
     pub(super) fn refresh_view(&self, tab: TabId) -> Result<RefreshView, Error> {
@@ -574,10 +571,7 @@ impl Coordinator {
                             .retry
                             .is_some_and(|retry| Instant::now() < retry)
                         || self.saves.iter().any(|save| save.tab == tab)
-                        || self
-                            .saving
-                            .as_ref()
-                            .is_some_and(|save| save.intent.tab == tab)
+                        || self.saving_for(tab)
                     {
                         continue;
                     }

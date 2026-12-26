@@ -34,6 +34,10 @@ impl FileObservation {
     pub(super) fn new(resolved: PathBuf, version: Version) -> Self {
         Self { resolved, version }
     }
+    /// The file that the path leads to.
+    pub(crate) fn leads_to(&self) -> &Path {
+        &self.resolved
+    }
     /// Whether `file`, which this was observed of, has not been written to since.
     pub(crate) fn is_still(&self, file: &std::fs::File) -> bool {
         file.metadata()
