@@ -761,9 +761,13 @@ fn clock_now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::{
-        Request, Url,
-        test_server::{Route, Seen, Server},
+    use crate::{
+        editor::shared::MoveRequest,
+        recovery::Id,
+        remote::{
+            Request, Url,
+            test_server::{Route, Seen, Server},
+        },
     };
     use std::sync::atomic::AtomicU64;
 
@@ -1511,6 +1515,91 @@ mod tests {
         second.retire_shared_tab(tab).unwrap();
         second.remove_tab(tab).unwrap();
         assert!(objects(&options).is_empty(), "closing deletes the cache");
+    }
+
+    /// A tab with an address moves to another session with its text, its
+    /// checks and its cached copy, also while that is still written.
+    #[test]
+    fn an_address_moves_to_another_session() {
+        let (server, version) = versioned();
+        let root = tempfile::tempdir().unwrap();
+        let options = crate::recovery::Options {
+            root: root.path().join("state"),
+            ..Default::default()
+        };
+        let mut owner = shared_window(&options);
+        let home = owner.session_scope().unwrap();
+        owner.action(Action::NewSession("Other".into())).unwrap();
+        let other = owner.session_scope().unwrap();
+        owner.attach_session(Some(home)).unwrap();
+        let request = Request {
+            url: Url::parse(&server.url("127.0.0.1", "/feed.txt")).unwrap(),
+            policy: policy(),
+            env_proxy: false,
+            validators: Validators::default(),
+        };
+        owner
+            .add_stream(Source::Remote(Box::new(request)), true)
+            .unwrap();
+        let tab = owner.tab.screen.tab.unwrap();
+        let refused = move_to(&mut owner, tab, other).unwrap_err();
+        assert_eq!(refused.to_string(), "Tab busy. Retry Move when ready.");
+        wait(&mut owner, "the download", |owner| {
+            status(owner, tab).is_some_and(|status| status.stopped)
+        });
+        assert!(!owner.remote_cache_saved(tab));
+        move_to(&mut owner, tab, other).unwrap();
+        assert_eq!(owner.tab.screen.tab, None);
+        owner.attach_session(Some(other)).unwrap();
+        owner.switch_tab(tab).unwrap();
+        assert_eq!(text(&owner, tab), "line one\nversion 1\n");
+        wait(&mut owner, "the cached copy", |owner| {
+            owner.remote_cache_saved(tab)
+        });
+        move_to(&mut owner, tab, home).unwrap();
+        owner.attach_session(Some(home)).unwrap();
+        owner.switch_tab(tab).unwrap();
+        version.store(2, Ordering::Release);
+        owner.refresh_remote(tab);
+        wait(&mut owner, "an update", |owner| {
+            last_outcome(owner, tab) == Some(Outcome::Updated)
+        });
+        owner.guard(After::Quit).unwrap();
+        assert!(owner.remote_cache_saved(tab));
+        assert_eq!(objects(&options).len(), 1);
+        drop(owner);
+
+        let mut owner = shared_window(&options);
+        owner.attach_session(Some(home)).unwrap();
+        let tab = owner.tab.screen.tab.expect("the remote tab is back");
+        wait(&mut owner, "the cached text", |owner| {
+            status(owner, tab).is_some_and(|status| status.stopped)
+        });
+        move_to(&mut owner, tab, other).unwrap();
+        owner.attach_session(Some(other)).unwrap();
+        owner.switch_tab(tab).unwrap();
+        assert_eq!(text(&owner, tab), "line one\nversion 2\n");
+        owner.refresh_remote(tab);
+        wait(&mut owner, "a 304", |owner| {
+            last_outcome(owner, tab) == Some(Outcome::Unchanged)
+        });
+    }
+
+    fn move_to(owner: &mut Coordinator, tab: TabId, session: Id) -> Result<(), Error> {
+        let profile = owner.shared.as_ref().unwrap().profile();
+        let sessions = profile.call(|registry| registry.page(None)).unwrap();
+        let at = |id| {
+            let session = sessions.iter().find(|session| session.id == id);
+            (id, session.unwrap().membership)
+        };
+        let request = MoveRequest {
+            source: at(owner.session_scope().unwrap()),
+            destination: at(session),
+            tabs: vec![tab],
+            group: None,
+            gate: Arc::default(),
+        };
+        owner.move_tabs(&request)
     }
 
     /// A restored tab says its copy was not checked until a check connects.

@@ -60,10 +60,15 @@ impl Coordinator {
                 .as_ref()
                 .ok_or_else(|| io::Error::other("Cannot move a private comparison"))?;
             let state = self.state(id).ok_or(Error::StaleRevision)?;
-            if state.live.is_some() || matches!(attached.row.kind, TabKind::Stream { .. }) {
+            let shared = self.shared.as_ref().ok_or(Error::Closed)?;
+            // An address stays with this window, which has its connection.
+            let is_address = matches!(&attached.row.kind,
+                TabKind::Stream { owner, remote: Some(_), .. }
+                    if *owner == shared.profile.instance);
+            let is_stream = matches!(attached.row.kind, TabKind::Stream { .. });
+            if (state.live.is_some() || is_stream) && !is_address {
                 return Err(io::Error::other("Cannot move a live stream").into());
             }
-            let shared = self.shared.as_ref().ok_or(Error::Closed)?;
             if attached.conflicted || state.attention || state.uncertain.is_some() {
                 return Err(io::Error::other("Resolve tab errors before moving").into());
             }
@@ -71,13 +76,16 @@ impl Coordinator {
             // text here, and the text of one that is asleep is in the catalog
             // or in its file, or stays with it as unsaved edits.
             let resting = state.rest != crate::editor::session::Rest::Awake;
-            if (!resting
+            // Neither has a text that the catalog could have another one of.
+            let is_loaded = !resting && !is_address;
+            if (is_loaded
                 && (attached.loaded != Some(attached.authority()) || attached.pending_load))
                 || state.pending_edit.is_some()
                 || state.pending_shared_save.is_some()
                 || state.screen.loading
                 || self.saving_for(id)
                 || self.queued_for(id)
+                || self.export.as_ref().is_some_and(|export| export.tab == id)
                 || self.view_cancel.receiving_for(id)
                 || shared.checkpoint.as_ref().is_some_and(|c| c.tab == id)
                 || shared.checkpoint_ack.is_some_and(|c| c.tab == id)
@@ -85,7 +93,7 @@ impl Coordinator {
                 return Err(io::Error::other("Tab busy. Retry Move when ready.").into());
             }
             let mark = self.shared_mark(id);
-            if mark.is_none() && !resting {
+            if mark.is_none() && is_loaded {
                 return Err(Error::Busy);
             }
             let item = MoveItem {

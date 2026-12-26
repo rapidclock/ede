@@ -482,6 +482,14 @@ fn a_local_file_opens_in_a_new_local_session() {
     assert_eq!(window.text(), "todo");
     assert!(window.local.session_server().is_none());
     assert_eq!(window.sessions(), 3);
+    // So does a file that is followed.
+    window.act(Action::SelectSession(on_server));
+    window.act(Action::Follow(todo));
+    assert!(window.local.session_server().is_none());
+    assert_eq!(window.tabs(), ["todo.txt"]);
+    assert_eq!(window.sessions(), 4);
+    window.act(Action::Follow(setup.profile.path().join("missing")));
+    assert_eq!(window.sessions(), 4);
     assert_eq!(window.told(), [""; 0]);
     window.close();
 }

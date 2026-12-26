@@ -169,6 +169,12 @@ impl Registry {
                 TabKind::Scratch { .. } => {
                     return Err(io::Error::other("Scratch changed. Retry Move."));
                 }
+                // An address over HTTP(S) can be in any session.
+                TabKind::Stream {
+                    owner,
+                    remote: Some(_),
+                    ..
+                } if *owner == self.instance => {}
                 _ => return Err(invalid("Cannot move a live stream")),
             }
             accepted.push((tab.clone(), item.checkpoint));

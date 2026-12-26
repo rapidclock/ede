@@ -532,6 +532,23 @@ impl Coordinator {
         self.switch_tab(tab)
     }
 
+    /// Follow a file of this computer: like one that opens, in a new session
+    /// when the one on screen is on a server.
+    pub(super) fn follow(&mut self, path: &Path) -> Result<(), Error> {
+        let source = crate::stream::Source::Follow(session::absolute(&self.launch_directory, path));
+        if self.session_server().is_none() {
+            return self.add_stream(source, true);
+        }
+        let before = self.session_scope();
+        self.create_and_attach(String::new(), None, None)?;
+        let made = self.session_scope().map(|session| Made { session, before });
+        let followed = self.add_stream(source, true);
+        if followed.is_err() {
+            self.leave_made(made)?;
+        }
+        followed
+    }
+
     /// Go back from a session that was made for files of which none opened, and
     /// close it. One that has got something else in the meantime stays.
     fn leave_made(&mut self, made: Option<Made>) -> Result<(), Error> {

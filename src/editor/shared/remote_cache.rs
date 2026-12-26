@@ -16,7 +16,7 @@ use crate::recovery::catalog::{
 
 /// A cached body being written for one remote tab.
 pub(in crate::editor) struct CacheSave {
-    authority: TabAuthority,
+    row: Id,
     details: RemoteDetails,
     worker: JoinHandle<io::Result<ScratchCheckpoint>>,
 }
@@ -43,7 +43,7 @@ impl Coordinator {
         if snapshot.len() > REMOTE_CACHE_LIMIT {
             return Ok(None);
         }
-        let Some((authority, writer)) = self.remote_row(id) else {
+        let Some((at, writer)) = self.remote_row(id) else {
             return Ok(None);
         };
         let snapshot = snapshot.duplicate_live()?;
@@ -51,7 +51,7 @@ impl Coordinator {
             .name("ede-remote-cache".into())
             .spawn(move || writer.prepare(Some(&snapshot), &Cancellation::default()))?;
         Ok(Some(CacheSave {
-            authority,
+            row: at.id,
             details,
             worker,
         }))
@@ -59,8 +59,8 @@ impl Coordinator {
 
     /// Publish a finished cache write on the tab's row.
     ///
-    /// A row that changed meanwhile (closed, moved, converted) drops the
-    /// prepared object. Returns the error to show when publishing failed. A
+    /// A tab that was closed or converted meanwhile drops the prepared object;
+    /// one that moved to another session keeps it. Returns the error to show when publishing failed. A
     /// body that the catalog holds without the disk's confirmation is saved.
     pub(in crate::editor) fn finish_cache_save(
         &mut self,
@@ -68,7 +68,7 @@ impl Coordinator {
         save: CacheSave,
     ) -> Option<String> {
         let CacheSave {
-            authority,
+            row,
             details,
             worker,
         } = save;
@@ -77,15 +77,13 @@ impl Coordinator {
             Ok(Err(error)) => return Some(error.to_string()),
             Err(_) => return Some("Cache writer stopped".into()),
         };
-        if self.remote_row(id).map(|(at, _)| at) != Some(authority) {
-            return None;
-        }
+        let (at, _) = self.remote_row(id).filter(|(at, _)| at.id == row)?;
         let shared = self.shared.as_ref()?;
         let result = shared.profile.call(move |registry| {
             transact_tab_made(
                 registry,
                 TabChange::RemoteCache {
-                    at: authority,
+                    at,
                     object,
                     details,
                 },

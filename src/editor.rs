@@ -2770,7 +2770,7 @@ impl Coordinator {
                 self.resolve_scratch_copy(conflict.tab, authority)?;
             }
             Action::FocusConflictTab(tab) => self.focus_conflict_tab(tab)?,
-            Action::Follow(path) => self.add_stream(crate::stream::Source::Follow(path), true)?,
+            Action::Follow(path) => self.follow(&path)?,
             Action::OpenUrl(request) => {
                 self.add_stream(crate::stream::Source::Remote(request), true)?
             }

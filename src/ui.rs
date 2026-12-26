@@ -4237,9 +4237,9 @@ fn render_picker_body(
     }
 }
 
-/// Blank cells inside the edges of the box: Open Remote has them.
+/// Blank cells inside the edges of the box: Open and Open Remote have them.
 fn picker_padding(dialog: &picker::Dialog, overlay: Rect) -> u16 {
-    if dialog.remote().is_some() && dialog.mode == Mode::Open {
+    if dialog.mode == Mode::Open {
         open_remote::padding(overlay)
     } else {
         0
@@ -4323,8 +4323,14 @@ fn picker_note(app: &AppState, dialog: &picker::Dialog, width: u16) -> Option<St
     if dialog.mode == Mode::Copy {
         return fit("On this computer. The Tab stays where it is.");
     }
-    if dialog.mode == Mode::Open && dialog.remote().is_none() && app.session_server().is_some() {
-        return fit("On this computer. A file opens in a new local Session.");
+    if dialog.remote().is_none() && app.session_server().is_some() {
+        match dialog.mode {
+            Mode::Open => return fit("On this computer. A file opens in a new local Session."),
+            Mode::Follow => {
+                return fit("On this computer. The file is followed in a new local Session.");
+            }
+            _ => {}
+        }
     }
     (dialog.loading && !dialog.reading).then(|| "Loading…".to_owned())
 }
