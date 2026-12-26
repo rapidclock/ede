@@ -280,6 +280,25 @@ fn unsaved_edits_in_it_ask_again() {
     assert_eq!(window.text(), "mine one\n");
     assert_eq!(other.text(), "other one\n");
 
+    // One that comes up while the deletion waits for its turn.
+    fs::create_dir(&logs).unwrap();
+    fs::write(&a, "two\n").unwrap();
+    fs::write(logs.join("late.txt"), "three\n").unwrap();
+    let noted = window.noted(&logs);
+    let lock = window.save_lock();
+    window.confirm(&logs, &site, &noted, None);
+    window.until("does not wait", |window| {
+        window.local.servers.removals[0].waits_for_lock()
+    });
+    let way = site.join("way/late.txt");
+    other.open_on(&web1(), &[&way]);
+    other.insert("late ");
+    other.settled();
+    drop(lock);
+    let asked = unsaved(window.reply());
+    assert!(asked.iter().any(|(_, path)| *path == way), "{asked:?}");
+    assert!(a.exists());
+
     // The link that one of them came through.
     let noted = window.noted(&site.join("way"));
     window.confirm(&site.join("way"), &site, &noted, None);

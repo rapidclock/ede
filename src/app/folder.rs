@@ -3162,6 +3162,15 @@ mod tests {
         assert!(app.dirty);
     }
 
+    /// For a panel whose lister stays the one for this computer.
+    fn there() -> There {
+        There {
+            server: Server::picked("web1", crate::ssh::address::Kind::Target),
+            hold: None,
+            standing: Standing::Connected,
+        }
+    }
+
     /// A window attached to a folder session for `root`, with one open tab,
     /// its listings finished.
     fn folder_app(root: &Path, panel: Option<FolderPanel>) -> AppState {
@@ -7403,6 +7412,61 @@ mod tests {
         assert!(draft(&app).is_none());
         assert!(app.status.text().starts_with("Folder not found: "));
         assert_eq!(app.focus, Some(Control::FolderTree));
+    }
+
+    /// A check of a server's folder costs others something: what is not on
+    /// screen is left alone, and so is everything while the panel is closed.
+    #[test]
+    fn only_folders_on_screen_are_checked_on_a_server() {
+        let root = tempfile::tempdir().unwrap();
+        let names: Vec<PathBuf> = (0..60).map(|n| format!("d{n:02}").into()).collect();
+        for name in &names {
+            fs::create_dir(root.path().join(name)).unwrap();
+        }
+        let saved = FolderPanel {
+            expanded: names.clone(),
+            ..FolderPanel::default()
+        };
+        let mut app = folder_app(root.path(), Some(saved));
+        let _ = frame(&mut app, 80, 24);
+        let panel = app.folder.as_mut().unwrap();
+        panel.there = Some(there());
+        let folders = |due: Vec<tree::Check>| -> HashSet<PathBuf> {
+            due.into_iter().map(|check| check.folder).collect()
+        };
+        let mut now = POLL_INTERVAL_THERE;
+        panel.schedule(now);
+        assert_eq!(panel.last_check, Some(now));
+        let first = folders(panel.checks_due(now));
+        assert!(first.contains(&names[0]) && first.len() < 30, "{first:?}");
+
+        panel.top = 40;
+        now += Duration::from_secs(1);
+        panel.schedule(now);
+        assert_eq!(panel.last_check, Some(now - Duration::from_secs(1)));
+        let second = folders(panel.checks_due(now));
+        assert!(second.contains(&names[40]) && !second.contains(&names[0]));
+
+        panel.checking = false;
+        panel.last_check = None;
+        panel.set_collapsed(true);
+        panel.schedule(now + POLL_INTERVAL_THERE);
+        assert_eq!(panel.last_check, None);
+    }
+
+    /// Save As starts in the folder of a server only for the tabs of its
+    /// session. Another tab can be of another computer.
+    #[test]
+    fn a_folder_of_a_server_is_for_the_tabs_of_its_session() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        let elsewhere = Some(TabId(2));
+        assert_eq!(app.folder_save_root(elsewhere), Some(root.path().into()));
+        app.folder.as_mut().unwrap().there = Some(there());
+        assert_eq!(app.folder_save_root(elsewhere), None);
+        assert_eq!(app.folder_save_root(None), None);
+        let own = app.folder_save_root(Some(TabId(1)));
+        assert_eq!(own, Some(root.path().into()));
     }
 
     /// Review: a folder whose listing failed is listed again by polling.

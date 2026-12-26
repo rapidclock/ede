@@ -621,6 +621,28 @@ mod tests {
         noted.remove_in_rounds(files, 2, &mut |_| {}, ON)
     }
 
+    /// A server can do what it is asked in any order, so a folder goes only
+    /// after the answers for all that was in it.
+    #[test]
+    fn a_folder_goes_after_what_is_in_it() {
+        let Some(remote) = Remote::new() else {
+            return;
+        };
+        let top = remote.path("top");
+        fs::create_dir_all(top.join("a/b/c")).unwrap();
+        let files = remote.files();
+        let noted = note_it(&files, &top);
+        let rounds = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = rounds.clone();
+        files.at_each_step(move |step| {
+            seen.fetch_add(usize::from(step == Step::Remove), Ordering::Relaxed);
+            Ok(())
+        });
+        assert_eq!(noted.remove(&files, &mut |_| {}, ON), Ok(4));
+        assert_eq!(rounds.load(Ordering::Relaxed), 4);
+        assert!(!top.exists());
+    }
+
     /// Everything goes, a link itself and not what it leads to.
     #[test]
     fn a_folder_is_removed_with_all_that_is_in_it() {

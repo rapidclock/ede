@@ -3,6 +3,7 @@
 use super::*;
 use crate::{
     editor::shared::{MOVED, ROOT_STAYS},
+    recovery::ServerSaves,
     ssh::files::Error as Failure,
 };
 use std::{
@@ -38,6 +39,14 @@ impl Gate {
     #[track_caller]
     pub(super) fn reached(&self, window: &mut Window) {
         window.until("never came there", |_| self.came.try_recv().is_ok());
+    }
+}
+
+impl Window {
+    /// What a save has at its last steps, in any window with this profile.
+    pub(super) fn save_lock(&self) -> ServerSaves {
+        let shared = self.local.shared.as_ref().unwrap();
+        ServerSaves::try_hold(Some(shared.root())).unwrap().unwrap()
     }
 }
 
@@ -302,6 +311,28 @@ fn tabs_follow_a_rename_on_their_server() {
     assert_eq!(fs::read(&readme).unwrap(), b"notes one\n");
     assert!(!site.join("notes.txt").exists());
     other.close();
+    window.close();
+}
+
+/// A tab that opens while the rename waits for its turn follows too. It came
+/// through a link, so the server has to be asked about it first.
+#[test]
+fn a_tab_that_opens_meanwhile_follows() {
+    let Some(setup) = Setup::new() else { return };
+    let (site, mut window) = setup.site();
+    symlink("site/logs", setup.remote.path("link")).unwrap();
+    let lock = window.save_lock();
+    window.request(rename(site.join("logs"), "archive"));
+    window.until("does not wait", |window| {
+        window.local.servers.entries[0].waits_for_lock()
+    });
+    window.open(&[&setup.remote.path("link/a.txt")]);
+    let tab = window.tab("a.txt");
+    assert!(site.join("logs").exists());
+    drop(lock);
+    let archive = site.join("archive");
+    assert_eq!(window.answer().0, Ok(archive.clone()));
+    assert_eq!(window.path_of(tab), archive.join("a.txt"));
     window.close();
 }
 

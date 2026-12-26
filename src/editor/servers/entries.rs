@@ -151,6 +151,12 @@ impl Entry {
         }
     }
 
+    /// Whether it waits until it can take the lock.
+    #[cfg(test)]
+    pub(super) fn waits_for_lock(&self) -> bool {
+        matches!(self.stage, Stage::Waiting(..))
+    }
+
     /// Whether a save on `server` that begins now could go to a path that is
     /// about to change.
     fn holds_saves(&self, server: &Server) -> bool {

@@ -56,6 +56,12 @@ impl Removal {
         }
     }
 
+    /// Whether it waits until it can take the lock.
+    #[cfg(test)]
+    pub(super) fn waits_for_lock(&self) -> bool {
+        matches!(self.stage, Stage::Waiting(..))
+    }
+
     /// What it deletes, with what the server said about the paths of the tabs.
     fn target(&self, places: &Places) -> DeleteTarget {
         let leads_to = Resolved::There(self.server.clone(), places.leads_to.clone());
