@@ -324,7 +324,10 @@ impl ServerSave<'_> {
         files.step(Step::SameAgain)?;
         // A change in the same second as the one before it leaves no sign in
         // the time. When the file is as young as this save, its text tells.
-        let age = written.modified.0.saturating_sub(baseline.version.modified.0);
+        let age = written
+            .modified
+            .0
+            .saturating_sub(baseline.version.modified.0);
         let took = i64::try_from(began.elapsed().as_secs()).unwrap_or(i64::MAX);
         if age <= took.saturating_add(SAME_TIME) {
             self.check_text(baseline, stop)?;
@@ -399,7 +402,9 @@ impl ServerSave<'_> {
             return Ok(());
         }
         let server = self.files.server();
-        Err(Error::Server(format!("{server} did not keep the whole text")))
+        Err(Error::Server(format!(
+            "{server} did not keep the whole text"
+        )))
     }
 
     /// Nothing may have this name on the server.

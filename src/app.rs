@@ -4,8 +4,8 @@ use crate::{
     command::{Command, Movement},
     document::{Cancellation, JobId},
     editor::{
-        Action, After, COPIED_INTERNALLY, CUT_INTERNALLY, ClickSelection, Event, LineEndingStatus,
-        NamedConflict, PointerGesture, SaveResult, Screen, TabId, TabSummary,
+        Action, After, COPIED_INTERNALLY, CUT_INTERNALLY, ClickSelection, Event, HiddenTab,
+        LineEndingStatus, NamedConflict, PointerGesture, SaveResult, Screen, TabId, TabSummary,
         shared::{NEEDS_SESSION, PlacementRequest},
     },
     input::{CLICK_INTERVAL, Input, QUICK_CLICK},
@@ -2086,11 +2086,25 @@ impl AppState {
 
     /// Look up the guarded tab's label even when it is inactive.
     pub fn tab_label(&self, tab: Option<TabId>) -> &str {
-        self.screen
-            .tabs
-            .iter()
-            .find(|t| Some(t.id) == tab)
-            .map_or("Untitled", |t| &t.label)
+        let mut tabs = self.screen.tabs.iter();
+        let shown = tabs.find(|t| Some(t.id) == tab).map(|t| &t.label);
+        let hidden = || self.hidden_tab(tab).map(|t| &t.label);
+        shown.or_else(hidden).map_or("Untitled", |label| label)
+    }
+
+    /// A tab of the window in another session than the one on screen.
+    fn hidden_tab(&self, tab: Option<TabId>) -> Option<&HiddenTab> {
+        let mut hidden = self.screen.hidden.iter();
+        hidden.find(|hidden| Some(hidden.id) == tab)
+    }
+
+    /// The server that the session of `tab` is on, or the session on screen
+    /// when there is no tab.
+    pub(crate) fn tab_server(&self, tab: Option<TabId>) -> Option<&crate::ssh::address::Server> {
+        match self.hidden_tab(tab) {
+            Some(hidden) => hidden.server.as_deref(),
+            None => self.session_server(),
+        }
     }
 
     /// Keep a guarded Save As dialog tied to its original tab even when parked.
@@ -2108,6 +2122,7 @@ impl AppState {
             .iter()
             .find(|summary| Some(summary.id) == tab)
             .and_then(|summary| summary.path_hint.as_deref())
+            .or_else(|| self.hidden_tab(tab)?.path_hint.as_deref())
             .or_else(|| {
                 self.quit_target
                     .as_ref()

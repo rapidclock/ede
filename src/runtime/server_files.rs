@@ -136,7 +136,9 @@ impl Desk {
     fn with(remote: Remote) -> Self {
         let desk = Self {
             remote,
-            root: tempfile::tempdir().unwrap(),
+            // The path of a Mac's own folder for this is longer than the field
+            // that shows it.
+            root: tempfile::tempdir_in("/tmp").unwrap(),
         };
         for folder in ["config", "here"] {
             fs::create_dir(desk.root.path().join(folder)).unwrap();
@@ -969,6 +971,73 @@ fn save_as_on_a_server() {
     ede.has_closed();
     ede.sees("Saved new.txt to web1");
     assert_eq!(fs::read(desk.remote.path("new.txt")).unwrap(), b"new");
+}
+
+/// Quit asks about files of sessions that are not on screen. Each is saved on
+/// its own computer, whatever the session on screen is on.
+#[test]
+fn a_file_of_another_session_is_saved_on_its_computer() {
+    let Some(desk) = Desk::new() else { return };
+    let far = desk.remote.write("far.txt", b"far\n");
+    desk.remote.write("other.txt", b"other\n");
+    let near = desk.here().join("near.txt");
+    fs::write(&near, "near\n").unwrap();
+    let mut ede = desk.start();
+    open(&mut ede, &desk, "far.txt");
+    ede.write("more ");
+    ede.command(Command::Open);
+    ede.sees("near.txt");
+    ede.replace(&near.display().to_string());
+    ede.press(KeyCode::Enter);
+    ede.sees("in a new Session on this computer");
+    ede.write("more ");
+    // Both files change, so that neither can be saved under its name.
+    fs::write(&far, "changed far\n").unwrap();
+    fs::write(&near, "changed near\n").unwrap();
+
+    // The file on the server, from a session on this computer.
+    ede.command(Command::Quit);
+    ede.sees("Unsaved changes");
+    assert!(ede.first_line().ends_with("far.txt on web1"), "{}", ede.screen());
+    ede.click("[Save]");
+    ede.sees("changed on web1");
+    ede.command(Command::SaveAs);
+    ede.sees("other.txt");
+    assert_eq!(ede.first_line(), "Save far.txt");
+    assert_eq!(ede.row("Server"), "web1  ACCOUNT");
+    assert_eq!(ede.row("Path"), "HOME/");
+    ede.write("far2.txt");
+    ede.press(KeyCode::Enter);
+    ede.has_closed();
+    ede.until("not saved", |_| desk.remote.path("far2.txt").exists());
+    assert_eq!(
+        fs::read(desk.remote.path("far2.txt")).unwrap(),
+        b"more far\n"
+    );
+
+    // The file on this computer, from the session on the server, which came on
+    // screen with the conflict. The first file keeps its edits.
+    ede.sees("@ web1]");
+    ede.command(Command::Quit);
+    ede.sees("Unsaved changes");
+    assert!(ede.first_line().ends_with("far.txt on web1"), "{}", ede.screen());
+    ede.click("[Discard]");
+    ede.until("not the next", |_| !ede.first_line().contains("far.txt"));
+    assert!(ede.first_line().ends_with("/near.txt"), "{}", ede.screen());
+    ede.click("[Save]");
+    ede.sees("Save conflict");
+    ede.command(Command::SaveAs);
+    ede.sees("Save As (new path)");
+    assert_eq!(ede.first_line(), "Save near.txt on this computer");
+    assert!(!ede.screen().contains("Server web1"));
+    assert_eq!(ede.row("Path"), "HERE/");
+    ede.write("near2.txt");
+    ede.press(KeyCode::Enter);
+    ede.has_closed();
+    let near2 = desk.here().join("near2.txt");
+    ede.until("not saved", |_| near2.exists());
+    assert_eq!(fs::read(&near2).unwrap(), b"more near\n");
+    assert!(!desk.remote.names().contains(&"near2.txt".to_owned()));
 }
 
 /// C18: a copy goes to this computer and changes nothing about the tab.

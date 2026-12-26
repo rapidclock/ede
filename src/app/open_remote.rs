@@ -111,9 +111,10 @@ impl AppState {
         Some(Place::server(hold))
     }
 
-    /// The files of the session's server.
-    pub(super) fn session_place(&self) -> Option<Place> {
-        self.place_on(self.session_server()?)
+    /// The files of the server that the session of `tab` is on. A tab that is
+    /// not on screen can be in another session.
+    pub(super) fn place_of(&self, tab: Option<TabId>) -> Option<Place> {
+        self.place_on(self.tab_server(tab)?)
     }
 
     /// Open Remote. A session on a server shows its files at once.
@@ -121,7 +122,7 @@ impl AppState {
         if self.modal.is_none() {
             self.opener = self.focus;
         }
-        if let Some(place) = self.session_place() {
+        if let Some(place) = self.place_of(self.screen.tab) {
             let folder = self.remote_folder(self.screen.tab);
             return self.open_files_of(place, folder);
         }
@@ -129,15 +130,16 @@ impl AppState {
         None
     }
 
-    /// The folder of a tab's file on the session's server. No path, which
+    /// The folder of a tab's file on the server of its session. No path, which
     /// stands for the home folder, when the tab has no file there.
     pub(super) fn remote_folder(&self, tab: Option<TabId>) -> PathBuf {
         let path = if tab == self.screen.tab {
             self.screen.path.as_ref()
         } else {
             let mut tabs = self.screen.tabs.iter();
-            let tab = tabs.find(|summary| Some(summary.id) == tab);
-            tab.and_then(|summary| summary.path.as_ref())
+            let shown = tabs.find(|summary| Some(summary.id) == tab);
+            let shown = shown.and_then(|summary| summary.path.as_ref());
+            shown.or_else(|| self.hidden_tab(tab)?.path.as_ref())
         };
         let folder = path.and_then(|path| path.parent());
         folder.map(Path::to_owned).unwrap_or_default()

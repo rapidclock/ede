@@ -51,6 +51,14 @@ impl Server {
         (&self.name, &self.user, self.port) == (&other.name, &other.user, other.port)
     }
 
+    /// Whether one connection can serve both. When a target is taken out of the
+    /// settings, its name can still be that of another computer: who meant the
+    /// target must not get that one.
+    pub(crate) fn has_same_login(&self, other: &Self) -> bool {
+        let is_target = |server: &Self| server.kind == Kind::Target;
+        self.is_same(other) && is_target(self) == is_target(other)
+    }
+
     /// What to log in to with these settings. Nothing when this was a target
     /// of the settings and is none any more: `ssh` would take the name for one
     /// of a computer and could reach another server.

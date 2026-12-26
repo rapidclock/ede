@@ -1193,9 +1193,7 @@ pub(crate) mod tests {
 
     /// A server that answers with `answer` as soon as ede asked for something.
     fn answers(answer: &str, silence: Duration) -> (Fixture, Connection) {
-        let mut fixture = stand_in(&format!(
-            "greet; head -c 10 >&2; {answer}; serve"
-        ));
+        let mut fixture = stand_in(&format!("greet; head -c 10 >&2; {answer}; serve"));
         fixture.silence = silence;
         let web1 = login("web1", config([target("web1")]));
         let connection = fixture.ssh().connect(web1).unwrap();
@@ -1246,7 +1244,11 @@ pub(crate) mod tests {
                  greet; take 24; cat \"$0.1\"; take 14; cat \"$0.2\"; take {}; cat \"$0.3\"; serve",
                 14 * LISTS
             ));
-            let answers = [packet(102, 0, &text("h")), packet(104, 1, &names), ends.concat()];
+            let answers = [
+                packet(102, 0, &text("h")),
+                packet(104, 1, &names),
+                ends.concat(),
+            ];
             for (at, answer) in (1..).zip(answers) {
                 fs::write(fixture.root().join(format!("ssh.{at}")), answer).unwrap();
             }

@@ -91,6 +91,18 @@ pub(crate) struct TabSummary {
     pub shared: bool,
 }
 
+/// A tab of the window in another session than the one on screen. Quit and
+/// messages can still be about it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct HiddenTab {
+    pub id: TabId,
+    pub label: Arc<str>,
+    pub path_hint: Option<Arc<str>>,
+    pub path: Option<PathBuf>,
+    /// The server that its session is on.
+    pub server: Option<Arc<Server>>,
+}
+
 /// A group of the session as the terminal shows it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct GroupSummary {
@@ -667,6 +679,18 @@ impl Coordinator {
             self.summaries = summaries.collect();
         }
         self.tab.screen.tabs = self.summaries.clone();
+        let hidden = self.tabs.iter().filter(|tab| tab.scope != scope);
+        let hidden = hidden.map(|tab| HiddenTab {
+            id: tab.id,
+            label: tab.label.clone(),
+            path_hint: tab.path_hint.clone(),
+            path: self.state_of(tab).and_then(|tab| tab.screen.path.clone()),
+            server: tab.server.clone(),
+        });
+        if !hidden.clone().eq(self.hidden.iter().cloned()) {
+            self.hidden = hidden.collect();
+        }
+        self.tab.screen.hidden = self.hidden.clone();
         let groups = self.summarize_groups();
         if *groups != *self.tab.screen.groups {
             self.tab.screen.groups = groups.into();
@@ -1062,6 +1086,7 @@ impl Coordinator {
         old.screen.syntax_config = Arc::default();
         old.screen.syntax_notice = None;
         old.screen.tabs = Arc::default();
+        old.screen.hidden = Arc::default();
         old.screen.groups = Arc::default();
         old.screen.reserved_paths = Arc::default();
         old.screen.pointer_press = None;

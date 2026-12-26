@@ -276,11 +276,13 @@ impl AppState {
         if self.modal.is_none() && self.guard_request.is_none() {
             self.opener = self.focus;
         }
-        // What a session on a server saves goes to that server.
+        // What a session on a server saves goes to that server. The tab can be
+        // in another session than the one on screen, as when ede quits.
         let saves = matches!(mode, picker::Mode::Save | picker::Mode::SaveRemote);
-        let place = saves.then(|| self.session_place()).flatten();
+        let tab_or_shown = tab.or(self.screen.tab);
+        let place = saves.then(|| self.place_of(tab_or_shown)).flatten();
         let directory = if place.is_some() {
-            self.remote_folder(tab.or(self.screen.tab))
+            self.remote_folder(tab_or_shown)
         } else if saves && let Some(root) = self.folder_save_root() {
             // A folder session saves into its folder; the picker can browse anywhere.
             root

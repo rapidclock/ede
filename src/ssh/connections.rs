@@ -1,4 +1,5 @@
-//! The connections of this Instance: one for each server, whoever uses it.
+//! The connections of this Instance: one for each server, whoever uses it. A
+//! target of the settings and another name that is spelled like it are two.
 //!
 //! The dialogs and the editor both need servers. What one of them logged in to
 //! is there for the other. Who wants a server takes a [`Hold`] of it. The first
@@ -162,7 +163,7 @@ impl fmt::Debug for Hold {
 
 impl PartialEq for Hold {
     fn eq(&self, other: &Self) -> bool {
-        self.server().is_same(other.server())
+        self.server().has_same_login(other.server())
     }
 }
 
@@ -225,7 +226,7 @@ impl Connections {
     pub(crate) fn hold(&self, server: &Server) -> Hold {
         let mut table = self.table();
         let mut same = table.entries.iter();
-        let same = same.find(|entry| entry.server.is_same(server));
+        let same = same.find(|entry| entry.server.has_same_login(server));
         // The last hold can be on its way out. Then its entry is too.
         if let Some(held) = same.and_then(|entry| entry.held.upgrade()) {
             return Hold(held);
@@ -248,7 +249,7 @@ impl Connections {
         table.entries.iter().any(|entry| {
             let is_changed =
                 matches!(&entry.stage, Stage::LoggedIn(_, account) if account.key_changed);
-            is_changed && entry.server.is_same(server)
+            is_changed && entry.server.has_same_login(server)
         })
     }
 
@@ -554,9 +555,6 @@ mod tests {
             ..web1()
         };
         let others = [connections.hold(&user), connections.hold(&port)];
-        // What the name was makes no difference.
-        let host = Server::picked("web1", Kind::Host);
-        assert!(plain == connections.hold(&host));
         let files = plain.logged_in();
         for other in &others {
             assert!(matches!(other.state(), State::New));
@@ -592,6 +590,35 @@ mod tests {
             .hold(&Server::picked("web1", Kind::Other))
             .logged_in();
         assert!(started.exists());
+    }
+
+    /// A target was taken out of the settings, and its name is one of a computer
+    /// too. Whoever comes first, only the one who means the computer gets it.
+    #[test]
+    fn a_target_that_is_gone_takes_no_connection_of_another() {
+        let fixture = stand_in("greet; serve");
+        let host = Server::picked("web1", Kind::Host);
+        for target_first in [true, false] {
+            let connections = Connections::new(fixture.ssh());
+            connections.configure(&config([]));
+            let hold = |server: &Server| {
+                let hold = connections.hold(server);
+                hold.login();
+                hold
+            };
+            let (gone, there) = if target_first {
+                (hold(&web1()), hold(&host))
+            } else {
+                let there = hold(&host);
+                there.logged_in();
+                (hold(&web1()), there)
+            };
+            there.logged_in();
+            assert_eq!(*gone.down(), Down::Gone);
+            assert!(gone != there);
+            // Names that were never a target are one.
+            assert!(there == connections.hold(&Server::picked("web1", Kind::Other)));
+        }
     }
 
     #[test]

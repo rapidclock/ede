@@ -278,7 +278,7 @@ impl Registry {
             .sessions()
             .filter_map(|session| session.server.as_ref())
         {
-            if !servers.iter().any(|known| known.is_same(server)) {
+            if !servers.iter().any(|known| known.has_same_login(server)) {
                 servers.push(server.clone());
             }
         }

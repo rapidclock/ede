@@ -52,7 +52,7 @@ use recovery::{RetainedScratch, Retention};
 #[cfg(test)]
 pub(crate) use session::DocumentCounts;
 pub(crate) use session::absolute;
-pub(crate) use session::{GroupSummary, LineEndingStatus, TabId, TabSummary};
+pub(crate) use session::{GroupSummary, HiddenTab, LineEndingStatus, TabId, TabSummary};
 use session::{OpenJob, SaveIntent, Saving, TabState, Tabs, WaitingGuard};
 /// Tab-local input revokes prepared refreshes while queued intentions retain their charge.
 #[derive(Default)]
@@ -717,6 +717,8 @@ pub(crate) struct Screen {
     pub tab: Option<TabId>,
     /// The session's tabs in display order.
     pub tabs: Arc<[TabSummary]>,
+    /// The window's tabs in other sessions.
+    pub hidden: Arc<[HiddenTab]>,
     /// Its groups in display order.
     pub groups: Arc<[GroupSummary]>,
     pub reserved_paths: Arc<[Arc<Path>]>,
@@ -817,6 +819,7 @@ impl Default for Screen {
             search: Arc::default(),
             tab: None,
             tabs: Arc::default(),
+            hidden: Arc::default(),
             groups: Arc::default(),
             reserved_paths: Arc::default(),
             document: None,
@@ -1360,6 +1363,7 @@ struct Coordinator {
     acknowledged: u64,
     active_open_admission: Option<(TabId, u64)>,
     summaries: Arc<[TabSummary]>,
+    hidden: Arc<[HiddenTab]>,
     parked_action: bool,
     retention: Option<Retention>,
     shared: Option<shared::Shared>,
@@ -1479,6 +1483,7 @@ impl Coordinator {
             acknowledged: 0,
             active_open_admission: None,
             summaries: Arc::default(),
+            hidden: Arc::default(),
             parked_action: false,
             retention: None,
             shared: None,

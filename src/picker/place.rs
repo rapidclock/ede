@@ -109,7 +109,7 @@ impl Place {
     pub(crate) fn is_of(&self, server: Option<&Server>) -> bool {
         match (self.hold(), server) {
             (None, None) => true,
-            (Some(hold), Some(server)) => hold.server().is_same(server),
+            (Some(hold), Some(server)) => hold.server().has_same_login(server),
             _ => false,
         }
     }

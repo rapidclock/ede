@@ -3126,7 +3126,15 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                     let id = after.target().or(app.screen.tab);
                     let label = app.tab_path_hint(id).map_or_else(
                         || app.tab_label(id).to_owned(),
-                        |path| tail_cells(path, inner.width.saturating_sub(verb.len() as u16 + 3)),
+                        |path| {
+                            let server = app.tab_server(id);
+                            let server = server.map_or_else(String::new, |server| {
+                                format!(" on {}", safe(&server.name))
+                            });
+                            let room = usize::from(inner.width)
+                                .saturating_sub(verb.len() + 3 + server.width());
+                            tail_cells(path, room as u16) + &server
+                        },
                     );
                     let guidance = if uncertain.is_some() {
                         "A save may have changed the destination. Discard acknowledges this."
@@ -4317,10 +4325,14 @@ fn picker_note(app: &AppState, dialog: &picker::Dialog, width: u16) -> Option<St
             || "Save ".to_owned(),
             |progress| format!("{progress}: Save "),
         );
-        return Some(format!(
-            "{prefix}{}",
-            tail_cells(label, width.saturating_sub(prefix.width() as u16))
-        ));
+        // The session on screen can be on another computer than the tab.
+        let suffix = if dialog.remote().is_none() && app.session_server().is_some() {
+            " on this computer"
+        } else {
+            ""
+        };
+        let room = width.saturating_sub((prefix.width() + suffix.width()) as u16);
+        return Some(format!("{prefix}{}{suffix}", tail_cells(label, room)));
     }
     if dialog.mode == Mode::Copy {
         return fit("On this computer. The Tab stays where it is.");

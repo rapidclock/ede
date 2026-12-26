@@ -144,7 +144,7 @@ impl Servers {
 
     /// The hold of this server. The first one begins it.
     fn hold(&mut self, server: &Server) -> Option<&Hold> {
-        let is_it = |hold: &Hold| hold.server().is_same(server);
+        let is_it = |hold: &Hold| hold.server().has_same_login(server);
         let place = match self.holds.iter().position(is_it) {
             Some(place) => place,
             None => {
@@ -163,7 +163,7 @@ impl Servers {
 
     pub(super) fn state(&self, server: &Server) -> State {
         let mut holds = self.holds.iter();
-        let hold = holds.find(|hold| hold.server().is_same(server));
+        let hold = holds.find(|hold| hold.server().has_same_login(server));
         hold.map_or(State::New, Hold::state)
     }
 
@@ -217,7 +217,10 @@ impl Coordinator {
         let mut needed: Vec<&Server> = servers.iter().chain(here.as_deref()).collect();
         needed.extend(saves.filter_map(|intent| intent.server.as_deref()));
         needed.extend(self.servers.looks.iter().map(|look| look.hold.server()));
-        let is_needed = |hold: &Hold| needed.iter().any(|server| hold.server().is_same(server));
+        let is_needed = |hold: &Hold| {
+            let server = hold.server();
+            needed.iter().any(|other| server.has_same_login(other))
+        };
         self.servers.holds.retain(is_needed);
         self.servers.connected.retain(is_needed);
     }
@@ -469,7 +472,7 @@ impl Coordinator {
     ) -> Result<TabId, Error> {
         let is_here = |this: &Self| {
             let here = this.session_server();
-            here.is_some_and(|here| here.is_same(server))
+            here.is_some_and(|here| here.has_same_login(server))
         };
         if !is_here(self) {
             let before = self.session_scope();
