@@ -50,7 +50,10 @@ share its state.
 - The `ssh` process of the Connection ends, or its pipes close, for any
   reason. `ssh` itself ends a silent connection after the time set in
   Settings > SSH ([stage 05](05_ssh_settings.md#connection)), and at once
-  when the network reports the connection gone.
+  when the network reports the connection gone. Stage 06 tells this as
+  the last event of the Connection, `Dropped`, with the reason. An end
+  that ede or the user asked for is `Ended` with Cancelled and is no
+  drop.
 - A request is in flight and no byte arrives from the server for 60
   seconds (stage 07).
 - The Connection's socket is gone when ede is about to run a command
@@ -79,7 +82,12 @@ Times are measured from the drop.
 
 - A try is a login attempt of stage 06 that is **not** asked by the user:
   no dialog opens. A password question is answered from what ede
-  remembers, under the rules of stage 06; every other question is refused.
+  remembers, under the rules of stage 06. Any other question ends the
+  try: ede ends `ssh` and refuses nothing, because `ssh` goes on with an
+  empty password after a refusal
+  ([stage 06](06_logging_in.md#sshs-questions)). Stage 06's result
+  "needs you" does not say which kind of question it was; this stage
+  adds the kind, for the reasons in the table below.
 - Only the result Unreachable (and Other) leads to the next try. Every
   final result of stage 06 ends the schedule with the state Needs you:
 
@@ -92,6 +100,14 @@ Times are measured from the drop.
   | Refused on the way, Not trusted on the way | `ssh could not log in on the way`, `ssh did not trust a host on the way` |
   | The Session's ede target is gone (stage 07) | `buildbox is no longer a target in Settings > SSH` |
 
+- A server can write lines among `ssh`'s own, and `ssh` can end
+  without a word after the login. Stage 06 has the rules for that
+  ([How a login attempt ends](06_logging_in.md#how-a-login-attempt-ends)).
+  For a try they mean: an `ssh` that ends after the login and before
+  file transfer gives Unreachable with `The connection ended before
+  file transfer began`, and the schedule goes on. When its last line
+  speaks of a refusal or of a key that is not trusted, the result is
+  Refused or Not trusted, without a line of `ssh`, and final.
 - The same holds through a jump host: a jump host that refuses the login
   or whose key changed ends the schedule and is not tried for an hour
   ([stage 06](06_logging_in.md#results-on-the-way)). With two or more
@@ -137,7 +153,7 @@ Status line, once per change of state, whichever Session is on screen:
 
 | Moment | Text |
 | --- | --- |
-| Drop | `Connection to web1 lost: REASON. Reconnecting…` with `ssh`'s last line as the reason, or `no answer for 45 s` |
+| Drop | `Connection to web1 lost: REASON. Reconnecting…` with [stage 06's reason of a drop](06_logging_in.md#results-on-the-way), which has only ede's words (for example `the server stopped answering`), or `no answer for 45 s` |
 | Success | `Reconnected to web1 after 42 s` |
 | Paused | `No connection to web1 for 1 hour. ede stopped trying; use Reconnect.` |
 | Needs you | `web1 needs you: REASON. Use Reconnect.` |

@@ -1,0 +1,408 @@
+//! Logging in to a server, by the whole program: with the real `ssh` and a
+//! real `sshd` on this computer, and with a script in the place of `ssh` for
+//! what such a server can not be made to do.
+
+use super::{PtyChild, support};
+use nix::{
+    errno::Errno,
+    sys::signal::{Signal, kill},
+    unistd::{Pid, getuid},
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicU32, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+use support::sshd::{Server, make_program, user};
+
+/// The start of a script that stands in for `ssh`. What follows it runs for a
+/// login, with `$answer` empty and these commands:
+///
+/// - `ask QUESTION` asks, and leaves the answer in `$answer`;
+/// - `greet` is a login that succeeds. It allows no commands;
+/// - `serve` waits until ede ends the connection.
+const STAND_IN: &str = r#"#!/bin/sh
+if [ "$1" = -V ]; then echo 'OpenSSH_9.6' >&2; exit; fi
+for argument; do
+    case $argument in ControlPath=*) socket=${argument#*=};; esac
+    [ "$argument" = -G ] || continue
+    printf 'user rt\nhostname h\nport 22\nuserknownhostsfile /k\n'
+    exit
+done
+case $* in *' sh') exit 1;; esac
+ask() { answer=$("$SSH_ASKPASS" "$1"); }
+greet() { : >"$socket"; printf '\0\0\0\5\2\0\0\0\3'; }
+serve() { cat >/dev/null; }
+"#;
+
+/// ede with a home of its own and a program in the place of `ssh`.
+struct Desk {
+    root: tempfile::TempDir,
+}
+
+impl Desk {
+    /// `ssh` is the script that ede finds under that name, and `settings` the
+    /// settings of the target `web1`.
+    fn new(ssh: &str, settings: &str) -> Self {
+        // Not below `TMPDIR`, which on a Mac is too long for a socket.
+        let root = tempfile::Builder::new()
+            .prefix("e")
+            .rand_bytes(4)
+            .tempdir_in("/tmp")
+            .unwrap();
+        let desk = Self { root };
+        for folder in ["bin", "config/ede", "run"] {
+            fs::create_dir_all(desk.path(folder)).unwrap();
+        }
+        fs::write(
+            desk.path("config/ede/config.toml"),
+            format!("[[ssh.targets]]\nname = \"web1\"\n{settings}"),
+        )
+        .unwrap();
+        make_program(&desk.path("bin/ssh"), ssh);
+        // Everything ede can choose for its own files is in the folder of the
+        // test. `exec` keeps the process.
+        let start = format!(
+            "#!/bin/sh\nPATH='{bin}':$PATH XDG_RUNTIME_DIR='{run}' exec '{ede}' \"$@\"\n",
+            bin = desk.path("bin").display(),
+            run = desk.path("run").display(),
+            ede = env!("CARGO_BIN_EXE_ede"),
+        );
+        make_program(&desk.path("bin/ede"), &start);
+        desk
+    }
+
+    /// With the real `ssh` and a target for this server.
+    fn real(server: &Server) -> Self {
+        Self::with_real_ssh(&format!(
+            "host = \"127.0.0.1\"\nport = {port}\n\n[ssh.targets.options]\n\
+             IdentityFile = \"{key}\"\nIdentitiesOnly = \"yes\"\nIdentityAgent = \"none\"\n\
+             UserKnownHostsFile = \"{known}\"\n",
+            port = server.port(),
+            key = server.key(),
+            known = server.path("known").display(),
+        ))
+    }
+
+    /// With the real `ssh`, of which every process is noted.
+    fn with_real_ssh(settings: &str) -> Self {
+        let desk = Self::new("", settings);
+        let found = Command::new("sh")
+            .args(["-c", "command -v ssh"])
+            .output()
+            .unwrap();
+        let ssh = String::from_utf8(found.stdout).unwrap();
+        make_program(
+            &desk.path("bin/ssh"),
+            &format!(
+                "#!/bin/sh\necho $$ >>'{pids}'\nexec '{ssh}' \"$@\"\n",
+                pids = desk.path("pids").display(),
+                ssh = ssh.trim(),
+            ),
+        );
+        desk
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.path().join(name)
+    }
+
+    /// Start ede and show the page of the target.
+    fn open(&self) -> PtyChild {
+        let mut process = PtyChild::other_editor(
+            self.path("bin/ede").as_os_str(),
+            Some("xterm-256color"),
+            std::iter::empty::<&str>(),
+            Some(&self.path("state")),
+            Some(&self.path("config")),
+            None,
+        );
+        process.resize(100, 30);
+        process.expect("New Scratch");
+        process.send(b"\x1b[15~");
+        process.expect("Show line numbers");
+        process.click_label("[SSH]", 1);
+        process.expect("SSH › Targets");
+        process.click_label_until("web1", "SSH › Targets › web1");
+        process.expect("[Test]");
+        process
+    }
+
+    /// Wait until none of the noted `ssh` processes is left.
+    #[track_caller]
+    fn wait_for_ssh(&self) {
+        let pids = fs::read_to_string(self.path("pids")).unwrap();
+        // For `-V`, for `-G`, and for the login.
+        assert!(pids.lines().count() >= 3, "{pids}");
+        for pid in pids.lines() {
+            let pid = Pid::from_raw(pid.parse().unwrap());
+            wait_until(&format!("ssh {pid} is left"), || {
+                kill(pid, None) == Err(Errno::ESRCH)
+            });
+        }
+    }
+}
+
+#[track_caller]
+fn wait_until(what: &str, mut is_so: impl FnMut() -> bool) {
+    let deadline = support::deadline();
+    while !is_so() {
+        assert!(Instant::now() < deadline, "{what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Leave Settings, and ede right after it.
+#[track_caller]
+fn quit(process: &mut PtyChild) {
+    process.click_label("[Exit]", 1);
+    process.expect_absent("Settings ·");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+}
+
+/// Whether a program with these arguments runs on this computer.
+fn runs(command: &str) -> bool {
+    let list = Command::new("ps").args(["-A", "-o", "args="]).output();
+    let list = String::from_utf8_lossy(&list.unwrap().stdout).into_owned();
+    list.lines().any(|line| line.trim() == command)
+}
+
+/// Check C16: a target is tested from its page, the new server is accepted,
+/// and the page says how it went.
+#[test]
+fn ssh_test_logs_in() {
+    let Some(server) = Server::plain() else {
+        return;
+    };
+    let desk = Desk::real(&server);
+    let mut process = desk.open();
+    process.click_label("[Test]", 1);
+    process.expect("SSH: web1 · New server");
+    process.expect("The authenticity of host");
+    process.click_label("[Accept and Connect]", 1);
+    process.expect(&format!("Logged in to web1 as {}.", user()));
+    process.expect("Commands on the server: allowed.");
+    process.expect(">Test<");
+    // The connection has ended, also while ede is open.
+    server.wait_until_idle();
+    desk.wait_for_ssh();
+    // The name can be written as a hash there.
+    let known = fs::read_to_string(server.path("known")).unwrap();
+    let key = fs::read_to_string(server.path("host.pub")).unwrap();
+    let key = key.split(' ').nth(1).unwrap();
+    assert!(known.contains(key), "{known}");
+    quit(&mut process);
+    process.assert_restored();
+}
+
+/// Check C12: whether ede ends as usual or is killed, no `ssh` of it stays,
+/// and the command that was running on the server ends too.
+#[test]
+fn ssh_leaves_nothing_behind() {
+    // A number of its own, by which the program is found.
+    static SECONDS: AtomicU32 = AtomicU32::new(0);
+    for is_killed in [false, true] {
+        let number = std::process::id() * 10 + SECONDS.fetch_add(1, Ordering::Relaxed);
+        let sleep = format!("sleep 6{number}");
+        let folder = tempfile::tempdir().unwrap();
+        let shell = folder.path().join("shell");
+        // On this server the command by which ede tries whether there are
+        // commands takes long. File transfer is left as it is.
+        make_program(
+            &shell,
+            &format!(
+                "#!/bin/sh\ncase $SSH_ORIGINAL_COMMAND in *sftp*) printf '\\0\\0\\0\\5\\2\\0\\0\\0\\3'\n\
+                 exec cat >/dev/null;; esac\nwhile IFS= read -r line; do case $line in\n\
+                 'echo '*) echo '{sleep} </dev/null &';; *) printf '%s\\n' \"$line\";; esac\n\
+                 done | sh\n"
+            ),
+        );
+        let options = format!(
+            "Subsystem sftp internal-sftp\nForceCommand {}\n",
+            shell.display()
+        );
+        let Some(server) = Server::start(&options) else {
+            return;
+        };
+        let desk = Desk::real(&server);
+        server.make_known(&server.path("known"), &server.host());
+        let mut process = desk.open();
+        process.click_label("[Test]", 1);
+        process.expect("Testing web1…");
+        wait_until("the command never ran", || runs(&sleep));
+        if is_killed {
+            kill(process.editor_pid(), Signal::SIGKILL).unwrap();
+        } else {
+            quit(&mut process);
+        }
+        desk.wait_for_ssh();
+        wait_until("the command is left", || !runs(&sleep));
+        server.wait_until_idle();
+    }
+}
+
+/// Check C12 for a login that is not done: `ssh` does not look at its input
+/// then, so on Linux the system ends it with ede. The server here greets and
+/// then says nothing more.
+#[cfg(target_os = "linux")]
+#[test]
+fn ssh_ends_with_an_ede_that_is_killed_during_a_login() {
+    use std::{io::Write, net::TcpListener};
+
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let desk = Desk::with_real_ssh(&format!("host = \"127.0.0.1\"\nport = {port}\n"));
+    let mut process = desk.open();
+    process.click_label("[Test]", 1);
+    silent.set_nonblocking(true).unwrap();
+    let mut connection = None;
+    wait_until("ssh never came", || {
+        connection = connection.take().or(silent.accept().ok());
+        connection.is_some()
+    });
+    let (mut connection, _) = connection.unwrap();
+    connection.write_all(b"SSH-2.0-silent\r\n").unwrap();
+    process.expect("Testing web1…");
+    kill(process.editor_pid(), Signal::SIGKILL).unwrap();
+    desk.wait_for_ssh();
+}
+
+/// Check C13: `ssh` has no terminal, on which it could ask or write by itself.
+#[test]
+fn ssh_has_no_terminal() {
+    let look = r#"
+if (echo "this is on the screen" >/dev/tty) 2>/dev/null; then echo open; else echo closed; fi
+"#;
+    let desk = Desk::new("", "");
+    let found = desk.path("found");
+    let script = format!("{STAND_IN}({look}) >'{}'\ngreet\nserve\n", found.display());
+    make_program(&desk.path("bin/ssh"), &script);
+    let mut process = desk.open();
+    process.click_label("[Test]", 1);
+    process.expect("Logged in to web1 as rt.");
+    process.expect("Commands on the server: not allowed");
+    process.expect(">Test<");
+    assert_eq!(fs::read_to_string(&found).unwrap(), "closed\n");
+    let written = b"this is on the screen";
+    assert!(memchr::memmem::find(&process.output, written).is_none());
+    quit(&mut process);
+
+    // The same program does reach a terminal that it has.
+    let mut control = PtyChild::spawn(Command::new(desk.path("bin/ssh")));
+    control.expect("this is on the screen");
+    wait_until("no answer", || {
+        fs::read_to_string(&found).is_ok_and(|text| text == "open\n")
+    });
+}
+
+/// Two halves of a password that no other text holds.
+const TYPED: &str = "q7Vw2xLr9TzK";
+const PASTED: &str = "m4Hc8NbY3sGd";
+
+/// Every file below `folder` whose name or content holds one of the halves.
+fn holds_password(folder: &Path, found: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(folder).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            holds_password(&path, found);
+        } else if kind.is_file() {
+            let bytes = fs::read(&path).unwrap();
+            if is_in(&bytes) {
+                found.push(path);
+            }
+        }
+    }
+}
+
+fn is_in(bytes: &[u8]) -> bool {
+    [TYPED, PASTED]
+        .iter()
+        .any(|half| memchr::memmem::find(bytes, half.as_bytes()).is_some())
+}
+
+/// Checks C6 and C14: a password that is remembered is in no file, in no
+/// command line and in no environment, and no other program of the user can
+/// read ede's memory. What ede starts afterwards still works.
+#[test]
+fn ssh_password_is_in_memory_only() {
+    let desk = Desk::new("", "");
+    let (seen, asked) = (desk.path("seen"), desk.path("asked"));
+    // The stand-in tells what it can see of itself, and how long the answer is.
+    let script = format!(
+        "{STAND_IN}ps -A -E -o args= 2>/dev/null >>'{seen}' || ps -A -o args= >>'{seen}'\n\
+         env >>'{seen}'\nask \"rt@h's password: \"\necho \"${{#answer}}\" >>'{asked}'\n\
+         greet\nserve\n",
+        seen = seen.display(),
+        asked = asked.display(),
+    );
+    make_program(&desk.path("bin/ssh"), &script);
+    let file = desk.path("notes.md");
+    fs::write(&file, "# Heading\n\nText\n").unwrap();
+    let mut process = desk.open();
+    process.click_label("[Test]", 1);
+    process.expect("SSH: web1 · Password");
+    process.send(TYPED.as_bytes());
+    process.expect(&"*".repeat(TYPED.len()));
+    process.send(format!("\x1b[200~{PASTED}\x1b[201~").as_bytes());
+    process.expect(&"*".repeat(TYPED.len() + PASTED.len()));
+    process.send(b"\r");
+    process.expect("Logged in to web1 as rt.");
+    process.expect("Remembered until ede closes: password");
+    // Now it is given from memory.
+    process.expect(">Test<");
+    fs::remove_file(&seen).unwrap();
+    process.send(b"\r");
+    wait_until("no second login", || {
+        fs::read_to_string(&asked).unwrap().lines().count() == 2
+    });
+    process.expect("Logged in to web1 as rt.");
+    process.expect(">Test<");
+    let length = (TYPED.len() + PASTED.len()).to_string();
+    let answers = fs::read_to_string(&asked).unwrap();
+    assert_eq!(answers.lines().collect::<Vec<_>>(), [&length, &length]);
+    assert!(fs::read_to_string(&seen).unwrap().contains("bin/ssh"));
+
+    let nowhere = |process: &PtyChild| {
+        let mut found = Vec::new();
+        holds_password(desk.root.path(), &mut found);
+        holds_password(process.temporary.as_ref().unwrap().path(), &mut found);
+        assert_eq!(found, Vec::<PathBuf>::new());
+        assert!(!is_in(&process.output));
+    };
+    nowhere(&process);
+    let pid = process.editor_pid();
+    let list = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "args="])
+        .output();
+    assert!(!is_in(&list.unwrap().stdout));
+    if cfg!(target_os = "linux") {
+        for name in ["mem", "environ"] {
+            let path = format!("/proc/{pid}/{name}");
+            if getuid().is_root() {
+                eprintln!("Skipped: the administrator may read {path}");
+                continue;
+            }
+            let error = fs::File::open(&path).expect_err(&path);
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{path}");
+        }
+    }
+
+    // The program that colors text is started by an ede that nobody can look
+    // into now.
+    process.click_label("[Exit]", 1);
+    process.expect_absent("Settings ·");
+    process.send(b"\x0f");
+    process.expect("Open file");
+    process.send(format!("\t\x1b[200~{}\x1b[201~\r", file.display()).as_bytes());
+    process.expect("# Heading");
+    super::syntax_color(&mut process, 2, 0, vt100::Color::Idx(13));
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    nowhere(&process);
+}

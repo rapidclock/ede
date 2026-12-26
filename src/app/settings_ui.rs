@@ -12,6 +12,7 @@ mod shortcuts;
 pub(crate) use shortcuts::group_label;
 use shortcuts::{Category, command_label};
 mod ssh;
+mod test_login;
 pub(crate) use ssh::{Cell, Row, RowState, Spot, SshPage, WIDE};
 use ssh::{Edit, Pane};
 
@@ -515,6 +516,10 @@ pub(crate) enum Button {
     RowDelete,
     /// Close a row's field or confirmation without changes.
     RowCancel,
+    /// Log in to the target of the page, to see whether it works.
+    Test,
+    /// End that login.
+    StopTest,
 }
 
 impl Button {
@@ -558,6 +563,8 @@ impl Button {
             Self::RowSave => "Save",
             Self::RowDelete => "Delete",
             Self::RowCancel => "Cancel",
+            Self::Test => "Test",
+            Self::StopTest => "Stop",
         }
     }
 }
@@ -1351,6 +1358,7 @@ impl Draft {
                 if self.has_back() {
                     buttons.push(B::Back);
                 }
+                buttons.extend(self.ssh_test_button());
                 if writable && !self.ssh_deep() {
                     buttons.extend([B::Reload, B::Restore]);
                 }
@@ -2616,6 +2624,7 @@ impl AppState {
                 self.switch_settings(Page::Domains);
             }
             B::RowCancel => self.settings_back(layout),
+            B::Test | B::StopTest => self.settings_test(),
             B::Accept | B::RowAdd if draft.ssh_wants_value() => self.settings_ssh_cell(),
             B::Accept | B::RowAdd | B::RowSave => match draft.accept_field() {
                 Ok(next) => self.switch_settings(next),

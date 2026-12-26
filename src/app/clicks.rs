@@ -22,8 +22,9 @@ pub(super) struct LastPress {
     /// When the button last went down there, or up.
     pub(super) at: Instant,
     /// Whether the Find window was shown, and which dialog. Help hides Find, and
-    /// no other window has its buttons.
-    open: (bool, Option<Discriminant<Modal>>),
+    /// no other window has its buttons. The last is a question of `ssh` over
+    /// all of it.
+    open: (bool, Option<Discriminant<Modal>>, Option<u64>),
     /// The open dialog, menu or Find window, if the press was beside it.
     beside: Option<Rect>,
     /// What was in the nine cells around the pointer, by row. A context menu
@@ -47,7 +48,7 @@ impl LastPress {
         // A click beside a window closes it. Only Find, which is open without a
         // dialog, can still be there then: it stays while its search cannot be
         // told to stop.
-        let find = |press: &Self| press.beside.is_some() && press.open == (true, None);
+        let find = |press: &Self| press.beside.is_some() && press.open == (true, None, None);
         let stays = find(self) && find(press);
         if let Some(window) = self.beside.filter(|_| self.clicked && !stays) {
             // The text and the folder panel were on the screen all along, but
@@ -127,6 +128,7 @@ impl AppState {
             open: (
                 layout.search_bounds().is_some(),
                 self.modal.as_ref().map(std::mem::discriminant),
+                self.question().map(|dialog| dialog.id),
             ),
             beside,
             around: std::array::from_fn(|row| std::array::from_fn(|column| hit(row, column))),

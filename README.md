@@ -994,8 +994,8 @@ settings. Safe mode disables saving and reloading.
 ### SSH
 
 ede can keep a list of servers, with the options that the system's `ssh` is to
-use for each. This version stores and checks these settings. It does not connect
-to servers yet.
+use for each, and log in to them with that `ssh`. This version logs in only to
+test a target. It does not open files on a server yet.
 
 Open **Settings → SSH**. It has three pages:
 
@@ -1056,6 +1056,63 @@ saved, and a message says that they were not checked. For this check, and for
 **Values in effect**, `ssh` reads your ssh config as it always does, so a
 command on a `Match exec` line there runs.
 
+**[Test]** on the page of a target, or of a host from your ssh config, logs in
+with the settings as they are on the screen, saved or not, and logs out again. The
+first lines of the page say as whom ede logged in and whether the server allows
+commands, or why the login failed, with the message of `ssh`. Enter or a click on
+them shows the whole text. **[Stop]**, leaving the page, and changing the
+target's settings end a test. Its lines go away with the page.
+
+**Logging in.** ede starts your `ssh`, so the keys, your ssh-agent and your
+`known_hosts` work as in a terminal, and ede never sees a key. When `ssh` has a
+question, ede shows it in a dialog:
+
+- **New server** shows the fingerprint of a server that `ssh` does not know yet.
+  After **Accept and Connect** `ssh` saves the server's key in the file that your
+  options name.
+- **Password** can remember the password until ede closes, for this target,
+  server and question only.
+- **Key passphrase** never remembers a passphrase. `ssh-add` in a terminal gives
+  the key to your ssh-agent, and then nothing asks for it.
+- **Question** is for one-time codes and everything else. ede never remembers
+  the answer. Text that the server wrote starts with your user name and the
+  server's name in parentheses.
+- Your ssh-agent can ask whether a key may be used, and a security key can ask to
+  be touched. ede shows both.
+
+**Cancel** and Escape end the login. Only where the question is one of yes or no,
+Escape stands for **No**, and `ssh` goes on. An answer has at most 1,024 bytes. A
+pasted answer loses the line breaks at its end, and is not taken when it has
+others, or a tab.
+
+A password is remembered only when the server accepted it. It is not offered to
+be remembered for a jump host, where the system does not let ede lock memory, and
+where `ssh` can not recognize the server. That is so when `UserKnownHostsFile` is
+`/dev/null` or `none`, and for a server on this computer when
+`NoHostAuthenticationForLocalhost` is on. ede does not give a remembered password to a
+server whose key `ssh` saved during the same login. It remembers 12 passwords and
+forgets the oldest one for the next. **[Forget]** on the target's page deletes the
+password, and so does a server that refuses it. When you delete or rename a
+target, its password is deleted as you leave Settings.
+
+What **Remember until ede closes** protects: the password is not written to any
+file, is not swapped to disk, and is not in a crash dump. On Linux other programs
+of the same user cannot read ede's memory after a password was remembered. On
+macOS they can. On both systems ede cannot protect it from a program that runs as
+the same user and controls the terminal or the keyboard.
+
+**When a server's key changed**, your options decide what `ssh` does:
+
+| Options | What happens |
+| --- | --- |
+| None of these | `ssh` refuses. A dialog says why and shows the command that removes the old key. |
+| `StrictHostKeyChecking=no` | `ssh` logs in with a key or your ssh-agent, and the page shows a warning. It turns password login off. |
+| `StrictHostKeyChecking=no` and `UserKnownHostsFile=/dev/null` | `ssh` logs in and notices nothing. |
+
+ede runs its commands on the server in `sh`, whatever your login shell there is.
+Text that a start-up file such as `.bashrc` prints for programs breaks file
+transfer. The page then shows the start of that text.
+
 In `config.toml`:
 
 ```toml
@@ -1097,6 +1154,11 @@ Limits:
   `Match final` for one of the two and not for the other, they can win over a
   value of your ssh config for the jump host, or lose to one that they should
   win over.
+- With two or more jump hosts in a row, ede can say that the last one refused the
+  login. When another one did, the page says that ede could not reach the server.
+- When ede is killed during a login, Linux ends its `ssh` too. On macOS that `ssh`
+  can stay until the server gives up, which is two minutes with the usual settings
+  of `sshd`.
 - The list of hosts leaves out names with `*`, `?` or `!`, names that a target
   could not have, and everything after the first 1,000.
 

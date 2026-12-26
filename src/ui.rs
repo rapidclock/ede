@@ -29,6 +29,7 @@ use unicode_width::UnicodeWidthStr;
 mod folder;
 pub(crate) use folder::FolderLayout;
 mod groups;
+mod question;
 mod search;
 mod ssh;
 mod strip;
@@ -252,6 +253,8 @@ pub(crate) enum Control {
     FolderMenuItem(u8),
     /// An item of the context menu of tabs and groups.
     TabMenuItem(crate::app::tab_menu::Item),
+    /// A part of the dialog for a question of `ssh`.
+    Question(crate::app::question::Spot),
 }
 impl Control {
     /// Resolve buttons/menu items to the shared command handler.
@@ -305,6 +308,7 @@ impl Control {
             | Self::GroupRow(_)
             | Self::GroupNew
             | Self::GroupName
+            | Self::Question(_)
             | Self::PickerRow(_) => None,
             Self::RecoveryRow(_) | Self::RecoveryList => None,
             Self::RetryRefresh => Some(Command::RetryRefresh),
@@ -505,7 +509,7 @@ impl Control {
             Self::FolderOptionsRefresh => "Refresh",
             Self::FolderOptionsClose => "Close",
             Self::FolderRetry => "Retry",
-            Self::FolderName | Self::TabMenuItem(_) => "",
+            Self::FolderName | Self::TabMenuItem(_) | Self::Question(_) => "",
             Self::FolderMenuItem(index) => {
                 folder::MENU_LABELS[usize::from(index) % folder::MENU_LABELS.len()]
             }
@@ -550,6 +554,8 @@ pub(crate) struct Signature {
     /// The context menu of a tab or group, over what the other fields
     /// describe.
     tab_menu: Option<tab_menu::Key>,
+    /// The question of `ssh` over all of it.
+    question: Option<u64>,
     /// The side panel's session, chosen width, collapsed flag, action row,
     /// tree revision and first row: everything that moves its targets or
     /// the document.
@@ -608,15 +614,21 @@ pub(crate) struct LayoutSnapshot {
     group_rules: Vec<strip::GroupRule>,
     /// The folder side panel, when a folder session shows one.
     pub(crate) folder: Option<FolderLayout>,
-    /// The layout of the surface under the context menu of a tab or group. It
-    /// is drawn first and takes no input.
+    /// The dialog for a question of `ssh`, when it is what takes input.
+    question: Option<question::Place>,
+    /// The layout of the surface under the context menu of a tab or group, or
+    /// under a question of `ssh`. It is drawn first and takes no input.
     under: Option<Box<Self>>,
 }
 impl LayoutSnapshot {
     /// The layout of the editor or the dialog on the screen, which a context
-    /// menu of a tab or group may partly cover.
+    /// menu of a tab or group or a question of `ssh` may partly cover.
     pub(crate) fn surface(&self) -> &Self {
-        self.under.as_deref().unwrap_or(self)
+        let mut layout = self;
+        while let Some(under) = &layout.under {
+            layout = under;
+        }
+        layout
     }
 
     /// Keep the document as the layout before this one had it, when nothing
@@ -627,9 +639,11 @@ impl LayoutSnapshot {
             && previous.content() == self.content()
             && covered(previous) == covered(self)
         {
-            self.document_generation = previous.document_generation;
-            if let Some(under) = &mut self.under {
-                under.document_generation = previous.document_generation;
+            let mut layout = self;
+            layout.document_generation = previous.document_generation;
+            while let Some(under) = &mut layout.under {
+                layout = under;
+                layout.document_generation = previous.document_generation;
             }
         }
     }
@@ -761,6 +775,7 @@ impl LayoutSnapshot {
             tab_scroll: None,
             group_rules: Vec::new(),
             folder: None,
+            question: None,
             under: None,
         };
         if area.width < 40 || area.height < 8 {
@@ -913,6 +928,7 @@ impl LayoutSnapshot {
                 Some(Modal::TabMenu(menu)) => Some(tab_menu::Key::new(&app.screen, menu)),
                 _ => None,
             },
+            question: app.question().map(|dialog| dialog.id),
             folder: app.folder.as_ref().map(|panel| {
                 (
                     panel.session,
@@ -934,10 +950,16 @@ impl LayoutSnapshot {
         {
             result.add_tab_menu(app, menu);
         }
+        if let Some(dialog) = app.question()
+            && !result.too_small()
+        {
+            result.add_question(dialog);
+        }
         result
     }
 
-    /// The layout without a tab's or group's context menu.
+    /// The layout without a tab's or group's context menu and without a
+    /// question of `ssh`.
     fn for_surface(area: Rect, app: &AppState, generation: u64) -> Self {
         let mut result = Self::new(area, app.help, generation);
         result.signature = Self::signature(app);
@@ -2573,8 +2595,13 @@ pub(crate) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
     frame
         .buffer_mut()
         .set_style(layout.status_row(), STATUS_BAR_STYLE);
+    let question = layout.question.as_ref();
     if let Some(Modal::TabMenu(menu)) = &app.modal {
-        tab_menu::render(frame, app, layout, menu);
+        let covered = layout.under.as_deref().filter(|_| question.is_some());
+        tab_menu::render(frame, app, covered.unwrap_or(layout), menu);
+    }
+    if let Some(place) = question {
+        question::render(frame, app, layout, place);
     }
 }
 
@@ -3078,7 +3105,10 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             }
             Some(Modal::TabDetails { .. }) => app.tab_details(),
             Some(Modal::About { .. }) => app.about(),
-            Some(Modal::SettingsDiagnostic { text, .. }) => safe(text),
+            Some(Modal::SettingsDiagnostic { text, .. }) => {
+                let lines: Vec<_> = text.split('\n').map(safe).collect();
+                lines.join("\n")
+            }
             Some(
                 Modal::Details(text, _)
                 | Modal::SaveError(text)

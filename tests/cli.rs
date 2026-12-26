@@ -22,6 +22,30 @@ fn assert_plain(bytes: &[u8]) {
     );
 }
 
+/// Check C10 of logging in: `ssh` starts ede with two variables and with one
+/// argument, its question. With anything else ede starts as usual.
+#[test]
+fn a_question_of_ssh_needs_both_variables_and_one_argument() {
+    let (socket, token) = (("EDE_SSH_ASK", "/nowhere"), ("EDE_SSH_ASK_TOKEN", "0"));
+    for variable in [socket, token] {
+        let output = command().envs([variable]).arg("-V").output().unwrap();
+        assert!(output.status.success(), "{variable:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).starts_with("ede "));
+    }
+    let usual = command().args(["--help", "extra"]).output().unwrap();
+    let both = [socket, token];
+    let output = command()
+        .envs(both)
+        .args(["--help", "extra"])
+        .output()
+        .unwrap();
+    assert_eq!(output, usual);
+    // This is a question, but nobody is there to answer it.
+    let output = command().envs(both).arg("-V").output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty() && output.stderr.is_empty());
+}
+
 /// Help/version precede terminal validation, while unrecognized arguments use exit code two.
 #[test]
 fn informational_flags_and_argument_errors() {

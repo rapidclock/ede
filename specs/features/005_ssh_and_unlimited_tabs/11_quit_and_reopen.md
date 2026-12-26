@@ -396,7 +396,9 @@ itself: the press was given for one version at one moment.
 | A save waits or was cut off | Counts as unsaved (row above). | The server's file is whole: the old text or the new (stage 07). |
 | Not connected since launch | Quits; nothing is loaded, kept edits stay kept. | The same result. |
 
-In every case: no `ssh` started by ede survives it (stage 06), working
+In every case: no `ssh` started by ede survives it (stage 06; on macOS
+an `ssh` that had not logged in yet when ede was killed stays until the
+server ends the login, 2 minutes with the usual settings), working
 files are removed at exit or at the next start (stage 01), what ede
 remembered is gone, and the next launch shows the Sessions not connected.
 

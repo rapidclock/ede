@@ -3,10 +3,13 @@
 //! Crossterm's complete-string paste event is deliberately bypassed. One reader
 //! thread owns stdin, parses keys/mouse/protocol replies, and stages paste bytes
 //! directly to a private file. Bounded queues apply backpressure to the terminal.
+//! While a question of `ssh` is open, a paste goes into the locked memory for its
+//! answer and never into a file.
 use crate::{
     document::Cancellation,
     input::{Input, QUICK_CLICK},
     spool::Spool,
+    ssh::secret::{self, Vault, wipe},
     working_folder::WorkingFolder,
 };
 use crossterm::event::{
@@ -39,15 +42,21 @@ impl Ingress {
     /// `baseline` is the terminal size the caller laid out with; the reader
     /// reports any difference from it as a resize. Pastes are staged in
     /// `folder`. The reader starts before that folder is known, and waits for
-    /// it only when a paste comes first.
-    pub fn new(tty: Option<File>, baseline: (u16, u16), folder: WorkingFolder) -> io::Result<Self> {
+    /// it only when a paste comes first. `vault` says when a paste is a
+    /// secret, and takes it.
+    pub fn new(
+        tty: Option<File>,
+        baseline: (u16, u16),
+        folder: WorkingFolder,
+        vault: Vault,
+    ) -> io::Result<Self> {
         let (sender, inbox) = mpsc::sync_channel(256);
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let worker = thread::Builder::new()
             .name("ede-input".into())
             .spawn(move || {
-                let parser = Parser::new(folder, stopping.clone());
+                let parser = Parser::new(folder, vault, stopping.clone());
                 let result = match tty {
                     Some(tty) => read_terminal(tty, true, baseline, parser, &sender, &stopping),
                     None => {
@@ -224,6 +233,9 @@ fn read_terminal(
                 }
             }
         }
+        if parser.vault.is_typing() {
+            wipe(&mut bytes[..count]);
+        }
     }
     Ok(())
 }
@@ -237,6 +249,87 @@ struct Paste {
     cancel: Cancellation,
     error: Option<String>,
 }
+/// What ends a bracketed paste.
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+/// Take the next byte of a paste. `prefix` holds the last bytes while they can
+/// be the start of [`PASTE_END`]; the others go to `store`. Returns whether the
+/// paste is complete.
+fn paste_byte(prefix: &mut Vec<u8>, byte: u8, mut store: impl FnMut(u8)) -> bool {
+    prefix.push(byte);
+    while !PASTE_END.starts_with(prefix) {
+        store(prefix.remove(0));
+    }
+    prefix == PASTE_END
+}
+
+/// A paste into a question of `ssh`. It may be a password, so none of it goes
+/// to a file, and its bytes are overwritten here.
+struct SecretPaste {
+    /// Holds the longest answer and the line break that a copied line ends
+    /// with. It never grows, so that no copy of it stays behind.
+    text: Vec<u8>,
+    prefix: Vec<u8>,
+    is_too_long: bool,
+}
+
+impl SecretPaste {
+    const LIMIT: usize = secret::BYTES + 2;
+
+    fn new() -> Self {
+        Self {
+            text: Vec::with_capacity(Self::LIMIT),
+            prefix: Vec::with_capacity(PASTE_END.len()),
+            is_too_long: false,
+        }
+    }
+
+    /// Take a byte, and tell whether it was the last one.
+    fn push(&mut self, byte: u8) -> bool {
+        let Self {
+            text, is_too_long, ..
+        } = self;
+        paste_byte(&mut self.prefix, byte, |byte| {
+            if text.len() < Self::LIMIT {
+                text.push(byte);
+            } else {
+                *is_too_long = true;
+            }
+        })
+    }
+
+    fn finish(self, vault: &Vault) -> Input {
+        let rejected = |reason: String| Input::PasteRejected(format!("Paste rejected: {reason}"));
+        let is_break = |byte: &u8| matches!(byte, b'\r' | b'\n');
+        let end = self.text.iter().rposition(|byte| !is_break(byte));
+        let text = &self.text[..end.map_or(0, |last| last + 1)];
+        if self.is_too_long || text.len() > secret::BYTES {
+            return rejected(format!(
+                "an answer has at most {} bytes",
+                crate::text::grouped(secret::BYTES as u64)
+            ));
+        }
+        let Ok(text) = str::from_utf8(text) else {
+            return rejected("not UTF-8 text".into());
+        };
+        if text.chars().any(char::is_control) {
+            return rejected("it has a line break or another control character".into());
+        }
+        let Some(mut secret) = vault.secret() else {
+            return rejected("no memory for it".into());
+        };
+        secret.push(text);
+        Input::Secret(Arc::new(secret))
+    }
+}
+
+impl Drop for SecretPaste {
+    fn drop(&mut self) {
+        wipe(&mut self.text);
+        wipe(&mut self.prefix);
+    }
+}
+
 /// Introducers (after ESC) of terminal string replies: OSC, DCS, APC and
 /// PM. Their payload runs to BEL or ST (`ESC \\`) and is never input.
 const STRING_INTRODUCERS: &[u8] = b"]P_^";
@@ -249,6 +342,8 @@ const STRING_LIMIT: usize = 4 << 10;
 struct Parser {
     /// Where pastes are staged.
     folder: WorkingFolder,
+    /// Where they go instead while the user answers a question of `ssh`.
+    vault: Vault,
     /// Set when the reader should end, also while a paste waits for `folder`.
     stop: Arc<AtomicBool>,
     pending: Vec<u8>,
@@ -262,6 +357,7 @@ struct Parser {
     /// discard and is decoded, and so does input going quiet.
     discarding: bool,
     paste: Option<Paste>,
+    secret: Option<SecretPaste>,
     /// Keep the last file owned by this I/O thread until every consumer releases it.
     /// This also limits completed terminal pastes independently of event-channel capacity.
     outstanding: Option<Arc<Spool>>,
@@ -269,14 +365,16 @@ struct Parser {
 }
 impl Parser {
     /// A parser at the start of input.
-    fn new(folder: WorkingFolder, stop: Arc<AtomicBool>) -> Self {
+    fn new(folder: WorkingFolder, vault: Vault, stop: Arc<AtomicBool>) -> Self {
         Self {
             folder,
+            vault,
             stop,
             pending: Vec::new(),
             skipping: None,
             discarding: false,
             paste: None,
+            secret: None,
             outstanding: None,
             clicks: Clicks::default(),
         }
@@ -425,19 +523,26 @@ impl Parser {
     /// Consume one byte; bracketed paste is staged before any String is constructed.
     fn push(&mut self, byte: u8) -> Vec<Input> {
         self.stage();
+        if let Some(paste) = &mut self.secret {
+            return if paste.push(byte) {
+                let paste = self.secret.take().expect("paste ending");
+                vec![paste.finish(&self.vault)]
+            } else {
+                vec![]
+            };
+        }
         if let Some(paste) = &mut self.paste {
-            const END: &[u8] = b"\x1b[201~";
-            paste.prefix.push(byte);
-            while !END.starts_with(&paste.prefix) {
-                let payload = paste.prefix.remove(0);
+            let mut prefix = std::mem::take(&mut paste.prefix);
+            let is_complete = paste_byte(&mut prefix, byte, |payload| {
                 if paste.spool.is_some() {
                     paste.buffer.push(payload);
                 }
                 if paste.buffer.len() == 64 << 10 {
                     paste.flush();
                 }
-            }
-            if paste.prefix == END {
+            });
+            paste.prefix = prefix;
+            if is_complete {
                 paste.flush();
                 let paste = self.paste.take().expect("paste ending");
                 return if paste.cancel.is_cancelled() {
@@ -483,6 +588,10 @@ impl Parser {
         if self.pending == b"\x1b[200~" {
             self.pending.clear();
             self.reclaim();
+            if self.vault.is_typing() {
+                self.secret = Some(SecretPaste::new());
+                return vec![];
+            }
             let cancel = Cancellation::default();
             let busy = self.outstanding.is_some();
             let error = busy.then(|| {
@@ -927,7 +1036,11 @@ mod tests {
         /// A parser that can stage pastes at once, in the system's temporary
         /// folder.
         fn default() -> Self {
-            Self::new(WorkingFolder::temporary(), Arc::default())
+            Self::new(
+                WorkingFolder::temporary(),
+                Vault::for_tests(true),
+                Arc::default(),
+            )
         }
     }
 
@@ -1003,7 +1116,7 @@ mod tests {
     fn a_paste_before_the_profile_is_open_waits_for_the_folder() {
         const PASTE: &[u8] = b"\x1b[200~early\x1b[201~a";
         let start = |folder: &WorkingFolder, stop: &Arc<AtomicBool>| {
-            let mut parser = Parser::new(folder.clone(), stop.clone());
+            let mut parser = Parser::new(folder.clone(), Vault::for_tests(true), stop.clone());
             let (sender, started) = mpsc::channel();
             let reader = thread::spawn(move || {
                 let (start, rest) = PASTE.split_at(6);
@@ -1051,8 +1164,119 @@ mod tests {
 
         // The folder it is given is the one it uses.
         let gone = WorkingFolder::at(directory.path().join("missing"));
-        let mut parser = Parser::new(gone, Arc::default());
+        let mut parser = Parser::new(gone, Vault::for_tests(true), Arc::default());
         assert!(rejected(&feed(&mut parser, PASTE)));
+    }
+
+    /// While a question of `ssh` is open, a paste is no file: it goes from the
+    /// parser's own buffer, which is overwritten, into the locked memory.
+    #[test]
+    fn a_paste_into_a_question_never_is_in_a_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let vault = Vault::for_tests(true);
+        let stop = Arc::default();
+        let mut parser = Parser::new(
+            WorkingFolder::at(folder.path().to_owned()),
+            vault.clone(),
+            stop,
+        );
+        let events = feed(&mut parser, b"\x1b[200~plain\x1b[201~");
+        assert!(matches!(
+            events.as_slice(),
+            [Input::PasteStarted(_), Input::Paste(_)]
+        ));
+        drop(events);
+        parser.expire();
+        // From here on there is no place for a file.
+        drop(folder);
+
+        let typing = vault.typing();
+        let pasted = |parser: &mut Parser, text: &[u8]| {
+            let bytes = [b"\x1b[200~", text, b"\x1b[201~a"].concat();
+            let mut events = feed(parser, &bytes);
+            // What follows is a key again.
+            assert!(
+                matches!(events.pop(), Some(Input::Key(key)) if key.code == KeyCode::Char('a'))
+            );
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert!(parser.outstanding.is_none() && parser.paste.is_none());
+            match events.remove(0) {
+                Input::Secret(secret) => Ok(secret.read(str::to_owned)),
+                Input::PasteRejected(reason) => Err(reason),
+                other => panic!("{other:?}"),
+            }
+        };
+        let most = "é".repeat(secret::BYTES / 2);
+        for (text, expected) in [
+            ("p4ß wort", "p4ß wort"),
+            // A copied line ends with a line break.
+            ("p4ß\r", "p4ß"),
+            ("p4ß\r\n", "p4ß"),
+            // The start of the end marker is text when it does not go on.
+            ("a\u{1b}[20", ""),
+            (" [201~", " [201~"),
+            ("", ""),
+            (&most, &most),
+            (&format!("{most}\r\n"), &most),
+        ] {
+            let result = pasted(&mut parser, text.as_bytes());
+            if text.contains('\u{1b}') {
+                assert!(result.unwrap_err().contains("control character"));
+            } else {
+                assert_eq!(result.as_deref(), Ok(expected));
+            }
+        }
+        let too_long = format!("{most}x");
+        let much_too_long = "x".repeat(100_000);
+        for (text, reason) in [
+            (b"one\rtwo".as_slice(), "a line break"),
+            (b"tab\there", "control character"),
+            (b"\xff", "UTF-8"),
+            (too_long.as_bytes(), "at most 1,024 bytes"),
+            (much_too_long.as_bytes(), "at most 1,024 bytes"),
+        ] {
+            let error = pasted(&mut parser, text).unwrap_err();
+            assert!(error.starts_with("Paste rejected: "), "{error}");
+            assert!(error.contains(reason), "{error}");
+        }
+        assert!(vault.is_wiped());
+
+        // A paste that began while the question was open stays one.
+        assert!(feed(&mut parser, b"\x1b[200~late").is_empty());
+        drop(typing);
+        let events = feed(&mut parser, b"r\x1b[201~");
+        assert!(
+            matches!(events.as_slice(), [Input::Secret(_)]),
+            "{events:?}"
+        );
+        drop(events);
+        let events = feed(&mut parser, b"\x1b[200~plain\x1b[201~");
+        assert!(matches!(
+            events.as_slice(),
+            [Input::PasteStarted(_), Input::PasteRejected(_)]
+        ));
+        assert!(vault.is_wiped());
+    }
+
+    /// What the reader had in its own memory is overwritten.
+    #[test]
+    fn the_buffer_of_a_paste_is_overwritten() {
+        let mut paste = SecretPaste::new();
+        for byte in b"password" {
+            assert!(!paste.push(*byte));
+        }
+        let (start, capacity) = (paste.text.as_ptr(), paste.text.capacity());
+        assert_eq!(paste.text, b"password");
+        for _ in 0..2 * SecretPaste::LIMIT {
+            paste.push(b'x');
+        }
+        assert_eq!(
+            (paste.text.as_ptr(), paste.text.capacity()),
+            (start, capacity)
+        );
+        // As on dropping it, but with the memory still there to look at.
+        wipe(&mut paste.text);
+        assert!(paste.text.iter().all(|byte| *byte == 0));
     }
 
     /// F14: a paste that would cut into the temporary-disk reserve is

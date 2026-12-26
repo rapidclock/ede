@@ -215,9 +215,7 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(
             found,
-            [
-                r#"src/document/source.rs: None => tempfile::Builder::new().prefix("ede-").tempdir()?,"#
-            ]
+            ["src/document/source.rs: None => folder.tempdir()?,"]
         );
     }
 }

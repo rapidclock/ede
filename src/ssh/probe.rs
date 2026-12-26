@@ -4,9 +4,8 @@
 //! for a host. Neither connects. Both are given a time limit, because the
 //! user's ssh config can start programs (`Match exec`) and look up names.
 
-use super::options::Origin;
+use super::{options::Origin, pipe::never_wait};
 use nix::{
-    fcntl::{FcntlArg, OFlag, fcntl},
     poll::{PollFd, PollFlags, PollTimeout, poll},
     sys::signal::{Signal, killpg},
     unistd::Pid,
@@ -180,8 +179,12 @@ fn follow(
     until: Instant,
     stop: &dyn Fn() -> bool,
 ) -> io::Result<Option<bool>> {
-    output.never_wait()?;
-    messages.never_wait()?;
+    for pipe in [
+        output.pipe.as_ref().map(AsFd::as_fd),
+        messages.pipe.as_ref().map(AsFd::as_fd),
+    ] {
+        pipe.map_or(Ok(()), never_wait)?;
+    }
     loop {
         // Asked before reading: what an ended child wrote is in the pipes. A
         // program it left running can hold them open, so their end is not
@@ -227,15 +230,6 @@ impl<P: Read + AsFd> Stream<P> {
         }
     }
 
-    /// Let a read of an empty pipe return at once.
-    fn never_wait(&self) -> io::Result<()> {
-        if let Some(pipe) = &self.pipe {
-            let flags = OFlag::from_bits_retain(fcntl(pipe, FcntlArg::F_GETFL)?);
-            fcntl(pipe, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
-        }
-        Ok(())
-    }
-
     /// Take what is there, at most [`OUTPUT`] in one call. What is over the
     /// limit is read and dropped, so that the child can go on.
     fn read(&mut self) -> io::Result<()> {
@@ -279,6 +273,12 @@ pub(super) fn values(output: &[u8]) -> Vec<(String, String)> {
             (key.to_owned(), value.to_owned())
         })
         .collect()
+}
+
+/// The first value of `key` in what [`values`] returned.
+pub(super) fn value<'a>(values: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    let found = values.iter().find(|(other, _)| other == key);
+    found.map(|(_, value)| value.as_str())
 }
 
 /// A configuration that `ssh` refuses.

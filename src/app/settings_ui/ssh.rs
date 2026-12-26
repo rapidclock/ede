@@ -7,11 +7,16 @@
 //! a row that the cursor can be on, and a [`Row`] a line on the screen. How the
 //! rows are laid out and drawn is in `crate::ui::ssh`.
 //!
+//! **Test** logs in to a target, see [`super::test_login`].
+//!
 //! What needs `ssh` or a file of the user is asked on a thread of its own:
 //! the hosts of the ssh config, whether there is an `ssh` that ede can use, and
 //! the values in effect. [`AppState::poll_ssh`] takes the answers in.
 
-use super::{Button, Control, Draft, Group, LayoutSnapshot, Operation, Page, Section};
+use super::{
+    Button, Control, Draft, Group, LayoutSnapshot, Operation, Page, Section,
+    test_login::{News, Test},
+};
 use crate::{
     app::AppState,
     command::Movement,
@@ -24,6 +29,7 @@ use crate::{
             check_host, check_key, check_name, check_user, parse_port, same_key,
         },
         probe::{NO_ANSWER, Refusal},
+        secret::Owner,
     },
 };
 use std::{
@@ -123,6 +129,11 @@ impl View {
             Self::Effect(of) | Self::All(of) => Some(of),
             Self::Targets | Self::Global | Self::Connection => None,
         }
+    }
+
+    /// Whether the page has the Test button.
+    const fn tests(self) -> bool {
+        matches!(self, Self::Target(_) | Self::Host(_))
     }
 
     /// Whether the page shows what `ssh` answered.
@@ -285,6 +296,11 @@ pub(crate) enum Spot {
     Value(usize),
     /// Opens the list of all values in effect.
     All,
+    /// How the login that Test started is going, or how it went. Opens a
+    /// window with the whole text.
+    Test,
+    /// Wipes the password that ede remembers for the target.
+    Forget,
 }
 
 impl Spot {
@@ -381,6 +397,8 @@ pub(crate) enum Row {
     Spot(Spot),
     /// The buttons for the field above, when its row has no room for them.
     Buttons,
+    /// More of the text of [`Spot::Test`].
+    Report(String),
 }
 
 /// The text of a row for the cursor.
@@ -472,6 +490,10 @@ pub(super) struct Pane {
     asked: Asked,
     /// What `ssh` refused in the last save, until the user changes something.
     pub(super) refusal: Option<Refusal>,
+    /// The login that Test started on this page.
+    test: Option<Test>,
+    /// ede remembers a password for the target of this page.
+    remembers: bool,
 }
 
 impl Pane {
@@ -488,6 +510,9 @@ impl Pane {
             self.effect = None;
             self.asked.values = None;
         }
+        // A test ends with its page.
+        self.test = None;
+        self.remembers = false;
         self.view = view;
         self.cursor = cursor;
         self.removing = false;
@@ -527,6 +552,10 @@ impl Pane {
             self.read = true;
             return changed;
         };
+        let owner = self.owner(revision);
+        let remembers = owner.is_some_and(|owner| ssh.vault().remembers(&owner));
+        changed |= self.remembers != remembers;
+        self.remembers = remembers;
         if self.stale && self.asked.computer.is_none() {
             self.stale = false;
             let ssh = ssh.clone();
@@ -587,6 +616,15 @@ impl Pane {
             }
             None => self.open(View::Targets, Spot::AddTarget),
         }
+    }
+
+    /// The target of the page, when it has the Test button.
+    fn owner(&self, revision: &Revision) -> Option<Owner> {
+        let of = self.view.of().filter(|_| self.view.tests())?;
+        Some(Owner {
+            name: self.name(of, revision)?.to_owned(),
+            is_target: matches!(of, Of::Target(_)),
+        })
     }
 
     fn name<'a>(&'a self, of: Of, revision: &'a Revision) -> Option<&'a str> {
@@ -735,6 +773,7 @@ impl Draft {
     pub(super) fn select(&mut self, index: usize) {
         self.selected = index;
         self.chord = 0;
+        self.ssh.test = None;
         if let Some(page) = self.ssh_page() {
             self.open_ssh(page.view());
         }
@@ -800,6 +839,10 @@ impl Draft {
         pane.asked.values = None;
         pane.refusal = None;
         pane.stale = true;
+        if view.is_none() {
+            // The page is gone.
+            pane.test = None;
+        }
         pane.view = view.unwrap_or_default();
         self.ssh = pane;
         self.settle_ssh(0);
@@ -865,6 +908,7 @@ impl Draft {
                 let name = self.ssh.name(Of::Host(index), &self.revision);
                 (Some(spot), name.unwrap_or_default().to_owned())
             }
+            Row::Spot(Spot::Test) => (Some(Spot::Test), self.ssh_test_lines(u16::MAX).join("\n")),
             Row::Spot(spot) => (Some(spot), String::new()),
             Row::Heading(text) | Row::Note(text) | Row::Problem(text) | Row::Error(text)
                 if text.width() > ONE_LINE =>
@@ -879,7 +923,9 @@ impl Draft {
     /// The page without what depends on the width or on an open field.
     fn ssh_content(&self) -> Vec<Row> {
         let mut rows = Vec::new();
+        rows.extend(self.ssh.test.is_some().then_some(Row::Spot(Spot::Test)));
         rows.extend(self.ssh.problem.clone().map(Row::Problem));
+        rows.extend(self.ssh.remembers.then_some(Row::Spot(Spot::Forget)));
         let heading = |text: &str| Row::Heading(text.to_owned());
         let note = |text: &str| Row::Note(text.to_owned());
         match self.ssh.view {
@@ -976,6 +1022,11 @@ impl Draft {
                 Row::Note(text) => rows.extend(wrapped(&text, Row::Note)),
                 Row::Problem(text) => rows.extend(wrapped(&text, Row::Problem)),
                 Row::Error(text) => rows.extend(wrapped(&text, Row::Error)),
+                Row::Spot(Spot::Test) => {
+                    rows.push(Row::Spot(Spot::Test));
+                    let lines = self.ssh_test_lines(width).into_iter();
+                    rows.extend(lines.skip(1).map(Row::Report));
+                }
                 Row::Spot(spot) => {
                     rows.push(Row::Spot(spot));
                     if matches!(self.ssh_row_state(spot), RowState::Field(..)) && width < WIDE {
@@ -991,6 +1042,38 @@ impl Draft {
         rows
     }
 
+    /// What Test has to say, in lines of at most `width` cells with the blank
+    /// before each. The words of `ssh` are indented.
+    pub(crate) fn ssh_test_lines(&self, width: u16) -> Vec<String> {
+        let lines = self.ssh.test.iter().flat_map(Test::lines);
+        lines
+            .flat_map(|line| {
+                let line = crate::text::safe(&line);
+                let text = line.trim_start();
+                let indent = line.len() - text.len();
+                let width = width.saturating_sub(1 + indent as u16);
+                let wrapped = wrap(text, width).into_iter();
+                wrapped.map(move |line| format!("{:indent$}{line}", ""))
+            })
+            .collect()
+    }
+
+    /// Whether Test did not get in.
+    pub(crate) fn ssh_test_failed(&self) -> bool {
+        self.ssh.test.as_ref().is_some_and(Test::is_failure)
+    }
+
+    /// The button that starts or stops a test, on the pages that have it.
+    pub(super) fn ssh_test_button(&self) -> Option<Button> {
+        let is_running = self.ssh.test.as_ref().is_some_and(Test::is_running);
+        let button = if is_running {
+            Button::StopTest
+        } else {
+            Button::Test
+        };
+        (self.ssh_shown() && self.ssh.view.tests()).then_some(button)
+    }
+
     /// The first line that is shown of `rows` when `height` lines fit, so that
     /// the row with the cursor is visible with all that belongs to it.
     pub(crate) fn ssh_start(&self, rows: &[Row], height: u16) -> usize {
@@ -998,7 +1081,7 @@ impl Draft {
         let at = rows.iter().position(|row| *row == cursor).unwrap_or(0);
         let after = rows.get(at + 1..).unwrap_or_default();
         let more = if after.iter().any(|row| matches!(row, Row::Spot(_))) {
-            let belongs = |row: &&Row| matches!(row, Row::Buttons | Row::Error(_));
+            let belongs = |row: &&Row| matches!(row, Row::Buttons | Row::Error(_) | Row::Report(_));
             after.iter().take_while(belongs).count()
         } else {
             // The cursor cannot go further down.
@@ -1225,6 +1308,9 @@ impl Draft {
             }
             Spot::Effect => set("Values in effect ›", ""),
             Spot::Adopt => set("Add ede options for this host", ""),
+            Spot::Forget => set("Forget", ""),
+            // Its text depends on the width.
+            Spot::Test => Cells::default(),
             Spot::Option(slot) => match self.ssh_options().1.and_then(|options| options.at(slot)) {
                 Some((key, value)) => set(key, value),
                 None => Cells::default(),
@@ -1501,6 +1587,12 @@ impl AppState {
             self.dirty = true;
         }
         let Some(draft) = self.settings_ui.as_deref_mut() else {
+            // A target that was deleted or renamed has no page with Forget.
+            if let Some(ssh) = &self.ssh {
+                let targets = &self.settings.applied.ssh.targets;
+                ssh.vault()
+                    .keep_targets(|name| targets.iter().any(|target| target.name == name));
+            }
             return;
         };
         if draft.section() != Section::Ssh {
@@ -1508,19 +1600,80 @@ impl AppState {
         }
         let focus = draft.focus();
         let before = draft.ssh_places();
-        if draft.ssh.poll(self.ssh.as_ref(), &draft.revision) {
+        let button = draft.ssh_test_button();
+        let mut news = Vec::new();
+        let mut changed = draft.ssh.poll(self.ssh.as_ref(), &draft.revision);
+        if let Some(test) = &mut draft.ssh.test {
+            changed |= test.poll(&mut news);
+            if !test.is_about(&draft.revision.ssh_config()) {
+                // It says nothing about what the page shows now.
+                draft.ssh.test = None;
+                changed = true;
+            }
+        }
+        if changed {
             // A click that is being made ends on the layout it began on, or
             // does nothing. It must not get lost to a line of text.
             if draft.ssh_places() != before {
                 draft.settle_ssh(0);
             }
+            let (now, list) = (draft.focus(), draft.page == Page::List);
+            let pressed = button.map(Control::SettingsButton);
+            let button = draft.ssh_test_button().map(Control::SettingsButton);
+            let own = self.focus_below();
             // The focus was on the row with the cursor, or on Back because
             // there was no row yet.
-            if self.focus == Some(focus) && draft.page == Page::List {
-                self.focus = Some(draft.focus());
+            if *own == Some(focus) && list {
+                *own = Some(now);
+            }
+            if own.is_some() && *own == pressed {
+                *own = button.or(Some(now));
             }
             self.dirty = true;
         }
+        for news in news {
+            match news {
+                News::Ask(about) => self.ask(about),
+                News::Refused(refusal) => self.refused_test(refusal),
+            }
+        }
+    }
+
+    /// Show a refused option where a refused save shows it: under its row.
+    fn refused_test(&mut self, refusal: Refusal) {
+        let Some(draft) = self.settings_ui.as_deref_mut() else {
+            return;
+        };
+        if draft.page == Page::List && refusal.origin.is_some() {
+            draft.show_refusal(Some(refusal));
+            let focus = draft.focus();
+            *self.focus_below() = Some(focus);
+        }
+    }
+
+    /// Start a login to the target of the page, or end the one that runs.
+    pub(super) fn settings_test(&mut self) {
+        let Some(draft) = self.settings_ui.as_deref_mut() else {
+            return;
+        };
+        match (&mut draft.ssh.test, &self.ssh) {
+            (Some(test), _) if test.is_running() => test.stop(),
+            (_, Some(ssh)) => {
+                let Some(owner) = draft.ssh.owner(&draft.revision) else {
+                    return;
+                };
+                let config = draft.revision.ssh_config();
+                draft.ssh.test = Some(Test::start(ssh, owner, config));
+                draft.ssh.refusal = None;
+            }
+            (_, None) => return,
+        }
+        // The page shows its first line, which tells of the test.
+        draft.ssh.cursor = Spot::Test;
+        draft.ssh.removing = false;
+        draft.settle_ssh(0);
+        self.focus = draft.ssh_test_button().map(Control::SettingsButton);
+        self.dirty = true;
     }
 
     /// Activate a row of an SSH page, or its `[ - ]`.
@@ -1539,6 +1692,17 @@ impl AppState {
         }
         let writable = draft.ssh.writable;
         draft.feedback = None;
+        if control == Control::SettingsSsh(Spot::Test) {
+            draft.ssh.cursor = Spot::Test;
+            draft.ssh.removing = false;
+            self.dirty = true;
+            // While it runs, there is nothing to say yet.
+            if let Some(test) = draft.ssh.test.as_ref().filter(|test| !test.is_running()) {
+                let text = test.lines().join("\n");
+                self.open_settings_diagnostic(text, control);
+            }
+            return;
+        }
         let page = match control {
             Control::SettingsSshRemove(spot) => {
                 draft.ssh.cursor = spot;
@@ -1558,6 +1722,15 @@ impl AppState {
                     (Spot::More, Some(Of::Target(index))) => draft.open_ssh(View::More(index)),
                     (Spot::Effect, Some(of)) => draft.open_ssh(View::Effect(of)),
                     (Spot::All, Some(of)) => draft.open_ssh(View::All(of)),
+                    (Spot::Forget, _) => {
+                        if let (Some(ssh), Some(owner)) =
+                            (&self.ssh, draft.ssh.owner(&draft.revision))
+                        {
+                            ssh.vault().forget_owner(&owner);
+                        }
+                        draft.ssh.remembers = false;
+                        draft.settle_ssh(0);
+                    }
                     (Spot::Adopt, Some(of)) if writable => {
                         let name = draft.ssh.name(of, &draft.revision).map(str::to_owned);
                         if let Some(name) = name {
@@ -1632,7 +1805,7 @@ impl AppState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     //! The SSH pages as a user meets them: keys and clicks go in, and the drawn
     //! page and the settings file are looked at.
 
@@ -1650,14 +1823,14 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    const WIDE_AREA: Rect = Rect::new(0, 0, 100, 30);
-    const USUAL_AREA: Rect = Rect::new(0, 0, 80, 24);
-    const SMALL_AREA: Rect = Rect::new(0, 0, 40, 8);
+    pub(crate) const WIDE_AREA: Rect = Rect::new(0, 0, 100, 30);
+    pub(crate) const USUAL_AREA: Rect = Rect::new(0, 0, 80, 24);
+    pub(crate) const SMALL_AREA: Rect = Rect::new(0, 0, 40, 8);
 
     /// Settings with the SSH section open.
-    struct Panel {
-        app: AppState,
-        area: Rect,
+    pub(crate) struct Panel {
+        pub app: AppState,
+        pub area: Rect,
         /// The layout on the screen. As in the program, a new one is made only
         /// when the state says that it changed.
         shown: LayoutSnapshot,
@@ -1666,7 +1839,7 @@ mod tests {
 
     impl Panel {
         /// With `text` in the settings file.
-        fn new(ssh: Option<Ssh>, text: &str) -> Self {
+        pub(crate) fn new(ssh: Option<Ssh>, text: &str) -> Self {
             let config = tempfile::tempdir().unwrap();
             fs::write(config.path().join("config.toml"), text).unwrap();
             let mut app = AppState::new();
@@ -1696,11 +1869,11 @@ mod tests {
             });
         }
 
-        fn draft(&self) -> &Draft {
+        pub(crate) fn draft(&self) -> &Draft {
             self.app.settings_ui.as_deref().expect("Settings is open")
         }
 
-        fn until(&mut self, done: impl Fn(&Self) -> bool) {
+        pub(crate) fn until(&mut self, done: impl Fn(&Self) -> bool) {
             let end = Instant::now() + crate::test_support::timeout();
             loop {
                 self.app.poll_settings(None);
@@ -1712,14 +1885,16 @@ mod tests {
             }
         }
 
-        fn layout(&mut self) -> LayoutSnapshot {
+        pub(crate) fn layout(&mut self) -> LayoutSnapshot {
             reconcile_layout(self.area, &mut self.app, &mut self.shown);
             self.shown.clone()
         }
 
-        fn draw(&mut self) -> Buffer {
+        pub(crate) fn draw(&mut self) -> Buffer {
             let layout = self.layout();
-            let focus = self.app.focus.expect("a focus");
+            let dialog = self.app.question();
+            let focus = dialog.map(|dialog| Control::Question(dialog.focus));
+            let focus = focus.or(self.app.focus).expect("a focus");
             assert!(layout.contains(focus), "{focus:?} is not on the screen");
             let backend = TestBackend::new(self.area.width, self.area.height);
             let mut terminal = Terminal::new(backend).unwrap();
@@ -1729,7 +1904,7 @@ mod tests {
             terminal.backend().buffer().clone()
         }
 
-        fn screen(&mut self) -> Vec<String> {
+        pub(crate) fn screen(&mut self) -> Vec<String> {
             let buffer = self.draw();
             let line = |y| (0..buffer.area.width).map(move |x| (x, y));
             (0..buffer.area.height)
@@ -1738,7 +1913,7 @@ mod tests {
         }
 
         /// The lines of the page, without the ones after its last text.
-        fn page(&mut self) -> Vec<String> {
+        pub(crate) fn page(&mut self) -> Vec<String> {
             let screen = self.screen();
             let layout = self.layout();
             let pane = layout.overlay.unwrap();
@@ -1758,7 +1933,7 @@ mod tests {
             page
         }
 
-        fn title(&mut self) -> String {
+        pub(crate) fn title(&mut self) -> String {
             let title = self
                 .screen()
                 .remove(self.layout().overlay.unwrap().y.into());
@@ -1766,46 +1941,46 @@ mod tests {
         }
 
         /// The last line of the pane, where messages are.
-        fn message(&mut self) -> String {
+        pub(crate) fn message(&mut self) -> String {
             let bottom = self.layout().overlay.unwrap().bottom() - 1;
             let line = self.screen().remove(bottom.into());
             line.trim_matches(['└', '─', '┘', ' ']).to_owned()
         }
 
-        fn footer(&mut self) -> String {
+        pub(crate) fn footer(&mut self) -> String {
             let bottom = self.layout().overlay.unwrap().bottom() - 2;
             let line = self.screen().remove(bottom.into());
             line.trim_matches(['│', ' ']).to_owned()
         }
 
-        fn press(&mut self, code: KeyCode) {
+        pub(crate) fn press(&mut self, code: KeyCode) {
             let layout = self.layout();
             let key = KeyEvent::new(code, KeyModifiers::NONE);
             self.app.input(Input::Key(key), &layout);
             self.layout();
         }
 
-        fn keys(&mut self, codes: &[KeyCode]) {
+        pub(crate) fn keys(&mut self, codes: &[KeyCode]) {
             for code in codes {
                 self.press(*code);
             }
         }
 
-        fn text(&mut self, text: &str) {
+        pub(crate) fn text(&mut self, text: &str) {
             for ch in text.chars() {
                 self.press(KeyCode::Char(ch));
             }
         }
 
         /// Replace what the open field holds.
-        fn replace(&mut self, text: &str) {
+        pub(crate) fn replace(&mut self, text: &str) {
             while !self.draft().field.is_empty() {
                 self.press(KeyCode::Backspace);
             }
             self.text(text);
         }
 
-        fn click(&mut self, control: Control) {
+        pub(crate) fn click(&mut self, control: Control) {
             let layout = self.layout();
             let area = layout
                 .target_area(control)
@@ -1834,7 +2009,7 @@ mod tests {
         }
 
         /// Put the cursor on `spot` and press Enter.
-        fn enter(&mut self, spot: Spot) {
+        pub(crate) fn enter(&mut self, spot: Spot) {
             let draft = self.app.settings_ui.as_deref_mut().unwrap();
             draft.ssh.cursor = spot;
             draft.ssh.removing = false;
@@ -1850,7 +2025,7 @@ mod tests {
         }
 
         /// Save, and wait for what comes of it.
-        fn save(&mut self) {
+        pub(crate) fn save(&mut self) {
             self.command(Command::SaveSettings);
             self.until(|panel| {
                 let draft = panel.app.settings_ui.as_deref();
@@ -1868,7 +2043,7 @@ mod tests {
         }
 
         /// Whether `text` is on the page in red.
-        fn is_red(&mut self, text: &str) -> bool {
+        pub(crate) fn is_red(&mut self, text: &str) -> bool {
             let lines = self.screen();
             let row = lines.iter().position(|line| line.contains(text));
             let row = row.unwrap_or_else(|| panic!("no {text}: {}", lines.join("\n")));

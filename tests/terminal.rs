@@ -2,6 +2,9 @@
 //!
 //! These exercise terminal protocols and job control, not a graphical terminal emulator.
 
+/// Logging in to servers from Settings.
+#[path = "terminal/ssh.rs"]
+mod ssh;
 mod support;
 
 use std::{

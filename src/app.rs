@@ -33,6 +33,7 @@ pub(crate) mod groups;
 mod line_numbers;
 pub(crate) mod menu;
 mod notice;
+pub(crate) mod question;
 pub(crate) mod recovery;
 pub(crate) mod search;
 pub(crate) mod sessions;
@@ -573,6 +574,8 @@ pub(crate) struct AppState {
     pub(crate) folder_saves: folder::PartingSaves,
     /// The last panel request id used by a panel this window has left.
     pub(crate) folder_requests: u64,
+    /// What `ssh` asks, above everything else on the screen.
+    questions: question::Questions,
 }
 impl AppState {
     /// Begin with text focus and a visible asynchronous preparation state.
@@ -664,6 +667,7 @@ impl AppState {
             folder_attached: None,
             folder_saves: folder::PartingSaves::default(),
             folder_requests: 0,
+            questions: question::Questions::default(),
         }
     }
     /// Keep relative picker paths independent of the process's later environment.
@@ -987,6 +991,10 @@ impl AppState {
         }
         if let Some(Control::Search(index @ (0 | 1))) = self.focus {
             self.search.field = index;
+        }
+        if self.question().is_some() {
+            self.sync_question(layout);
+            return;
         }
         if layout.next(None, false).is_none() {
             self.capture = None;
@@ -2125,7 +2133,15 @@ impl AppState {
             self.revoke_clipboard_target();
             self.folder_end_drag();
         }
-        let intent = self.input_inner(input, layout);
+        let input = if self.question().is_some() {
+            self.question_input(input, layout)
+        } else {
+            Err(input)
+        };
+        let intent = match input {
+            Ok(()) => None,
+            Err(input) => self.input_inner(input, layout),
+        };
         if focused && !self.editor_focused() {
             self.revoke_clipboard_target();
         }
@@ -2336,6 +2352,11 @@ impl AppState {
                 self.dirty = true;
                 None
             }
+            Input::Secret(_) => {
+                self.message("The question is closed; paste dropped");
+                self.dirty = true;
+                None
+            }
             Input::PasteRejected(message) => {
                 self.paste = None;
                 // A quick worker update must not erase rejection before it is drawn.
@@ -2361,6 +2382,9 @@ impl AppState {
 
     /// Determine the owning surface after decoding, just before command dispatch.
     pub(crate) fn key_context(&self) -> Context {
+        if self.question().is_some() {
+            return Context::Dialog;
+        }
         match self.modal {
             Some(Modal::Open(_)) => Context::Picker,
             Some(Modal::Settings) => Context::Settings,
@@ -2456,6 +2480,7 @@ impl AppState {
             self.dirty = true;
         }
         self.poll_ssh();
+        self.poll_questions();
         self.save_line_numbers();
         let save_state = self.settings.save_state();
         if self.settings_save_state != save_state {
@@ -4253,6 +4278,10 @@ impl AppState {
     }
     /// Timer-driven drag autoscroll does not depend on another motion event.
     pub fn tick(&mut self, now: Duration, layout: &LayoutSnapshot) -> Option<Intent> {
+        if self.question().is_some() {
+            // What waits for its turn needs the controls under the dialog.
+            return None;
+        }
         self.show_open_error();
         if self.go_to_waiting && !self.pending {
             if matches!(self.modal, Some(Modal::GoTo(_))) {

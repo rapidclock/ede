@@ -1,6 +1,6 @@
 //! Decoded input retains key identity until the current UI surface dispatches it.
 
-use crate::{command::Command, document::Cancellation, spool::Spool};
+use crate::{command::Command, document::Cancellation, spool::Spool, ssh::secret::Secret};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent};
 use std::{
     sync::Arc,
@@ -28,6 +28,8 @@ pub(crate) enum Input {
     MissedPress(MouseEvent, Instant),
     Paste(Arc<Spool>),
     PasteStarted(Cancellation),
+    /// A paste into a question of `ssh`, which never was in a file.
+    Secret(Arc<Secret>),
     Notice(String),
     PasteRejected(String),
     KeyboardSupported,

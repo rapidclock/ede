@@ -113,15 +113,36 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      # The runners bring OpenSSH along. Tests ask it about ede's options, and
-      # fail here when it is missing instead of being skipped.
+      # Tests ask the runner's ssh about ede's options and log in to servers
+      # that they start themselves. They fail here when a program is missing
+      # instead of being skipped.
       - name: Show the version of ssh
-        run: ssh -V
+        run: |
+          if [ ! -x /usr/sbin/sshd ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends openssh-server
+          fi
+          ssh -V
 
       - name: Run tests
         run: |
           ulimit -Sn 256
           cargo test --workspace --locked
+
+      # Ignored because only a server that runs as root can check a password. The
+      # account is for this step alone.
+      - name: Run the password login test (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          password=$(openssl rand -hex 12)
+          sudo useradd --create-home --shell /bin/bash ede-password
+          echo "ede-password:$password" | sudo chpasswd
+          sudo mkdir -p /run/sshd
+          test=$(cargo test --locked --lib --no-run --message-format=json |
+            jq -er 'select(.reason == "compiler-artifact" and .target.kind == ["lib"] and .profile.test == true and .executable != null) | .executable')
+          sudo env CI=true EDE_TEST_ACCOUNT=ede-password EDE_TEST_PASSWORD="$password" \
+            "$test" --ignored --exact ssh::connect::tests::ssh_password_login
 
       # These tests are #[ignore]d because they need tmux 3.4+ or Xvfb. Run them
       # on Linux so the tmux clipboard route and the X11 backend stay covered.
@@ -621,10 +642,10 @@ jobs:
       - name: Install cargo-llvm-cov
         run: cargo install cargo-llvm-cov --version 0.9.4 --locked
 
-      - name: Install tmux and Xvfb
+      - name: Install tmux, Xvfb and a server for ssh
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends tmux xvfb
+          sudo apt-get install -y --no-install-recommends tmux xvfb openssh-server
 
       - name: Measure coverage
         shell: bash

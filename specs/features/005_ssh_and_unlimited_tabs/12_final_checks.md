@@ -96,6 +96,10 @@ server and the result.
   after Disconnect and after quitting; asked again at the first login
   after the server's key was newly accepted. Search the profile, the
   settings folder and ede's ssh folder for it. On macOS and on Linux.
+  The password is typed once and pasted once. On a Linux desktop, after
+  a password was remembered: copy in ede and paste in another program,
+  and the reverse, with the system clipboard of an X11 desktop. Stage
+  06's check C14 could not try this on a test machine.
 - L10. Replace the server's host key: the default refusal with its
   dialog; `StrictHostKeyChecking=no` with a key (warning shown) and with a
   password (refused with the text); `/dev/null` as well.
@@ -201,6 +205,10 @@ evidence, of these claims:
   without a command in flight. Stated exception: a shared connection that
   the user's own ssh config keeps open for a jump host
   (`ControlPersist`), which is `ssh`'s doing and the user's setting.
+  Second exception, from
+  [stage 06](06_logging_in.md#how-ede-connects): on macOS, when ede is
+  killed during a login, that `ssh` stays until the server ends the
+  login, which is 2 minutes later with the usual settings of `sshd`.
 - A command on the server can only use the Connection; it can not log in
   by itself.
 - Working copies, kept edits and ede's ssh folder are readable by the
@@ -259,6 +267,12 @@ specifications. Every link resolves.
   is under a millisecond, and what still grows is a look through records
   in memory, so the bound is an absolute one: at most 1 ms at 5 × 2,000
   Tabs.
+- **The clipboard after a password was remembered** (after stage 06).
+  On Linux, ede closes its process to other programs when it first
+  remembers a password. Stage 06 tested that such a process still finds
+  itself in `/proc`, where the clipboard's search for its terminal
+  begins, and that the syntax helper still works. The X11 clipboard of
+  the whole program needs a real desktop session, so L9 tries it.
 
 ## Validation record
 

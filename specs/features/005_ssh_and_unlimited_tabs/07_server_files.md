@@ -352,12 +352,17 @@ on common systems). The README says so.
 The check runs before every save over an existing file.
 
 - **When the login allows commands**, ede runs one read-only command in
-  the form of [stage 06](06_logging_in.md#commands-on-the-server). The
+  the form of [stage 06](06_logging_in.md#commands-on-the-server).
+  Whether it does is asked of the Connection (`are_allowed` of stage
+  06). No answer there means that the Connection ended, which is a drop
+  and not a login that allows only file transfer. The
   Connection asks `uname -s` once. The command is `LC_ALL=C ls -ldn --
   PATH`, and `LC_ALL=C ls -lden -- PATH` when the answer was `Darwin`.
   The path is written into the script inside single quotes by one
   function, which turns each single quote of the path into `'\''`;
-  nothing else of a path can end the quotes.
+  nothing else of a path can end the quotes. The function is `quoted`
+  in `src/ssh/command.rs`, there since stage 06, which needs it for the
+  command of its changed-key dialog.
   - The first line must be ten permission characters, at most one further
     character, blanks, and a number, which is the link count.
   - On every system but macOS, a `+` after the permission characters

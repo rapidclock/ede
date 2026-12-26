@@ -24,6 +24,8 @@ use unicode_width::UnicodeWidthStr;
 const SIGN: u16 = 5;
 /// The cells that are kept for a value beside a long name.
 const VALUE: u16 = 14;
+/// What the row with the Forget button is about.
+const REMEMBERED: &str = "Remembered until ede closes: password";
 
 /// The lines of the page that fit into `rows`, from the one that the page is
 /// scrolled to.
@@ -112,7 +114,11 @@ impl LayoutSnapshot {
                         self.add_placed(place_buttons(line, buttons).1);
                     }
                 }
-                Row::Heading(_) | Row::Note(_) | Row::Problem(_) | Row::Error(_) => {}
+                Row::Heading(_)
+                | Row::Note(_)
+                | Row::Problem(_)
+                | Row::Error(_)
+                | Row::Report(_) => {}
             }
         }
     }
@@ -136,6 +142,10 @@ impl LayoutSnapshot {
             part(line, DOMAIN_INDENT, line.width)
         } else if spot == Spot::Adopt {
             part(line, 1, draft.ssh_cells(spot).label.width() as u16 + 2)
+        } else if spot == Spot::Forget {
+            let button = draft.ssh_cells(spot).label.width() as u16 + 2;
+            let text = 1 + REMEMBERED.width() as u16 + 2;
+            part(line, text.min(line.width.saturating_sub(button)), button)
         } else {
             line
         };
@@ -200,9 +210,19 @@ pub(super) fn render(
                 draw_spot(frame, focus, line, spot, draft, layout);
                 continue;
             }
+            Row::Report(text) => (format!(" {text}"), test_style(draft)),
             Row::Buttons => continue,
         };
         frame.render_widget(Paragraph::new(text).style(style), line);
+    }
+}
+
+/// How the text of a test looks: red when it did not get in.
+fn test_style(draft: &Draft) -> Style {
+    if draft.ssh_test_failed() {
+        Style::new().fg(Color::Red)
+    } else {
+        Style::new()
     }
 }
 
@@ -269,7 +289,19 @@ fn draw_spot(
         frame.render_widget(sign('+', Color::Green, focused), area);
         return;
     }
-    if spot == Spot::Adopt {
+    if spot == Spot::Test {
+        let first = draft.ssh_test_lines(area.width).into_iter().next();
+        let marker = if focused { '>' } else { ' ' };
+        let text = format!("{marker}{}", first.unwrap_or_default());
+        let style = if focused { style } else { test_style(draft) };
+        frame.render_widget(Paragraph::new(text).style(style), area);
+        return;
+    }
+    if spot == Spot::Forget {
+        let text = part(line, 1, (area.x - line.x).saturating_sub(2));
+        frame.render_widget(Paragraph::new(fit_cells(REMEMBERED, text.width)), text);
+    }
+    if matches!(spot, Spot::Adopt | Spot::Forget) {
         let (open, close) = if focused { ('>', '<') } else { ('[', ']') };
         let text = format!("{open}{}{close}", cells.label);
         frame.render_widget(Paragraph::new(text).style(style), area);
