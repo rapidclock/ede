@@ -585,7 +585,18 @@ For what the reviews found:
 
 ### Regression
 
-REGRESSION
+All tests, after the fixes that followed the first two reviews: 2,225
+passed, none failed, 33 are ignored in ordinary runs. 1,903 of them are unit
+tests, 224 use a terminal.
+
+Clippy is clean for Linux and for the macOS target.
+
+The new unit tests ran six times side by side, those of the window again
+after a change of two of them, without a failure in the end. The unit tests
+of `src/ssh/`, of the window, the editor and the documents that this stage
+touches also ran as an ordinary user with 256 open files allowed (`ulimit
+-Sn 256`): 355 passed, none failed. `ssh_connection_comes_back` ran 20 times
+beside four busy loops without a failure.
 
 ### Not run
 
