@@ -309,6 +309,8 @@ pub(crate) enum Action {
     /// comes into the session on screen when that is on the same server, and
     /// otherwise into a new one.
     OpenOnServer(Hold, PathBuf, PathBuf),
+    /// Open a folder of a server in a new session.
+    OpenFolderOnServer(Hold, PathBuf),
     /// Log in to the server of a tab that is not connected, and load the tab.
     Connect(TabId),
     /// Log in to a server now, whatever ede tries by itself.
@@ -472,6 +474,7 @@ impl Action {
             | Self::SelectSession(_)
             | Self::NewSession(_)
             | Self::OpenFolder(_)
+            | Self::OpenFolderOnServer(..)
             | Self::RenameSession(..)
             | Self::SaveFolderPanel(..)
             | Self::RecoveryPage { .. }
@@ -504,6 +507,7 @@ impl Action {
                             | Self::SelectSession(_)
                             | Self::NewSession(_)
                             | Self::OpenFolder(_)
+                            | Self::OpenFolderOnServer(..)
                             | Self::FocusConflictTab(_)
                             | Self::Follow(_)
                             | Self::CancelActiveOpen(_)
@@ -534,6 +538,7 @@ impl Action {
                 .sum(),
             Self::Open(path)
             | Self::OpenFolder(path)
+            | Self::OpenFolderOnServer(_, path)
             | Self::Save(Some(path))
             | Self::SaveConflictCopy(_, path)
             | Self::SaveGuard(_, Some(path)) => path.capacity(),
@@ -2721,6 +2726,7 @@ impl Coordinator {
             Action::SelectSession(id) => self.select_session(id)?,
             Action::NewSession(name) => self.create_session(name)?,
             Action::OpenFolder(path) => self.open_folder(&path)?,
+            Action::OpenFolderOnServer(hold, path) => self.open_folder_there(hold, path)?,
             Action::RenameSession(id, expected, name) => self.rename_session(id, expected, name)?,
             Action::SaveFolderPanel(id, panel) => self.save_folder_panel(id, panel)?,
             Action::FolderEntry(_)

@@ -91,7 +91,11 @@ impl LayoutSnapshot {
             Control::PathField,
             Rect::new(inner.x + label, inner.y, inner.width - label, 1),
         );
-        let group = [button(Control::PickerOpen), button(Control::PathCancel)];
+        let group = [
+            button(Control::PickerOpen),
+            button(Control::PickerOpenFolder),
+            button(Control::PathCancel),
+        ];
         let (buttons, _) = dialog_buttons(inner, bottom, None, &group);
         for (control, area) in buttons {
             self.add(control, area);
@@ -112,6 +116,8 @@ pub(super) fn render(
     let (text, style) = if let Some(error) = &app.field_error {
         (safe(error), PICKER_ERROR_STYLE)
     } else if let Some(text) = dialog.waits_for() {
+        (safe(&text), Style::new())
+    } else if let Some(text) = dialog.opens_home() {
         (safe(&text), Style::new())
     } else {
         (HELP.into(), DIM)

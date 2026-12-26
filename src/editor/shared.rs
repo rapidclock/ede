@@ -267,7 +267,7 @@ struct Checkpoint {
 }
 
 impl Shared {
-    #[cfg(test)]
+    /// The thread that reads and writes the catalog.
     pub(super) fn profile(&self) -> &Profile {
         &self.profile
     }
@@ -453,6 +453,9 @@ impl Coordinator {
             .call(move |registry| Ok(registry.snapshot(Some(id), None)?.map(|v| v.session)))?;
         if let Some(session) = session
             && let Some(folder) = &session.folder
+            // The session of a folder on a server shows when that is gone, and
+            // can be used until then.
+            && session.server.is_none()
         {
             folder::check_root(&folder.root)
                 .map_err(|reason| io::Error::other(format!("{}: {reason}", session.label())))?;
@@ -2043,12 +2046,14 @@ fn session_row(session: &Session) -> SessionRow {
     }
 }
 
-/// A Sessions pane row, with its folder checked when the pane lists it.
+/// A Sessions pane row, with its folder checked when the pane lists it. A
+/// server is not asked for that.
 fn listed_row(session: &Session) -> SessionRow {
     SessionRow {
         folder_error: session
             .folder
             .as_ref()
+            .filter(|_| session.server.is_none())
             .and_then(|folder| folder::check_root(&folder.root).err()),
         ..session_row(session)
     }

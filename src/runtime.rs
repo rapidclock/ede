@@ -671,6 +671,7 @@ fn effect(
                         | Action::SelectSession(_)
                         | Action::NewSession(_)
                         | Action::OpenFolder(_)
+                        | Action::OpenFolderOnServer(..)
                         | Action::Follow(_)
                         | Action::OpenUrl(_)
                         | Action::Switch(_)

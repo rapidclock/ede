@@ -1652,24 +1652,12 @@ impl LayoutSnapshot {
                     group.push((Control::PickerNext, 3));
                 }
                 group.push((Control::PickerOpen, dialog.mode.label().width() as u16 + 2));
-                if dialog.mode == picker::Mode::Open && !is_remote {
+                if dialog.mode == picker::Mode::Open {
                     group.push(button(Control::PickerOpenFolder));
                 }
                 group.push(button(Control::PathCancel));
-                let up = dialog.parent().map(|_| button(Control::PickerUp));
-                // Shorten Open Folder (`[Folder]`, then `[Dir]`) rather than wrap the row.
-                if let Some(index) = group
-                    .iter()
-                    .position(|(control, _)| *control == Control::PickerOpenFolder)
-                {
-                    for label in PICKER_OPEN_FOLDER_LABELS {
-                        group[index].1 = label.width() as u16 + 2;
-                        let span = up.iter().chain(&group).map(|(_, w)| w + 1).sum::<u16>();
-                        if span <= width + 1 {
-                            break;
-                        }
-                    }
-                }
+                let mut up = dialog.parent().map(|_| button(Control::PickerUp));
+                fit_picker_buttons(&mut up, &mut group, width);
                 let (buttons, _) = dialog_buttons(Rect::new(x, overlay.y, width, 1), y, up, &group);
                 for (control, area) in buttons {
                     result.add(control, area);
@@ -2488,10 +2476,11 @@ fn dialog_buttons(
     (targets, rows.len() as u16)
 }
 
-/// The short label that a button takes in a narrow Sessions pane, if it has
+/// The short label that a button takes where there is little room, if it has
 /// one.
 fn compact_label(control: Control) -> Option<&'static str> {
     match control {
+        Control::PickerChange => Some("Back"),
         Control::SessionClose => Some("Close"),
         _ => None,
     }
@@ -2616,6 +2605,44 @@ const PICKER_OPEN_FOLDER: &str = PICKER_OPEN_FOLDER_LABELS[0];
 /// Button width for a label: the text plus its two bracket cells.
 fn button(control: Control) -> (Control, u16) {
     (control, control.label().width() as u16 + 2)
+}
+
+/// Bring the buttons of a file dialog into one row of `width` cells, as a second
+/// one would cover the path. Open Folder is shortened first (`[Folder]`, then
+/// `[Dir]`), and then Change. In the smallest window even that can be too much
+/// with the buttons for the pages, and what can be done in another way goes.
+fn fit_picker_buttons(
+    up: &mut Option<(Control, u16)>,
+    group: &mut Vec<(Control, u16)>,
+    width: u16,
+) {
+    let is_wide = |up: &Option<_>, group: &[(Control, u16)]| {
+        let buttons = up.iter().chain(group);
+        buttons.map(|(_, cells)| cells + BUTTON_GAP).sum::<u16>() > width + BUTTON_GAP
+    };
+    let place = |group: &[(Control, u16)], wanted| {
+        let mut buttons = group.iter();
+        buttons.position(|(control, _)| *control == wanted)
+    };
+    if let Some(folder) = place(group, Control::PickerOpenFolder) {
+        for label in PICKER_OPEN_FOLDER_LABELS {
+            group[folder].1 = label.width() as u16 + 2;
+            if !is_wide(up, group) {
+                return;
+            }
+        }
+    }
+    if let Some(change) = place(group, Control::PickerChange)
+        && is_wide(up, group)
+    {
+        group[change].1 = compact_width(Control::PickerChange, group[change].1);
+    }
+    if is_wide(up, group) {
+        group.retain(|(control, _)| *control != Control::PickerOpenFolder);
+    }
+    if is_wide(up, group) {
+        *up = None;
+    }
 }
 
 /// Fit `text` into `cells`, replacing its tail with `…` when it is too wide.

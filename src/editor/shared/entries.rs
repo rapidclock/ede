@@ -517,7 +517,10 @@ impl Coordinator {
         let mut unconfirmed = None;
         if let Some(shared) = &mut self.shared {
             let stands = spellings.clone();
-            let change = Change::RetargetPaths { spellings };
+            let change = Change::RetargetPaths {
+                spellings,
+                server: None,
+            };
             // The error of a failed update, and whether the update was
             // published all the same: the catalog was replaced and only
             // its confirmation (a directory sync) failed.
@@ -527,7 +530,7 @@ impl Coordinator {
                 Ok(made.map_err(|error| {
                     let open = registry.pending() == Some(request);
                     if open {
-                        registry.stand_by_rename(stands);
+                        registry.stand_by_rename(stands, None);
                     }
                     (error, open)
                 }))

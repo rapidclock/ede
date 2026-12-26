@@ -20,14 +20,18 @@ use super::{
 };
 use crate::{
     document::Fetched,
-    recovery::{Id, catalog::TabKind},
+    recovery::{
+        Id,
+        catalog::{TabKind, folder},
+        profile::create_session,
+    },
     ssh::{
         address::Server,
         connections::{Away, Connections, Hold, State},
         files::{self, Files},
         schedule::Cause,
     },
-    stream::OnServer,
+    stream::{HOME, OnServer},
 };
 use std::{io, sync::atomic::AtomicU64};
 
@@ -84,13 +88,22 @@ struct Made {
     before: Option<Id>,
 }
 
-/// The files that were named at launch, before there are tabs for them.
+/// What the path of a launch is on the server.
+enum Found {
+    /// A file, and where the path leads to.
+    File(PathBuf),
+    /// A folder that can be listed, as a session stores it.
+    Folder(PathBuf),
+}
+
+/// What was named at launch, before there are tabs for it.
 struct Look {
     hold: Hold,
     paths: Vec<PathBuf>,
-    /// Begins once the server is there. The result tells for each path where
-    /// it leads to.
-    task: Option<Task<Vec<Result<PathBuf, Error>>>>,
+    /// Why a folder is not opened, if it is not.
+    no_folder: Option<&'static str>,
+    /// Begins once the server is there. The result tells what each path is.
+    task: Option<Task<Vec<Result<Found, Error>>>>,
     /// The session that the launch has made for them.
     made: Made,
 }
@@ -421,6 +434,7 @@ impl Coordinator {
         self.servers.looks.push(Look {
             hold,
             paths: files.paths,
+            no_folder: files.no_folder,
             task: None,
             made: Made {
                 session,
@@ -506,10 +520,11 @@ impl Coordinator {
                     State::LoggingIn | State::Away(_) => None,
                     State::LoggedIn(files, _) => {
                         let paths = look.paths.clone();
+                        let no_folder = look.no_folder;
                         look.task = Some(Task::start(move |cancel| {
                             Ok(paths
                                 .iter()
-                                .map(|path| find(&files, path, cancel))
+                                .map(|path| find(&files, path, no_folder, cancel))
                                 .collect())
                         })?);
                         None
@@ -519,7 +534,7 @@ impl Coordinator {
                 },
             };
             // It begins again when the server is back.
-            let is_cut = |found: &Vec<Result<PathBuf, Error>>| {
+            let is_cut = |found: &Vec<Result<Found, Error>>| {
                 let mut found = found.iter();
                 found.any(|found| matches!(found, Err(Error::Disconnected)))
             };
@@ -541,11 +556,11 @@ impl Coordinator {
         Ok(changed)
     }
 
-    /// The server has said where the files are.
+    /// The server has said what was named at launch.
     fn open_found(
         &mut self,
         look: Look,
-        found: Result<Vec<Result<PathBuf, Error>>, Error>,
+        found: Result<Vec<Result<Found, Error>>, Error>,
     ) -> Result<(), Error> {
         let Look {
             hold, paths, made, ..
@@ -560,11 +575,18 @@ impl Coordinator {
                 return Ok(());
             }
         };
+        // A folder is always the only one.
+        if let [Ok(Found::Folder(root))] = &found[..] {
+            return self.open_found_folder(server, root, made);
+        }
         let mut first = None;
-        for (path, leads_to) in paths.into_iter().zip(found) {
+        for (path, found) in paths.into_iter().zip(found) {
             let mut made = Some(made);
-            let opened =
-                leads_to.and_then(|leads_to| self.open_on(server, &path, &leads_to, &mut made));
+            let opened = match found {
+                Ok(Found::File(leads_to)) => self.open_on(server, &path, &leads_to, &mut made),
+                Ok(Found::Folder(_)) => Err(Error::UnsupportedType),
+                Err(error) => Err(error),
+            };
             match opened {
                 Ok(tab) => first = first.or(Some(tab)),
                 Err(error) => self.server_open_error(server, &path, &error),
@@ -575,9 +597,7 @@ impl Coordinator {
             self.release_servers();
             return Ok(());
         };
-        // A login takes its time. Whoever writes something else by now goes on
-        // with that.
-        if self.tab.screen.modified || self.session_scope() != Some(made.session) {
+        if self.is_elsewhere(made) {
             let label = self.tabs.with_id(first).map(|tab| tab.label.clone());
             let name = &server.name;
             self.event(Event::Notice(format!(
@@ -587,6 +607,60 @@ impl Coordinator {
             return Ok(());
         }
         self.switch_tab(first)
+    }
+
+    /// Whether the user has gone on to something else since the launch. A login
+    /// takes its time, and whoever writes something by now goes on with that.
+    fn is_elsewhere(&self, made: Made) -> bool {
+        self.tab.screen.modified || self.session_scope() != Some(made.session)
+    }
+
+    /// The launch named a folder. The session that was made for files, before
+    /// the server was asked, gives way to the one for the folder.
+    fn open_found_folder(&mut self, server: &Server, root: &Path, made: Made) -> Result<(), Error> {
+        let name = folder::base_name(root);
+        if self.is_elsewhere(made) {
+            let (root, on) = (root.to_path_buf(), server.clone());
+            let shared = self.shared.as_ref().ok_or(Error::InvalidRange)?;
+            shared.profile().call(move |registry| {
+                create_session(registry, String::new(), Some(root), Some(on))
+            })?;
+            let name_of = &server.name;
+            self.event(Event::Notice(format!(
+                "{name} is open in its Session on {name_of}"
+            )));
+        } else {
+            self.open_folder_on(server, root.to_path_buf())?;
+        }
+        self.leave_made(Some(made))
+    }
+
+    /// Open the folder `root` of a server, which is there and can be listed, in
+    /// a new session, and show that. Every call makes one, as for a folder of
+    /// this computer.
+    pub(super) fn open_folder_there(&mut self, hold: Hold, root: PathBuf) -> Result<(), Error> {
+        let server = hold.server().clone();
+        self.servers.keep(hold);
+        let opened = self.open_folder_on(&server, root);
+        if opened.is_err() {
+            self.release_servers();
+        }
+        opened
+    }
+
+    fn open_folder_on(&mut self, server: &Server, root: PathBuf) -> Result<(), Error> {
+        self.create_and_attach(String::new(), Some(root), Some(server.clone()))?;
+        // It has no tab that would keep the connection when the user goes to
+        // another session before the catalog is read again.
+        self.servers.in_catalog.push(server.clone());
+        // With its number, when there are several of one name.
+        let name = self.session_row().and_then(|row| row.name);
+        let name = name.unwrap_or_default();
+        self.event(Event::Notice(format!(
+            "Opened {name} in a new Session on {}",
+            server.name
+        )));
+        Ok(())
     }
 
     /// The tab for the file `path` of a server, which leads to `leads_to`. It
@@ -930,14 +1004,37 @@ impl Servers {
     }
 }
 
-/// Where `path` leads to on a server, if that is a file.
-fn find(files: &Files, path: &Path, cancel: &Cancellation) -> Result<PathBuf, Error> {
+/// What `path` is on a server. A folder is refused with `no_folder`, if that
+/// says something.
+fn find(
+    files: &Files,
+    path: &Path,
+    no_folder: Option<&str>,
+    cancel: &Cancellation,
+) -> Result<Found, Error> {
     let stop: files::Stop = &|| cancel.is_cancelled();
     let leads_to = files.resolve(path, stop)?;
-    if !files.look_through(&leads_to, stop)?.is_file() {
+    let found = files.look_through(&leads_to, stop)?;
+    if found.is_file() {
+        return Ok(Found::File(leads_to));
+    }
+    if !found.is_folder() {
         return Err(Error::UnsupportedType);
     }
-    Ok(leads_to)
+    if let Some(reason) = no_folder {
+        return Err(Error::Server(reason.into()));
+    }
+    let root = if path == Path::new(HOME) {
+        leads_to
+    } else {
+        folder::normalize_root(path, Path::new("/"))
+    };
+    // Without a `link/..` the path can name something else.
+    if !files.look_through(&root, stop)?.is_folder() {
+        return Err(Error::Server("not a folder".into()));
+    }
+    files.list(&root, &mut |_| false, stop)?;
+    Ok(Found::Folder(root))
 }
 
 /// `Open NAME on SERVER: REASON`

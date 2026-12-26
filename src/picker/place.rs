@@ -282,6 +282,18 @@ impl<'a> At<'a> {
         }
     }
 
+    /// Whether a folder can be listed. Unlike [`Self::can_list`] this reads no
+    /// more of a server's folder than its beginning.
+    pub(super) fn can_open(&self, path: &Path) -> io::Result<()> {
+        self.check()?;
+        match &self.server {
+            None => fs::read_dir(path).map(drop),
+            Some((_, files)) => files
+                .list(path, &mut |_| false, &self.stop())
+                .map_err(failure),
+        }
+    }
+
     /// Whether a path can go through this folder. ede can not enter one of this
     /// computer that it can not list.
     pub(super) fn can_enter(&self, path: &Path) -> io::Result<()> {

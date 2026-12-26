@@ -446,14 +446,8 @@ impl AppState {
             }
             Ok(picker::Outcome::File(path)) => path,
             Ok(picker::Outcome::Folder(path)) => {
-                self.modal = None;
-                self.field_paste = None;
-                self.field_submit = None;
-                // Opening a folder switches sessions: Find and the paste
-                // target belong to the session being left.
-                self.close_search();
-                self.revoke_clipboard_target();
-                return self.tab_change(Action::OpenFolder(path));
+                let place = dialog.place.clone();
+                return self.open_folder(&place, path);
             }
             Err(error) => {
                 self.field_message(&error);

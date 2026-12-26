@@ -38,7 +38,7 @@ pub(crate) use movement::{MoveBatch, MoveItem, MovedGroup, blocked_move};
 mod placement;
 pub(crate) use placement::{PlaceBatch, PlaceTab, PlaceTo, PlacementError, Section, Tabs};
 mod retarget;
-pub(crate) use retarget::{Renamed, rebase};
+pub(crate) use retarget::{Renamed, Resolved, rebase};
 mod tabs;
 mod work;
 pub(crate) use tabs::{
@@ -130,7 +130,7 @@ pub(crate) struct Registry {
     protected_receipt: Option<Id>,
     /// A rename on disk that stands although its change is open or lost (see
     /// [`Self::stand_by_rename`]).
-    renamed: Option<Vec<(PathBuf, PathBuf)>>,
+    renamed: Option<(Vec<(PathBuf, PathBuf)>, Option<Server>)>,
     state: work::State,
 }
 
@@ -198,10 +198,12 @@ pub(crate) enum Change {
     /// A file or folder was renamed. `spellings` holds every absolute
     /// spelling of its old path that a tab uses, each with the path that
     /// replaces it (see [`Registry::check_retarget`]): every named tab at
-    /// or inside one of them, in any session, follows it. The rows keep
-    /// their membership; see [`retarget`].
+    /// or inside one of them, in any session on `server` (or on this
+    /// computer), follows it. The rows keep their membership; see
+    /// [`retarget`].
     RetargetPaths {
         spellings: Vec<(PathBuf, PathBuf)>,
+        server: Option<Server>,
     },
 }
 
@@ -327,7 +329,9 @@ impl Registry {
             Change::Views(batch) => Self::prepare_views(rows, batch)?,
             Change::Move(batch) => self.prepare_move(rows, generation, batch)?,
             Change::Close(batch) => self.prepare_close(rows, generation, batch)?,
-            Change::RetargetPaths { spellings } => self.prepare_retarget(rows, &spellings)?,
+            Change::RetargetPaths { spellings, server } => {
+                self.prepare_retarget(rows, server.as_ref(), &spellings)?
+            }
             Change::Place(batch) => placement::prepare_place(rows, generation, batch)?,
             Change::Dissolve { session, section } => {
                 placement::prepare_dissolve(rows, session, section)?
