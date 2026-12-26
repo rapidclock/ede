@@ -1412,7 +1412,7 @@ impl AppState {
         let Some(message) = self.folder.as_ref().and_then(Panel::not_connected) else {
             return false;
         };
-        self.message(&message);
+        self.show_notice(StatusMessage::new(Severity::Warning, &message));
         true
     }
 

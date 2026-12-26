@@ -21,7 +21,7 @@
 
 use super::*;
 use crate::recovery::{
-    catalog::registry::{Renamed, rebase},
+    catalog::registry::{Renamed, Spellings, rebase},
     profile::{settle_first, transact_request},
 };
 use nix::libc;
@@ -589,7 +589,7 @@ impl Coordinator {
     /// not confirm it. After any other error the rename has to be undone.
     pub(in crate::editor) fn publish_rename(
         &mut self,
-        spellings: Vec<(PathBuf, PathBuf)>,
+        spellings: Spellings,
         server: Option<Server>,
     ) -> io::Result<Option<io::Error>> {
         let Some(shared) = &mut self.shared else {

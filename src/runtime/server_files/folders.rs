@@ -361,7 +361,7 @@ fn changes_a_folder(desk: &Desk, size: (u16, u16)) {
     fs::create_dir_all(site.join("logs/old")).unwrap();
     fs::create_dir_all(desk.remote.path("outside")).unwrap();
     for file in ["logs/a", "logs/old/b", "logs/old/c", "z"] {
-        desk.remote.write(&format!("site/{file}"), b"text\n");
+        desk.remote.write(format!("site/{file}"), b"text\n");
     }
     desk.remote.write("outside/kept", b"");
     std::os::unix::fs::symlink("../outside", site.join("way")).unwrap();
@@ -489,7 +489,7 @@ fn the_panel_says_what_a_lost_connection_leaves() {
     let site = desk.remote.path("site");
     fs::create_dir_all(site.join("logs")).unwrap();
     for at in 0..300 {
-        desk.remote.write(&format!("site/logs/{at}"), b"");
+        desk.remote.write(format!("site/logs/{at}"), b"");
     }
     desk.remote.write("site/notes.txt", b"\n");
     let mut ede = desk.start();
@@ -599,7 +599,7 @@ fn find_says_that_a_folder_of_a_server_is_not_searched() {
     let Some(desk) = Desk::new() else { return };
     fs::create_dir(desk.remote.path("site")).unwrap();
     for name in ["a.txt", "b.txt"] {
-        desk.remote.write(&format!("site/{name}"), b"needle\n");
+        desk.remote.write(format!("site/{name}"), b"needle\n");
     }
     let mut ede = desk.start();
     ede.open_site(&desk);

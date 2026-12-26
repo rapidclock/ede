@@ -38,7 +38,7 @@ pub(crate) use movement::{MoveBatch, MoveItem, MovedGroup, blocked_move};
 mod placement;
 pub(crate) use placement::{PlaceBatch, PlaceTab, PlaceTo, PlacementError, Section, Tabs};
 mod retarget;
-pub(crate) use retarget::{Renamed, Resolved, rebase};
+pub(crate) use retarget::{Renamed, Resolved, Spellings, rebase};
 mod tabs;
 mod work;
 pub(crate) use tabs::{
@@ -130,7 +130,7 @@ pub(crate) struct Registry {
     protected_receipt: Option<Id>,
     /// A rename on disk that stands although its change is open or lost (see
     /// [`Self::stand_by_rename`]).
-    renamed: Option<(Vec<(PathBuf, PathBuf)>, Option<Server>)>,
+    renamed: Option<(Spellings, Option<Server>)>,
     state: work::State,
 }
 
@@ -202,7 +202,7 @@ pub(crate) enum Change {
     /// computer), follows it. The rows keep their membership; see
     /// [`retarget`].
     RetargetPaths {
-        spellings: Vec<(PathBuf, PathBuf)>,
+        spellings: Spellings,
         server: Option<Server>,
     },
 }

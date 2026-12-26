@@ -54,6 +54,10 @@ pub(super) fn is_same_computer(one: Option<&Server>, other: Option<&Server>) -> 
     }
 }
 
+/// The paths of a renamed entry as tabs have them, each with what takes its
+/// place.
+pub(crate) type Spellings = Vec<(PathBuf, PathBuf)>;
+
 /// Where paths lead to, with every link in them followed.
 #[derive(Clone, Debug)]
 pub(crate) enum Resolved {
@@ -212,11 +216,7 @@ impl Registry {
     /// entry that a tab uses with what replaces it (see
     /// [`Renamed::spelling`]), the entry's own path first, for
     /// [`super::Change::RetargetPaths`].
-    pub(crate) fn check_retarget(
-        &self,
-        renamed: &Renamed,
-        to: &Path,
-    ) -> io::Result<Vec<(PathBuf, PathBuf)>> {
+    pub(crate) fn check_retarget(&self, renamed: &Renamed, to: &Path) -> io::Result<Spellings> {
         let catalog = self.catalog.verify()?;
         let rows = catalog.records();
         let mut spellings = vec![(renamed.from.clone(), to.to_path_buf())];
@@ -245,11 +245,7 @@ impl Registry {
     /// `spellings`, is open. Should the disk not keep the change, it has to be
     /// made again (see [`Self::repeat_rename`]): the tabs would otherwise
     /// name a path that no longer exists.
-    pub(crate) fn stand_by_rename(
-        &mut self,
-        spellings: Vec<(PathBuf, PathBuf)>,
-        server: Option<Server>,
-    ) {
+    pub(crate) fn stand_by_rename(&mut self, spellings: Spellings, server: Option<Server>) {
         self.renamed = Some((spellings, server));
     }
 

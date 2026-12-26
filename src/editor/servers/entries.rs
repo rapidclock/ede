@@ -27,7 +27,7 @@ use crate::{
     },
     recovery::{
         ServerSaves,
-        catalog::registry::{Renamed, Resolved},
+        catalog::registry::{Renamed, Resolved, Spellings},
         profile::settle_first,
     },
     ssh::files::{Error as Failure, Step, Stop},
@@ -128,7 +128,7 @@ struct Plan {
     renamed: Renamed,
     /// What the tabs of every window have for the entry, each with what takes
     /// its place.
-    spellings: Vec<(PathBuf, PathBuf)>,
+    spellings: Spellings,
     /// The old and the new name, in the folder that they really are in.
     from: PathBuf,
     to: PathBuf,
@@ -869,10 +869,7 @@ pub(super) fn reached(path: &Path, places: &Places) -> Option<PathBuf> {
 
 /// What the tabs of this window have for the entry can be missing in the
 /// catalog, when that has not heard of them yet.
-fn add_spellings(
-    spellings: &mut Vec<(PathBuf, PathBuf)>,
-    affected: &[(TabId, (PathBuf, PathBuf))],
-) {
+fn add_spellings(spellings: &mut Spellings, affected: &[(TabId, (PathBuf, PathBuf))]) {
     for (_, spelling) in affected {
         if !spellings.contains(spelling) {
             spellings.push(spelling.clone());
