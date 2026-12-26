@@ -866,8 +866,8 @@ Two other rules are built as approved:
 ### After the reviews
 
 Two reviews of `0708fe0` by readers who had not written the code, and a
-third of what was changed after them. Another review follows after the
-merge. What they found, and what changed in the rules:
+third of what was changed after them. What they found, and what changed in
+the rules:
 
 - **A file is closed behind its requests.** Closing a file that was given up
   could overtake a `WRITE` about it that still waited. The server then gave
