@@ -331,6 +331,12 @@ something else. No approved rule and no decision of the user is changed.
   second took the place of the first. The news of a connection now leaves
   such a line alone until the user's next key.
 
+### Code
+
+- **`src/ssh/` still writes no file** outside ede's ssh folder, as a test of
+  [stage 05](05_ssh_settings.md) asks. The list of what was counted can
+  become a file, so its code is in `src/editor/servers/noted.rs`.
+
 ### Find and Save As
 
 - **Find gave the folder's path to the search of this computer** before this
@@ -368,19 +374,62 @@ which runs the whole program with a screen, and "terminal" is
 | C3 | panel: `links_of_a_server_are_followed_there`. window: `the_panel_shows_a_folder_of_a_server`. |
 | C4 | panel: `what_can_not_be_listed_disturbs_nothing_else`. window: `the_panel_shows_a_folder_of_a_server` (the opened folder is gone, and Retry). |
 | C5 | editor: `something_new_is_made_on_the_server` (two file-creation masks). files: `entries_are_made_renamed_and_removed`. window: `the_panel_changes_a_folder_of_a_server`. |
-| C6 | editor: `tabs_follow_a_rename_on_their_server`, `a_rename_replaces_nothing`, `a_folder_that_moved_is_not_changed`, `a_rename_waits_for_nothing_that_goes_on`, `a_save_during_a_rename_goes_to_the_new_name`, `a_rename_that_tabs_can_not_follow_is_taken_back`, `an_answer_finds_the_user_elsewhere`, `quitting_waits_for_a_rename`. catalog: `a_rename_on_a_server_is_followed_on_that_server_only`, `a_save_on_the_server_holds_up_a_rename_there`. `src/document/server.rs`: `a_file_is_saved_after_a_rename_in_its_path`. |
+| C6 | editor: `tabs_follow_a_rename_on_their_server`, `a_tab_that_opens_meanwhile_follows`, `a_rename_replaces_nothing`, `a_folder_that_moved_is_not_changed`, `a_rename_waits_for_nothing_that_goes_on`, `a_save_during_a_rename_goes_to_the_new_name`, `a_rename_that_tabs_can_not_follow_is_taken_back`, `an_answer_finds_the_user_elsewhere`, `quitting_waits_for_a_rename`. catalog: `a_rename_on_a_server_is_followed_on_that_server_only`, `a_save_on_the_server_holds_up_a_rename_there`. `src/document/server.rs`: `a_file_is_saved_after_a_rename_in_its_path`. |
 | C7 | noted: all of its tests, the swaps in `a_folder_that_is_swapped_for_a_link_ends_the_removal`. editor: `an_entry_of_a_server_is_deleted`, `what_changed_since_the_question_stays`, `a_swapped_folder_stops_the_deletion`, `the_opened_folder_stays`, `unsaved_edits_in_it_ask_again`, `a_save_and_a_deletion_do_not_meet`, `a_deletion_is_finished_before_the_end`. |
 | C8 | editor: `nothing_is_changed_without_a_connection`, `a_deletion_needs_the_connection`. panel: `a_listing_that_was_cut_off_changes_nothing`. window: `the_panel_waits_for_the_connection`, `the_panel_says_what_a_lost_connection_leaves`. |
 | C9 | editor: `a_change_without_an_answer_is_looked_at_later`, `a_deletion_needs_the_connection`. window: `the_panel_says_what_a_lost_connection_leaves` (300 files). `src/app/notice.rs`: `an_outcome_outlasts_news_of_the_connection`. |
-| C10 | panel: `a_check_finds_what_others_changed_on_a_server`, `a_folder_that_just_changed_is_listed_once_more`. window: `the_panel_shows_a_folder_of_a_server`. |
+| C10 | panel: `a_check_finds_what_others_changed_on_a_server`, `a_folder_that_just_changed_is_listed_once_more`. window: `the_panel_shows_a_folder_of_a_server`. `src/app/folder.rs`: `only_folders_on_screen_are_checked_on_a_server`. |
 | C11 | editor: `names_keep_their_bytes`, `capitals_of_a_name_can_change`. noted: `every_name_is_removed_by_its_bytes`. |
 | C12 | window: `file_transfer_is_enough_for_the_panel`. |
 | C13 | `src/recovery/catalog/codec.rs`: `server_folder_sessions_round_trip`. catalog: `ede_0_4_refuses_a_folder_session_on_a_server`. window: `the_panel_of_a_saved_session_asks_first`. |
 | C14 | window: `a_large_folder_over_a_slow_connection`. |
 | C15 | window: `the_panel_changes_a_folder_of_a_server` (100 columns), `a_narrow_panel_changes_a_folder_of_a_server` (60 columns), `open_folder_in_open_remote`. |
 | C16 | terminal: `ssh_server_folder_is_opened_from_the_menu_and_changed`, `ssh_folder_address_opens_at_launch`. |
-| Find, Save As | window: `find_says_that_a_folder_of_a_server_is_not_searched`, `save_as_starts_in_the_opened_folder`. |
+| Find, Save As | window: `find_says_that_a_folder_of_a_server_is_not_searched`, `save_as_starts_in_the_opened_folder`. `src/app/folder.rs`: `a_folder_of_a_server_is_for_the_tabs_of_its_session`. |
 
-FAULTS
+### Planted faults
+
+Run on 2026-12-26. Each fault was noticed by the tests named. Those that the
+stage asks for:
+
+| Fault | Tests that failed |
+| --- | --- |
+| A rename asks nothing first and uses `posix-rename` | `a_rename_replaces_nothing`, `an_answer_finds_the_user_elsewhere`, `capitals_of_a_name_can_change` |
+| No second look before a delete | `an_entry_that_changed_is_not_removed`, `a_deletion_is_finished_before_the_end`, `a_deletion_needs_the_connection`, `a_save_and_a_deletion_do_not_meet`, `what_changed_since_the_question_stays` |
+| The four actions wait without a connection | `nothing_is_changed_without_a_connection`, `a_deletion_needs_the_connection` |
+| Links are followed in a delete | `a_folder_is_removed_with_all_that_is_in_it`, `a_folder_that_is_swapped_for_a_link_ends_the_removal`, `a_removal_without_a_connection_ends`, `a_swapped_folder_stops_the_deletion` |
+| A folder is not checked before its entries go | `a_folder_that_is_swapped_for_a_link_ends_the_removal`, `a_removal_without_a_connection_ends`, `a_swapped_folder_stops_the_deletion` |
+| A folder is compared only with its parent's real path | `a_folder_that_is_swapped_for_a_link_ends_the_removal`, `a_swapped_folder_stops_the_deletion` |
+| The deletion lists each folder afresh | `a_large_folder_goes_in_rounds`, `what_was_not_noted_stays`, `what_changed_since_the_question_stays` |
+| `posix-rename` for a change of capitals without a look at the listing | `capitals_of_a_name_can_change` |
+| A cut delete is tried again | `a_deletion_needs_the_connection`, `the_panel_says_what_a_lost_connection_leaves` |
+
+Added to these:
+
+| Fault | Tests that failed |
+| --- | --- |
+| A folder and one inside it go in the same round | `a_folder_goes_after_what_is_in_it` |
+| The number after a cut is always called exact | `a_removal_without_a_connection_ends` |
+| The way to the entry is not compared again, nor with the opened folder | `the_opened_folder_stays`, `what_changed_since_the_question_stays` |
+| The lock is asked for before the saves of this window are looked at | `a_save_and_a_deletion_do_not_meet` |
+| A save may go into a running deletion | `a_save_and_a_deletion_do_not_meet`, `saves_into_the_target_block_or_wait` |
+| A connection can end while a deletion needs it | `a_deletion_is_finished_before_the_end` |
+| Tabs that open after the look at the server are not looked up | `a_tab_that_opens_meanwhile_follows`, `unsaved_edits_in_it_ask_again` |
+| The real folder of the entry is not compared with what the panel showed | `a_folder_that_moved_is_not_changed` |
+| Tabs are found by their path alone, not by where it leads | `a_folder_that_moved_is_not_changed`, `a_rename_replaces_nothing`, `tabs_follow_a_rename_on_their_server`, `the_opened_folder_stays`, `unsaved_edits_in_it_ask_again` |
+| A rename does not look at saves that go on | `a_rename_waits_for_nothing_that_goes_on` |
+| Saves go on during a rename | `a_change_without_an_answer_is_looked_at_later`, `a_save_during_a_rename_goes_to_the_new_name` |
+| A Tab whose file moved with a folder above it can not be saved | `a_file_is_saved_after_a_rename_in_its_path` |
+| A rename that the Tabs can not follow stays | `a_rename_that_tabs_can_not_follow_is_taken_back` |
+| A request without an answer counts as done | `a_change_without_an_answer_is_looked_at_later`, `quitting_waits_for_a_rename` |
+| It counts as not done | `a_change_without_an_answer_is_looked_at_later`, `quitting_waits_for_a_rename` |
+| A file whose answer was lost opens in a Tab later | `a_change_without_an_answer_is_looked_at_later`, `an_answer_finds_the_user_elsewhere` |
+| Quit does not wait for a rename | `quitting_waits_for_a_rename` |
+| News of the connection covers what became of a change | `an_outcome_outlasts_news_of_the_connection`, `the_panel_says_what_a_lost_connection_leaves` |
+| Folders that were on screen a moment ago are checked too | `only_folders_on_screen_are_checked_on_a_server` |
+| Folders are checked while the panel is collapsed | `only_folders_on_screen_are_checked_on_a_server` |
+| A folder that has just changed is not listed again | `a_folder_that_just_changed_is_listed_once_more` |
+| Find searches this computer for the folder's path | `find_says_that_a_folder_of_a_server_is_not_searched` |
+| Save As of a Tab of another Session starts in the folder | `a_folder_of_a_server_is_for_the_tabs_of_its_session` |
 
 REGRESSION
