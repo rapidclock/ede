@@ -268,7 +268,7 @@ impl Coordinator {
     }
 
     /// The file of a server that is on screen, if ede is connected to it.
-    fn watched_server_file(&self) -> Vec<Target> {
+    pub(super) fn watched_server_file(&self) -> Vec<Target> {
         self.watched(self.tab.screen.tab.into_iter().collect(), true)
     }
 

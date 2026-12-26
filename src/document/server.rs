@@ -1395,6 +1395,14 @@ mod tests {
         let other = there.remote.write("other", b"other");
         let report = there.save_to(&mut document, SaveTarget::New(other.clone()));
         assert!(matches!(report.error, Some(Error::SaveConflict)));
+        let capitals = there.remote.path("OTHER");
+        if capitals.exists() {
+            let report = there.save_to(&mut document, SaveTarget::New(capitals));
+            assert!(matches!(report.error, Some(Error::SaveConflict)));
+            assert_eq!(there.read("other"), b"other");
+        } else {
+            eprintln!("skipped: capital letters matter in this folder");
+        }
         // It appears just before the swap, and just before the rename.
         for at in [Step::Sync, Step::Swap] {
             fs::remove_file(&other).unwrap();

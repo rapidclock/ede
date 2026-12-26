@@ -504,6 +504,10 @@ fn a_change_on_the_server_reaches_the_tab_on_screen() {
     let first = window.tab("one.txt");
     let info = window.local.state(first).unwrap().info.as_ref().unwrap();
     assert_eq!(info.len, 4);
+    // The server is asked about no other tab.
+    let watched = window.local.watched_server_file();
+    let watched: Vec<_> = watched.iter().map(|target| target.tab).collect();
+    assert_eq!(watched, [window.tab("two.txt")]);
     window.act(Action::Switch(first));
     let start = Instant::now();
     window.until("not refreshed", |window| window.text() == "one changed\n");
@@ -639,7 +643,8 @@ fn tabs_move_between_sessions_of_one_server() {
     window.close();
 }
 
-/// C14: the connection ends with the last session on the server.
+/// C14: an Instance has one connection to a server, which ends with the last
+/// session there.
 #[test]
 fn the_last_session_ends_the_connection() {
     let Some(setup) = Setup::new() else { return };
@@ -652,15 +657,40 @@ fn the_last_session_ends_the_connection() {
     let second = window.session();
     assert_eq!((setup.logins(), window.sessions()), (1, 4));
     assert_eq!(window.local.servers.holds.len(), 1);
+    let connections = || setup.remote.server.connections();
+    let before = connections();
     for (session, holds) in [(second, 1), (first, 0)] {
         window.close_session(session);
         window.until("still held", |window| {
             window.local.servers.holds.len() == holds
         });
     }
-    drop(window.connections.hold(&web1()));
-    window.until("no more poll", |_| true);
+    let start = Instant::now();
+    window.until("still connected", |_| connections() == before - 1);
+    assert!(start.elapsed() < Duration::from_secs(5));
     window.close();
+}
+
+/// C14: each Instance logs in for itself.
+#[test]
+fn another_instance_has_its_own_connection() {
+    let Some(setup) = Setup::new() else { return };
+    let one = setup.remote.write("one.txt", b"one\n");
+    let two = setup.remote.write("two.txt", b"two\n");
+    let (mut window, mut other) = (setup.window(), setup.window());
+    window.open(&[&one]);
+    other.open(&[&two]);
+    assert_eq!(setup.logins(), 2);
+    let connections = setup.remote.server.connections();
+    window.close();
+    other.until("still connected", |_| {
+        setup.remote.server.connections() < connections
+    });
+    other.insert("more ");
+    other.save(None);
+    assert_eq!(fs::read(&two).unwrap(), b"more two\n");
+    assert_eq!(setup.logins(), 2);
+    other.close();
 }
 
 impl Window {

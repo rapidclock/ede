@@ -208,7 +208,6 @@ impl Connections {
         self.changed();
     }
 
-    /// The settings that a login uses, once they were read.
     /// What a server's name is now: a target, a host of the ssh config, or
     /// neither. `None` until the settings are there.
     pub(crate) fn kind(&self, name: &str) -> Option<Kind> {
@@ -216,6 +215,7 @@ impl Connections {
         Some(address::kind(name, &config, &self.0.ssh.hosts()))
     }
 
+    /// The settings that a login uses, once they were read.
     pub(crate) fn config(&self) -> Option<Config> {
         self.table().config.clone()
     }

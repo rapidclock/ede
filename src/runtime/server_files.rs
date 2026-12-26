@@ -766,7 +766,7 @@ fn change_goes_back_to_the_servers() {
     ede.has_closed();
 }
 
-/// C2 and C18: a login that is given up, one that fails and one that asks.
+/// C2 and C18: a login that is given up, and one that fails.
 #[test]
 fn a_login_for_the_dialog() {
     let Some(desk) = Desk::new() else { return };
