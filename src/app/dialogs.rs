@@ -281,11 +281,12 @@ impl AppState {
         let saves = matches!(mode, picker::Mode::Save | picker::Mode::SaveRemote);
         let tab_or_shown = tab.or(self.screen.tab);
         let place = saves.then(|| self.place_of(tab_or_shown)).flatten();
-        let directory = if place.is_some() {
-            self.remote_folder(tab_or_shown)
-        } else if saves && let Some(root) = self.folder_save_root() {
-            // A folder session saves into its folder; the picker can browse anywhere.
+        // A folder session saves into its folder; the picker can browse anywhere.
+        let root = saves.then(|| self.folder_save_root(tab_or_shown)).flatten();
+        let directory = if let Some(root) = root {
             root
+        } else if place.is_some() {
+            self.remote_folder(tab_or_shown)
         } else if mode.destination() || self.session_server().is_some() {
             self.launch_directory.clone()
         } else {

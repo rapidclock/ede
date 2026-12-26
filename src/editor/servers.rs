@@ -311,6 +311,14 @@ impl Coordinator {
         Some(Arc::new(self.shared.as_ref()?.server()?.clone()))
     }
 
+    /// The name of the server that has the opened folder of the session on
+    /// screen.
+    pub(super) fn server_of_folder(&self) -> Option<String> {
+        let row = self.session_row()?;
+        row.folder?;
+        Some(row.server?.name)
+    }
+
     /// The server that has the file of `tab`, and where it is there. None when
     /// the tab has no file, or one of this computer.
     pub(super) fn file_on_server<'a>(

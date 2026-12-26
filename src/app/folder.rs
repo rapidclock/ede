@@ -19,7 +19,7 @@ use super::{AppState, Intent, Modal};
 use crate::{
     command::{Command, Movement},
     editor::{
-        Action, refused_without_connection,
+        Action, TabId, refused_without_connection,
         shared::{
             DeleteReply, DeleteRequest, EntryKind, EntryRequest, MOVED, ROOT_NOT_DELETED,
             SessionRow, deleted_message, holds_root,
@@ -2267,10 +2267,16 @@ impl AppState {
         }
     }
 
-    /// Where Save As starts in a folder session: the opened folder, unless
-    /// it is missing, when the caller falls back to the launch directory.
-    pub(crate) fn folder_save_root(&self) -> Option<PathBuf> {
+    /// Where Save As starts for `tab` in a folder session: the opened folder,
+    /// unless it is missing, when the caller falls back to the launch directory.
+    /// A folder of a server is only for the tabs of its own session. Others can
+    /// be on another computer.
+    pub(crate) fn folder_save_root(&self, tab: Option<TabId>) -> Option<PathBuf> {
         let panel = self.folder.as_ref()?;
+        let is_here = |tab: TabId| self.screen.tabs.iter().any(|shown| shown.id == tab);
+        if panel.is_on_server() && !tab.is_some_and(is_here) {
+            return None;
+        }
         // The dialog says it of a server's folder that is not there.
         let is_there = panel.there.is_some() || panel.root.is_dir();
         (panel.root_message().is_none() && is_there).then(|| panel.root.clone())
@@ -2991,7 +2997,7 @@ mod tests {
     use super::*;
     use crate::{
         editor::{
-            TabId, TabSummary,
+            TabSummary,
             shared::{Confirmed, Identity},
         },
         input::Input,

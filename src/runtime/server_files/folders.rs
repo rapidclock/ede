@@ -591,6 +591,62 @@ fn the_panel_says_what_a_lost_connection_leaves() {
     desk.remote.server.come_back();
 }
 
+/// Find in the session of a server's folder looks at the open tabs, and says
+/// that the other files were not searched. This computer's folder of the same
+/// path is not searched either.
+#[test]
+fn find_says_that_a_folder_of_a_server_is_not_searched() {
+    let Some(desk) = Desk::new() else { return };
+    fs::create_dir(desk.remote.path("site")).unwrap();
+    for name in ["a.txt", "b.txt"] {
+        desk.remote.write(&format!("site/{name}"), b"needle\n");
+    }
+    let mut ede = desk.start();
+    ede.open_site(&desk);
+    ede.sees_tree(&["- a.txt", "- b.txt"]);
+    ede.click_row("a.txt", 2);
+    ede.sees("1 needle");
+    ede.command(Command::Find);
+    ede.write("needle");
+    ede.click("Options");
+    thread::sleep(crate::input::CLICK_INTERVAL);
+    ede.click("[Current tab]");
+    ede.sees(">Current session<");
+    ede.click("[Find]");
+    ede.sees("1 match");
+    ede.click("[Summary]");
+    ede.sees("a.txt · 1 match · Complete");
+    ede.press(KeyCode::End);
+    ede.sees("Files that are not open were not searched on web1");
+    assert!(!ede.dialog().iter().any(|line| line.contains("b.txt")));
+}
+
+/// Save As in the session of a server's folder starts in that folder, also for a
+/// page that has no file yet.
+#[test]
+fn save_as_starts_in_the_opened_folder() {
+    let Some(desk) = Desk::new() else { return };
+    fs::create_dir_all(desk.remote.path("site/logs")).unwrap();
+    desk.remote.write("site/logs/a.txt", b"one\n");
+    let mut ede = desk.start();
+    ede.open_site(&desk);
+    ede.sees_tree(&["> logs"]);
+    ede.click_row("logs", 2);
+    ede.sees_tree(&["v logs", "  - a.txt"]);
+    ede.click_row("a.txt", 2);
+    ede.sees("1 one");
+    for _ in 0..2 {
+        ede.command(Command::SaveAs);
+        ede.sees("Server");
+        ede.until("no list", |_| ede.files() == ["> logs/"]);
+        assert_eq!(ede.row("Path"), "HOME/site/");
+        ede.press(KeyCode::Esc);
+        ede.has_closed();
+        ede.command(Command::New);
+        ede.sees("Untitled");
+    }
+}
+
 /// Another way to this port, on which everything takes `delay` longer in each
 /// direction. Returns its port.
 fn slow_way(to: u16, delay: Duration) -> u16 {
