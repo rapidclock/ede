@@ -482,6 +482,10 @@ pub(crate) struct AppState {
     pub(crate) connections: Option<crate::ssh::connections::Connections>,
     /// The settings that the connections have, by their generation.
     configured: Option<u64>,
+    /// The last change of the connections that was drawn.
+    connections_seen: u64,
+    /// What the open Sessions pane says of servers that are away.
+    rows_away: Vec<String>,
     pub(crate) settings_generation: u64,
     clipboard_epoch: u64,
     pub(crate) desktop_clipboard: Option<Arc<Backend>>,
@@ -612,6 +616,8 @@ impl AppState {
             ssh: None,
             connections: None,
             configured: None,
+            connections_seen: 0,
+            rows_away: Vec::new(),
             settings_generation: 0,
             clipboard_epoch: 0,
             desktop_clipboard: None,
@@ -3294,6 +3300,9 @@ impl AppState {
                 self.open_picker(mode, None, None)
             }
             Command::Sessions => self.open_sessions(),
+            Command::DisconnectServer | Command::ReconnectServer => {
+                self.server_command(command).map(Intent::Editor)
+            }
             Command::Tabs => {
                 self.open_tabs();
                 None
