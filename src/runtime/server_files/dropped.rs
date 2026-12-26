@@ -129,7 +129,6 @@ fn the_window_says_how_a_connection_stands() {
     sees_row(&ede, &wide("disconnected", "disconnected by you"));
     ede.click("[Reconnect]");
     sees_row(&ede, "Session 1 @ web1");
-    ede.press(KeyCode::Esc);
     ede.sees("Reconnected to web1 ");
 }
 
