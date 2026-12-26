@@ -153,6 +153,8 @@ pub(crate) struct Shared {
     ending: AtomicBool,
     /// Its socket is gone.
     lost: AtomicBool,
+    /// Who waits for the server does not believe that an answer comes.
+    silent: AtomicBool,
     /// How to use the connection, while it is logged in.
     line: Mutex<Option<Line>>,
     /// How many commands run.
@@ -182,6 +184,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Shared {
     pub(super) fn end(&self) {
         self.ending.store(true, Ordering::Release);
+        self.wake();
+    }
+
+    /// The server does not answer. This loses the connection.
+    pub(super) fn set_silent(&self) {
+        self.silent.store(true, Ordering::Release);
         self.wake();
     }
 
@@ -361,6 +369,7 @@ impl Ssh {
             wake,
             ending: AtomicBool::new(false),
             lost: AtomicBool::new(false),
+            silent: AtomicBool::new(false),
             line: Mutex::new(None),
             commands: Mutex::new(0),
             command_ended: Condvar::new(),
@@ -763,10 +772,12 @@ impl<'a> Attempt<'a> {
             if has_ended || self.shared.lost.load(Ordering::Acquire) {
                 return Event::Dropped(self.reason.unwrap_or(ENDED));
             }
-            files.jobs().into_iter().for_each(|job| client.ask(job));
+            client.ask_all(|| files.jobs());
             let waits_to_send = self.send(&mut client);
             let silence = client.silence();
-            if silence.is_some_and(|silence| silence >= self.silence) {
+            if self.shared.silent.load(Ordering::Acquire)
+                || silence.is_some_and(|silence| silence >= self.silence)
+            {
                 return Event::Dropped(SILENT);
             }
             let left = silence.map(|silence| self.silence.saturating_sub(silence));
@@ -2162,13 +2173,25 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
                 ["Could not reach web1:", "  No progress in 0 seconds"]
             );
         }
-        for stream in [1, 2, 3] {
+        for stream in [2, 3] {
             let fixture = stand_in(&format!("greet; exec yes >&{stream}"));
             let connection = fixture.ssh().connect(web1()).unwrap();
             assert!(!logged_in(&connection));
             connection.end();
             assert_eq!(ended(&connection), Outcome::Cancelled);
         }
+        // In the place of answers this ends the connection. It can come
+        // together with the greeting, or after the login.
+        let fixture = stand_in("greet; exec yes");
+        let connection = fixture.ssh().connect(web1()).unwrap();
+        let last = match next(&connection) {
+            Event::LoggedIn { .. } => next(&connection),
+            event => event,
+        };
+        assert!(
+            matches!(last, Event::Ended(Outcome::NotUnderstood)),
+            "{last:?}"
+        );
     }
 
     #[test]

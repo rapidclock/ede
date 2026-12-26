@@ -230,8 +230,10 @@ pub(crate) struct Offers {
 /// A request that waits for its answer.
 struct Asked {
     expected: Expected,
+    /// The place in the order of all requests.
+    turn: u64,
     tag: u64,
-    to: Option<Sender<(u64, Reply)>>,
+    to: Sender<(u64, Reply)>,
 }
 
 /// The state of the file transfer of one connection.
@@ -244,11 +246,11 @@ pub(super) struct Client {
     sent: usize,
     waiting: VecDeque<Job>,
     asked: HashMap<u32, Asked>,
-    /// The number of the last request.
+    /// The number of the next request, and its place in the order of all.
     number: u32,
-    /// When a byte last went to the server or came from it, or a request began
-    /// to wait.
-    moved: Instant,
+    turn: u64,
+    /// Since when the server has the oldest request before it.
+    since: Instant,
     wake: Wake,
     closes: (Sender<Vec<u8>>, Receiver<Vec<u8>>),
 }
@@ -256,8 +258,7 @@ pub(super) struct Client {
 impl Drop for Client {
     fn drop(&mut self) {
         let waiting = self.waiting.drain(..).map(|job| (job.to, job.tag));
-        let asked = self.asked.drain();
-        let asked = asked.filter_map(|(_, asked)| Some((asked.to?, asked.tag)));
+        let asked = self.asked.drain().map(|(_, asked)| (asked.to, asked.tag));
         for (to, tag) in waiting.chain(asked) {
             let _ = to.send((tag, None));
         }
@@ -298,7 +299,8 @@ impl Client {
             waiting: VecDeque::new(),
             asked: HashMap::new(),
             number: 0,
-            moved: Instant::now(),
+            turn: 0,
+            since: Instant::now(),
             wake,
             closes: channel(),
         };
@@ -332,6 +334,24 @@ impl Client {
         self.waiting.push_back(job);
     }
 
+    /// Take on what others want, which `jobs` gives, and close the files that
+    /// nobody uses any more.
+    ///
+    /// A server gives the name of a closed file to the next one. So a file is
+    /// closed behind everything that was asked about it. Whoever drops one has
+    /// asked before that: the files are taken first, then the requests, and the
+    /// files are closed behind them.
+    pub(super) fn ask_all(&mut self, jobs: impl FnOnce() -> Vec<Job>) {
+        let closes: Vec<_> = self.closes.1.try_iter().collect();
+        self.waiting.extend(jobs());
+        self.waiting.extend(closes.into_iter().map(|handle| Job {
+            request: Request::Close(handle),
+            tag: 0,
+            // Nobody waits for the answer.
+            to: channel().0,
+        }));
+    }
+
     /// The bytes that the server has to be sent next. Empty when there is
     /// nothing to send now.
     pub(super) fn outgoing(&mut self) -> &[u8] {
@@ -339,24 +359,24 @@ impl Client {
             self.packets.clear();
             self.sent = 0;
             while self.packets.len() < WRITE && self.asked.len() < AT_ONCE {
-                // First what lets the server forget something.
-                let (request, tag, to) = if let Ok(handle) = self.closes.1.try_recv() {
-                    (Request::Close(handle), 0, None)
-                } else if let Some(job) = self.waiting.pop_front() {
-                    (job.request, job.tag, Some(job.to))
-                } else {
+                let Some(Job { request, tag, to }) = self.waiting.pop_front() else {
                     break;
                 };
                 if self.asked.is_empty() {
-                    self.moved = Instant::now();
+                    self.since = Instant::now();
                 }
                 while self.asked.contains_key(&self.number) {
                     self.number = self.number.wrapping_add(1);
                 }
-                let expected = write_request(&mut self.packets, self.number, &request);
-                let asked = Asked { expected, tag, to };
+                let asked = Asked {
+                    expected: write_request(&mut self.packets, self.number, &request),
+                    turn: self.turn,
+                    tag,
+                    to,
+                };
                 self.asked.insert(self.number, asked);
                 self.number = self.number.wrapping_add(1);
+                self.turn += 1;
             }
         }
         &self.packets[self.sent..]
@@ -365,19 +385,22 @@ impl Client {
     /// The first `count` bytes of [`Self::outgoing`] are on their way.
     pub(super) fn sent(&mut self, count: usize) {
         self.sent += count;
-        self.moved = Instant::now();
     }
 
-    /// How long the server has been silent although ede waits for it.
+    /// The number of the request that waits the longest.
+    fn oldest(&self) -> Option<u32> {
+        let oldest = self.asked.iter().min_by_key(|(_, asked)| asked.turn);
+        oldest.map(|(number, _)| *number)
+    }
+
+    /// How long the server has had the oldest request before it without an
+    /// answer. Answers to others do not count, and neither does what is sent.
     pub(super) fn silence(&self) -> Option<Duration> {
-        (!self.asked.is_empty()).then(|| self.moved.elapsed())
+        (!self.asked.is_empty()).then(|| self.since.elapsed())
     }
 
     /// Take in what the server sent.
     pub(super) fn take(&mut self, bytes: &[u8]) -> Result<(), NotUnderstood> {
-        if !bytes.is_empty() {
-            self.moved = Instant::now();
-        }
         self.received.extend_from_slice(bytes);
         let mut start = 0;
         while let Some(length) = self.received[start..].first_chunk() {
@@ -391,12 +414,13 @@ impl Client {
             };
             let (kind, mut content) = (packet[0], Reader(&packet[1..]));
             let number = content.number()?;
+            if self.oldest() == Some(number) {
+                self.since = Instant::now();
+            }
             let asked = self.asked.remove(&number).ok_or(NotUnderstood)?;
             let answer = answer(kind, content, asked.expected).inspect_err(|_| {
                 // Whoever waits for this one learns that the connection ends.
-                if let Some(to) = &asked.to {
-                    let _ = to.send((asked.tag, None));
-                }
+                let _ = asked.to.send((asked.tag, None));
             })?;
             let answer = answer.map(|parsed| match parsed {
                 Parsed::Handle(bytes) => Answer::Handle(Handle {
@@ -407,12 +431,17 @@ impl Client {
             });
             // An answer that nobody waits for any more is dropped, and a file
             // that it opened is closed with it.
-            if let Some(to) = asked.to {
-                let _ = to.send((asked.tag, Some(answer)));
-            }
+            let _ = asked.to.send((asked.tag, Some(answer)));
             start += 4 + length;
         }
         self.received.drain(..start);
+        // A long answer on a slow line: its number stands behind the length
+        // and the type.
+        let number = self.received.get(5..).and_then(|rest| rest.first_chunk());
+        let number = number.map(|number| u32::from_be_bytes(*number));
+        if !bytes.is_empty() && number.is_some() && number == self.oldest() {
+            self.since = Instant::now();
+        }
         Ok(())
     }
 }
@@ -765,6 +794,7 @@ mod tests {
     }
 
     fn send_all(client: &mut Client) -> Vec<u8> {
+        client.ask_all(Vec::new);
         let mut all = Vec::new();
         loop {
             let some = client.outgoing().to_vec();
@@ -1023,6 +1053,93 @@ mod tests {
         let _replies = ask(&mut client, handle.close());
         assert_eq!(send_all(&mut client), close(number + 1), "closed once");
         assert!(send_all(&mut client).is_empty());
+    }
+
+    /// Someone gives a file up while requests about it still wait. The server
+    /// would have the next file under the same name.
+    #[test]
+    fn a_file_is_closed_behind_what_was_asked_about_it() {
+        let write = || {
+            let (to, _) = channel();
+            let request = Request::Write(b"h".into(), 0, b"x".into());
+            Job {
+                request,
+                tag: 0,
+                to,
+            }
+        };
+        let kinds = |packets: &[u8]| {
+            let mut rest = packets;
+            let mut kinds = Vec::new();
+            while let Some((length, content)) = rest.split_first_chunk() {
+                kinds.push(content[0]);
+                rest = &content[u32::from_be_bytes(*length) as usize..];
+            }
+            kinds
+        };
+        let (mut client, _woken) = client();
+        let mut open = || {
+            let replies = ask(&mut client, Request::Open(b"/a".into(), Open::Read));
+            send_all(&mut client);
+            let number = client.number - 1;
+            let answer = packet(&[&[HANDLE], &number.to_be_bytes(), &text(b"h")]);
+            client.take(&answer).unwrap();
+            replies.recv().unwrap()
+        };
+        let (one, other) = (open(), open());
+        client.ask(write());
+        client.ask_all(|| {
+            drop(one);
+            vec![write()]
+        });
+        // The file was given up after its requests were looked for: there can
+        // be more of them.
+        assert_eq!(kinds(client.outgoing()), [6, 6]);
+        client.sent(client.packets.len());
+        drop(other);
+        client.ask_all(|| vec![write(), write()]);
+        assert_eq!(kinds(client.outgoing()), [6, 6, 4, 4]);
+    }
+
+    /// A request that the server leaves lying is noticed, whatever else goes
+    /// on.
+    #[test]
+    fn only_the_oldest_request_tells_that_a_server_is_silent() {
+        let (mut client, _woken) = client();
+        let is_new = |client: &Client| client.silence().unwrap() < Duration::from_secs(50);
+        let age = |client: &mut Client| {
+            client.since = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+        };
+        let _replies: Vec<_> = (0..4)
+            .map(|_| ask(&mut client, Request::Read(b"h".into(), 0, 9)))
+            .collect();
+        send_all(&mut client);
+        age(&mut client);
+        // More requests, and answers to others, also a part of one.
+        let _more = ask(&mut client, Request::Stat(b"/a".into()));
+        send_all(&mut client);
+        client.take(&status(2, 1)).unwrap();
+        client.take(&status(3, 1)[..9]).unwrap();
+        client.take(&status(3, 1)[9..]).unwrap();
+        client.take(&[]).unwrap();
+        assert!(!is_new(&client));
+        // A long answer that comes in pieces, and the turn of the next one.
+        let answer = packet(&[&[DATA], &number(0), &text(b"123456789")]);
+        client.take(&answer[..8]).unwrap();
+        assert!(!is_new(&client), "nobody knows yet whose it is");
+        client.take(&answer[8..9]).unwrap();
+        assert!(is_new(&client));
+        age(&mut client);
+        client.take(&answer[9..12]).unwrap();
+        assert!(is_new(&client));
+        age(&mut client);
+        client.take(&[]).unwrap();
+        assert!(!is_new(&client));
+        client.take(&answer[12..]).unwrap();
+        assert!(is_new(&client));
+        client.take(&status(1, 1)).unwrap();
+        client.take(&status(4, 2)).unwrap();
+        assert!(client.silence().is_none());
     }
 
     #[test]

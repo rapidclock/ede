@@ -8,7 +8,7 @@
 //! No clear answer is never taken for a good one.
 
 use super::{
-    command::{Allowed, Ran, quoted_bytes},
+    command::{Allowed, Ran, SHORTLY, quoted_bytes},
     files::{Error, Files, Stop},
 };
 use std::{os::unix::ffi::OsStrExt, path::Path};
@@ -106,6 +106,15 @@ impl Files {
         }
     }
 
+    /// Whether a new file has got an access list from its folder. A login that
+    /// allows no commands does not show it.
+    pub(crate) fn inherits_access(&self, path: &Path, stop: Stop) -> Result<bool, Error> {
+        match self.commands().are_allowed().ok_or(Error::Gone)? {
+            Allowed::Yes => Ok(self.loss_by_command(path, stop)? != Loss::None),
+            Allowed::No | Allowed::NoAnswer => Ok(false),
+        }
+    }
+
     fn loss_by_command(&self, path: &Path, stop: Stop) -> Result<Loss, Error> {
         let Some(is_mac) = self.is_mac(stop)? else {
             return Ok(Loss::Unknown);
@@ -114,7 +123,7 @@ impl Files {
         let options = if is_mac { "-lndeq" } else { "-lnd" };
         let mut command = format!("LC_ALL=C ls {options} -- ").into_bytes();
         command.extend(quoted_bytes(path.as_os_str().as_bytes()));
-        match self.commands().run(&command, stop)? {
+        match self.commands().run_shortly(&command, SHORTLY, stop)? {
             Ran::Done { status: 0, output } => Ok(of_command(&output, is_mac)),
             Ran::Done { .. } | Ran::NoAnswer(_) => Ok(Loss::Unknown),
             Ran::Stopped => Err(self.stopped(stop)),
@@ -125,7 +134,7 @@ impl Files {
     fn is_mac(&self, stop: Stop) -> Result<Option<bool>, Error> {
         let known = &self.0.is_mac;
         if known.get().is_none() {
-            match self.commands().run(b"uname -s", stop)? {
+            match self.commands().run_shortly(b"uname -s", SHORTLY, stop)? {
                 Ran::Done { status: 0, output } => {
                     let _ = known.set(output.trim_ascii() == b"Darwin");
                 }

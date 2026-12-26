@@ -28,6 +28,8 @@ use std::{
 const AT_ONCE: usize = 4;
 /// How long a command can take to start.
 const START: Duration = Duration::from_secs(10);
+/// How long a command gets that has little to do.
+pub(super) const SHORTLY: Duration = Duration::from_secs(30);
 /// How long the script can take to go into the pipe.
 const SEND: Duration = Duration::from_secs(10);
 /// How often a waiting thread looks at whether to stop.
@@ -127,7 +129,7 @@ impl Commands {
     pub(crate) fn are_allowed(&self) -> Option<Allowed> {
         let known = &self.0.allowed;
         if known.get().is_none() {
-            let allowed = match self.run("echo", &|| false) {
+            let allowed = match self.run_shortly("echo", SHORTLY, &|| false) {
                 Ok(Ran::Done { status: 0, .. }) => Allowed::Yes,
                 // A shell that can not even do this is of no use.
                 Ok(Ran::Done { .. }) => Allowed::NoAnswer,
@@ -213,6 +215,22 @@ impl Commands {
                 std::thread::sleep(TICK / 4);
             }
         }
+    }
+
+    /// The same for a command that ends soon. When it is not over after
+    /// `limit`, it gave no answer.
+    pub(super) fn run_shortly(
+        &self,
+        command: impl AsRef<[u8]>,
+        limit: Duration,
+        stop: &dyn Fn() -> bool,
+    ) -> io::Result<Ran> {
+        let late = Instant::now() + limit;
+        let is_late = || Instant::now() >= late;
+        Ok(match self.run(command, &|| stop() || is_late())? {
+            Ran::Stopped if is_late() && !stop() && !self.0.is_ending() => Ran::NoAnswer(None),
+            ran => ran,
+        })
     }
 
     /// Wait until fewer than [`AT_ONCE`] commands run.
@@ -694,6 +712,24 @@ pub(super) mod tests {
     }
 
     /// Text that a start-up file prints is not taken for output.
+    /// A command that ought to be over soon, on a server that has other ideas.
+    #[test]
+    fn a_short_command_without_an_end_gives_no_answer() {
+        let Some(shell) = Shell::new("", "") else {
+            return;
+        };
+        let commands = shell.connection.commands();
+        let limit = Duration::from_millis(500);
+        let run = |command: &str, limit, stop: bool| {
+            let ran = commands.run_shortly(command, limit, &|| stop);
+            ran.unwrap()
+        };
+        assert_eq!(run("yes", limit, false), Ran::NoAnswer(None));
+        assert_eq!(run("yes", limit, true), Ran::Stopped);
+        let done = run("echo", Duration::from_secs(60), false);
+        assert!(matches!(done, Ran::Done { status: 0, .. }));
+    }
+
     #[test]
     fn output_starts_after_the_line_with_the_mark() {
         assert_eq!(after_mark(b"MARK\nx", b"MARK\n"), Some(5));

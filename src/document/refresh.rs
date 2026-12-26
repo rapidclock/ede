@@ -68,7 +68,7 @@ pub(crate) fn observe_on(
     path: &Path,
     cancel: &Cancellation,
 ) -> Result<FileObservation, Error> {
-    let (resolved, version) = super::server::observe(files, path, cancel)?;
+    let (resolved, version) = super::server::observe(files, path, &|| cancel.is_cancelled())?;
     Ok(FileObservation { resolved, version })
 }
 

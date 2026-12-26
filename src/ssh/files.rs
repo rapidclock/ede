@@ -18,6 +18,7 @@ use super::{
     },
 };
 use std::{
+    cell::Cell,
     collections::HashMap,
     fmt, io,
     os::unix::ffi::OsStrExt,
@@ -26,7 +27,7 @@ use std::{
         Arc, Mutex, MutexGuard, OnceLock,
         mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(crate) use super::sftp::{Attributes, Name};
@@ -35,6 +36,13 @@ pub(crate) use super::sftp::{Attributes, Name};
 const TICK: Duration = Duration::from_millis(20);
 /// How many requests for more names of a folder are on the way at a time.
 const LISTS: usize = 8;
+/// How long ede waits for the removal of a file that it could not finish.
+const REMOVAL: Duration = Duration::from_secs(5);
+/// How many names a folder can list that nothing in it can have. Two are usual,
+/// the folder itself and the one above it.
+const NO_NAMES: usize = 1000;
+/// The permissions of a new file: only the user can read it.
+const PRIVATE: u32 = 0o600;
 /// How much is shown of a server's own words.
 const REASON: usize = 200;
 
@@ -136,6 +144,8 @@ pub(crate) enum Step {
     Faithful,
     Room,
     Create,
+    /// Whether nobody else can read the new file.
+    Private,
     Write,
     Permissions,
     Sync,
@@ -293,21 +303,20 @@ pub(crate) struct New<'a> {
     files: &'a Files,
     path: PathBuf,
     handle: Option<Handle>,
+    has_its_name: Cell<bool>,
 }
 
 impl Drop for New<'_> {
     fn drop(&mut self) {
-        // Still in the list when it has not got its name.
-        let counter = &self.files.0.files;
-        if lock(&counter.unfinished).contains(&self.path) {
-            self.handle = None;
-            // The time limit of the connection is the limit here too.
-            if let Ok(()) | Err(Error::NoSuchFile) = self
-                .files
-                .done(Request::Remove(bytes(&self.path)), &|| false)
-            {
-                forget(&counter.unfinished, &self.path);
-            }
+        if self.has_its_name.get() {
+            return;
+        }
+        self.handle = None;
+        let late = Instant::now() + REMOVAL;
+        let remove = Request::Remove(bytes(&self.path));
+        match self.files.done(remove, &|| Instant::now() >= late) {
+            Ok(()) | Err(Error::NoSuchFile) => {}
+            Err(_) => lock(&self.files.0.files.unfinished).push(self.path.clone()),
         }
     }
 }
@@ -376,6 +385,11 @@ impl Files {
     /// Whether these are the files of the same connection.
     pub(crate) fn is_same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// End the connection because its server does not answer any more.
+    pub(crate) fn give_up(&self) {
+        self.0.set_silent();
     }
 
     /// Do this at each step from now on.
@@ -507,7 +521,7 @@ impl Files {
     }
 
     /// Give each name in a folder to `each`, until that is false. Names that
-    /// can not be of something in the folder are left out.
+    /// nothing in the folder can have are left out.
     pub(crate) fn list(
         &self,
         path: &Path,
@@ -519,6 +533,7 @@ impl Files {
         // One answer holds about a hundred names. More than one is asked for
         // when the folder has more than that.
         let mut most = 1;
+        let mut no_names = 0;
         let mut is_over = false;
         loop {
             while !is_over && batch.open < most {
@@ -530,9 +545,14 @@ impl Files {
             match batch.next(stop)?.1 {
                 Ok(Answer::Names(names)) if !names.is_empty() => {
                     for name in names {
-                        if is_name(name.name.as_bytes()) && !each(name) {
+                        if !is_name(name.name.as_bytes()) {
+                            no_names += 1;
+                        } else if !each(name) {
                             return Ok(());
                         }
+                    }
+                    if no_names > NO_NAMES {
+                        return Err(misfit());
                     }
                     most = LISTS;
                 }
@@ -624,36 +644,50 @@ impl Files {
     }
 
     /// Make a new file that only the user can read. It fails when there is
-    /// something of that name.
-    pub(crate) fn create(&self, path: PathBuf, stop: Stop) -> Result<New<'_>, Error> {
-        let counter = &self.0.files;
-        let request = Request::Open(bytes(&path), Open::New(0o600));
-        // Noted before it exists: the connection can end before the answer.
-        lock(&counter.unfinished).push(path.clone());
-        match self.handle(request, stop) {
-            Ok(handle) => Ok(New {
-                files: self,
-                path,
-                handle: Some(handle),
-            }),
-            Err(error) => {
-                if !matches!(error, Error::Gone | Error::Stopped) {
-                    // It is not there, or it is not ede's.
-                    forget(&counter.unfinished, &path);
-                } else if matches!(error, Error::Stopped) {
-                    drop(New {
-                        files: self,
-                        path,
-                        handle: None,
-                    });
-                }
-                Err(error)
+    /// something of that name. Some servers and file systems have their own
+    /// mind about permissions: when others can read the file nevertheless, more
+    /// of them than `may` allows, it fails too.
+    pub(crate) fn create(&self, path: PathBuf, may: u32, stop: Stop) -> Result<New<'_>, Error> {
+        let request = Request::Open(bytes(&path), Open::New(PRIVATE));
+        let handle = match self.handle(request, stop) {
+            // It is not there, or it is not ede's.
+            Err(error) if !matches!(error, Error::Gone | Error::Stopped) => return Err(error),
+            handle => handle,
+        };
+        let mut new = New {
+            files: self,
+            path,
+            handle: None,
+            has_its_name: Cell::new(false),
+        };
+        // Without an answer it can be there, and goes with `new`.
+        new.handle = Some(handle?);
+        self.step(Step::Private)?;
+        let others = || Ok::<_, Error>(new.look(stop)?.mode.unwrap_or(0o777) & 0o077);
+        if others()? != 0 {
+            let private = Attributes {
+                mode: Some(PRIVATE),
+                ..Attributes::default()
+            };
+            match new.change(private, stop) {
+                Err(error @ (Error::Gone | Error::Stopped)) => return Err(error),
+                // What came of it is looked at.
+                _ => {}
+            }
+            if others()? & !may != 0 {
+                let reason = "unable to keep the new file private";
+                return Err(Error::Refused(reason.into()));
             }
         }
+        Ok(new)
     }
 }
 
 impl New<'_> {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     fn handle(&self) -> Result<Vec<u8>, Error> {
         self.handle.as_ref().map(Handle::bytes).ok_or(Error::Gone)
     }
@@ -714,7 +748,7 @@ impl New<'_> {
 
     fn named(&self, request: Request, stop: Stop) -> Result<(), Error> {
         self.files.done(request, stop)?;
-        forget(&self.files.0.files.unfinished, &self.path);
+        self.has_its_name.set(true);
         Ok(())
     }
 }
@@ -753,7 +787,6 @@ pub(crate) mod tests {
         os::unix::ffi::OsStringExt,
         os::unix::fs::{MetadataExt, PermissionsExt, symlink},
         thread,
-        time::Instant,
     };
 
     const ON: Stop = &|| false;
@@ -920,7 +953,7 @@ pub(crate) mod tests {
             let read = read_all(&files, &path, size as u64).unwrap();
             assert!(read.unwrap() == text, "{size}");
 
-            let mut new = files.create(remote.path("new"), ON).unwrap();
+            let mut new = files.create(remote.path("new"), 0, ON).unwrap();
             write_all(&new, &text).unwrap();
             assert_eq!(new.look(ON).unwrap().size, Some(size as u64));
             new.finish(ON).unwrap();
@@ -1019,8 +1052,8 @@ pub(crate) mod tests {
         };
         let files = remote.files();
         let there = remote.write("there", b"old");
-        assert!(files.create(there.clone(), ON).is_err());
-        let mut new = files.create(remote.path("new"), ON).unwrap();
+        assert!(files.create(there.clone(), 0, ON).is_err());
+        let mut new = files.create(remote.path("new"), 0, ON).unwrap();
         write_all(&new, b"new").unwrap();
         new.change(
             Attributes {
@@ -1038,7 +1071,7 @@ pub(crate) mod tests {
         new.rename(&remote.path("free"), ON).unwrap();
         drop(new);
         assert_eq!(remote.names(), ["free", "there"]);
-        drop(files.create(remote.path("new"), ON).unwrap());
+        drop(files.create(remote.path("new"), 0, ON).unwrap());
         assert_eq!(remote.names(), ["free", "there"]);
     }
 
@@ -1052,7 +1085,7 @@ pub(crate) mod tests {
         let files = remote.files();
         let new: Vec<_> = ["one", "two", "three"]
             .iter()
-            .map(|name| files.create(remote.path(name), ON).unwrap())
+            .map(|name| files.create(remote.path(name), 0, ON).unwrap())
             .collect();
         remote.server.stop_connections();
         assert!(matches!(next(&remote.connection), Event::Dropped(_)));
@@ -1066,6 +1099,23 @@ pub(crate) mod tests {
         assert_eq!(remote.names(), ["two"]);
         let left = remote.connection.files().0.files.unfinished.clone();
         assert!(lock(&left).is_empty());
+    }
+
+    /// A second login, as by [Test] in Settings, comes while a file is written.
+    #[test]
+    fn a_login_leaves_a_file_alone_that_is_being_written() {
+        let Some(remote) = Remote::new() else {
+            return;
+        };
+        let files = remote.files();
+        let mut new = files.create(remote.path("new"), 0, ON).unwrap();
+        write_all(&new, b"text").unwrap();
+        let other = connect(&remote.fixture, &remote.ssh, &remote.server);
+        assert_eq!(remote.names(), ["new"]);
+        new.finish(ON).unwrap();
+        new.rename(&remote.path("file"), ON).unwrap();
+        drop((new, other));
+        assert_eq!(remote.names(), ["file"]);
     }
 
     #[test]
@@ -1144,7 +1194,7 @@ pub(crate) mod tests {
     /// A server that answers with `answer` as soon as ede asked for something.
     fn answers(answer: &str, silence: Duration) -> (Fixture, Connection) {
         let mut fixture = stand_in(&format!(
-            "greet; head -c 9 >&2; head -c 1 >&2; {answer}; serve"
+            "greet; head -c 10 >&2; {answer}; serve"
         ));
         fixture.silence = silence;
         let web1 = login("web1", config([target("web1")]));
@@ -1171,6 +1221,50 @@ pub(crate) mod tests {
                 other => panic!("{answer}: {other:?}"),
             }
         }
+    }
+
+    /// A listing with names that nothing in the folder can have, and one that
+    /// has nothing else and could go on for ever.
+    #[test]
+    fn a_listing_stays_in_its_folder_and_has_an_end() {
+        let number = |number: usize| u32::try_from(number).unwrap().to_be_bytes();
+        let text = |text: &str| [&number(text.len()), text.as_bytes()].concat();
+        let packet = |kind: u8, request: usize, rest: &[u8]| {
+            let length = number(1 + 4 + rest.len());
+            [&length, &[kind][..], &number(request), rest].concat()
+        };
+        let list = |names: &[&str]| {
+            let of_name = |name: &&str| [text(name), text("line"), number(0).to_vec()].concat();
+            let listed: Vec<_> = names.iter().map(of_name).collect();
+            let names = [&number(names.len()), &*listed.concat()].concat();
+            let end = [&number(1), &*text(""), &text("")].concat();
+            let ends: Vec<_> = (2..2 + LISTS).map(|at| packet(101, at, &end)).collect();
+            // Each answer comes when what it answers is there: the greeting and
+            // the request for the folder, one for names, and those for more.
+            let fixture = stand_in(&format!(
+                "take() {{ dd bs=1 count=$1 >/dev/null 2>&1; }}\n\
+                 greet; take 24; cat \"$0.1\"; take 14; cat \"$0.2\"; take {}; cat \"$0.3\"; serve",
+                14 * LISTS
+            ));
+            let answers = [packet(102, 0, &text("h")), packet(104, 1, &names), ends.concat()];
+            for (at, answer) in (1..).zip(answers) {
+                fs::write(fixture.root().join(format!("ssh.{at}")), answer).unwrap();
+            }
+            let web1 = login("web1", config([target("web1")]));
+            let connection = fixture.ssh().connect(web1).unwrap();
+            assert!(!logged_in(&connection));
+            let mut found = Vec::new();
+            let mut each = |name: Name| {
+                found.push(name.name.into_string().unwrap());
+                true
+            };
+            let listed = connection.files().list(Path::new("/x"), &mut each, ON);
+            listed.map(|()| found)
+        };
+        let names = [".", "..", "", "../x", "/etc/passwd", "a/b", "a\0b", "a"];
+        assert_eq!(list(&names).unwrap(), ["a"]);
+        let endless = list(&["."; NO_NAMES + 1]).unwrap_err();
+        assert_eq!(endless.to_string(), "The server sent another answer");
     }
 
     /// The server is there, but its file transfer hangs.
@@ -1200,7 +1294,7 @@ pub(crate) mod tests {
         let files = remote.files();
         assert!(!files.can_replace().unwrap());
         assert!(files.space(&remote.folder, ON).unwrap().is_none());
-        let mut new = files.create(remote.path("new"), ON).unwrap();
+        let mut new = files.create(remote.path("new"), 0, ON).unwrap();
         write_all(&new, b"new").unwrap();
         new.finish(ON).unwrap();
         new.rename(&remote.path("file"), ON).unwrap();

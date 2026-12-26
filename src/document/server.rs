@@ -18,14 +18,23 @@ use crate::ssh::{
     loss::Loss,
 };
 use std::{
+    cell::Cell,
     io,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
 
 /// The free space that stays on a server besides the new file.
 const HEADROOM: u64 = 1024 * 1024;
+/// How long the last steps of a save may take, on a slow line too. Other saves
+/// to servers wait for them.
+const LAST_STEPS: Duration = Duration::from_secs(600);
+/// How long the user waits for them after giving the save up.
+const GIVEN_UP: Duration = Duration::from_secs(5);
+/// Two times of a server that are no further apart can be the same moment.
+const SAME_TIME: i64 = 2;
 
 impl From<files::Error> for Error {
     fn from(error: files::Error) -> Self {
@@ -130,9 +139,8 @@ fn regular(file: Attributes) -> Result<Version, Error> {
 pub(super) fn observe(
     files: &Files,
     path: &Path,
-    cancel: &Cancellation,
+    stop: files::Stop,
 ) -> Result<(PathBuf, Version), Error> {
-    let stop = &|| cancel.is_cancelled();
     let resolved = files.resolve(path, stop)?;
     let version = regular(files.look(&resolved, stop)?)?;
     Ok((resolved, version))
@@ -179,6 +187,25 @@ fn through<T>(result: Result<T, Error>, kept: &mut Option<Error>) -> io::Result<
     })
 }
 
+/// How long a save waits for its last steps. The swap can not be taken back, so
+/// that giving the save up does not end them at once.
+struct Patience<'a> {
+    cancel: &'a Cancellation,
+    began: Instant,
+    /// Since when the save is given up.
+    given_up: Cell<Option<Instant>>,
+}
+
+impl Patience<'_> {
+    fn is_at_its_end(&self) -> bool {
+        if self.given_up.get().is_none() && self.cancel.is_cancelled() {
+            self.given_up.set(Some(Instant::now()));
+        }
+        let given_up = self.given_up.get();
+        self.began.elapsed() >= LAST_STEPS || given_up.is_some_and(|at| at.elapsed() >= GIVEN_UP)
+    }
+}
+
 /// A save to a server.
 pub(super) struct ServerSave<'a> {
     pub files: &'a Files,
@@ -199,13 +226,19 @@ impl ServerSave<'_> {
         baseline: Option<&Baseline>,
         committed: &mut bool,
     ) -> Result<Baseline, Error> {
-        match (target, baseline) {
+        let saved = match (target, baseline) {
             (SaveTarget::New(path), _) => self.create(path, committed),
             (SaveTarget::Current, Some(baseline)) if baseline.place == Place::Server => {
                 self.replace(baseline, committed)
             }
             (SaveTarget::Current, _) => Err(Error::SaveAsRequired("unnamed document")),
-        }
+        };
+        saved.map_err(|error| match error {
+            Error::Cancelled if !self.is_stopped() => {
+                Error::Server(format!("{} takes too long to answer", self.files.server()))
+            }
+            error => error,
+        })
     }
 
     fn text(&self) -> Text<'_> {
@@ -219,14 +252,23 @@ impl ServerSave<'_> {
         self.cancel.is_cancelled()
     }
 
+    fn patience(&self) -> Patience<'_> {
+        Patience {
+            cancel: self.cancel,
+            began: Instant::now(),
+            given_up: Cell::new(None),
+        }
+    }
+
     /// Put a new file in the place of the one that was opened.
     fn replace(&self, baseline: &Baseline, committed: &mut bool) -> Result<Baseline, Error> {
+        let began = Instant::now();
         let stop = &|| self.is_stopped();
         let files = self.files;
         let server = files.server();
         files.step(Step::Same)?;
-        self.check_same(baseline)?;
-        self.check_text(baseline)?;
+        self.check_same(baseline, stop)?;
+        self.check_text(baseline, stop)?;
 
         files.step(Step::Faithful)?;
         if baseline.version.mode & 0o7000 != 0 {
@@ -253,9 +295,18 @@ impl ServerSave<'_> {
         }
 
         let folder = baseline.resolved.parent().ok_or(Error::InvalidRange)?;
-        let mut new = self.write(folder)?;
+        let mut new = self.new_file(folder, baseline.version.mode)?;
+        // Before the text is there, and before the permissions that make such a
+        // list count.
+        if files.inherits_access(new.path(), stop)? {
+            return Err(Error::Server(format!(
+                "Save As required: the folder on {server} gives a new file an access list"
+            )));
+        }
+        self.write(&new)?;
         files.step(Step::Permissions)?;
         let written = preserve(&new, &baseline.version, stop)?;
+        self.check_written(&written)?;
         files.step(Step::Sync)?;
         new.finish(stop)?;
 
@@ -268,13 +319,24 @@ impl ServerSave<'_> {
             .map(|lock| crate::recovery::lock_file(lock, self.cancel))
             .transpose()
             .map_err(|error| self.cancel.check().err().unwrap_or(Error::Io(error)))?;
+        let last = self.patience();
+        let stop = &|| self.is_stopped() || last.is_at_its_end();
         files.step(Step::SameAgain)?;
-        self.check_same(baseline)?;
+        // A change in the same second as the one before it leaves no sign in
+        // the time. When the file is as young as this save, its text tells.
+        let age = written.modified.0.saturating_sub(baseline.version.modified.0);
+        let took = i64::try_from(began.elapsed().as_secs()).unwrap_or(i64::MAX);
+        if age <= took.saturating_add(SAME_TIME) {
+            self.check_text(baseline, stop)?;
+        }
+        self.check_same(baseline, stop)?;
         self.cancel.check()?;
 
         files.step(Step::Swap)?;
-        named(new.replace(&baseline.resolved, NEVER), committed)?;
-        self.confirm(&baseline.supplied, &baseline.resolved, &written)
+        self.named(&last, committed, |stop| {
+            new.replace(&baseline.resolved, stop)
+        })?;
+        self.confirm(&baseline.supplied, &baseline.resolved, &written, &last)
     }
 
     /// Save to a path where nothing is.
@@ -285,22 +347,59 @@ impl ServerSave<'_> {
         let name = path.file_name().ok_or(Error::InvalidRange)?;
         let resolved = files.resolve(folder, stop)?.join(name);
         self.check_free(&resolved)?;
-        let mut new = self.write(resolved.parent().ok_or(Error::InvalidRange)?)?;
+        // Where every file is open to others, this one is too, as in a folder
+        // of this computer.
+        let mut new = self.new_file(resolved.parent().ok_or(Error::InvalidRange)?, 0o777)?;
+        self.write(&new)?;
         files.step(Step::Sync)?;
         let written = regular(new.look(stop)?)?;
+        self.check_written(&written)?;
         new.finish(stop)?;
         self.check_free(&resolved)?;
         self.cancel.check()?;
 
         files.step(Step::Swap)?;
-        let renamed = named(new.rename(&resolved, NEVER), committed);
+        let last = self.patience();
+        let renamed = self.named(&last, committed, |stop| new.rename(&resolved, stop));
         if let Err(error) = renamed {
             // Servers do not say that the name is taken.
             let is_refused = !*committed;
             let taken = is_refused.then(|| self.check_free(&resolved).err());
             return Err(taken.flatten().unwrap_or(error));
         }
-        self.confirm(path, &resolved, &written)
+        self.confirm(path, &resolved, &written, &last)
+    }
+
+    /// Give the new file its name with `rename`. When that has no answer, it can
+    /// have happened.
+    fn named(
+        &self,
+        last: &Patience,
+        committed: &mut bool,
+        rename: impl FnOnce(files::Stop) -> Result<(), files::Error>,
+    ) -> Result<(), Error> {
+        let result = self.answered(rename(&|| last.is_at_its_end()));
+        *committed = matches!(result, Ok(()) | Err(files::Error::Gone));
+        Ok(result?)
+    }
+
+    /// The end of the patience is the end of the connection. Otherwise the
+    /// server could do later what nobody expects any more.
+    fn answered<T>(&self, result: Result<T, files::Error>) -> Result<T, files::Error> {
+        if matches!(result, Err(files::Error::Stopped)) {
+            self.files.give_up();
+            return Err(files::Error::Gone);
+        }
+        result
+    }
+
+    /// The server has as much as it was sent.
+    fn check_written(&self, written: &Version) -> Result<(), Error> {
+        if written.len == self.text().len() {
+            return Ok(());
+        }
+        let server = self.files.server();
+        Err(Error::Server(format!("{server} did not keep the whole text")))
     }
 
     /// Nothing may have this name on the server.
@@ -313,9 +412,9 @@ impl ServerSave<'_> {
     }
 
     /// The path leads to the same file as it did, and that looks the same.
-    fn check_same(&self, baseline: &Baseline) -> Result<(), Error> {
+    fn check_same(&self, baseline: &Baseline, stop: files::Stop) -> Result<(), Error> {
         let (resolved, version) =
-            observe(self.files, &baseline.supplied, self.cancel).map_err(changed_when_missing)?;
+            observe(self.files, &baseline.supplied, stop).map_err(changed_when_missing)?;
         // Compared by bytes: `Path` takes some different texts for the same.
         if resolved.as_os_str() != baseline.resolved.as_os_str() || version != baseline.version {
             return Err(Error::SaveConflict);
@@ -325,10 +424,15 @@ impl ServerSave<'_> {
 
     /// The file has the text that it had. Its time does not tell, as it has
     /// whole seconds only.
-    fn check_text(&self, baseline: &Baseline) -> Result<(), Error> {
+    fn check_text(&self, baseline: &Baseline, stop: files::Stop) -> Result<(), Error> {
+        self.compare(&baseline.resolved, baseline.state, stop)
+    }
+
+    /// The file `path` has the text of `state`.
+    fn compare(&self, path: &Path, state: State, stop: files::Stop) -> Result<(), Error> {
         let text = Text {
             reader: self.reader,
-            state: baseline.state,
+            state,
         };
         let mut kept = None;
         let mut expected = Vec::new();
@@ -343,53 +447,60 @@ impl ServerSave<'_> {
             });
             through(same, &mut kept)
         };
-        let stop = &|| self.is_stopped();
-        let is_whole = self
-            .files
-            .read(&baseline.resolved, text.len(), &mut take, stop);
-        match is_whole {
+        match self.files.read(path, text.len(), &mut take, stop) {
             Ok(true) => Ok(()),
             Ok(false) => Err(Error::SaveConflict),
             Err(error) => Err(kept.unwrap_or_else(|| changed_when_missing(error.into()))),
         }
     }
 
-    /// Write the text into a new file in `folder`.
-    fn write(&self, folder: &Path) -> Result<New<'_>, Error> {
+    /// Make a new file for the text in `folder`, which others can not read
+    /// unless `may` has permissions for them.
+    fn new_file(&self, folder: &Path, may: u32) -> Result<New<'_>, Error> {
         let stop = &|| self.is_stopped();
-        let text = self.text();
         self.files.step(Step::Room)?;
         let space = self.files.space(folder, stop)?;
-        if space.is_some_and(|space| space <= text.len().saturating_add(HEADROOM)) {
+        if space.is_some_and(|space| space <= self.text().len().saturating_add(HEADROOM)) {
             return Err(Error::Server(format!(
                 "Insufficient disk space on {}",
                 self.files.server()
             )));
         }
         self.files.step(Step::Create)?;
-        let new = self.files.create(folder.join(files::new_name()?), stop)?;
-        self.files.step(Step::Write)?;
-        let mut kept = None;
-        let mut give = |place: u64, piece: &mut [u8]| through(text.read(place, piece), &mut kept);
-        let written = new.write(text.len(), &mut give, stop);
-        written.map_err(|error| kept.unwrap_or_else(|| error.into()))?;
-        Ok(new)
+        let path = folder.join(files::new_name()?);
+        Ok(self.files.create(path, may, stop)?)
     }
 
-    /// Look at the file that has the user's name now. Nothing stops this: the
-    /// save has happened.
+    /// Write the text into the new file.
+    fn write(&self, new: &New) -> Result<(), Error> {
+        self.files.step(Step::Write)?;
+        let text = self.text();
+        let mut kept = None;
+        let mut give = |place: u64, piece: &mut [u8]| through(text.read(place, piece), &mut kept);
+        let written = new.write(text.len(), &mut give, &|| self.is_stopped());
+        written.map_err(|error| kept.unwrap_or_else(|| error.into()))
+    }
+
+    /// Look at the file that has the user's name now. The save has happened.
     fn confirm(
         &self,
         supplied: &Path,
         resolved: &Path,
         written: &Version,
+        last: &Patience,
     ) -> Result<Baseline, Error> {
+        let stop = &|| last.is_at_its_end();
         self.files.step(Step::Confirm)?;
-        let version = regular(self.files.look(resolved, NEVER)?)?;
+        let version = regular(self.answered(self.files.look(resolved, stop))?)?;
         let is_written = version.len == self.text().len()
             && (version.mode, version.uid, version.gid) == (written.mode, written.uid, written.gid);
         if !is_written {
             return Err(Error::SaveConflict);
+        }
+        // Somebody else can have been here since, or the file system has set
+        // the time once more.
+        if version.modified != written.modified {
+            self.compare(resolved, self.state, stop)?;
         }
         Ok(Baseline {
             state: self.state,
@@ -401,8 +512,6 @@ impl ServerSave<'_> {
     }
 }
 
-const NEVER: files::Stop = &|| false;
-
 /// A file that is not there, or is no file any more, has changed.
 fn changed_when_missing(error: Error) -> Error {
     match error {
@@ -410,13 +519,6 @@ fn changed_when_missing(error: Error) -> Error {
         Error::UnsupportedType => Error::SaveConflict,
         error => error,
     }
-}
-
-/// How giving the new file its name went. When the connection ends before the
-/// answer, it can have happened.
-fn named(result: Result<(), files::Error>, committed: &mut bool) -> Result<(), Error> {
-    *committed = matches!(result, Ok(()) | Err(files::Error::Gone));
-    Ok(result?)
 }
 
 /// Give the new file the owner, the group and the permissions of the old one.
@@ -742,11 +844,12 @@ mod tests {
         }
     }
 
-    const SAVING: [Step; 11] = [
+    const SAVING: [Step; 12] = [
         Step::Same,
         Step::Faithful,
         Step::Room,
         Step::Create,
+        Step::Private,
         Step::Write,
         Step::Permissions,
         Step::Sync,
@@ -756,6 +859,39 @@ mod tests {
         // There is no such step in a save.
         Step::Look,
     ];
+
+    /// The new file of a save that is not over yet.
+    fn unfinished(folder: &Path) -> PathBuf {
+        let mut names = fs::read_dir(folder).unwrap().map(|name| name.unwrap());
+        let new = names.find(|name| name.file_name().to_string_lossy().starts_with(".ede-save-"));
+        new.expect("a new file").path()
+    }
+
+    impl There {
+        /// Open a file with `text`, put `new ` before it, and do `act` when a
+        /// save comes to the step `at`. It gets the folder.
+        fn edited(
+            &self,
+            text: &str,
+            at: Step,
+            act: impl Fn(&Path) + Send + Sync + 'static,
+        ) -> Document {
+            let path = self.remote.path("file");
+            if !path.exists() {
+                self.remote.write("file", text.as_bytes());
+            }
+            let mut document = self.open("file");
+            write(&mut document, "new ");
+            let folder = path.parent().unwrap().to_owned();
+            self.remote.files().at_each_step(move |step| {
+                if step == at {
+                    act(&folder);
+                }
+                Ok(())
+            });
+            document
+        }
+    }
 
     /// The connection can end at every step. The file on the server is always
     /// the old or the new one, and nothing stays there after the next login.
@@ -799,7 +935,12 @@ mod tests {
             let left = there.remote.names().len() - 1;
             let is_there = matches!(
                 at,
-                Step::Write | Step::Permissions | Step::Sync | Step::SameAgain | Step::Swap
+                Step::Private
+                    | Step::Write
+                    | Step::Permissions
+                    | Step::Sync
+                    | Step::SameAgain
+                    | Step::Swap
             );
             assert_eq!(left, usize::from(is_there), "{at:?}");
 
@@ -846,6 +987,244 @@ mod tests {
         });
     }
 
+    /// A server or a file system can give a new file other permissions than
+    /// those that it was asked for. Nobody else ever sees a private text.
+    #[test]
+    fn a_private_text_stays_private() {
+        fn open_to_all(folder: &Path) {
+            let all = fs::Permissions::from_mode(0o666);
+            fs::set_permissions(unfinished(folder), all).unwrap();
+        }
+        let Some(there) = There::new() else {
+            return;
+        };
+        let path = there.remote.write("file", b"text");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut document = there.edited("", Step::Look, |_| {});
+        let (folder, sees) = (path.parent().unwrap().to_owned(), seen.clone());
+        there.remote.files().at_each_step(move |step| {
+            match step {
+                Step::Private => open_to_all(&folder),
+                Step::Write => sees.lock().unwrap().push(mode(&unfinished(&folder))),
+                _ => {}
+            }
+            Ok(())
+        });
+        saved(&there.save(&mut document));
+        assert_eq!(*seen.lock().unwrap(), [0o600]);
+        assert_eq!(mode(&path), 0o600);
+
+        // Where permissions can not be changed.
+        let options = "Subsystem sftp internal-sftp -P fsetstat\n";
+        let Some(there) = There::with(options) else {
+            return;
+        };
+        let path = there.remote.write("file", b"text");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        let mut document = there.edited("", Step::Private, open_to_all);
+        assert_eq!(
+            there.refused(&mut document),
+            "unable to keep the new file private"
+        );
+        assert_eq!(there.remote.names(), ["file"]);
+        // Then the permissions of the file can not be kept either, unless they
+        // are what a new file has.
+        let mut document = there.edited("", Step::Look, |_| {});
+        assert_eq!(
+            there.refused(&mut document),
+            "Save As required: unable to preserve ownership or permissions"
+        );
+        assert_eq!(there.read("file"), b"text");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+        let mut document = there.edited("", Step::Private, open_to_all);
+        saved(&there.save(&mut document));
+        assert_eq!(mode(&path), 0o666);
+        // A new file where every file is open, as on a disk of Windows.
+        let copy = SaveTarget::New(there.remote.path("copy"));
+        saved(&there.save_to(&mut document, copy));
+        assert_eq!(there.read("copy"), b"new text");
+    }
+
+    /// The folder can give each new file an access list, which starts to count
+    /// with the permissions of the old file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_file_takes_no_access_list_from_its_folder() {
+        let Some(there) = There::new() else {
+            return;
+        };
+        let path = there.remote.write("file", b"text");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        let list = Command::new("setfacl")
+            .args(["-d", "-m", "u:12345:r"])
+            .arg(path.parent().unwrap())
+            .status();
+        if !list.is_ok_and(|list| list.success()) {
+            assert!(std::env::var_os("CI").is_none(), "setfacl is missing");
+            eprintln!("Skipped: no access lists here");
+            return;
+        }
+        let mut document = there.edited("", Step::Write, |_| panic!("the text is written"));
+        assert_eq!(
+            there.refused(&mut document),
+            "Save As required: the folder on web1 gives a new file an access list"
+        );
+        assert_eq!(there.read("file"), b"text");
+        assert_eq!(there.remote.names(), ["file"]);
+        // It does not count for a file that only the user can read.
+        there.remote.files().at_each_step(|_| Ok(()));
+        let copy = SaveTarget::New(there.remote.path("copy"));
+        saved(&there.save_to(&mut document, copy));
+        assert_eq!(mode(&there.remote.path("copy")), 0o600);
+    }
+
+    /// The owner and the group are those of the old file. Only an administrator
+    /// can give a file away.
+    #[test]
+    fn a_file_keeps_its_owner_and_group() {
+        let Some(there) = There::new() else {
+            return;
+        };
+        if !nix::unistd::geteuid().is_root() {
+            eprintln!("Skipped: only an administrator can give a file away");
+            return;
+        }
+        let path = there.remote.write("file", b"text");
+        std::os::unix::fs::chown(&path, Some(12345), Some(54321)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        let mut document = there.edited("", Step::Look, |_| {});
+        saved(&there.save(&mut document));
+        let file = fs::metadata(&path).unwrap();
+        assert_eq!((file.uid(), file.gid()), (12345, 54321));
+        assert_eq!(mode(&path), 0o640);
+        assert_eq!(there.read("file"), b"new text");
+    }
+
+    /// Something is wrong with the new file before the swap: the old one stays.
+    #[test]
+    fn a_new_file_that_lost_a_part_does_not_replace_anything() {
+        let Some(there) = There::new() else {
+            return;
+        };
+        let mut document = there.edited("text", Step::Permissions, |folder| {
+            let new = File::options().write(true).open(unfinished(folder));
+            new.unwrap().set_len(3).unwrap();
+        });
+        assert_eq!(
+            there.refused(&mut document),
+            "web1 did not keep the whole text"
+        );
+        assert_eq!(there.read("file"), b"text");
+        assert_eq!(there.remote.names(), ["file"]);
+    }
+
+    /// Another program writes the file in the second in which it was written
+    /// before, as many bytes. Its attributes are what they were.
+    #[test]
+    fn a_change_that_leaves_no_sign_is_a_conflict() {
+        let Some(there) = There::new() else {
+            return;
+        };
+        let mut document = there.edited("text", Step::SameAgain, |folder| {
+            let path = folder.join("file");
+            let time = fs::metadata(&path).unwrap().modified().unwrap();
+            fs::write(&path, "tent").unwrap();
+            let file = File::options().write(true).open(&path).unwrap();
+            file.set_modified(time).unwrap();
+        });
+        let report = there.save(&mut document);
+        assert_eq!(report.outcome, SaveOutcome::NotCommitted);
+        assert!(matches!(report.error, Some(Error::SaveConflict)));
+        assert_eq!(there.read("file"), b"tent");
+        assert_eq!(there.remote.names(), ["file"]);
+    }
+
+    /// What the last look finds is what was written, or the save is uncertain.
+    /// A time alone says nothing.
+    #[test]
+    fn the_last_look_tells_what_is_there() {
+        type Act = fn(&Path);
+        let acts: [(Act, bool); 4] = [
+            (|path| fs::write(path, "other").unwrap(), false),
+            (
+                |path| {
+                    let mode = fs::Permissions::from_mode(0o604);
+                    fs::set_permissions(path, mode).unwrap();
+                },
+                false,
+            ),
+            (
+                |path| {
+                    fs::write(path, "new tent").unwrap();
+                    set_time(path);
+                },
+                false,
+            ),
+            (|path| set_time(path), true),
+        ];
+        fn set_time(path: &Path) {
+            let file = File::options().write(true).open(path).unwrap();
+            let time = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000);
+            file.set_modified(time).unwrap();
+        }
+        for (at, (act, is_saved)) in acts.into_iter().enumerate() {
+            let Some(there) = There::new() else {
+                return;
+            };
+            let mut document = there.edited("text", Step::Confirm, move |folder| {
+                act(&folder.join("file"));
+            });
+            let report = there.save(&mut document);
+            let expected = if is_saved {
+                SaveOutcome::Saved
+            } else {
+                SaveOutcome::CommittedDurabilityUncertain
+            };
+            assert_eq!(report.outcome, expected, "{at}: {:?}", report.error);
+            assert_eq!(document.is_dirty(), !is_saved, "{at}");
+        }
+    }
+
+    /// The server stops answering at the swap. Who gives the save up then waits
+    /// for some seconds, and not for as long as the connection waits.
+    #[test]
+    fn a_save_that_is_given_up_ends_in_the_swap() {
+        let process = "echo $$ >../process;";
+        let Some(there) = Remote::with_home(process).map(There::on) else {
+            return;
+        };
+        let cancel = Cancellation::default();
+        let gives_up = cancel.clone();
+        let mut document = there.edited("text", Step::Swap, move |folder| {
+            let process = fs::read_to_string(folder.join("../process")).unwrap();
+            stop(&process);
+            gives_up.cancel();
+        });
+        fn stop(process: &str) {
+            let process = nix::unistd::Pid::from_raw(process.trim().parse().unwrap());
+            nix::sys::signal::kill(process, nix::sys::signal::Signal::SIGSTOP).unwrap();
+        }
+        let snapshot = document.snapshot().unwrap();
+        let task = document.prepare_save(&snapshot, SaveTarget::Current);
+        let task = task.unwrap().on_server(Some(there.remote.files()));
+        let began = Instant::now();
+        let done = task.run(&cancel, Some(there.profile.path()));
+        assert!(began.elapsed() >= GIVEN_UP);
+        assert!(began.elapsed() < GIVEN_UP * 4, "{:?}", began.elapsed());
+        let report = document.finish_save(done);
+        assert_eq!(report.outcome, SaveOutcome::CommittedDurabilityUncertain);
+        assert!(matches!(report.error, Some(Error::Disconnected)));
+        // What waited in the server's pipe is carried out when it goes on, or
+        // it is not. No other save waits for that: the lock is free.
+        let lock = crate::recovery::open_server_save_lock(there.profile.path()).unwrap();
+        lock.try_lock().unwrap();
+        let process = fs::read_to_string(there.remote.path("../process")).unwrap();
+        let process = nix::unistd::Pid::from_raw(process.trim().parse().unwrap());
+        nix::sys::signal::kill(process, nix::sys::signal::Signal::SIGKILL).unwrap();
+        assert_eq!(there.read("file"), b"text");
+    }
+
     /// The server swapped the files, and the answer was lost.
     #[test]
     fn a_swap_without_an_answer_is_uncertain() {
@@ -860,9 +1239,7 @@ mod tests {
         let cut = files.clone();
         files.at_each_step(move |step| {
             if step == Step::Swap {
-                let mut names = fs::read_dir(&folder).unwrap().map(|name| name.unwrap());
-                let new = names.find(|name| name.file_name() != "file").unwrap();
-                fs::rename(new.path(), folder.join("file")).unwrap();
+                fs::rename(unfinished(&folder), folder.join("file")).unwrap();
                 cut.cut();
             }
             Ok(())
@@ -882,7 +1259,7 @@ mod tests {
         let Some(there) = There::new() else {
             return;
         };
-        for at in &SAVING[..9] {
+        for at in &SAVING[..10] {
             there.remote.write("file", b"text");
             let mut document = there.open("file");
             write(&mut document, "new ");
