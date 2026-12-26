@@ -687,13 +687,27 @@ mod tests {
         }
 
         fn save_to(&self, document: &mut Document, target: SaveTarget) -> SaveReport {
+            self.save_as(document, target, false)
+        }
+
+        fn save_as(
+            &self,
+            document: &mut Document,
+            target: SaveTarget,
+            was_cut: bool,
+        ) -> SaveReport {
             let snapshot = document.snapshot().unwrap();
             let task = document.prepare_save(&snapshot, target).unwrap();
             let files = Some(self.remote.files());
             let done = task
-                .on_server(files, false)
+                .on_server(files, was_cut)
                 .run(&Cancellation::default(), Some(self.profile.path()));
             document.finish_save(done)
+        }
+
+        /// Save again after a save that had no answer to its last step.
+        fn save_again(&self, document: &mut Document) -> SaveReport {
+            self.save_as(document, SaveTarget::Current, true)
         }
 
         fn save(&self, document: &mut Document) -> SaveReport {
@@ -1003,14 +1017,115 @@ mod tests {
             // The next login cleans up, before the Tab does anything.
             there.remote.connect_again();
             assert_eq!(there.remote.names(), ["file"], "{at:?}");
-            let report = there.save(&mut document);
-            if at == Step::Confirm {
-                assert!(matches!(report.error, Some(Error::SaveConflict)));
+            let number = || fs::metadata(&path).unwrap().ino();
+            let before = number();
+            let report = if report.outcome == SaveOutcome::CommittedDurabilityUncertain {
+                there.save_again(&mut document)
             } else {
-                saved(&report);
-                assert!(there.read("file") == new.as_bytes(), "{at:?}");
+                there.save(&mut document)
+            };
+            saved(&report);
+            assert!(!document.is_dirty(), "{at:?}");
+            assert!(there.read("file") == new.as_bytes(), "{at:?}");
+            // What had arrived is not written a second time.
+            assert_eq!(number() == before, at == Step::Confirm, "{at:?}");
+            assert_eq!(there.remote.names(), ["file"], "{at:?}");
+            // The file is the one that the next save expects.
+            write(&mut document, "more ");
+            saved(&there.save(&mut document));
+        }
+    }
+
+    /// C9: a save whose last step had no answer looks at the server's file
+    /// first. There is the text, or the old one, or that of somebody else.
+    #[test]
+    fn a_save_that_was_cut_off_finds_out_what_became_of_it() {
+        let Some(mut there) = There::new() else {
+            return;
+        };
+        for has_arrived in [true, false] {
+            for (theirs, is_conflict) in [(None, false), (Some("theirs\n"), true)] {
+                for is_new_name in [false, true] {
+                    let path = there.remote.write("file", b"text\n");
+                    let mut document = there.open("file");
+                    write(&mut document, "new ");
+                    let other = there.remote.path("other");
+                    let path = if is_new_name { &other } else { &path };
+                    let target = || match is_new_name {
+                        true => SaveTarget::New(other.clone()),
+                        false => SaveTarget::Current,
+                    };
+                    let what = format!("{has_arrived} {theirs:?} {is_new_name}");
+                    let at = [Step::Swap, Step::Confirm][usize::from(has_arrived)];
+                    let files = there.remote.files();
+                    let cut = files.clone();
+                    files.at_each_step(move |step| {
+                        if step == at {
+                            cut.cut();
+                        }
+                        Ok(())
+                    });
+                    let report = there.save_as(&mut document, target(), false);
+                    let uncertain = SaveOutcome::CommittedDurabilityUncertain;
+                    assert_eq!(report.outcome, uncertain, "{what}");
+                    if let Some(theirs) = theirs {
+                        fs::write(path, theirs).unwrap();
+                    }
+                    // A connection that ends again before the look changes
+                    // nothing.
+                    there.remote.connect_again();
+                    let files = there.remote.files();
+                    let cut = files.clone();
+                    files.at_each_step(move |step| {
+                        if step == Step::Arrived {
+                            cut.cut();
+                        }
+                        Ok(())
+                    });
+                    let report = there.save_as(&mut document, target(), true);
+                    assert_eq!(report.outcome, uncertain, "{what}");
+                    there.remote.connect_again();
+                    let report = there.save_as(&mut document, target(), true);
+                    if is_conflict {
+                        assert_eq!(report.outcome, SaveOutcome::NotCommitted, "{what}");
+                        assert!(document.is_dirty());
+                        assert_eq!(fs::read(path).unwrap(), theirs.unwrap().as_bytes());
+                    } else {
+                        saved(&report);
+                        assert!(!document.is_dirty(), "{what}");
+                        assert_eq!(fs::read(path).unwrap(), b"new text\n", "{what}");
+                    }
+                    let mut names = vec!["file"];
+                    names.extend(other.exists().then_some("other"));
+                    assert_eq!(there.remote.names(), names, "{what}");
+                    let _ = fs::remove_file(&other);
+                }
             }
         }
+    }
+
+    /// The look at the server's file costs nothing that a user would notice, and
+    /// what it finds has to stay the same meanwhile.
+    #[test]
+    fn a_file_that_changes_during_the_look_is_a_conflict() {
+        let Some(there) = There::new() else {
+            return;
+        };
+        there.remote.write("file", b"text\n");
+        let mut document = there.open("file");
+        write(&mut document, "new ");
+        // Longer than the text: the first look has to notice it.
+        there.remote.write("file", b"new text\nand more\n");
+        let report = there.save_again(&mut document);
+        assert_eq!(report.outcome, SaveOutcome::NotCommitted);
+        assert!(matches!(report.error, Some(Error::SaveConflict)));
+        assert_eq!(there.read("file"), b"new text\nand more\n");
+        // The file is gone: the text of this save never arrived, or somebody
+        // removed it.
+        fs::remove_file(there.remote.path("file")).unwrap();
+        let report = there.save_again(&mut document);
+        assert!(matches!(report.error, Some(Error::SaveConflict)));
+        assert_eq!(there.remote.names(), [""; 0]);
     }
 
     /// Whoever looks at the file finds the whole old or the whole new text, at

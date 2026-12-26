@@ -973,6 +973,92 @@ fn a_connection_is_checked_when_the_computer_wakes() {
     hold.logged_in();
 }
 
+/// C3 and C4: how long a silent server is waited for comes from the settings:
+/// its own value, else what an ssh config says, else the general one.
+#[test]
+fn a_silent_server_is_noticed_after_the_time_of_the_settings() {
+    let Some(remote) = Remote::new() else {
+        return;
+    };
+    drop(remote.connection);
+    let server = &remote.server;
+    server.wait_until_idle();
+    let home = &remote.fixture.home;
+    let known = home.join("known");
+    remote.fixture.user(&format!(
+        "Host web3\n HostName 127.0.0.1\n Port {}\n IdentityFile {}\n IdentityAgent none\n \
+         IdentitiesOnly yes\n UserKnownHostsFile {}\n ServerAliveInterval 2\n \
+         ServerAliveCountMax 2\n",
+        server.port(),
+        server.key(),
+        known.display(),
+    ));
+    let settings = |general: u64, own: Option<u64>| {
+        let mut target = server.target("web1", &known);
+        target.drop_after = own;
+        let mut settings = config([target]);
+        settings.drop_after = general;
+        settings
+    };
+    let host = Server::picked("web3", Kind::Host);
+    // Each with connections of its own, so that all of them wait at once.
+    let all: Vec<_> = [
+        ("general", settings(12, None), web1(), 11..=16),
+        ("own", settings(30, Some(6)), web1(), 5..=9),
+        ("ssh config", settings(30, None), host, 4..=7),
+        ("changed", settings(6, None), web1(), 5..=9),
+    ]
+    .into_iter()
+    .map(|(what, settings, server, expected)| {
+        let connections = Connections::new(remote.ssh.clone());
+        connections.configure(&settings);
+        let hold = connections.hold(&server);
+        hold.logged_in();
+        (what, connections, hold, expected, None)
+    })
+    .collect();
+    let mut all = all;
+    // A value of the settings counts from the next login on.
+    let changed = &all[3];
+    changed.1.configure(&settings(60, None));
+    server.freeze();
+    let start = Instant::now();
+    let until = deadline();
+    while all.iter().any(|(.., noticed)| noticed.is_none()) {
+        for (what, connections, hold, _, noticed) in &mut all {
+            connections.poll();
+            if noticed.is_none() && hold.files().is_none() {
+                *noticed = Some(start.elapsed());
+                connections.poll();
+                let told = connections.told().concat();
+                assert!(
+                    told.contains("lost: the server stopped answering"),
+                    "{what}: {told}"
+                );
+            }
+        }
+        assert!(Instant::now() < until);
+        thread::sleep(Duration::from_millis(5));
+    }
+    for (what, _, _, expected, noticed) in &all {
+        let noticed = noticed.unwrap();
+        // A second that has begun does not count.
+        assert!(expected.contains(&noticed.as_secs()), "{what}: {noticed:?}");
+    }
+    server.come_back();
+    let (_, connections, hold, ..) = &all[3];
+    hold.logged_in();
+    // Now it is the new one.
+    server.freeze();
+    let start = Instant::now();
+    while start.elapsed() < 10 * SECOND {
+        connections.poll();
+        assert!(hold.files().is_some());
+        thread::sleep(Duration::from_millis(20));
+    }
+    server.come_back();
+}
+
 /// The time asleep counts in what the user reads.
 #[test]
 fn a_sleep_is_part_of_the_time_without_a_connection() {
