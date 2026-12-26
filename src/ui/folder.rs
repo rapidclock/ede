@@ -337,6 +337,16 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
     }
 }
 
+/// What stands above the tree, in `cells` cells. A long name gives way to the
+/// word that says how the connection stands.
+fn heading(app: &AppState, panel: &Panel, cells: u16) -> String {
+    let session = app.screen.session.as_ref();
+    match session.filter(|_| panel.is_on_server()) {
+        Some(session) => super::session_name(app, session, cells, cells),
+        None => fit_cells(&safe(&panel.name), cells),
+    }
+}
+
 /// Draw an open panel: divider, header, action row and tree.
 fn render_open(
     frame: &mut Frame<'_>,
@@ -352,7 +362,8 @@ fn render_open(
         );
     }
     let area = folder.panel;
-    // Header: the folder's name, then the right-aligned buttons.
+    // Header: the folder's name or, for one of a server, the session's name
+    // with how the connection stands. Then the right-aligned buttons.
     let buttons = HEADER_BUTTONS
         .iter()
         .filter_map(|(control, _)| layout.target_area(*control))
@@ -361,7 +372,7 @@ fn render_open(
         .unwrap_or(area.right());
     let name_cells = buttons.saturating_sub(area.x + 1);
     frame.render_widget(
-        Paragraph::new(fit_cells(&safe(&panel.name), name_cells))
+        Paragraph::new(heading(app, panel, name_cells))
             .style(Style::default().add_modifier(Modifier::BOLD)),
         Rect::new(area.x, area.y, name_cells, 1),
     );

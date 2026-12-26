@@ -2,7 +2,7 @@
 
 mod field;
 mod path;
-mod place;
+pub(crate) mod place;
 
 use crate::{
     document::{Cancellation, Error},

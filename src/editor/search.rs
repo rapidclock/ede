@@ -381,7 +381,7 @@ struct FolderSearch {
 struct OpenFiles {
     paths: HashSet<PathBuf>,
     /// The device and inode of each.
-    identities: HashSet<crate::app::folder::tree::Identity>,
+    identities: HashSet<folder::FileIdentity>,
 }
 
 impl OpenFiles {

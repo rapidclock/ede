@@ -575,9 +575,9 @@ pub(crate) struct Signature {
     /// The question of `ssh` over all of it.
     question: Option<u64>,
     /// The side panel's session, chosen width, collapsed flag, action row,
-    /// tree revision and first row: everything that moves its targets or
-    /// the document.
-    folder: Option<(crate::recovery::Id, u16, bool, bool, u64, usize)>,
+    /// tree revision, first row and whether a message stands in place of the
+    /// tree: everything that moves its targets or the document.
+    folder: Option<(crate::recovery::Id, u16, bool, bool, u64, usize, bool)>,
     /// Whether this window shows line numbers; the editor lays out the gutter.
     pub(crate) line_numbers: bool,
 }
@@ -694,7 +694,7 @@ impl LayoutSnapshot {
         if let (Some(old), Some(new)) = (&mut before.folder, &next.signature.folder)
             && (old.0, old.1, old.2, old.3) == (new.0, new.1, new.2, new.3)
         {
-            (old.4, old.5) = (new.4, new.5);
+            (old.4, old.5, old.6) = (new.4, new.5, new.6);
         }
         before.take_label_widths(&next.signature);
         before == next.signature
@@ -973,6 +973,7 @@ impl LayoutSnapshot {
                     panel.show_buttons,
                     panel.tree.revision(),
                     panel.top,
+                    panel.root_message().is_some(),
                 )
             }),
             line_numbers: app.line_numbers_shown(),
@@ -2531,21 +2532,31 @@ fn render_beside(
     buffer.set_stringn(area.x + start, area.y, &text, usize::from(cells), style);
 }
 
-/// The name of the session on screen in `cells` cells, with how its connection
-/// stands. A name that is too long gives way to that.
+/// The name of the session on screen for its button, in `cells` cells.
 fn session_label(
     app: &AppState,
     session: &crate::editor::shared::SessionRow,
     cells: u16,
+) -> String {
+    session_name(app, session, cells, SESSION_LABEL_MAX)
+}
+
+/// The name of the session on screen in `cells` cells, with how its connection
+/// stands. The name has at most `most` cells, and gives way to that.
+fn session_name(
+    app: &AppState,
+    session: &crate::editor::shared::SessionRow,
+    cells: u16,
+    most: u16,
 ) -> String {
     let name = safe(&session.label);
     let word = app.session_away();
     let word = word.map_or_else(String::new, |away| format!(" ({})", away.word()));
     let room = cells.saturating_sub(word.width() as u16);
     if word.is_empty() || room < 4 {
-        return fit_cells(&(name + &word), cells.min(SESSION_LABEL_MAX));
+        return fit_cells(&(name + &word), cells.min(most));
     }
-    fit_cells(&name, room.min(SESSION_LABEL_MAX)) + &word
+    fit_cells(&name, room.min(most)) + &word
 }
 
 /// A row of the Sessions pane in `cells` cells: `name`, and then `state`, which

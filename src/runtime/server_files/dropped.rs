@@ -7,14 +7,14 @@ use crate::ssh::{
     files::Step,
 };
 
-const SECOND: Duration = Duration::from_secs(1);
+pub(super) const SECOND: Duration = Duration::from_secs(1);
 
 fn web1() -> Server {
     Server::picked("web1", Kind::Target)
 }
 
 impl Program {
-    fn hold(&self) -> Hold {
+    pub(super) fn hold(&self) -> Hold {
         self.connections.hold(&web1())
     }
 
@@ -24,7 +24,7 @@ impl Program {
 
     /// The server goes away. Time stands still from now on.
     #[track_caller]
-    fn lose(&self, desk: &Desk) {
+    pub(super) fn lose(&self, desk: &Desk) {
         self.connections.pass(Duration::ZERO);
         desk.remote.server.go();
         self.tries_later();
@@ -32,7 +32,7 @@ impl Program {
 
     /// No try is on its way.
     #[track_caller]
-    fn tries_later(&self) {
+    pub(super) fn tries_later(&self) {
         self.until("not lost", |_| {
             matches!(self.away(), Some(Away::Reconnecting { next: Some(_), .. }))
         });

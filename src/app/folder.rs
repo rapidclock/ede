@@ -7,6 +7,10 @@
 //! are written back debounced ([`SAVE_DELAY`]), when the window switches
 //! session, and at Quit. The last write wins.
 //!
+//! The folder can be on a server. Its panel is the same, and lists the server
+//! over the connection of the session ([`There`]). This thread asks a server
+//! nothing: what the panel knows of it comes from the listings.
+//!
 //! Geometry lives in the layout ([`geometry`]); the panel only records what
 //! the user chose (width, collapsed, options, expanded folders) and the
 //! window-local selection and scroll position.
@@ -22,6 +26,11 @@ use crate::{
         Id,
         catalog::{FolderPanel, folder},
     },
+    ssh::{
+        address::Server,
+        connections::{Connections, Hold, State},
+        schedule::Cause,
+    },
     status::{Severity, StatusMessage},
     ui::{Control, LayoutSnapshot},
 };
@@ -32,9 +41,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Where `entry` really is when a followed link puts it outside `root`:
-/// its folder with links resolved, joined with its name. `None` inside the
-/// root, or when it cannot be resolved. A link itself is not followed.
+/// Where `entry` of this computer really is when a followed link puts it
+/// outside `root`: its folder with links resolved, joined with its name.
+/// `None` inside the root, or when it cannot be resolved. A link itself is not
+/// followed.
 pub(crate) fn outside_root(entry: &Path, root: &Path) -> Option<PathBuf> {
     let real = std::fs::canonicalize(entry.parent()?)
         .ok()?
@@ -57,6 +67,7 @@ fn outside_warning(verb: &str, root: &Path, real: &Path) -> StatusMessage {
 
 pub(crate) mod delete;
 pub(crate) mod name;
+mod remote;
 pub(crate) mod tree;
 use name::NameField;
 use tree::{Draft, Kind, Lister, Mark, Reply, RowKind, Tree};
@@ -100,6 +111,10 @@ pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(2);
 pub(crate) const SEEN_WINDOW: Duration = Duration::from_secs(60);
 /// The most folders one check reads.
 pub(crate) const POLL_LIMIT: usize = 200;
+/// The same for folders of a server: how often, and how many. Only those on
+/// screen are checked there.
+const POLL_INTERVAL_THERE: Duration = Duration::from_secs(5);
+const POLL_LIMIT_THERE: usize = 64;
 /// The most finished listings one tick applies (see [`Panel::poll`]).
 pub(crate) const REPLY_LIMIT: usize = 64;
 
@@ -207,11 +222,6 @@ pub(crate) struct Edit {
     location: Option<PathBuf>,
 }
 
-/// Where `folder` (absolute) resolves now, links followed.
-fn location(folder: &Path) -> Option<PathBuf> {
-    std::fs::canonicalize(folder).ok()
-}
-
 /// What a sent create or rename request does to the tree when it succeeds.
 #[derive(Clone, Debug)]
 enum Sent {
@@ -239,13 +249,41 @@ pub(crate) struct PartingSaves {
     offered_attached: bool,
 }
 
+/// The server that has the opened folder of a panel.
+struct There {
+    server: Server,
+    /// `None` when the window can use no servers.
+    hold: Option<Hold>,
+    standing: Standing,
+}
+
+impl There {
+    /// What stands in a folder that can be listed once the server is there.
+    fn waiting(&self) -> String {
+        format!("Waiting for {}…", self.server.name)
+    }
+}
+
+/// How the panel's server stands.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Standing {
+    Connected,
+    /// A login goes on, or the connection was lost and can come back.
+    Waiting,
+    /// Nobody has connected it, or the login failed.
+    NotConnected,
+}
+
 /// One window's side panel for the folder session it is attached to.
 pub(crate) struct Panel {
     /// The folder session this panel belongs to.
     pub(crate) session: Id,
     /// The opened folder.
     pub(crate) root: PathBuf,
-    /// The header label: the folder's name.
+    /// The server that has it, when it is not on this computer.
+    there: Option<There>,
+    /// The header label: the folder's name. A server's folder is headed by
+    /// the name of the session.
     pub(crate) name: String,
     pub(crate) tree: Tree,
     /// The chosen width, or 0 for the default.
@@ -320,6 +358,10 @@ pub(crate) struct Panel {
     /// The number of the last listing request sent before the latest
     /// create or rename here: only a later one can show its result.
     changed_after: u64,
+    /// The number of the request that each folder's listing answered. The
+    /// folders of a server are listed side by side, so an older answer can
+    /// come after a newer one.
+    answered: HashMap<PathBuf, u64>,
 }
 
 /// The rows before listings were applied, to keep the selection and the
@@ -337,16 +379,26 @@ struct Before {
 
 impl Panel {
     /// A panel for `row` if it is a folder session, starting from its saved
-    /// state, with the root listing requested.
-    pub(crate) fn new(row: &SessionRow) -> Option<Self> {
+    /// state, with the root listing requested. A folder of a server is listed
+    /// over one of the `connections`, as soon as that is there.
+    pub(crate) fn new(row: &SessionRow, connections: Option<&Connections>) -> Option<Self> {
         let root = row.folder.clone()?;
+        let there = row.server.clone().map(|server| There {
+            hold: connections.map(|connections| connections.hold(&server)),
+            server,
+            standing: Standing::NotConnected,
+        });
         let saved = row.panel.clone().unwrap_or_default();
         let mut panel = Self {
             session: row.id,
             name: folder::base_name(&root),
             tree: Tree::new(&saved.expanded, saved.show_hidden),
-            lister: Lister::new(root.clone()),
+            lister: match &there {
+                Some(_) => Lister::on_server(root.clone()),
+                None => Lister::new(root.clone()),
+            },
             root,
+            there,
             width: saved.width,
             collapsed: saved.collapsed,
             show_buttons: saved.show_buttons,
@@ -376,9 +428,105 @@ impl Panel {
             announced: None,
             stale: HashMap::new(),
             changed_after: 0,
+            answered: HashMap::new(),
         };
+        let waiting = panel.there.as_ref().map(There::waiting);
+        panel.tree.set_waiting(waiting);
+        panel.follow();
         panel.request_wanted();
         Some(panel)
+    }
+
+    /// Take in how the server of the folder stands. After every login all that
+    /// is expanded is listed again. Returns whether anything is to be drawn.
+    fn follow(&mut self) -> bool {
+        let Some(there) = &mut self.there else {
+            return false;
+        };
+        let state = there.hold.as_ref().map_or(State::New, Hold::state);
+        let (standing, files) = match state {
+            State::LoggedIn(files, _) => (Standing::Connected, Some(files)),
+            State::LoggingIn | State::Away(_) => (Standing::Waiting, None),
+            State::New | State::Down(_) => (Standing::NotConnected, None),
+        };
+        let changed = there.standing != standing;
+        there.standing = standing;
+        if changed {
+            let waits = standing != Standing::Connected;
+            self.tree.set_waiting(waits.then(|| there.waiting()));
+            self.reselect();
+        }
+        if self.lister.connect(files) {
+            // The connection before took their answers with it.
+            self.checking = false;
+            self.root_listing = false;
+            self.last_check = None;
+            for folder in self.tree.asked() {
+                self.request(folder);
+            }
+        }
+        changed
+    }
+
+    /// Whether the folder is on a server.
+    pub(crate) fn is_on_server(&self) -> bool {
+        self.there.is_some()
+    }
+
+    /// What says that the folder's server is not connected, when it is not.
+    fn not_connected(&self) -> Option<String> {
+        let there = self.there.as_ref()?;
+        (there.standing != Standing::Connected)
+            .then(|| format!("Not connected to {}", there.server.name))
+    }
+
+    /// The server to connect before the panel can show anything.
+    fn unconnected_server(&self) -> Option<&Server> {
+        let there = self.there.as_ref()?;
+        let is_empty = !self.tree.listed(Path::new(""));
+        (there.standing == Standing::NotConnected && is_empty).then_some(&there.server)
+    }
+
+    /// Where `entry` (root-relative) really is when a followed link puts it
+    /// outside the opened folder. A link itself is not followed.
+    fn outside(&self, entry: &Path) -> Option<PathBuf> {
+        if self.there.is_none() {
+            return outside_root(&self.root.join(entry), &self.root);
+        }
+        let real = self.tree.real_path(entry, true)?;
+        let root = self.tree.real_path(Path::new(""), false)?;
+        (!real.starts_with(root)).then_some(real)
+    }
+
+    /// What opens the file `path` (root-relative).
+    fn open(&self, path: &Path) -> Option<Action> {
+        let full = self.root.join(path);
+        let Some(there) = &self.there else {
+            return Some(Action::Open(full));
+        };
+        let leads_to = self.tree.real_path(path, false);
+        let leads_to = leads_to.unwrap_or_else(|| full.clone());
+        Some(Action::OpenOnServer(there.hold.clone()?, full, leads_to))
+    }
+
+    /// Where `folder` (root-relative) leads now, links followed.
+    fn location(&self, folder: &Path) -> Option<PathBuf> {
+        if self.there.is_none() {
+            return std::fs::canonicalize(self.root.join(folder)).ok();
+        }
+        self.tree.real_path(folder, false)
+    }
+
+    /// Whether `entry` (root-relative) is the opened folder or one that holds
+    /// it, under any spelling.
+    fn holds_root(&self, entry: &Path) -> bool {
+        if self.there.is_none() {
+            return holds_root(&self.root.join(entry), &self.root);
+        }
+        let real = self.tree.real_path(entry, true);
+        let root = self.tree.real_path(Path::new(""), false);
+        entry.as_os_str().is_empty()
+            || root.is_some_and(|root| real.is_some_and(|real| root.starts_with(real)))
     }
 
     /// The state to save.
@@ -400,12 +548,17 @@ impl Panel {
 
     fn request_wanted(&mut self) {
         for folder in self.tree.wanted() {
-            if let Err(folder) = self.lister.request(folder) {
-                self.tree
-                    .apply_listing(folder, Err("Folder listing stopped".into()));
-            }
+            self.request(folder);
         }
         self.reselect();
+    }
+
+    /// Have `folder` (root-relative) listed.
+    fn request(&mut self, folder: PathBuf) {
+        if let Err(folder) = self.lister.request(folder) {
+            self.tree
+                .apply_listing(folder, Err("Folder listing stopped".into()));
+        }
     }
 
     /// Apply finished listings. Returns whether the rows changed.
@@ -443,6 +596,11 @@ impl Panel {
                         }
                         self.stale.remove(&folder);
                     }
+                    let newest = self.answered.entry(folder.clone()).or_default();
+                    if request < *newest {
+                        continue;
+                    }
+                    *newest = request;
                     awaited |= request > self.changed_after
                         && self.wanted.as_deref().and_then(Path::parent) == Some(&*folder);
                     // A restored or shown folder that vanished leaves the
@@ -591,6 +749,9 @@ impl Panel {
     /// send the lister a check of up to [`POLL_LIMIT`] listed, expanded
     /// folders seen within [`SEEN_WINDOW`] (see [`Panel::checks_due`] for
     /// the order). While the root is missing, list it again instead.
+    ///
+    /// A check of a server takes its time and costs others something, so
+    /// there it is less often, and about what is on screen now.
     pub(crate) fn schedule(&mut self, now: Duration) {
         self.visible_links.clear();
         if !self.collapsed {
@@ -620,11 +781,20 @@ impl Panel {
                 }
             }
         }
-        // The root is always watched, so a vanished root is noticed.
-        self.seen.insert(PathBuf::new(), now);
+        let interval = match &self.there {
+            // The root is always watched, so a vanished root is noticed.
+            None => {
+                self.seen.insert(PathBuf::new(), now);
+                POLL_INTERVAL
+            }
+            Some(there) if there.standing == Standing::Connected && !self.collapsed => {
+                POLL_INTERVAL_THERE
+            }
+            Some(_) => return,
+        };
         if self
             .last_check
-            .is_some_and(|at| now.saturating_sub(at) < POLL_INTERVAL)
+            .is_some_and(|at| now.saturating_sub(at) < interval)
         {
             return;
         }
@@ -647,15 +817,19 @@ impl Panel {
 
     /// The folders the next check reads: listed (or failed), expanded
     /// folders seen within [`SEEN_WINDOW`] of `now`, at most [`POLL_LIMIT`],
-    /// with the stamps of their listings. The root comes first; the rest go
+    /// (on a server [`POLL_LIMIT_THERE`], seen at `now`), with the stamps of
+    /// their listings. The root comes first; the rest go
     /// least recently checked first (never checked before all), then most
     /// recently seen, then by path. Each folder returned is recorded as
     /// checked at `now`, so with more folders than one check takes,
     /// successive checks rotate through all of them. Forgets folders not
     /// seen for longer.
     fn checks_due(&mut self, now: Duration) -> Vec<tree::Check> {
-        self.seen
-            .retain(|_, at| now.saturating_sub(*at) <= SEEN_WINDOW);
+        let (window, limit) = match &self.there {
+            None => (SEEN_WINDOW, POLL_LIMIT),
+            Some(_) => (Duration::ZERO, POLL_LIMIT_THERE),
+        };
+        self.seen.retain(|_, at| now.saturating_sub(*at) <= window);
         let seen = &self.seen;
         self.checked.retain(|folder, _| seen.contains_key(folder));
         // A listed folder is checked by its stamp; one that failed (for
@@ -666,7 +840,7 @@ impl Panel {
             .filter(|(folder, _)| self.tree.is_expanded(folder))
             .filter_map(|(folder, at)| {
                 let stamp = match self.tree.stamp(folder) {
-                    Some(stamp) => Some(stamp),
+                    Some(stamp) => Some(stamp.clone()),
                     None if self.tree.failed(folder) => None,
                     None => return None,
                 };
@@ -688,7 +862,7 @@ impl Panel {
                 .then_with(|| b.seen.cmp(&a.seen))
                 .then_with(|| a.folder.cmp(&b.folder))
         });
-        due.truncate(POLL_LIMIT);
+        due.truncate(limit);
         due.into_iter()
             .map(|Due { folder, stamp, .. }| {
                 self.checked.insert(folder.clone(), now);
@@ -721,16 +895,16 @@ impl Panel {
             return;
         }
         for folder in self.tree.refreshable() {
-            if let Err(folder) = self.lister.request(folder) {
-                self.tree
-                    .apply_listing(folder, Err("Folder listing stopped".into()));
-            }
+            self.request(folder);
         }
     }
 
     /// The red message shown instead of the tree while the root cannot be
     /// listed.
     pub(crate) fn root_message(&self) -> Option<String> {
+        if self.unconnected_server().is_some() {
+            return self.not_connected();
+        }
         let error = self.tree.root_error()?;
         let root = crate::text::safe(&self.root.to_string_lossy());
         Some(if error == tree::NOT_FOUND {
@@ -842,10 +1016,7 @@ impl Panel {
     /// folder already shown keeps its rows until the new listing arrives.
     fn relist(&mut self, folder: &Path) {
         if self.tree.listed(folder) {
-            if let Err(folder) = self.lister.request(folder.to_path_buf()) {
-                self.tree
-                    .apply_listing(folder, Err("Folder listing stopped".into()));
-            }
+            self.request(folder.to_path_buf());
         } else {
             self.request_wanted();
         }
@@ -934,6 +1105,13 @@ impl Panel {
                 self.relist(folder);
             }
             self.request_wanted();
+            if expand
+                && self.not_connected().is_some()
+                && let Some(hold) = self.there.as_ref().and_then(|there| there.hold.as_ref())
+            {
+                // The user waits for it now.
+                hold.restart(Cause::Session);
+            }
         }
     }
 
@@ -1027,6 +1205,7 @@ impl AppState {
         let moved = self.folder.as_ref().is_some_and(|panel| {
             session.and_then(|row| row.folder.as_deref()) != Some(panel.root.as_path())
         });
+        let connections = self.connections.as_ref();
         if session.map(|row| row.id) != self.folder_attached
             || current.is_some_and(|current| Some(current) != self.folder_attached)
             || moved
@@ -1043,7 +1222,7 @@ impl AppState {
                     parting.due = now;
                 }
             }
-            self.folder = session.and_then(Panel::new);
+            self.folder = session.and_then(|row| Panel::new(row, connections));
             if let Some(panel) = &mut self.folder {
                 panel.requests = self.folder_requests;
             }
@@ -1079,6 +1258,7 @@ impl AppState {
         let focused = self.folder_focused();
         let mut revoke_paste = false;
         if let Some(panel) = &mut self.folder {
+            self.dirty |= panel.follow();
             panel.schedule(now);
             if panel.poll() {
                 self.dirty = true;
@@ -1281,10 +1461,11 @@ impl AppState {
         };
         panel.set_collapsed(false);
         // A placeholder name: the check is on where the folder really is.
-        let outside = outside_root(&panel.root.join(&folder).join("new"), &panel.root)
+        let outside = panel
+            .outside(&folder.join("new"))
             .and_then(|real| Some(outside_warning("Creating", &panel.root, real.parent()?)));
         let kind = if directory { Kind::Folder } else { Kind::File };
-        let location = location(&panel.root.join(&folder));
+        let location = panel.location(&folder);
         panel.edit = Some(Edit {
             draft: Draft::New { folder, kind },
             field: NameField::new("", 0..0),
@@ -1352,7 +1533,7 @@ impl AppState {
         let Some((path, kind)) = panel.target_or_selected(target) else {
             return;
         };
-        if holds_root(&panel.root.join(&path), &panel.root) {
+        if panel.holds_root(&path) {
             self.message("The folder root cannot be renamed.");
             return;
         }
@@ -1363,9 +1544,10 @@ impl AppState {
             .to_string_lossy()
             .into_owned();
         let selected = name::stem(&shown, kind == Kind::Folder);
-        let outside = outside_root(&panel.root.join(&path), &panel.root)
+        let outside = panel
+            .outside(&path)
             .map(|real| outside_warning("Renaming", &panel.root, &real));
-        let location = panel.root.join(&path).parent().and_then(location);
+        let location = path.parent().and_then(|folder| panel.location(folder));
         panel.edit = Some(Edit {
             draft: Draft::Rename(path),
             field: NameField::new(&shown, selected),
@@ -1409,7 +1591,7 @@ impl AppState {
             return;
         }
         let path = panel.root.join(&relative);
-        if holds_root(&path, &panel.root) {
+        if panel.holds_root(&relative) {
             self.message("The folder root cannot be deleted.");
             return;
         }
@@ -1417,7 +1599,7 @@ impl AppState {
         let id = panel.requests;
         panel.counter = Some(delete::Counter::start(id, path.clone()));
         let name = tree::display_name(relative.file_name().unwrap_or_default());
-        let outside = outside_root(&path, &panel.root).map(|real| delete::Outside {
+        let outside = panel.outside(&relative).map(|real| delete::Outside {
             root: folder::base_name(&panel.root),
             real,
         });
@@ -1708,23 +1890,18 @@ impl AppState {
         // A link in the folder's path changed while the name was edited:
         // show where the action would now happen, and act only on the next
         // Enter.
-        let (folder, verb) = match &edit.draft {
-            Draft::New { folder, .. } => (root.join(folder), "Creating"),
-            Draft::Rename(path) => (
-                root.join(path)
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_default(),
-                "Renaming",
-            ),
+        let (folder, entry, verb) = match &edit.draft {
+            Draft::New { folder, .. } => (folder.clone(), folder.join("new"), "Creating"),
+            Draft::Rename(path) => {
+                let folder = path.parent().map(Path::to_path_buf);
+                (folder.unwrap_or_default(), path.clone(), "Renaming")
+            }
         };
-        let now = location(&folder);
-        if now != edit.location {
-            let entry = match &edit.draft {
-                Draft::New { .. } => folder.join("new"),
-                Draft::Rename(path) => root.join(path),
-            };
-            let real = outside_root(&entry, &root);
+        let now = panel.location(&folder);
+        let changed = panel.edit.as_ref()?.location != now;
+        let real = changed.then(|| panel.outside(&entry)).flatten();
+        let edit = panel.edit.as_mut()?;
+        if changed {
             let shown = match (&edit.draft, &real) {
                 (Draft::New { .. }, Some(real)) => real.parent().map(Path::to_path_buf),
                 (_, real) => real.clone(),
@@ -1955,7 +2132,7 @@ impl AppState {
         let holds_root = self.folder.as_ref().is_some_and(|panel| {
             target
                 .as_ref()
-                .is_some_and(|(path, _)| holds_root(&panel.root.join(path), &panel.root))
+                .is_some_and(|(path, _)| panel.holds_root(path))
         });
         self.opener = Some(Control::FolderTree);
         self.modal = Some(Modal::FolderMenu(Menu {
@@ -2016,7 +2193,9 @@ impl AppState {
     /// it is missing, when the caller falls back to the launch directory.
     pub(crate) fn folder_save_root(&self) -> Option<PathBuf> {
         let panel = self.folder.as_ref()?;
-        (panel.root_message().is_none() && panel.root.is_dir()).then(|| panel.root.clone())
+        // The dialog says it of a server's folder that is not there.
+        let is_there = panel.there.is_some() || panel.root.is_dir();
+        (panel.root_message().is_none() && is_there).then(|| panel.root.clone())
     }
 
     /// Shift+F10: the menu for the selected row, just below it.
@@ -2096,7 +2275,7 @@ impl AppState {
                     1 => self.folder_begin_new(target, true),
                     2 => self.folder_begin_rename(target),
                     3 => self.folder_begin_delete(target),
-                    _ => self.folder_refresh(),
+                    _ => return self.folder_refresh(),
                 }
             }
             Command::Cancel => {
@@ -2257,7 +2436,7 @@ impl AppState {
                 Command::NewFolderDirectory => self.folder_begin_new(None, true),
                 Command::RenameFolderEntry => self.folder_begin_rename(None),
                 Command::DeleteFolderEntry => self.folder_begin_delete(None),
-                Command::RefreshFolderPanel => self.folder_refresh(),
+                Command::RefreshFolderPanel => return Some(self.folder_refresh()),
                 Command::WidenFolderPanel | Command::NarrowFolderPanel => {
                     if let Some(width) = panel.effective_width(columns) {
                         let width = if command == Command::WidenFolderPanel {
@@ -2298,10 +2477,7 @@ impl AppState {
                     self.open_folder_options();
                     None
                 }
-                Some(Control::FolderRetry) => {
-                    self.folder_refresh();
-                    None
-                }
+                Some(Control::FolderRetry) => self.folder_refresh(),
                 Some(Control::FolderCollapse) => {
                     if let Some(panel) = &mut self.folder {
                         panel.set_collapsed(true);
@@ -2419,7 +2595,7 @@ impl AppState {
                 panel.set_expanded(&path, !expanded);
                 None
             }
-            Kind::File => Some(Intent::Editor(Action::Open(panel.root.join(path)))),
+            Kind::File => Some(Intent::Editor(panel.open(&path)?)),
             Kind::Special => {
                 self.message(&format!("{name} is not a regular file."));
                 None
@@ -2427,14 +2603,23 @@ impl AppState {
         }
     }
 
-    /// Refresh: list the tree again, or retry a missing root.
-    fn folder_refresh(&mut self) {
+    /// Refresh: list the tree again, or retry a missing root. A panel that
+    /// shows nothing because its server is not connected connects it.
+    fn folder_refresh(&mut self) -> Option<Intent> {
         let Some(panel) = self.folder.as_mut() else {
             self.message(NOT_FOLDER);
-            return;
+            return None;
         };
-        panel.refresh();
         self.dirty = true;
+        if let Some(server) = panel.unconnected_server() {
+            return Some(Intent::Editor(Action::Reconnect(server.clone())));
+        }
+        if let Some(message) = panel.not_connected() {
+            self.message(&message);
+            return None;
+        }
+        panel.refresh();
+        None
     }
 
     fn open_folder_options(&mut self) {
@@ -2491,7 +2676,7 @@ impl AppState {
                         panel.set_show_buttons(show);
                     }
                 }
-                Control::FolderOptionsRefresh => self.folder_refresh(),
+                Control::FolderOptionsRefresh => return self.folder_refresh(),
                 _ => self.close_folder_options(),
             },
             Command::Cancel => self.close_folder_options(),
