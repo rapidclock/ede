@@ -1014,6 +1014,12 @@ fn open_in_a_session_on_a_server() {
     fs::write(desk.here().join("todo.txt"), "here\n").unwrap();
     let mut ede = desk.start();
     open(&mut ede, &desk, "notes.txt");
+    ede.command(Command::FollowFile);
+    ede.sees("todo.txt");
+    let expected = "On this computer. The file is followed in a new local Session.";
+    assert_eq!(ede.first_line(), expected);
+    ede.press(KeyCode::Esc);
+    ede.has_closed();
     ede.command(Command::Open);
     ede.sees("todo.txt");
     let expected = "On this computer. A file opens in a new local Session.";

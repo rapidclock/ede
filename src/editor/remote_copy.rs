@@ -231,11 +231,8 @@ impl Coordinator {
         self.reload_tab_as(tab, path, charge)?;
         // Results and highlights for the downloaded text no longer apply.
         self.search.stream_promoted(tab);
-        if self.tab.screen.tab == Some(tab) {
-            self.tab.screen.message = match self.file_server(tab) {
-                Some(server) => format!("Loading the file from {}", server.name),
-                None => "Loading local copy".into(),
-            };
+        if self.tab.screen.tab == Some(tab) && self.file_server(tab).is_none() {
+            self.tab.screen.message = "Loading local copy".into();
         }
         Ok(self
             .tabs

@@ -1452,7 +1452,8 @@ mod tests {
         };
         for mib in [1, 64] {
             let line = b"The quick brown fox jumps over the lazy dog, 0123456789 again.\n\n";
-            there.remote.write("file", &line.repeat(mib << 14));
+            let text = line.repeat(mib << 14);
+            there.remote.write("file", &text);
             let (mut opens, mut saves) = (Vec::new(), Vec::new());
             for _ in 0..5 {
                 let start = Instant::now();
@@ -1463,6 +1464,7 @@ mod tests {
                 saved(&there.save(&mut document));
                 saves.push(start.elapsed().as_millis());
             }
+            assert!(there.read("file") == [b"xxxxx".as_slice(), &text].concat());
             opens.sort_unstable();
             saves.sort_unstable();
             println!("{mib} MiB: open {opens:?} ms, save {saves:?} ms");

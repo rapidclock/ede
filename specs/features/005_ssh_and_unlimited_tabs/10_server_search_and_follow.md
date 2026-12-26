@@ -137,7 +137,9 @@ the local one does for its limit.
 A new entry in the **Streams** menu, under **Follow File…**. Follow File
 keeps meaning this computer in every Session; used in a server's Session
 it opens the follower in a new local Session, with the first line `On this
-computer. The file is followed in a new local Session.`
+computer. The file is followed in a new local Session.` This part was
+built in [stage 07](07_server_files.md#what-works-as-it-does-locally).
+Stage 10 changes nothing about it, and check C14 repeats it.
 
 ```text
 ┌ Follow Remote File ──────────────────────────────────────────────────┐

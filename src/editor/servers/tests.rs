@@ -671,6 +671,72 @@ fn tabs_move_between_sessions_of_one_server() {
     assert_eq!(window.move_group_to(first, group), "");
     window.act(Action::SelectSession(first));
     assert_eq!(window.tabs(), ["other.txt", "notes.txt", "Untitled 2"]);
+    // What was untitled is saved where it is now.
+    let draft = setup.remote.path("draft.txt");
+    window.act(Action::Switch(window.tab("Untitled 2")));
+    window.save(Some(&draft));
+    assert_eq!(window.message(), "Saved draft.txt to web1");
+    assert_eq!(fs::read(&draft).unwrap(), b"draft");
+    window.close();
+}
+
+/// C13: an address over HTTP moves to a session on a server and back, by itself
+/// and with its group. Another window cannot move it.
+#[test]
+fn an_address_moves_to_a_session_on_a_server() {
+    use crate::remote::{Policy, Request, Url, test_server};
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    let route = test_server::Route::ok("/page.txt", None, b"page\n");
+    let pages = test_server::Server::http(vec![route]);
+    let mut window = setup.window();
+    let local = window.session();
+    window.open(&[&notes]);
+    let on_server = window.session();
+    window.act(Action::SelectSession(local));
+    window.act(Action::OpenUrl(Box::new(Request {
+        url: Url::parse(&pages.url("127.0.0.1", "/page.txt")).unwrap(),
+        policy: Arc::new(Policy {
+            enabled: true,
+            http: true,
+            domains: vec!["127.0.0.1".into()],
+            ..Policy::default()
+        }),
+        env_proxy: false,
+        validators: Default::default(),
+    })));
+    window.until("not downloaded", |window| {
+        let stream = window.local.tab.screen.stream.as_ref();
+        stream.is_some_and(|stream| stream.stopped)
+    });
+    let mut other = setup.window();
+    other.act(Action::SelectSession(local));
+    let theirs = other.tabs();
+    let refused = "Cannot move a live stream";
+    assert_eq!(other.move_to(on_server, &[&theirs[0]]), refused);
+    other.close();
+
+    let group = window.group(&["page.txt"]);
+    assert_eq!(window.move_group_to(on_server, group), "");
+    window.act(Action::SelectSession(on_server));
+    assert_eq!(window.tabs(), ["page.txt", "notes.txt"]);
+    window.place(&["page.txt"], PlaceTo::Ungrouped);
+    assert_eq!(window.move_to(local, &["page.txt"]), "");
+    window.act(Action::SelectSession(local));
+    assert_eq!(window.move_to(on_server, &["page.txt"]), "");
+    window.act(Action::SelectSession(on_server));
+    let page = window.tab("page.txt");
+    window.act(Action::Switch(page));
+    let saved = setup.remote.path("saved.txt");
+    window.told();
+    window.act(Action::SaveRemoteCopy(page, saved.clone()));
+    window.until("not saved", |window| window.local.export.is_none());
+    assert_eq!(window.told(), ["Saved saved.txt to web1"]);
+    assert_eq!(window.message(), "Opening saved.txt from web1…");
+    window.settled();
+    assert_eq!(window.message(), "Saved saved.txt to web1");
+    assert_eq!(window.text(), "page\n");
+    assert_eq!(fs::read(&saved).unwrap(), b"page\n");
     window.close();
 }
 

@@ -78,6 +78,12 @@ left and right edges; the highlight bar and the rule run from edge to edge.
 A box of 40 columns or fewer has no padding, because it needs every cell
 for its buttons.
 
+The **Open** dialog for this computer has the same padding, with the
+same rule for a small box. Save As, Save Copy to This Computer, Follow
+File and Export Retained Copy keep the edges of 0.4.0. The background of
+an error in these dialogs goes from edge to edge and covers only the rows
+that its text needs.
+
 ### Step 1: pick a server or type an address
 
 ```text
@@ -372,6 +378,8 @@ the server. The old file stays whole until the new one is complete.
   an untitled Tab and an HTTP(S) Tab alike. The dialog is the Save As
   dialog of 0.4.0 listing the server, with the **Server** row and no
   Change button. It keeps the edges of 0.4.0 (no padding).
+- Save As of an HTTP(S) Tab there says `Saved saved.txt to web1`. The
+  Tab is a file of the server then, and its text comes from there.
 - An existing name is refused as today. Whether a name exists is always
   asked of the server (`LSTAT`); ede never decides it by comparing names,
   so a server that ignores capital letters is handled by its own answer.
@@ -496,18 +504,23 @@ The check runs before every save over an existing file.
   - a Tab of a file on this computer moves only to a local Session:
     `todo.txt is on this computer and cannot move to a Session on web1`;
   - untitled Tabs move to any Session;
-  - **HTTP(S) Tabs do not move between Sessions.** The move is refused
-    with `Cannot move a live stream`, as in 0.4.0. The first text of this
-    stage, and the approved rule, say that they move to any Session.
-    That is not built;
+  - HTTP(S) Tabs move to any Session, from the window that has the
+    connection to the address. Until the first text is there, and while
+    the Tab is being saved or exported, the move is refused with `Tab
+    busy. Retry Move when ready.` The cached copy goes with the Tab,
+    also one that is still being written. From another window the move
+    is refused with `Cannot move a live stream`;
+  - Tabs of piped input and followed files do not move: `Cannot move a
+    live stream`, as in 0.4.0;
   - a group moves only when every Tab in it may; the text names the first
-    Tab that may not.
+    Tab that may not. A group with an HTTP(S) Tab can move.
 - **HTTP(S) Tabs in a server's Session** are fetched from this computer,
   never through the server: `http://localhost` there means this computer.
 - **Export Retained Copy** in a server's Session writes to this computer.
-- **Follow File** in a server's Session is as in a local one **until
-  stage 10**: it follows a file of this computer, and the follower is a
-  Tab of the server's Session. Stage 10 opens it in a new local Session.
+- **Follow File** means this computer in every Session. In a server's
+  Session its dialog has the first line `On this computer. The file is
+  followed in a new local Session.` The follower opens in a new local
+  Session. A file that can not be followed leaves no Session.
 
 ## Connections
 
@@ -658,9 +671,9 @@ Added when the stage was built:
   down, and resolves an uncertain save.
 - Stage 09 adds Open Folder to both steps, record kind `8` and the home
   folder for `ssh://web1`.
-- Stage 10 gives the step-2 dialog a Follow button, opens Follow File of
-  a server's Session in a new local Session, and takes `--follow
-  ssh://…`.
+- Stage 10 gives the step-2 dialog a Follow button and takes `--follow
+  ssh://…`. Follow File of a server's Session already opens in a new
+  local Session.
 - Stage 11 replaces `Press Enter to connect` with the Reconnect button.
 
 ## Implementation notes and amendments
@@ -671,23 +684,24 @@ user has not seen them.** The body above is corrected and says what is
 built.
 
 No approved rule and no decision of the user is changed in its text.
-Three [approved rules](overview.md#approved-rules) read differently from
-what is built, and are named here for the user. Decision 12 of the user
-has the words of the second one:
+One [approved rule](overview.md#approved-rules) reads differently from
+what is built, and is named here for the user:
 
-- "Untitled Tabs and HTTP(S) Tabs can sit in, and move to, any Session."
-  HTTP(S) Tabs can sit in any Session. They do not move: the move is
-  refused with `Cannot move a live stream`, as in 0.4.0. See
-  [What works as it does locally](#what-works-as-it-does-locally).
-- "Open, Open Remote and the dialogs that belong to them have one blank
-  cell inside their left and right edges." Only the two steps of Open
-  Remote have it, and not in a box of 40 columns or fewer. Open, Save As
-  and Save Copy to This Computer have the edges of 0.4.0. The first text
-  of this stage asked for the padding in Open Remote only.
 - "Files with ACLs, several hard links or special permissions are
   refused as locally, checked with a read-only command first." An ACL is
   not seen on a server whose `ls` is that of BusyBox, and a save there
   drops it.
+
+Two other rules are built as approved:
+
+- "Untitled Tabs and HTTP(S) Tabs can sit in, and move to, any Session."
+  See [What works as it does locally](#what-works-as-it-does-locally).
+- "Open, Open Remote and the dialogs that belong to them have one blank
+  cell inside their left and right edges" (also decision 12). Open and
+  the two steps of Open Remote have it. Save As, Save Copy to This
+  Computer, Follow File and Export Retained Copy keep the edges of
+  0.4.0. The user was told on 2026-12-24 that the rule is read with
+  this scope.
 
 ### Opening
 
@@ -736,6 +750,12 @@ has the words of the second one:
 - **Small windows.** A box that is too short drops the Server row, and
   `[Change]` moves to the buttons. A box of 40 columns or fewer has no
   padding. The first text had no small window.
+- **Open has the padding too.** The first text asked for it in Open
+  Remote only. Save As, Save Copy to This Computer, Follow File and
+  Export Retained Copy keep the edges of 0.4.0 (`picker_padding` in
+  [`src/ui.rs`](../../../src/ui.rs)).
+- **The background of an error** goes from edge to edge and covers only
+  the rows that its text needs. The first text did not say.
 - **Tab goes from the list to Path, then to `[Change]`.** The first text
   did not give the order.
 - **A held press on `[Cancel]` or `[Change]` works** when a list arrives
@@ -771,10 +791,15 @@ has the words of the second one:
   that allows only file transfer. The first text had two cases.
 - **Step 9 also compares owner and group**, and a file that looks
   different is a conflict. The first text gave no result for that.
-- **One lock file for all servers.** The first text said so, but not
-  what follows: a server that stops answering at step 8 holds up the
-  saves on other servers for up to 60 seconds. Saves on this computer
-  are not held up.
+- **One lock file for all servers of a profile.** The first text said
+  so, but not what follows. A server that stops answering at step 8
+  holds up the last steps of saves to other servers, in other Instances
+  with the same profile, for at most 60 seconds. It never holds up a
+  save on this computer. Known and left as it is. Why: a lock for each
+  server would need to know when two names lead to the same computer.
+- **Save As of an HTTP(S) Tab** in a server's Session says `Saved
+  saved.txt to web1`. The first text gave no words, and the words of
+  0.4.0 spoke of a local copy.
 - **The paths of unfinished files** are kept for each server by the
   Instance, not by the Connection, which is gone by then.
 - **A save on a server reserves its path in the catalog** like a local
@@ -796,13 +821,19 @@ has the words of the second one:
 - **More texts:** `The file on web1 has the same text` for a refresh
   that finds the same text, `Changed on web1; local edits preserved`
   for a Tab with edits, `Refreshed from web1`.
-- **HTTP(S) Tabs can not be moved between Sessions.** See the approved
-  rules above. Why it is so: the move of 0.4.0 refuses every Tab that
-  is not a file or an untitled Tab, and this stage did not change it.
-- **Follow File in a server's Session.** The first text did not say
-  what it does before stage 10. Built: it is not disabled. It follows a
-  file of this computer in a Tab of the server's Session. **Export
-  Retained Copy** writes to this computer.
+- **HTTP(S) Tabs move to any Session.** 0.4.0 refused the move with
+  `Cannot move a live stream`. Stage 07 allows it, as the approved rule
+  says. Built with limits that the first text did not have: only the
+  window that has the connection moves the Tab, and a Tab without its
+  first text, or one that is being saved, answers `Tab busy. Retry Move
+  when ready.` The cached copy is found by the Tab, not by its place,
+  so that it goes along
+  ([`remote_cache.rs`](../../../src/editor/shared/remote_cache.rs)).
+- **Follow File in a server's Session** opens the follower in a new
+  local Session, with its first line. The first text left this to stage
+  10. Why here: a followed file of this computer in a server's Session
+  would break the rule that a Session has the files of one computer.
+  **Export Retained Copy** writes to this computer.
 
 ### Connections
 
@@ -849,7 +880,7 @@ has the words of the second one:
 
 Status: implemented on `stage/server_files` at `0.5.0-dev.7`, based on
 `9ec6e2c` of `feat/ssh-and-unlimited-tabs`. This text was compared with
-the code at `cedf386`.
+the code at `f2fa22a`.
 
 The checks ran on Linux with OpenSSH_9.6p1. The results and the planted
 faults are the implementer's. For this record the text was compared with
@@ -859,8 +890,8 @@ the code and the tests were read, not run again.
 
 "document" is `mod tests` of
 [`src/document/server.rs`](../../../src/document/server.rs). "files",
-"sftp", "loss", "address", "command" and "connections" are `mod tests`
-of the files of that name in `src/ssh/`. "editor" is
+"sftp", "loss", "address", "command", "connect" and "connections" are
+`mod tests` of the files of that name in `src/ssh/`. "editor" is
 [`src/editor/servers/tests.rs`](../../../src/editor/servers/tests.rs),
 "dialogs" is
 [`src/runtime/server_files.rs`](../../../src/runtime/server_files.rs),
@@ -872,33 +903,33 @@ none. The server of a test is this computer.
 
 | Check | Tests, and what has none |
 | --- | --- |
-| C1 | document: `a_file_comes_and_goes_with_every_byte` (0 bytes, 1 byte, 64 KiB ± 1, about 3 MB, a byte-order mark, CRLF, the permissions, nothing left), `a_save_is_the_start_of_the_next`. files: `files_of_every_size_arrive_whole` (up to 20 MB). editor: `a_file_of_a_server_opens_and_is_saved_there`. dialogs: `open_remote_opens_a_file_that_is_saved_there` (step 1, step 2), `open_remote_takes_an_address`. **Without a test:** that a file of 64 MiB comes back with every byte. The ignored `how_long_files_take` opens and saves one, and looks only at whether the save succeeded. |
-| C2 | editor: `a_file_of_a_server_opens_and_is_saved_there` (a new Session, then a Tab in it, and the open file gets the focus, also by a link to it), `a_file_that_does_not_open_leaves_no_session`, `a_login_that_fails_leaves_no_session`, `a_local_file_opens_in_a_new_local_session`, `closing_a_tab_that_loads_cancels_it`. dialogs: `a_login_for_the_dialog` (a login that is given up), `open_in_a_session_on_a_server`. An HTTP(S) address in a server's Session: `a_launch_with_the_files_of_a_server`, at launch only. **Without a test:** from a Session on web1, a file on another server; an HTTP(S) address that is typed in the dialog in a server's Session. |
-| C3 | address: `an_address_is_taken_as_it_is_typed`, `what_is_wrong_with_an_address_is_said`. dialogs: `open_remote_takes_an_address`, `open_remote_with_http_turned_off`. **Without a test of this stage:** that `-l` and `-p` reach `ssh` only when typed. The address keeps nothing for what was not typed, and connections: `what_was_typed_tells_servers_apart` logs in with and without them. |
+| C1 | document: `a_file_comes_and_goes_with_every_byte` (0 bytes, 1 byte, 64 KiB ± 1, about 3 MB, a byte-order mark, CRLF, the permissions, nothing left), `a_save_is_the_start_of_the_next`. files: `files_of_every_size_arrive_whole` (up to 20 MB). editor: `a_file_of_a_server_opens_and_is_saved_there`. dialogs: `open_remote_opens_a_file_that_is_saved_there` (step 1, step 2), `open_remote_takes_an_address`. The ignored `how_long_files_take` opens and saves a file of 64 MiB five times and compares every byte; it was run by hand. |
+| C2 | editor: `a_file_of_a_server_opens_and_is_saved_there` (a new Session, then a Tab in it, and the open file gets the focus, also by a link to it), `a_file_that_does_not_open_leaves_no_session`, `a_login_that_fails_leaves_no_session`, `closing_a_tab_that_loads_cancels_it`, `a_file_on_another_server_opens_in_a_session_of_its_own` (a new Session each time, one login for the other server), `a_local_file_opens_in_a_new_local_session` (also Follow File, and a file that can not be followed leaves no Session). dialogs: `a_login_for_the_dialog` (a login that is given up), `open_in_a_session_on_a_server`. An HTTP(S) address in a server's Session: `a_launch_with_the_files_of_a_server` at launch, `a_page_in_a_session_on_a_server` typed in the dialog. |
+| C3 | address: `an_address_is_taken_as_it_is_typed`, `what_is_wrong_with_an_address_is_said`. dialogs: `open_remote_takes_an_address`, `open_remote_with_http_turned_off`. connect: `the_user_and_the_port_are_arguments_only_when_typed` (`-l` and `-p`). connections: `what_was_typed_tells_servers_apart` logs in with and without them. |
 | C4 | `startup_takes_the_files_of_one_server` ([`src/lib.rs`](../../../src/lib.rs): the three refused mixes, a bad address, an address without a path, `--follow`). dialogs: `a_launch_with_the_files_of_a_server` (two files and an HTTP address, one login). terminal: `ssh_addresses_open_at_launch`. No `ssh` without an address: editor: `a_session_that_comes_back_waits_for_the_user`; dialogs: `a_tab_that_is_not_connected`. **Without a test:** piped input together with an address. |
 | C5 | document: `a_file_that_changed_is_a_conflict` (seven changes, among them the same size at the same time). editor: `a_file_that_changed_on_the_server_is_a_conflict` (the choices). |
 | C6 | document: `a_save_can_be_cut_at_every_step`, `a_file_is_never_missing_during_a_save`, `a_swap_without_an_answer_is_uncertain`, `a_save_that_fails_leaves_nothing`, `an_open_can_be_cut_at_every_step`, `a_save_ends_with_the_service`, `a_fetched_file_that_nobody_wants_goes`. files: `an_unfinished_file_is_removed_at_the_next_login` (without a Tab), `stopping_and_ending_leave_nobody_waiting`. |
-| C7 | document: `a_file_that_would_lose_something_is_not_replaced` (a second hard link and the set-group-ID bit, with and without commands; an ACL on Linux), `no_clear_answer_about_a_file_refuses_the_save`, `an_extended_attribute_is_not_looked_at` (Linux). loss: `the_start_of_a_line_is_read` (lines of GNU, BusyBox, macOS and FreeBSD, and of OpenSSH's listing), `an_access_list_is_seen`, `a_second_name_is_seen_with_and_without_commands`, `an_access_list_of_a_real_file_is_seen_by_commands_only` (on macOS with two extended attributes), `an_answer_of_another_form_is_no_answer`, `a_path_is_only_a_path`. command: `a_word_is_quoted_for_the_shell`. **Without a test:** a folder of 50,001 entries on a file-transfer-only login; a server whose listing lines have another form (only the parser sees such lines); the set-user-ID and the sticky bit; a real BusyBox. The macOS cases run only on a Mac. |
+| C7 | document: `a_file_that_would_lose_something_is_not_replaced` (a second hard link, the set-user-ID bit, the set-group-ID bit and both together, with and without commands; an ACL on Linux), `no_clear_answer_about_a_file_refuses_the_save`, `an_extended_attribute_is_not_looked_at` (Linux). loss: `the_start_of_a_line_is_read` (lines of GNU, BusyBox, macOS and FreeBSD, and of OpenSSH's listing), `an_access_list_is_seen`, `a_second_name_is_seen_with_and_without_commands`, `an_access_list_of_a_real_file_is_seen_by_commands_only` (on macOS with two extended attributes), `an_answer_of_another_form_is_no_answer`, `a_path_is_only_a_path`. command: `a_word_is_quoted_for_the_shell`. **Without a test:** a folder of 50,001 entries on a file-transfer-only login; a server whose listing lines have another form (only the parser sees such lines); the sticky bit; a real BusyBox. The macOS cases run only on a Mac. |
 | C8 | document: `a_link_stays_and_a_link_that_moved_is_a_conflict`. |
 | C9 | document: `a_file_keeps_its_name` (a leading `-`, blanks, a quote, a line break, `%20?#`, and on Linux bytes that are not UTF-8), `a_save_to_a_new_name_takes_no_other_file` (capital letters, or skipped). files: `a_folder_lists_its_names_and_nothing_else`. dialogs: `a_folder_of_a_server_in_pages` (a name that is no text, from the list). **Without a test on Linux:** the case of capital letters. |
-| C10 | document: `a_save_to_a_new_name_takes_no_other_file` (also a name that appears during the save). files: `a_new_file_takes_no_name_that_is_there`. editor: `save_as_makes_a_file_on_the_server` (a server Tab and an untitled Tab), `save_copy_writes_a_file_here`. dialogs: `save_as_on_a_server`, `a_copy_on_this_computer`. **Without a test:** Save As of an HTTP(S) Tab in a server's Session. |
+| C10 | document: `a_save_to_a_new_name_takes_no_other_file` (also a name that appears during the save). files: `a_new_file_takes_no_name_that_is_there`. editor: `save_as_makes_a_file_on_the_server` (a server Tab and an untitled Tab), `save_copy_writes_a_file_here`. dialogs: `save_as_on_a_server`, `a_copy_on_this_computer`, `a_page_in_a_session_on_a_server` (Save As of an HTTP(S) Tab, `Saved saved.txt to web1`, and a Save after it). |
 | C11 | document: `a_server_without_a_swap_in_one_step_keeps_its_file`. files: `a_server_that_can_do_less_says_so`. sftp: `the_greeting_tells_what_a_server_can_do`. |
-| C12 | editor: `a_change_on_the_server_reaches_the_tab_on_screen`. document: `a_changed_file_is_read_again`. |
-| C13 | editor: `tabs_move_between_sessions_of_one_server` (one Tab, several, a group). catalog: `a_file_moves_only_within_its_computer`, `a_group_with_a_file_stays_with_its_computer`. address: `servers_are_the_same_by_what_was_typed`. **Without a test, and not built:** an HTTP(S) Tab that moves. |
-| C14 | connections: `a_server_has_one_connection_until_nobody_needs_it`, `what_was_typed_tells_servers_apart`. editor: `the_last_session_ends_the_connection`, `another_instance_has_its_own_connection`. **Without a test:** that a Connection stays for a Session that only another Instance shows. |
-| C15 | files: `a_server_that_answers_nonsense_is_left` (300 KiB, an unknown number, a wrong type), `a_server_that_answers_nothing_is_left` (0.3 seconds for the 60), `the_words_of_a_server_are_made_safe`, `files_of_every_size_arrive_whole` (a size that is not the size that is there). sftp: `an_answer_that_does_not_fit_is_not_understood`, `the_answer_is_told_from_text`, `answers_come_back_in_any_order_and_in_pieces`, `a_limited_number_waits_at_a_time`. document: `a_file_that_changes_while_it_is_read_is_read_again`, `a_big_file_that_is_no_text_is_refused_soon`, `only_a_text_that_can_be_read_opens`. **Without a test:** a listing with `../x` or an empty name (no real server sends one; the names are left out in `list` of `src/ssh/files.rs`); that nothing is written outside the `work` folder. |
-| C16 | `a_sleep_changes_nothing_in_a_file_of_a_server` ([`src/editor/session/rest/tests.rs`](../../../src/editor/session/rest/tests.rs): a sleep after every step, with carets, Replace All, undo, a change on the server and a save). editor: `replace_all_changes_the_files_of_a_server`, a group in `tabs_move_between_sessions_of_one_server`. dialogs: `text_is_copied_between_computers` (both ways, and a pin). **Without a test of a server Tab:** highlighting, Go To, Find across the Session without Replace. |
+| C12 | editor: `a_change_on_the_server_reaches_the_tab_on_screen` (within 7 seconds; only the Tab on screen is among the watched files; a Tab with edits keeps them). document: `a_changed_file_is_read_again`. |
+| C13 | editor: `tabs_move_between_sessions_of_one_server` (one Tab, several, a group). catalog: `a_file_moves_only_within_its_computer`, `a_group_with_a_file_stays_with_its_computer`. address: `servers_are_the_same_by_what_was_typed`. `an_address_moves_to_another_session` ([`src/editor/polling.rs`](../../../src/editor/polling.rs): an HTTP(S) Tab is refused as busy before its first text, then moves and comes back with its text, its checks and its cached copy, also after a restart). editor: `an_address_moves_to_a_session_on_a_server` (to a server's Session and back, with its group and by itself, and the refusal in a window that does not have the connection). |
+| C14 | connections: `a_server_has_one_connection_until_nobody_needs_it`, `what_was_typed_tells_servers_apart`. editor: `the_last_session_ends_the_connection` (one login for two Sessions; the server has one connection less within 5 seconds after the last one closed), `another_instance_has_its_own_connection` (two logins; the second Instance saves after the first one quit, without a new login). **Without a test:** that a Connection stays for a Session that only another Instance shows. |
+| C15 | files: `a_server_that_answers_nonsense_is_left` (300 KiB, an unknown number, a wrong type), `a_server_that_answers_nothing_is_left` (0.3 seconds for the 60), `the_words_of_a_server_are_made_safe`, `files_of_every_size_arrive_whole` (a size that is not the size that is there). sftp: `an_answer_that_does_not_fit_is_not_understood`, `the_answer_is_told_from_text`, `answers_come_back_in_any_order_and_in_pieces`, `a_limited_number_waits_at_a_time`. document: `a_file_that_changes_while_it_is_read_is_read_again`, `a_big_file_that_is_no_text_is_refused_soon`, `only_a_text_that_can_be_read_opens`. files: `a_name_stays_in_its_folder` (an empty name, `.`, `..`, `../x`, a name with `/` or a NUL). **Without a test:** a stand-in server that sends such a listing (no real server sends one; the test asks the rule that `list` uses); that nothing is written outside the `work` folder. |
+| C16 | `a_sleep_changes_nothing_in_a_file_of_a_server` ([`src/editor/session/rest/tests.rs`](../../../src/editor/session/rest/tests.rs): a sleep after every step, with carets, Replace All, undo, a change on the server and a save). editor: `replace_all_changes_the_files_of_a_server`, a group in `tabs_move_between_sessions_of_one_server`. dialogs: `text_is_copied_between_computers` (both ways, and a pin). terminal: `ssh_addresses_open_at_launch` (highlighting). **Without a test of a server Tab:** Go To, Find across the Session without Replace. |
 | C17 | `server_sessions_round_trip`, `a_server_session_without_a_usable_server_is_refused` ([`src/recovery/catalog/codec.rs`](../../../src/recovery/catalog/codec.rs)). catalog: `a_session_shows_its_server_after_its_name`, `ede_0_4_refuses_a_server_session`, `a_relative_path_is_refused`, `a_local_session_is_written_as_before`, `a_change_here_leaves_the_same_path_there_alone`. address: `a_target_that_is_gone_gives_nothing_to_log_in_to`. connections: `a_target_that_is_gone_starts_no_ssh` (also the plain host name). dialogs: `a_session_whose_target_is_gone`. **Without a test of this stage:** the whole catalog at rest in the 0.4.x form; the test looks at the kind of one record, and the form at rest is [stage 02](02_saved_tab_list.md#validation-record)'s. |
-| C18 | dialogs: `open_remote_lists_the_servers` (100, 60 and 40 columns), `open_remote_without_servers_asks_for_an_address`, `open_remote_takes_an_address`, `open_remote_with_http_turned_off`, `a_path_on_a_server`, `change_goes_back_to_the_servers`, `a_login_for_the_dialog`, `a_list_that_is_slow` (`Reading…`), `a_folder_that_is_not_there_any_more`, `a_folder_with_very_many_files`, `save_as_on_a_server`, `a_copy_on_this_computer`, `open_in_a_session_on_a_server`, `the_files_of_a_server_in_a_small_window`, `a_folder_of_a_server_in_pages`, `save_copy_in_the_menu`. |
+| C18 | dialogs: `open_remote_lists_the_servers` (100, 60 and 40 columns), `open_remote_without_servers_asks_for_an_address`, `open_remote_takes_an_address`, `open_remote_with_http_turned_off`, `a_path_on_a_server`, `change_goes_back_to_the_servers`, `a_login_for_the_dialog`, `a_list_that_is_slow` (`Reading…`), `a_folder_that_is_not_there_any_more`, `a_folder_with_very_many_files`, `save_as_on_a_server`, `a_copy_on_this_computer`, `open_in_a_session_on_a_server`, `the_files_of_a_server_in_a_small_window`, `a_folder_of_a_server_in_pages`, `save_copy_in_the_menu`. Open's padding and the background of an error: `picker_layout_has_message_row_rule_and_right_aligned_buttons`, `picker_messages_style_errors_and_notes` ([`src/ui.rs`](../../../src/ui.rs)). **Without a test:** that the background of an error of several rows ends with its text. |
 | C19 | terminal: `ssh_server_file_is_opened_from_the_menu_and_saved`, `ssh_addresses_open_at_launch`. |
 | Until a later stage | editor: `a_session_that_comes_back_waits_for_the_user`, `a_save_connects_again`. dialogs: `a_tab_that_is_not_connected`, `a_server_whose_key_changed`. |
-| The lock | document: `two_instances_do_not_save_over_each_other`, `a_server_that_waits_holds_up_nothing_else`. editor: `a_save_here_does_not_wait_for_a_server`. **Without a test:** two servers in one profile. In the test each server has a profile, and so a lock file, of its own. |
+| The lock | document: `two_instances_do_not_save_over_each_other`, `a_server_that_waits_holds_up_nothing_else`. editor: `a_save_here_does_not_wait_for_a_server`. **Without a test:** two servers in one profile, where a server that stops answering at step 8 holds up the last steps of a save to the other for at most 60 seconds (known and left, see the notes). In the test each server has a profile, and so a lock file, of its own. |
 | Speed | document: `how_long_files_take`, ignored in ordinary runs. |
 | Regression | The tests of Open Remote File of 0.4.0 run under the new name in [`tests/terminal.rs`](../../../tests/terminal.rs) and `src/app.rs`. |
 
-Also without a test: the text `Insufficient disk space on web1`; Follow
-File and Export Retained Copy in a server's Session; a Tab's saved view
-in a server's Session.
+Also without a test: the text `Insufficient disk space on web1`; Export
+Retained Copy in a server's Session; a Tab's saved view in a server's
+Session.
 
 ### Planted faults
 
@@ -922,7 +953,16 @@ Run on 2026-12-26. Each fault was noticed by the tests named.
 
 ### Speed
 
-SPEED
+Recorded, not gated. Release build, median of 5 runs, OpenSSH 9.6p1 as
+the server on the same Linux machine with 4 cores (`how_long_files_take`,
+ignored in ordinary runs):
+
+| File | Open | Save |
+| --- | --- | --- |
+| 1 MiB | 4 ms | 23 ms |
+| 64 MiB | 137 ms | 306 ms |
+
+The save includes the full read of the server's file before it.
 
 ### Regression
 
