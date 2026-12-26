@@ -46,6 +46,9 @@ fn window(root: &Path, awake: usize) -> (Coordinator, Receiver<Event>) {
     let mut window = coordinator(options);
     let (events, seen) = sync_channel(4_096);
     window.events = events;
+    // These tests type into a tab right after they switched to it. A busy
+    // machine can take longer to load it than a user is kept waiting.
+    window.load_wait = crate::test_support::timeout();
     let profile = crate::recovery::Options {
         root: root.join("state"),
         ..Default::default()
