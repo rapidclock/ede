@@ -223,7 +223,7 @@ stays. ede does not replace a file that would lose something by it, and says why
 - a file with more than one name (hard links),
 - a file whose owner or group ede could not give to the new one,
 - a file with a set-user-ID, set-group-ID or sticky bit,
-- a file with an access control list,
+- a file with an access control list, or in a folder that gives one to new files,
 - any file for which the server gives no clear answer about these,
 - any file on a server that can not swap two files in one step.
 

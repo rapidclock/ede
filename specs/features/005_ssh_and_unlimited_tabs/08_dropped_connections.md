@@ -54,8 +54,10 @@ share its state.
   the last event of the Connection, `Dropped`, with the reason. An end
   that ede or the user asked for is `Ended` with Cancelled and is no
   drop.
-- A request is in flight and no byte arrives from the server for 60
+- The oldest request in flight has no answer, and no part of one, for 60
   seconds (stage 07).
+- A save that was given up at its last step has no answer after 5 seconds
+  (stage 07): ede ends the Connection.
 - The Connection's socket is gone when ede is about to run a command
   ([stage 05](05_ssh_settings.md#edes-ssh-folder)): no command could
   reach that `ssh` again.

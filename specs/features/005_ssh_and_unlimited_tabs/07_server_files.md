@@ -119,10 +119,16 @@ that its text needs.
   06](06_logging_in.md)) and shows step 2 at the user's home folder there.
   While it logs in the first line reads `Connecting to web1…`. Escape
   then only ends the login; the dialog stays, and a second Escape closes
-  it. A failure is shown from the first line on, in the error color, with
+  it. Another choice (a server of the list, or an edit of the address) ends
+  the login too, because it was for something else. A failure is shown from the first line on, in the error color, with
   the text of stage 06, and the dialog stays. A long reason is shown
   whole: it takes up to 3 rows and moves the list down. The next typed
   character takes it away.
+- An address stays on screen until ede knows whether it leads to a file:
+  `Connecting to web1…`, then `Opening report.csv from web1…`. So nothing
+  that is typed meanwhile goes into the file, and a wrong address can be
+  corrected. An error reads `Open NAME on web1: REASON`. The login stays for
+  the next try, until the dialog closes.
 - **Address** takes what could be typed at launch:
 
   | Typed | Result |
@@ -220,13 +226,17 @@ that its text needs.
   wait for their turn.
 - A file whose first piece is not text is refused at once, without
   reading the rest.
+- **Files named at launch** have no dialog that waits. When their login has
+  taken its time, and another Session is on screen or the Tab on screen has
+  unsaved changes, they open without taking the focus, and ede says
+  `NAME is open in its Session on web1`.
 - Then `Opened notes.txt from web1`, or `Opened notes.txt in a new Session
   on web1` when a Session was created.
 - A file that is already open in the Session gets the focus instead of a
   second Tab. Whether it is the same file is decided by the path the
   server reports for it, compared byte for byte.
-- Errors go to the status line as `Open NAME on web1: REASON`, with the
-  server's reason (`No such file`, `Permission denied`) or the words of a
+- Errors that come later than the dialog, and those of a launch, go to the
+  status line as `Open NAME on web1: REASON`, with the server's reason (`No such file`, `Permission denied`) or the words of a
   local open: `Cannot open this file type` for what is no regular file,
   `Cannot open binary file` for what is no text, and the local texts for
   a file that is too large.
@@ -308,12 +318,22 @@ the server. The old file stays whole until the new one is complete.
    web1`.
 4. **Write a new file beside it.** `OPEN` with create-and-fail-if-exists
    and mode 0600, named `.ede-save-XXXXXXXX` (8 random hexadecimal digits)
-   in the same folder. Write the text with up to 64 requests in flight,
-   each of 32 KiB.
+   in the same folder. Before the text is written ede looks at the empty
+   file:
+   - `FSTAT`: when others can use it, ede sets 0600 once more. When they
+     still can, and could not use the old file in that way, the save fails
+     with `unable to keep the new file private`.
+   - The check for an ACL of [Files ede does not
+     replace](#files-ede-does-not-replace), on the new file: a folder can
+     give one to every new file in it. `Save As required: the folder on web1
+     gives a new file an access list`.
+
+   Then the text, with up to 64 requests in flight, each of 32 KiB.
 5. **Give it the old file's permissions** (`FSETSTAT`), and its owner and
    group when they differ from the new file's. Read them back (`FSTAT`);
    when they are not as asked: `Save As required: unable to preserve
-   ownership or permissions`.
+   ownership or permissions`. A size other than that of the text is `web1
+   did not keep the whole text`.
 6. `fsync@openssh.com` when the server offers it, then `CLOSE`.
 7. **Check again.** ede takes a lock and keeps it through step 9, so that
    two Instances can not both pass this check for one file. A local save
@@ -324,22 +344,31 @@ the server. The old file stays whole until the new one is complete.
    network, and a server that stops answering must never hold up saves
    and renames of files on this computer, in this Instance or another.
    Renames on a server (stage 09) take the same lock. Then `REALPATH` and
-   `LSTAT` as in step 1: unchanged since step 1, else conflict. The lock
-   is released when step 9 ends or the Connection does; the 60-second
-   rule of [the SFTP client](#the-sftp-client) bounds that. A profile has
-   one such file for all servers. So a server that stops answering at
-   step 8 can hold up the saves on other servers, in every Instance of
-   the profile, for up to those 60 seconds.
+   `LSTAT` as in step 1: unchanged since step 1, else conflict. When the
+   old file's time is not clearly older than this save, its text is read and
+   compared once more: a second change in the same second leaves no other
+   sign. The lock is released when step 9 ends or the Connection does. Steps
+   7 to 9 together have 10 minutes, and each request has the 60 seconds of
+   [the SFTP client](#the-sftp-client). A profile has one such file for all
+   servers. So a server that stops answering at step 8 can hold up the saves
+   on other servers, in every Instance of the profile, for up to those 60
+   seconds.
 8. **Swap.** `posix-rename@openssh.com` of the new file onto the old path.
    This is the one step that changes the user's file.
 9. **Confirm.** `LSTAT` the path: a regular file of the size written, with
-   the permissions, the owner and the group asked. These values become
+   the permissions, the owner and the group asked. With another time than
+   the new file had, its text is read and compared. These values become
    what ede notes for the next save. The status line reads `Saved NAME to
-   web1`. A file that looks different is reported as a conflict.
+   web1`. A file that is another one is reported as an uncertain save: the
+   swap has happened, and somebody else was there after it.
 
 - A failure before step 8 leaves the user's file untouched. ede removes
   its new file and reports as a local save does (`Save failed: REASON`
   with the Save As offer).
+- **A save that is given up** (Discard, Quit) ends. Before step 8 nothing is
+  changed. From step 8 on, the answer is waited for 5 more seconds; then
+  the Connection is ended, because the server could otherwise still do what
+  nobody expects any more. The removal of the new file has 5 seconds too.
 - A failure at step 8 or 9 where ede can not tell whether the swap
   happened is reported as today's uncertain save; stage 08 resolves it
   after the reconnect by comparing the file. **Until stage 08**, the next
@@ -375,7 +404,11 @@ the server. The old file stays whole until the new one is complete.
 ```
 
 - In a server's Session, Save As saves on that server, for a server Tab,
-  an untitled Tab and an HTTP(S) Tab alike. The dialog is the Save As
+  an untitled Tab and an HTTP(S) Tab alike. What counts is the Session of
+  the Tab that is saved. Quit asks about the Tabs of every Session: it then
+  names the server (`… on web1`), and a Save As of such a Tab shows and uses
+  that server. For a Tab of a local Session, while a server's Session is on
+  screen, the first line ends with ` on this computer`. The dialog is the Save As
   dialog of 0.4.0 listing the server, with the **Server** row and no
   Change button. It keeps the edges of 0.4.0 (no padding).
 - Save As of an HTTP(S) Tab there says `Saved saved.txt to web1`. The
@@ -385,7 +418,9 @@ the server. The old file stays whole until the new one is complete.
   so a server that ignores capital letters is handled by its own answer.
   The preview shows the spelling the server lists. The dialog says
   `NAME: Destination exists. Enter a new name`.
-- Steps: as Saving, without steps 1, 2, 5 and 7. The folder's path is
+- Steps: as Saving, without steps 1, 2, 5 and 7. Of the two checks of step
+  4 only the mode is set once more, and nothing is refused: there is no old
+  file whose readers the new one could exceed. The folder's path is
   resolved first (`REALPATH`). The new file keeps mode
   0600, as a file made by a local Save As does. The swap is the plain
   `RENAME`, which fails when the name exists; ede also asks with `LSTAT`
@@ -551,6 +586,14 @@ The check runs before every save over an existing file.
   login (stage 06), the Session's name is followed by ` (key changed)` in
   the Sessions pane.
 
+- **What shares a login:** the same name, typed user and typed port, and
+  both ede targets or both not. An ede target that is gone and a plain host
+  of the same name can be two machines. Which Tabs can move between two
+  Sessions is still asked by the name, the user and the port alone, as the
+  approved text says.
+- A Connection that the dialog made is told as lost like any other, once a
+  Session uses it.
+
 ## The SFTP client
 
 - Version 3, written for ede in `src/ssh/sftp.rs`, synchronous, on the
@@ -563,10 +606,17 @@ The check runs before every save over an existing file.
   in its greeting. Stage 09 adds `MKDIR` and `RMDIR`.
 - At most 64 requests in flight. Every answer must carry the number of a
   request in flight and a type that fits it.
-- When a request is in flight and no byte arrives from the server for 60
-  seconds, the Connection is ended and counts as dropped (stage 08). A
-  file transfer program that hangs while the connection itself still
-  answers is not noticed by `ssh`.
+- When the oldest request in flight has no answer, and no part of one, for
+  60 seconds, the Connection is ended and counts as dropped (stage 08).
+  Answers to other requests do not count: a server must not be able to hold
+  up a save by answering something else. A file transfer program that hangs
+  while the connection itself still answers is not noticed by `ssh`.
+- A file is closed only after every request about it that was asked before.
+  A server can give the same handle to the next file, and a late `WRITE`
+  would then go into that one.
+- `ls`, `uname` and the test for commands have 30 seconds.
+- A listing that sends 1,000 names in a row which no file can have is given
+  up.
 - An answer longer than 256 KiB, an unknown number, a wrong type or a
   length that does not add up ends the Connection: `web1 sent an answer
   ede does not understand`.
@@ -789,8 +839,8 @@ Two other rules are built as approved:
   text named `+`, `.`, `@` and none.
 - **Commands without a usable answer** (stage 06) count like a login
   that allows only file transfer. The first text had two cases.
-- **Step 9 also compares owner and group**, and a file that looks
-  different is a conflict. The first text gave no result for that.
+- **Step 9 also compares owner and group.** The first text gave no result
+  for a file that is another one there.
 - **One lock file for all servers of a profile.** The first text said
   so, but not what follows. A server that stops answering at step 8
   holds up the last steps of saves to other servers, in other Instances
@@ -809,6 +859,59 @@ Two other rules are built as approved:
   with a line that says why. The first text said "only in a server's
   Session".
 - **New command id `save_copy`.**
+
+### After the reviews
+
+Two reviews of `0708fe0` by models that had not written the code (Claude
+Opus 5.6; the review by Claude Fable 5.2 follows after the merge). What
+they found, and what changed in the rules:
+
+- **A file is closed behind its requests.** Closing a file that was given up
+  could overtake a `WRITE` about it that still waited. The server then gave
+  the handle to the next file, which got that `WRITE`. The first text did
+  not say anything about the order (`ask_all` in
+  [`src/ssh/sftp.rs`](../../../src/ssh/sftp.rs)).
+- **60 seconds for the oldest request.** The first text ended a Connection
+  when "no byte arrives". A server that answers something else kept a save,
+  and the lock, waiting for ever. For the same reason steps 7 to 9 have 10
+  minutes together, and a save that is given up has 5 more seconds.
+- **The mode is looked at before the text is written.** A server can ignore
+  the mode of `OPEN`; the private text was open to others until step 5.
+- **The folder's ACL.** A new file can get an ACL from its folder, which the
+  old file did not have. That gave others access to the text. Such a save is
+  refused.
+- **The text is compared once more at step 7** when the old file is as young
+  as the save, and at step 9 when the time is another one. A second change
+  in one second left no sign.
+- **A file that is another one at step 9 is an uncertain save**, not a
+  conflict: the swap has happened. The first build said conflict.
+- **What shares a login** also asks whether the name is an ede target. After
+  a target was deleted, its Session could use the login of a host of the
+  same name.
+- **A login no longer removes a file that is being written.** The list of
+  unfinished files held those of running saves too; a second login to the
+  same server removed them.
+- **Save As and Quit about a Tab of another Session** showed the computer of
+  the Session on screen, and wrote to the one of the Tab.
+- **An address stays in the dialog until its file is found**, and the login
+  ends with another choice. In the first build the dialog closed at Enter.
+  The file came when the login was through, took the focus, and got what was
+  typed at that moment.
+- **Files of a launch** come into the Session that was made for them, also
+  when another one is on screen, and do not take the focus from unsaved
+  changes. One that was open once stays when a later login fails.
+- **A login that nothing needs ends** also when no file was opened, and a
+  Connection that the dialog made is told when it is lost.
+- **Limits** for `ls`, `uname`, the test for commands, and for a listing of
+  names that can not be.
+
+Known, and left:
+
+- Some servers let the plain `RENAME` take the place of a file that is there
+  (OpenSSH does not). ede asks with `LSTAT` just before, so only a name that
+  appears in that moment is lost.
+- The Tabs that can move between two Sessions are still told by name, user
+  and port alone (C13).
 
 ### What works as it does locally
 
@@ -904,20 +1007,20 @@ none. The server of a test is this computer.
 | Check | Tests, and what has none |
 | --- | --- |
 | C1 | document: `a_file_comes_and_goes_with_every_byte` (0 bytes, 1 byte, 64 KiB ± 1, about 3 MB, a byte-order mark, CRLF, the permissions, nothing left), `a_save_is_the_start_of_the_next`. files: `files_of_every_size_arrive_whole` (up to 20 MB). editor: `a_file_of_a_server_opens_and_is_saved_there`. dialogs: `open_remote_opens_a_file_that_is_saved_there` (step 1, step 2), `open_remote_takes_an_address`. The ignored `how_long_files_take` opens and saves a file of 64 MiB five times and compares every byte; it was run by hand. |
-| C2 | editor: `a_file_of_a_server_opens_and_is_saved_there` (a new Session, then a Tab in it, and the open file gets the focus, also by a link to it), `a_file_that_does_not_open_leaves_no_session`, `a_login_that_fails_leaves_no_session`, `closing_a_tab_that_loads_cancels_it`, `a_file_on_another_server_opens_in_a_session_of_its_own` (a new Session each time, one login for the other server), `a_local_file_opens_in_a_new_local_session` (also Follow File, and a file that can not be followed leaves no Session). dialogs: `a_login_for_the_dialog` (a login that is given up), `open_in_a_session_on_a_server`. An HTTP(S) address in a server's Session: `a_launch_with_the_files_of_a_server` at launch, `a_page_in_a_session_on_a_server` typed in the dialog. |
+| C2 | editor: `a_file_of_a_server_opens_and_is_saved_there` (a new Session, then a Tab in it, and the open file gets the focus, also by a link to it), `a_file_that_does_not_open_leaves_no_session`, `a_login_that_fails_leaves_no_session`, `closing_a_tab_that_loads_cancels_it`, `a_file_on_another_server_opens_in_a_session_of_its_own` (a new Session each time, one login for the other server), `a_local_file_opens_in_a_new_local_session` (also Follow File, and a file that can not be followed leaves no Session). dialogs: `a_login_for_the_dialog` (a login that is given up, also by another choice), `an_address_whose_file_is_looked_for` (the dialog stays, and the login ends with it), `open_in_a_session_on_a_server`. editor: `a_file_here_with_the_same_path_is_another_one` (a rename and a delete on this computer). An HTTP(S) address in a server's Session: `a_launch_with_the_files_of_a_server` at launch, `a_page_in_a_session_on_a_server` typed in the dialog. |
 | C3 | address: `an_address_is_taken_as_it_is_typed`, `what_is_wrong_with_an_address_is_said`. dialogs: `open_remote_takes_an_address`, `open_remote_with_http_turned_off`. connect: `the_user_and_the_port_are_arguments_only_when_typed` (`-l` and `-p`). connections: `what_was_typed_tells_servers_apart` logs in with and without them. |
-| C4 | `startup_takes_the_files_of_one_server` ([`src/lib.rs`](../../../src/lib.rs): the three refused mixes, a bad address, an address without a path, `--follow`). dialogs: `a_launch_with_the_files_of_a_server` (two files and an HTTP address, one login). terminal: `ssh_addresses_open_at_launch`. No `ssh` without an address: editor: `a_session_that_comes_back_waits_for_the_user`; dialogs: `a_tab_that_is_not_connected`. **Without a test:** piped input together with an address. |
-| C5 | document: `a_file_that_changed_is_a_conflict` (seven changes, among them the same size at the same time). editor: `a_file_that_changed_on_the_server_is_a_conflict` (the choices). |
-| C6 | document: `a_save_can_be_cut_at_every_step`, `a_file_is_never_missing_during_a_save`, `a_swap_without_an_answer_is_uncertain`, `a_save_that_fails_leaves_nothing`, `an_open_can_be_cut_at_every_step`, `a_save_ends_with_the_service`, `a_fetched_file_that_nobody_wants_goes`. files: `an_unfinished_file_is_removed_at_the_next_login` (without a Tab), `stopping_and_ending_leave_nobody_waiting`. |
-| C7 | document: `a_file_that_would_lose_something_is_not_replaced` (a second hard link, the set-user-ID bit, the set-group-ID bit and both together, with and without commands; an ACL on Linux), `no_clear_answer_about_a_file_refuses_the_save`, `an_extended_attribute_is_not_looked_at` (Linux). loss: `the_start_of_a_line_is_read` (lines of GNU, BusyBox, macOS and FreeBSD, and of OpenSSH's listing), `an_access_list_is_seen`, `a_second_name_is_seen_with_and_without_commands`, `an_access_list_of_a_real_file_is_seen_by_commands_only` (on macOS with two extended attributes), `an_answer_of_another_form_is_no_answer`, `a_path_is_only_a_path`. command: `a_word_is_quoted_for_the_shell`. **Without a test:** a folder of 50,001 entries on a file-transfer-only login; a server whose listing lines have another form (only the parser sees such lines); the sticky bit; a real BusyBox. The macOS cases run only on a Mac. |
+| C4 | `startup_takes_the_files_of_one_server` ([`src/lib.rs`](../../../src/lib.rs): the three refused mixes, a bad address, an address without a path, `--follow`). dialogs: `a_launch_with_the_files_of_a_server` (two files and an HTTP address, one login). terminal: `ssh_addresses_open_at_launch`. No `ssh` without an address: editor: `a_session_that_comes_back_waits_for_the_user`; dialogs: `a_tab_that_is_not_connected`. editor: `files_that_come_late_do_not_disturb`, `a_file_of_a_launch_stays_without_a_connection`. **Without a test:** piped input together with an address. |
+| C5 | document: `a_file_that_changed_is_a_conflict` (seven changes, among them the same size at the same time), `a_change_that_leaves_no_sign_is_a_conflict` (the same during the save), `the_last_look_tells_what_is_there` (step 9). editor: `a_file_that_changed_on_the_server_is_a_conflict` (the choices). |
+| C6 | document: `a_save_can_be_cut_at_every_step`, `a_file_is_never_missing_during_a_save`, `a_swap_without_an_answer_is_uncertain`, `a_save_that_fails_leaves_nothing`, `an_open_can_be_cut_at_every_step`, `a_save_ends_with_the_service`, `a_fetched_file_that_nobody_wants_goes`. `a_save_that_is_given_up_ends_in_the_swap`. files: `an_unfinished_file_is_removed_at_the_next_login` (without a Tab), `a_login_leaves_a_file_alone_that_is_being_written`, `stopping_and_ending_leave_nobody_waiting`. |
+| C7 | document: `a_file_that_would_lose_something_is_not_replaced` (a second hard link, the set-user-ID bit, the set-group-ID bit and both together, with and without commands; an ACL on Linux), `no_clear_answer_about_a_file_refuses_the_save`, `an_extended_attribute_is_not_looked_at` (Linux), `a_new_file_takes_no_access_list_from_its_folder` (Linux), `a_private_text_stays_private`, `a_file_keeps_its_owner_and_group` (as root). loss: `the_start_of_a_line_is_read` (lines of GNU, BusyBox, macOS and FreeBSD, and of OpenSSH's listing), `an_access_list_is_seen`, `a_second_name_is_seen_with_and_without_commands`, `an_access_list_of_a_real_file_is_seen_by_commands_only` (on macOS with two extended attributes), `an_answer_of_another_form_is_no_answer`, `a_path_is_only_a_path`. command: `a_word_is_quoted_for_the_shell`. **Without a test:** a folder of 50,001 entries on a file-transfer-only login; a server whose listing lines have another form (only the parser sees such lines); the sticky bit; a real BusyBox. The macOS cases run only on a Mac. |
 | C8 | document: `a_link_stays_and_a_link_that_moved_is_a_conflict`. |
 | C9 | document: `a_file_keeps_its_name` (a leading `-`, blanks, a quote, a line break, `%20?#`, and on Linux bytes that are not UTF-8), `a_save_to_a_new_name_takes_no_other_file` (capital letters, or skipped). files: `a_folder_lists_its_names_and_nothing_else`. dialogs: `a_folder_of_a_server_in_pages` (a name that is no text, from the list). **Without a test on Linux:** the case of capital letters. |
-| C10 | document: `a_save_to_a_new_name_takes_no_other_file` (also a name that appears during the save). files: `a_new_file_takes_no_name_that_is_there`. editor: `save_as_makes_a_file_on_the_server` (a server Tab and an untitled Tab), `save_copy_writes_a_file_here`. dialogs: `save_as_on_a_server`, `a_copy_on_this_computer`, `a_page_in_a_session_on_a_server` (Save As of an HTTP(S) Tab, `Saved saved.txt to web1`, and a Save after it). |
+| C10 | document: `a_save_to_a_new_name_takes_no_other_file` (also a name that appears during the save). files: `a_new_file_takes_no_name_that_is_there`. editor: `save_as_makes_a_file_on_the_server` (a server Tab and an untitled Tab), `save_copy_writes_a_file_here`. dialogs: `save_as_on_a_server`, `a_file_of_another_session_is_saved_on_its_computer`, `a_copy_on_this_computer`, `a_page_in_a_session_on_a_server` (Save As of an HTTP(S) Tab, `Saved saved.txt to web1`, and a Save after it). |
 | C11 | document: `a_server_without_a_swap_in_one_step_keeps_its_file`. files: `a_server_that_can_do_less_says_so`. sftp: `the_greeting_tells_what_a_server_can_do`. |
 | C12 | editor: `a_change_on_the_server_reaches_the_tab_on_screen` (within 7 seconds; only the Tab on screen is among the watched files; a Tab with edits keeps them). document: `a_changed_file_is_read_again`. |
 | C13 | editor: `tabs_move_between_sessions_of_one_server` (one Tab, several, a group). catalog: `a_file_moves_only_within_its_computer`, `a_group_with_a_file_stays_with_its_computer`. address: `servers_are_the_same_by_what_was_typed`. `an_address_moves_to_another_session` ([`src/editor/polling.rs`](../../../src/editor/polling.rs): an HTTP(S) Tab is refused as busy before its first text, then moves and comes back with its text, its checks and its cached copy, also after a restart). editor: `an_address_moves_to_a_session_on_a_server` (to a server's Session and back, with its group and by itself, and the refusal in a window that does not have the connection). |
-| C14 | connections: `a_server_has_one_connection_until_nobody_needs_it`, `what_was_typed_tells_servers_apart`. editor: `the_last_session_ends_the_connection` (one login for two Sessions; the server has one connection less within 5 seconds after the last one closed), `another_instance_has_its_own_connection` (two logins; the second Instance saves after the first one quit, without a new login). **Without a test:** that a Connection stays for a Session that only another Instance shows. |
-| C15 | files: `a_server_that_answers_nonsense_is_left` (300 KiB, an unknown number, a wrong type), `a_server_that_answers_nothing_is_left` (0.3 seconds for the 60), `the_words_of_a_server_are_made_safe`, `files_of_every_size_arrive_whole` (a size that is not the size that is there). sftp: `an_answer_that_does_not_fit_is_not_understood`, `the_answer_is_told_from_text`, `answers_come_back_in_any_order_and_in_pieces`, `a_limited_number_waits_at_a_time`. document: `a_file_that_changes_while_it_is_read_is_read_again`, `a_big_file_that_is_no_text_is_refused_soon`, `only_a_text_that_can_be_read_opens`. files: `a_name_stays_in_its_folder` (an empty name, `.`, `..`, `../x`, a name with `/` or a NUL). **Without a test:** a stand-in server that sends such a listing (no real server sends one; the test asks the rule that `list` uses); that nothing is written outside the `work` folder. |
+| C14 | connections: `a_server_has_one_connection_until_nobody_needs_it`, `what_was_typed_tells_servers_apart`, `a_target_that_is_gone_takes_no_connection_of_another`. A lost one is told: editor: `the_end_of_a_login_of_the_dialog_is_told`; dialogs: `a_connection_of_the_dialog_that_is_lost`. editor: `the_last_session_ends_the_connection` (one login for two Sessions; the server has one connection less within 5 seconds after the last one closed), `another_instance_has_its_own_connection` (two logins; the second Instance saves after the first one quit, without a new login). **Without a test:** that a Connection stays for a Session that only another Instance shows. |
+| C15 | files: `a_server_that_answers_nonsense_is_left` (300 KiB, an unknown number, a wrong type), `a_server_that_answers_nothing_is_left` (0.3 seconds for the 60), `the_words_of_a_server_are_made_safe`, `files_of_every_size_arrive_whole` (a size that is not the size that is there). sftp: `an_answer_that_does_not_fit_is_not_understood`, `the_answer_is_told_from_text`, `answers_come_back_in_any_order_and_in_pieces`, `a_limited_number_waits_at_a_time`, `a_file_is_closed_behind_what_was_asked_about_it`, `only_the_oldest_request_tells_that_a_server_is_silent`. document: `a_file_that_changes_while_it_is_read_is_read_again`, `a_big_file_that_is_no_text_is_refused_soon`, `only_a_text_that_can_be_read_opens`. files: `a_name_stays_in_its_folder` (an empty name, `.`, `..`, `../x`, a name with `/` or a NUL), `a_listing_stays_in_its_folder_and_has_an_end` (a stand-in server that sends such names, without an end). command: `a_short_command_without_an_end_gives_no_answer`. **Without a test:** that nothing is written outside the `work` folder. |
 | C16 | `a_sleep_changes_nothing_in_a_file_of_a_server` ([`src/editor/session/rest/tests.rs`](../../../src/editor/session/rest/tests.rs): a sleep after every step, with carets, Replace All, undo, a change on the server and a save). editor: `replace_all_changes_the_files_of_a_server`, a group in `tabs_move_between_sessions_of_one_server`. dialogs: `text_is_copied_between_computers` (both ways, and a pin). terminal: `ssh_addresses_open_at_launch` (highlighting). **Without a test of a server Tab:** Go To, Find across the Session without Replace. |
 | C17 | `server_sessions_round_trip`, `a_server_session_without_a_usable_server_is_refused` ([`src/recovery/catalog/codec.rs`](../../../src/recovery/catalog/codec.rs)). catalog: `a_session_shows_its_server_after_its_name`, `ede_0_4_refuses_a_server_session`, `a_relative_path_is_refused`, `a_local_session_is_written_as_before`, `a_change_here_leaves_the_same_path_there_alone`. address: `a_target_that_is_gone_gives_nothing_to_log_in_to`. connections: `a_target_that_is_gone_starts_no_ssh` (also the plain host name). dialogs: `a_session_whose_target_is_gone`. **Without a test of this stage:** the whole catalog at rest in the 0.4.x form; the test looks at the kind of one record, and the form at rest is [stage 02](02_saved_tab_list.md#validation-record)'s. |
 | C18 | dialogs: `open_remote_lists_the_servers` (100, 60 and 40 columns), `open_remote_without_servers_asks_for_an_address`, `open_remote_takes_an_address`, `open_remote_with_http_turned_off`, `a_path_on_a_server`, `change_goes_back_to_the_servers`, `a_login_for_the_dialog`, `a_list_that_is_slow` (`Reading…`), `a_folder_that_is_not_there_any_more`, `a_folder_with_very_many_files`, `save_as_on_a_server`, `a_copy_on_this_computer`, `open_in_a_session_on_a_server`, `the_files_of_a_server_in_a_small_window`, `a_folder_of_a_server_in_pages`, `save_copy_in_the_menu`. Open's padding and the background of an error: `picker_layout_has_message_row_rule_and_right_aligned_buttons`, `picker_messages_style_errors_and_notes` ([`src/ui.rs`](../../../src/ui.rs)). **Without a test:** that the background of an error of several rows ends with its text. |
