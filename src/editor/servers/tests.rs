@@ -2158,10 +2158,10 @@ fn a_save_that_is_given_up_waits_no_more() {
     window.close();
 }
 
-/// Cut the save of the tab on screen to `path` at its last step, when the server
+/// Do this, and cut the save that it begins at its last step, when the server
 /// has the file.
 #[track_caller]
-fn cut_off(window: &mut Window, setup: &Setup, path: &Path) {
+fn cut_off(window: &mut Window, setup: &Setup, action: Action) {
     window.connections.pass(Duration::ZERO);
     let files = window.connections.hold(&web1()).files().unwrap();
     let cut = files.clone();
@@ -2171,7 +2171,7 @@ fn cut_off(window: &mut Window, setup: &Setup, path: &Path) {
         }
         Ok(())
     });
-    window.act(Action::Save(Some(path.to_owned())));
+    window.act(action);
     window.until("not cut", |window| {
         window.away().is_some() && window.local.saving.is_none()
     });
@@ -2196,7 +2196,7 @@ fn a_save_of_a_close_goes_on_without_it() {
         let path = setup
             .remote
             .path(if is_new { "new.txt" } else { "named.txt" });
-        cut_off(&mut window, &setup, &path);
+        cut_off(&mut window, &setup, Action::Save(Some(path.clone())));
         window.insert("second ");
         let close = After::Close(window.local.tab.screen.tab.unwrap());
         window.act(Action::Guard(close));
@@ -2275,11 +2275,16 @@ fn a_save_as_does_not_get_in_its_own_way() {
     window.settled();
     window.insert("first ");
     let path = setup.remote.path("new.txt");
-    cut_off(&mut window, &setup, &path);
-    window.insert("second ");
+    cut_off(&mut window, &setup, Action::Save(Some(path.clone())));
     window.told();
-    window.act(Action::Save(Some(path.clone())));
-    assert_eq!(window.told(), [""; 0]);
+    // The user wants another name, and then the first one after all.
+    let never = setup.remote.path("never.txt");
+    for (text, path) in [("sec", &never), ("ond ", &path)] {
+        window.insert(text);
+        window.act(Action::Save(Some(path.clone())));
+        assert_eq!(window.told(), [""; 0]);
+        assert_eq!(window.local.saves.len(), 2);
+    }
     window.act(Action::Switch(window.tab("notes.txt")));
     window.insert("x ");
     window.ask_to_save();
@@ -2300,5 +2305,38 @@ fn a_save_as_does_not_get_in_its_own_way() {
     assert_eq!(fs::read_to_string(&path).unwrap(), "first second ");
     assert_eq!(fs::read_to_string(&other).unwrap(), "x y z one\n");
     assert_eq!(fs::read(&notes).unwrap(), b"one\n");
+    assert!(!never.exists());
+    window.close();
+}
+
+/// After a conflict the user saves a copy, which is no new name for the tab, also
+/// when it was cut off.
+#[test]
+fn a_copy_that_was_cut_off_is_not_the_file_of_the_tab() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    let mut window = setup.window();
+    window.open(&[&notes]);
+    window.insert("mine ");
+    fs::write(&notes, "theirs\n").unwrap();
+    window.results();
+    window.act(Action::Save(None));
+    window.saved();
+    let results = window.results();
+    let [(_, SaveResult::Conflict(conflict))] = results[..] else {
+        panic!("{results:?}");
+    };
+    let copy = setup.remote.path("copy.txt");
+    let action = Action::SaveConflictCopy(conflict, copy.clone());
+    cut_off(&mut window, &setup, action);
+    window.told();
+    window.act(Action::Save(Some(copy.clone())));
+    let told = window.told();
+    assert!(told.iter().any(|told| told.contains("busy")), "{told:?}");
+    assert_eq!(window.local.saves.len(), 1);
+    window.come_back(&setup);
+    window.saved();
+    assert_eq!(fs::read(&copy).unwrap(), b"mine one\n");
+    assert_eq!(fs::read(&notes).unwrap(), b"theirs\n");
     window.close();
 }

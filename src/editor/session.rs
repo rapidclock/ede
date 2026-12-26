@@ -1615,11 +1615,10 @@ impl Coordinator {
         let loads = self.settling(id);
         let server = self.tabs.with_id(id).and_then(|tab| tab.server.clone());
         // The file of a Save As that was cut off is that of the tab.
-        let mut queued = self.saves.iter().filter(|save| save.tab == id);
-        let named = queued.find_map(|save| save.destination.as_ref().filter(|_| save.was_cut));
+        let gives_name = |save: &&SaveIntent| save.tab == id && save.was_cut && save.copy.is_none();
+        let mut named = self.saves.iter().filter(gives_name);
+        let named = named.find_map(|save| save.destination.as_ref());
         let named = named.map(|(path, _)| path.clone());
-        let path = path.map(|path| absolute(&self.launch_directory, &path));
-        let path = path.filter(|path| !named.as_deref().is_some_and(|it| same_path(it, path)));
         let is_away = |server: &Server| self.servers.away(server).is_some();
         let is_away = server.as_deref().is_some_and(is_away);
         // That can wait for long. The new name takes the place of the old.
@@ -1636,12 +1635,18 @@ impl Coordinator {
                     "tab already has a queued save or running Save As",
                 ));
             }
+            let path = absolute(&self.launch_directory, &path);
             let goes_there = |save: &SaveIntent| {
                 let there = save.destination.as_ref();
                 there.is_some_and(|(there, _)| same_path(there, &path))
             };
+            let is_own = named.is_some_and(|named| same_path(&named, &path));
             let mut replaced = self.saves.iter().filter(|save| is_replaced(save));
-            if (self.reserved(server.as_deref(), &path) && !replaced.any(goes_there))
+            if is_own {
+                // A plain save, behind the one that was cut off.
+                self.saves.retain(|save| !is_replaced(save));
+                None
+            } else if (self.reserved(server.as_deref(), &path) && !replaced.any(goes_there))
                 || self.tabs.iter().any(|tab| {
                     tab.id != id
                         && is_same_computer(tab.server.as_deref(), server.as_deref())
@@ -1654,10 +1659,11 @@ impl Coordinator {
                 return Err(Error::ResourceLimit(
                     "Save As destination is busy in another tab or save",
                 ));
+            } else {
+                let charge = self.reserve_path(&path)?;
+                self.saves.retain(|save| !is_replaced(save));
+                Some((path.into(), charge))
             }
-            let charge = self.reserve_path(&path)?;
-            self.saves.retain(|save| !is_replaced(save));
-            Some((path.into(), charge))
         } else {
             if pending {
                 // A save still waiting for the file-save lock saves the
