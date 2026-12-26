@@ -307,13 +307,14 @@ impl Vault {
     }
 
     /// Remember `secret` for `key` until ede closes, in the place of what was
-    /// remembered for it before.
-    pub(crate) fn remember(&self, key: Key, secret: Secret) {
+    /// remembered for it before. `is_wanted` is asked at a moment when nobody
+    /// can wipe anything.
+    pub(crate) fn remember(&self, key: Key, secret: Secret, is_wanted: impl FnOnce() -> bool) {
         if !self.can_remember() {
             return;
         }
         let mut state = self.state();
-        if state.closed {
+        if state.closed || !is_wanted() {
             return;
         }
         state.forget(|other| *other == key);
@@ -618,7 +619,7 @@ mod tests {
     #[test]
     fn an_answer_is_remembered_for_its_own_question_only() {
         let vault = Vault::for_tests(true);
-        vault.remember(key("web1"), typed(&vault, "first"));
+        vault.remember(key("web1"), typed(&vault, "first"), || true);
         assert_eq!(recalled(&vault, &key("web1")).as_deref(), Some("first"));
         let mut other = key("web1");
         other.owner.is_target = false;
@@ -633,7 +634,7 @@ mod tests {
         assert_eq!(recalled(&vault, &other), None);
         assert_eq!(recalled(&vault, &key("web2")), None);
 
-        vault.remember(key("web1"), typed(&vault, "second"));
+        vault.remember(key("web1"), typed(&vault, "second"), || true);
         assert_eq!(recalled(&vault, &key("web1")).as_deref(), Some("second"));
         assert!(vault.remembers(&key("web1").owner));
         assert!(!vault.remembers(&key("web2").owner));
@@ -647,7 +648,7 @@ mod tests {
         let vault = Vault::for_tests(true);
         for index in 0..=REMEMBERED {
             let name = format!("web{index}");
-            vault.remember(key(&name), typed(&vault, &name));
+            vault.remember(key(&name), typed(&vault, &name), || true);
         }
         assert_eq!(recalled(&vault, &key("web0")), None);
         assert_eq!(recalled(&vault, &key("web1")).as_deref(), Some("web1"));
@@ -671,14 +672,14 @@ mod tests {
     #[test]
     fn closing_wipes_everything_and_lets_nothing_in() {
         let vault = Vault::for_tests(true);
-        vault.remember(key("web1"), typed(&vault, "remembered"));
+        vault.remember(key("web1"), typed(&vault, "remembered"), || true);
         let mut typing = typed(&vault, "typing");
         let late = typed(&vault, "late");
         vault.close();
         assert!(vault.is_wiped());
         assert!(!typing.push("more"));
         assert_eq!(typing.read(str::to_owned), "");
-        vault.remember(key("web2"), late);
+        vault.remember(key("web2"), late, || true);
         assert!(vault.secret().is_none());
         assert_eq!(recalled(&vault, &key("web2")), None);
         assert!(!vault.remembers(&key("web1").owner));
@@ -690,7 +691,7 @@ mod tests {
         let vault = Vault::for_tests(false);
         let secret = typed(&vault, "a");
         assert!(!vault.can_remember());
-        vault.remember(key("web1"), secret);
+        vault.remember(key("web1"), secret, || true);
         assert_eq!(recalled(&vault, &key("web1")), None);
         assert!(vault.is_wiped());
     }

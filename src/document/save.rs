@@ -92,6 +92,7 @@ impl Document {
             target,
             excluded: [None, None],
             files: None,
+            was_cut: false,
         })
     }
     /// Reconcile precisely the state published by a save, preserving newer edits.
@@ -99,6 +100,9 @@ impl Document {
         match completion.baseline {
             Some(baseline) => {
                 self.baseline = Some(baseline);
+                let saved = completion.report.revision;
+                let kept = self.kept.iter().position(|(kept, _)| *kept == saved);
+                kept.map(|at| self.kept.remove(at));
                 self.attention = false;
             }
             None if completion.report.outcome == SaveOutcome::CommittedDurabilityUncertain => {
@@ -113,12 +117,14 @@ impl Document {
 impl Snapshot {
     /// Publish the retained bytes to a new path without acquiring a saved baseline.
     /// `files` are those of the server where the path is, if it is on one, or
-    /// why they are not at hand.
+    /// why they are not at hand. `was_cut` if an earlier try can have put the
+    /// text there already.
     pub(crate) fn export_retained(
         &self,
         path: PathBuf,
         sources: [Option<&Path>; 2],
         files: Result<Option<Files>, Error>,
+        was_cut: bool,
         cancel: &Cancellation,
     ) -> SaveReport {
         let result = (|| {
@@ -134,6 +140,7 @@ impl Snapshot {
                 target: SaveTarget::New(path),
                 excluded: sources.map(|source| source.map(Path::to_owned)),
                 files: files?,
+                was_cut,
             })
         })();
         match result {
@@ -159,6 +166,8 @@ pub(super) struct SaveTask {
     /// The files of the server where the target is. `None` for a target on
     /// this computer.
     files: Option<Files>,
+    /// Whether an earlier try can have put the text there already.
+    was_cut: bool,
 }
 /// Worker result, reconciled on the mutable document owner before acknowledgement.
 pub(super) struct SaveCompletion {
@@ -176,8 +185,10 @@ impl SaveCompletion {
 
 impl SaveTask {
     /// Save to the server with these files, when there are any.
-    pub(super) fn on_server(mut self, files: Option<Files>) -> Self {
+    /// `was_cut` if an earlier try can have put the text there already.
+    pub(super) fn on_server(mut self, files: Option<Files>, was_cut: bool) -> Self {
         self.files = files;
+        self.was_cut = was_cut;
         self
     }
 
@@ -232,6 +243,7 @@ impl SaveTask {
                 state: self.state,
                 cancel,
                 profile,
+                was_cut: self.was_cut,
             }
             .run(target, expected, committed);
         }
@@ -661,6 +673,7 @@ mod tests {
             target.clone(),
             [Some(&alias.join("source.log")), None],
             Ok(None),
+            false,
             &cancel,
         );
         assert_eq!(report.outcome, SaveOutcome::NotCommitted);
@@ -682,6 +695,7 @@ mod tests {
             target.clone(),
             [Some(&alias), None],
             Ok(None),
+            false,
             &Cancellation::default(),
         );
         assert!(matches!(report.error, Some(Error::SaveConflict)));

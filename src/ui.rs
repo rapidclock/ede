@@ -56,6 +56,9 @@ const PICKER_PREVIOUS_LINK: &str = "‹ Prev ";
 const PICKER_NEXT_LINK: &str = " Next ›";
 /// The session button shows at most this many cells of the session name.
 const SESSION_LABEL_MAX: u16 = 20;
+/// What stays of a name in the Sessions pane before the state of its server
+/// is cut.
+const SESSION_ROW_NAME: u16 = 10;
 /// Display and focus order for the right-hand header cluster.
 const WORKSPACE_BUTTONS: [Control; 4] = [
     Control::Sessions,
@@ -127,6 +130,8 @@ pub(crate) enum Control {
     Sessions,
     SessionList,
     SessionRow(crate::recovery::Id),
+    /// Reconnect in the row of a session.
+    SessionReconnect(crate::recovery::Id),
     SessionSwitch,
     SessionNew,
     SessionRename,
@@ -460,6 +465,7 @@ impl Control {
             Self::Tabs => "Tabs",
             Self::Sessions => "Sessions",
             Self::SessionList | Self::SessionRow(_) => "",
+            Self::SessionReconnect(_) => "Reconnect",
             Self::SessionSwitch => "Switch",
             Self::SessionNew => "New",
             Self::SessionRename => "Rename",
@@ -555,7 +561,8 @@ pub(crate) struct Signature {
     settings_starting: bool,
     settings_save_state: Option<crate::settings::SaveState>,
     /// The session button's width follows the active session's name.
-    session: Option<String>,
+    /// The session's name, and how its connection stands.
+    session: Option<(String, Option<&'static str>)>,
     /// Where the tab strip was scrolled to; `None` follows the active tab.
     strip_first: Option<StripStart>,
     /// The strip's pinned tabs and chips; empty under help or a dialog.
@@ -824,7 +831,10 @@ impl LayoutSnapshot {
                 app.field_error.hash(&mut row);
                 (30, row.finish().rotate_left(16) ^ dialog.highlight as u64)
             }
-            Some(Modal::Confirm(after, _)) => (3, after.target().map_or(0, |tab| tab.0)),
+            Some(Modal::Confirm(after, _)) => (
+                3,
+                after.target().map_or(0, |tab| tab.0) << 1 | u64::from(may_save(app, *after)),
+            ),
             // The buttons depend on the named tab's state, which can
             // arrive after the dialog opened.
             Some(Modal::Details(..)) => (
@@ -870,7 +880,12 @@ impl LayoutSnapshot {
                     ^ (u64::from(dialog.busy()) << 62)
                     ^ (u64::from(dialog.closing.is_some()) << 61)
                     // The length of the notice decides where the rows are.
-                    ^ (dialog.error.as_ref().map_or(0, |e| e.len().min(4095) as u64 + 1) << 48),
+                    ^ (dialog.error.as_ref().map_or(0, |e| e.len().min(4095) as u64 + 1) << 48)
+                    ^ reconnect_rows(app, dialog).fold(0, |rows, row| {
+                        let mut hash = DefaultHasher::new();
+                        (rows, row).hash(&mut hash);
+                        hash.finish()
+                    }),
             ),
             Some(Modal::GroupChooser(dialog)) => {
                 (27, dialog.revision ^ ((dialog.highlight as u64) << 32))
@@ -929,11 +944,12 @@ impl LayoutSnapshot {
             settings_page: app.settings_ui.as_ref().map_or(0, |draft| draft.generation),
             settings_starting: app.settings.starting,
             settings_save_state: app.settings_save_state,
-            session: app
-                .screen
-                .session
-                .as_ref()
-                .map(|session| session.label.clone()),
+            session: app.screen.session.as_ref().map(|session| {
+                (
+                    session.label.clone(),
+                    app.session_away().map(|it| it.word()),
+                )
+            }),
             strip_first: app.strip_first(),
             strip_sections: if strip_hidden {
                 Arc::default()
@@ -1013,12 +1029,7 @@ impl LayoutSnapshot {
                     target.control != Control::Content
                         && !WORKSPACE_BUTTONS.contains(&target.control)
                 });
-                result.add_workspace_buttons(
-                    app.screen
-                        .session
-                        .as_ref()
-                        .map(|session| session.label.as_str()),
-                );
+                result.add_workspace_buttons(Some(app));
                 result.add_tab_strip(app);
                 if result.signature.welcome {
                     for (offset, control) in [Control::WelcomeOpen, Control::WelcomeNew]
@@ -1472,6 +1483,13 @@ impl LayoutSnapshot {
                         ),
                     );
                 }
+                for id in reconnect_rows(app, dialog) {
+                    if let Some(row) = result.target_area(Control::SessionRow(id)) {
+                        let (control, width) = button(Control::SessionReconnect(id));
+                        let x = row.right().saturating_sub(width);
+                        result.add(control, Rect::new(x, row.y, width, 1));
+                    }
+                }
                 for (control, area) in buttons {
                     result.add(control, area);
                 }
@@ -1657,8 +1675,8 @@ impl LayoutSnapshot {
                     result.add(control, area);
                 }
             }
-            Some(Modal::Confirm(..)) => {
-                if app.stream_confirmation.is_none() {
+            Some(Modal::Confirm(after, _)) => {
+                if may_save(app, *after) {
                     result.add(Control::ConfirmSave, Rect::new(overlay.x + 1, y, 7, 1));
                 }
                 result.add(Control::ConfirmDiscard, Rect::new(overlay.x + 9, y, 10, 1));
@@ -2007,20 +2025,20 @@ impl LayoutSnapshot {
     /// The session button carries the active session's name. It shrinks, down
     /// to one name cell and an ellipsis, so the tab strip keeps
     /// `MIN_TAB_STRIP_WIDTH` cells.
-    fn add_workspace_buttons(&mut self, session: Option<&str>) {
+    fn add_workspace_buttons(&mut self, app: Option<&AppState>) {
         let mut buttons: Vec<(Control, u16)> = WORKSPACE_BUTTONS[1..]
             .iter()
             .map(|&control| (control, control.label().width() as u16 + 2))
             .collect();
-        if let Some(name) = session {
+        if let Some((app, session)) = app.and_then(|app| Some((app, app.screen.session.as_ref()?)))
+        {
             let others = buttons
                 .iter()
                 .map(|(_, width)| width + BUTTON_GAP)
                 .sum::<u16>();
             let room = self.area.width.saturating_sub(others + MIN_TAB_STRIP_WIDTH);
             // Size the button from the label it will show, so the gap stays one cell.
-            let cells = room.saturating_sub(2).clamp(2, SESSION_LABEL_MAX);
-            let label = fit_cells(&safe(name), cells);
+            let label = session_label(app, session, room.saturating_sub(2).max(2));
             buttons.insert(0, (Control::Sessions, label.width() as u16 + 2));
         }
         let mut right = self.area.right();
@@ -2136,6 +2154,7 @@ impl LayoutSnapshot {
                     | Control::ServerRow(_)
                     | Control::TabsRow(_)
                     | Control::SessionRow(_)
+                    | Control::SessionReconnect(_)
                     | Control::GroupRow(_)
                     | Control::GroupNew
                     | Control::GroupName
@@ -2158,6 +2177,21 @@ impl LayoutSnapshot {
                     | Control::FolderRow(_)
                     | Control::FolderDivider
             )
+        })
+    }
+
+    /// In the Sessions pane, where only the button of the highlighted `row`
+    /// takes part.
+    pub(crate) fn next_in_sessions(
+        &self,
+        current: Option<Control>,
+        backwards: bool,
+        row: Option<crate::recovery::Id>,
+    ) -> Option<Control> {
+        self.next_when(current, backwards, |control| match control {
+            Control::SessionReconnect(id) => Some(id) == row,
+            Control::SessionRow(_) => false,
+            _ => true,
         })
     }
 
@@ -2479,10 +2513,6 @@ fn render_session_folder(
     let Some(folder) = &row.folder else {
         return;
     };
-    let start = label_width.saturating_add(2);
-    let Some(cells) = area.width.checked_sub(start).filter(|&cells| cells > 0) else {
-        return;
-    };
     let (text, style) = match &row.folder_error {
         Some(error) => (
             format!("! {}", safe(error)),
@@ -2493,8 +2523,71 @@ fn render_session_folder(
             Style::default().add_modifier(Modifier::DIM),
         ),
     };
-    let text = fit_cells(&text, cells);
+    render_beside(buffer, area, label_width, &text, style);
+}
+
+/// Show `text` after a session's name. Clipped with `…` to the row.
+fn render_beside(
+    buffer: &mut ratatui::buffer::Buffer,
+    area: Rect,
+    label_width: u16,
+    text: &str,
+    style: Style,
+) {
+    let start = label_width.saturating_add(2);
+    let Some(cells) = area.width.checked_sub(start).filter(|&cells| cells > 0) else {
+        return;
+    };
+    let text = fit_cells(&safe(text), cells);
     buffer.set_stringn(area.x + start, area.y, &text, usize::from(cells), style);
+}
+
+/// The name of the session on screen in `cells` cells, with how its connection
+/// stands. A name that is too long gives way to that.
+fn session_label(
+    app: &AppState,
+    session: &crate::editor::shared::SessionRow,
+    cells: u16,
+) -> String {
+    let name = safe(&session.label);
+    let word = app.session_away();
+    let word = word.map_or_else(String::new, |away| format!(" ({})", away.word()));
+    let room = cells.saturating_sub(word.width() as u16);
+    if word.is_empty() || room < 4 {
+        return fit_cells(&(name + &word), cells.min(SESSION_LABEL_MAX));
+    }
+    fit_cells(&name, room.min(SESSION_LABEL_MAX)) + &word
+}
+
+/// A row of the Sessions pane in `cells` cells: `name`, and then `state`, which
+/// stays whole as long as enough of the name does.
+fn session_row(name: &str, state: &str, cells: u16) -> String {
+    let room = cells.saturating_sub(state.width() as u16);
+    if room < SESSION_ROW_NAME {
+        return fit_cells(&format!("{name}{state}"), cells);
+    }
+    fit_cells(name, room) + state
+}
+
+/// The sessions in the pane that offer Reconnect.
+fn reconnect_rows(
+    app: &AppState,
+    dialog: &crate::app::sessions::Dialog,
+) -> impl Iterator<Item = crate::recovery::Id> {
+    let is_offered = !dialog.choosing() && !dialog.loading;
+    let rows = dialog.rows.iter().filter(move |row| {
+        let server = row.server.as_ref().filter(|_| is_offered);
+        server.is_some_and(|server| app.away(server).is_some())
+    });
+    rows.map(|row| row.id)
+}
+
+/// Whether the question about unsaved changes offers Save. To quit, nobody can
+/// wait for a server that is away.
+fn may_save(app: &AppState, after: After) -> bool {
+    let tab = after.target().or(app.screen.tab);
+    let quits = matches!(after, After::Quit | After::QuitTab(_));
+    app.stream_confirmation.is_none() && !(quits && app.unconnected_server(tab).is_some())
 }
 
 /// How many rows `text` takes when it wraps in `cells` cells.
@@ -3136,10 +3229,26 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                             tail_cells(path, room as u16) + &server
                         },
                     );
-                    let guidance = if uncertain.is_some() {
-                        "A save may have changed the destination. Discard acknowledges this."
-                    } else {
-                        "Save your changes before continuing?"
+                    let server = app.unconnected_server(id).map(|server| safe(&server.name));
+                    let guidance = match server {
+                        _ if uncertain.is_some() => {
+                            "A save may have changed the destination. Discard acknowledges this."
+                                .into()
+                        }
+                        // ede keeps the text of a tab without a file.
+                        Some(server) if !may_save(app, *after) && app.is_untitled(id) => {
+                            format!(
+                                "{server} is not connected. Discard gives up the save and keeps the \
+                                 text."
+                            )
+                        }
+                        Some(server) if !may_save(app, *after) => {
+                            format!("{server} is not connected, so this file cannot be saved now.")
+                        }
+                        Some(server) => {
+                            format!("{server} is not connected, so Save waits until it is.")
+                        }
+                        None => "Save your changes before continuing?".into(),
                     };
                     format!("{verb} — {label}\n{guidance}")
                 }
@@ -3354,10 +3463,15 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                     } else {
                         ""
                     };
-                    (
-                        format!("{marker} {}{note}", safe(&row.label)),
-                        index == dialog.highlight,
-                    )
+                    let word = row.server.as_ref().and_then(|server| app.away(server));
+                    let word = word.map_or_else(String::new, |away| format!(" ({})", away.word()));
+                    let button = layout.target_area(Control::SessionReconnect(id));
+                    let cells = button.map_or(u16::MAX, |button| {
+                        button.x.saturating_sub(target.area.x + 1)
+                    });
+                    let name = format!("{marker} {}", safe(&row.label));
+                    let state = format!("{word}{note}");
+                    (session_row(&name, &state, cells), index == dialog.highlight)
                 }),
             (Control::PickerOpenFolder, Some(Modal::Open(_))) => {
                 let cells = layout
@@ -3460,13 +3574,34 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             } else {
                 Style::default()
             };
+            let mut area = target.area;
+            if let Control::SessionRow(id) = target.control
+                && let Some(button) = layout.target_area(Control::SessionReconnect(id))
+            {
+                area.width = button.x.saturating_sub(area.x + 1);
+            }
             let label_width = label.width() as u16;
             frame.render_widget(Paragraph::new(label).style(style), target.area);
             if let (Control::SessionRow(id), Some(Modal::Sessions(dialog))) =
                 (target.control, app.surface())
                 && let Some(row) = dialog.rows.iter().find(|row| row.id == id)
             {
-                render_session_folder(frame.buffer_mut(), target.area, label_width, row);
+                let away = row.server.as_ref().and_then(|server| app.away(server));
+                match away {
+                    Some(away) => {
+                        let style = Style::default().add_modifier(Modifier::DIM);
+                        let mut text = away.text();
+                        let cells = area.width.saturating_sub(label_width + 2);
+                        // What comes next matters more than what was.
+                        if text.width() > usize::from(cells)
+                            && let Some((_, next)) = text.split_once(" · ")
+                        {
+                            text = next.to_owned();
+                        }
+                        render_beside(frame.buffer_mut(), area, label_width, &text, style);
+                    }
+                    None => render_session_folder(frame.buffer_mut(), area, label_width, row),
+                }
             }
             continue;
         }
@@ -3748,6 +3883,9 @@ fn render_actions(
         Command::SaveCopy if app.session_server().is_none() => {
             format!("{} (disabled)", command.label())
         }
+        Command::DisconnectServer | Command::ReconnectServer if !app.is_offered(command) => {
+            format!("{} (disabled)", command.label())
+        }
         _ => {
             let map = &app.settings.applied.map;
             let mut keys = map.shortcuts(Context::Global, command);
@@ -3837,7 +3975,7 @@ fn button_label(app: &AppState, target: &Target) -> String {
         | Control::DetailsRefresh => stream_label(app, target.control),
         Control::Sessions => app.screen.session.as_ref().map_or_else(
             || target.control.label().to_owned(),
-            |session| fit_cells(&safe(&session.label), cells),
+            |session| session_label(app, session, cells),
         ),
         control => match compact_label(control) {
             Some(short) if control.label().width() > usize::from(cells) => short.to_owned(),
@@ -4222,7 +4360,7 @@ fn render_picker_body(
     }
     if let Some(remote) = dialog.remote() {
         let x = inner.x + pad;
-        if dialog.reading && !remote.is_connecting() {
+        if dialog.reading && remote.waits_for().is_none() {
             let row = Rect::new(x, inner.y + 1, cells, u16::from(layout.list_rows > 0));
             frame.render_widget(Paragraph::new("Reading…").style(groups::DIM), row);
         }
@@ -4290,10 +4428,8 @@ fn render_server(frame: &mut Frame<'_>, remote: &picker::Remote, area: Rect) {
 /// guarded Save target, what the dialog is for, then `Loading…`.
 fn picker_note(app: &AppState, dialog: &picker::Dialog, width: u16) -> Option<String> {
     let fit = |text: &str| Some(fit_cells(text, width));
-    if let Some(remote) = dialog.remote()
-        && remote.is_connecting()
-    {
-        return fit(&format!("Connecting to {}…", safe(remote.name())));
+    if let Some(text) = dialog.remote().and_then(|remote| remote.waits_for()) {
+        return fit(&safe(&text));
     }
     if dialog.field.native_only {
         return fit("Native path. Select row or type to replace.");
@@ -4820,6 +4956,20 @@ fn replace_all_scope(app: &AppState, request: &crate::editor::search::SearchRequ
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_long_session_name_leaves_room_for_its_state() {
+        let state = "  (reconnecting)";
+        let name = "The notes of a whole year @ web1";
+        assert_eq!(session_row("Notes", state, 40), "Notes  (reconnecting)");
+        assert_eq!(session_row(name, state, 60), format!("{name}{state}"));
+        assert_eq!(
+            session_row(name, state, 30),
+            "The notes of …  (reconnecting)"
+        );
+        // A name of some letters says more than the state.
+        assert_eq!(session_row(name, state, 20), "The notes of a whol…");
+    }
+
     /// O02: after Find closes, the footer does not keep the search fields'
     /// idle instruction, which invalidating the search leaves behind; a
     /// real result (such as a replacement count) still shows there.
@@ -4879,7 +5029,7 @@ mod tests {
         assert!(changed(|_| {}));
         assert!(changed(|next| next.signature.welcome = true));
         assert!(changed(
-            |next| next.signature.session = Some("Session 1".into())
+            |next| next.signature.session = Some(("Session 1".into(), None))
         ));
         assert!(!changed(|next| next.area = COMPACT));
         assert!(!changed(|next| {

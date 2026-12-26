@@ -318,7 +318,14 @@ impl AppState {
             command,
             Command::Tab | Command::FocusNext | Command::FocusPrevious
         ) {
-            self.focus = layout.next(self.focus, command == Command::FocusPrevious);
+            let backwards = command == Command::FocusPrevious;
+            self.focus = match &self.modal {
+                Some(Modal::Sessions(dialog)) => {
+                    let row = dialog.rows.get(dialog.highlight).map(|row| row.id);
+                    layout.next_in_sessions(self.focus, backwards, row)
+                }
+                _ => layout.next(self.focus, backwards),
+            };
             self.dirty = true;
             return None;
         }
@@ -390,6 +397,12 @@ impl AppState {
                     Control::SessionClose => {
                         let row = row.filter(|row| !row.default)?;
                         return self.open_close(&row);
+                    }
+                    Control::SessionReconnect(id) => {
+                        dialog.highlight = dialog.rows.iter().position(|row| row.id == id)?;
+                        self.dirty = true;
+                        let server = dialog.rows[dialog.highlight].server.clone()?;
+                        return Some(Intent::Editor(Action::Reconnect(server)));
                     }
                     Control::SessionList | Control::SessionSwitch | Control::MoveHere => {
                         return self.select_session(row?.id);

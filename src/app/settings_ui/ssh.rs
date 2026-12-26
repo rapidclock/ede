@@ -1000,6 +1000,7 @@ impl Draft {
                      none arrives in this time. Your ssh config and a target's own value \
                      come first.",
                 ),
+                note("Applies at the next login to each server."),
             ]),
             View::Effect(of) | View::All(of) => {
                 let name = self.ssh.name(of, &self.revision).unwrap_or_default();
@@ -2640,6 +2641,7 @@ Host *
                 ">Drop a silent connection after (s)  45 (default)   5–3,600",
                 " ede asks the server for a sign of life and drops the connection when none",
                 " arrives in this time. Your ssh config and a target's own value come first.",
+                " Applies at the next login to each server.",
             ]
         );
         panel.press(KeyCode::Enter);

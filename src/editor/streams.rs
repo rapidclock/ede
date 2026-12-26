@@ -230,6 +230,12 @@ impl Coordinator {
         let written = path.clone();
         match self.spawn_export(tab, path, server.as_deref()) {
             Ok((worker, cancel)) => {
+                if let Some(server) = &server
+                    && let Some(away) = self.servers.away(server)
+                {
+                    let name = super::session::path_label(&written);
+                    self.event(Event::Exported(away.holds_up(&name, &server.name)));
+                }
                 self.export = Some(Export {
                     tab,
                     worker: Some(worker),
@@ -276,6 +282,9 @@ impl Coordinator {
             (None, None) => return Err(Error::Closed),
         };
         let hold = server.map(|server| self.log_in(server)).transpose()?;
+        if let Some(hold) = &hold {
+            hold.restart(Cause::Save);
+        }
         let path = absolute(&self.launch_directory, &path);
         let cancel = Cancellation::default();
         *self
@@ -287,14 +296,23 @@ impl Coordinator {
         let worker = thread::Builder::new()
             .name("ede-export".into())
             .spawn(move || {
-                let connected = |hold: Hold| super::servers::wait_for_login(&hold, &token);
-                let files = hold.map(connected).transpose();
-                snapshot.export_retained(
-                    path,
-                    [source.as_deref(), protected_path.as_deref()],
-                    files,
-                    &token,
-                )
+                let mut was_cut = false;
+                loop {
+                    let connected = |hold| super::servers::wait_for_login(hold, &token);
+                    let files = hold.as_ref().map(connected).transpose();
+                    let report = snapshot.export_retained(
+                        path.clone(),
+                        [source.as_deref(), protected_path.as_deref()],
+                        files,
+                        was_cut,
+                        &token,
+                    );
+                    // Begin again when the server is back.
+                    if hold.is_none() || !matches!(report.error, Some(Error::Disconnected)) {
+                        return report;
+                    }
+                    was_cut |= report.outcome == SaveOutcome::CommittedDurabilityUncertain;
+                }
             })?;
         Ok((worker, cancel))
     }

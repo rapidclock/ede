@@ -675,13 +675,15 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let destination = directory.path().join("retained.txt");
         let cancel = Cancellation::default();
-        let report = snapshot.export_retained(destination.clone(), [None, None], Ok(None), &cancel);
+        let report =
+            snapshot.export_retained(destination.clone(), [None, None], Ok(None), false, &cancel);
         assert_eq!(report.outcome, SaveOutcome::Saved);
         assert_eq!(
             std::fs::read(&destination).unwrap(),
             b"\xef\xbb\xbflead\r\n"
         );
-        let report = snapshot.export_retained(destination.clone(), [None, None], Ok(None), &cancel);
+        let report =
+            snapshot.export_retained(destination.clone(), [None, None], Ok(None), false, &cancel);
         assert_eq!(report.outcome, SaveOutcome::NotCommitted);
         assert_eq!(std::fs::read(destination).unwrap(), b"\xef\xbb\xbflead\r\n");
     }

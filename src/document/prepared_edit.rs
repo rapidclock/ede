@@ -3,7 +3,7 @@ use super::{
     Cancellation, Document, DocumentInfo, Error, KeptText, OpenOptions, Snapshot,
     StagedTransaction,
     history::History,
-    model::Baseline,
+    model::{Baseline, Kept},
     source::{HISTORY, Store, private_file},
 };
 use std::{
@@ -17,6 +17,7 @@ use std::{
 pub struct EditTask {
     before: Snapshot,
     baseline: Option<Baseline>,
+    kept: Vec<Kept>,
     history: History,
     options: OpenOptions,
     attention: bool,
@@ -41,6 +42,7 @@ struct Candidate {
     publish: bool,
     compacted: bool,
     baseline: Option<Baseline>,
+    kept: Vec<Kept>,
     keep_before: bool,
 }
 impl super::cleanup::Garbage for Candidate {
@@ -82,6 +84,7 @@ impl EditTask {
             store: Arc::new(Mutex::new(store)),
             current: *self.before.state,
             baseline: self.baseline.clone(),
+            kept: self.kept.clone(),
             attention: self.attention,
             history,
             id: self.before.document(),
@@ -112,6 +115,7 @@ impl EditTask {
                 publish: true,
                 compacted: true,
                 baseline: self.baseline,
+                kept: self.kept,
                 keep_before: false,
             }),
         })
@@ -150,6 +154,7 @@ impl EditTask {
                 publish: changed,
                 compacted: false,
                 baseline: None,
+                kept: Vec::new(),
                 keep_before: false,
             }),
         })
@@ -226,6 +231,7 @@ impl Document {
         Ok(EditTask {
             before,
             baseline: self.baseline.clone(),
+            kept: self.kept.clone(),
             history: self.history.reader()?,
             options,
             attention: self.attention,
@@ -258,11 +264,12 @@ impl Document {
             {
                 return Err(Error::Busy);
             }
-            if self.baseline != prepared.baseline {
+            if self.baseline != prepared.baseline || self.kept != prepared.kept {
                 return Err(Error::StaleRevision);
             }
         } else {
             prepared.candidate.baseline = self.baseline.clone();
+            prepared.candidate.kept = self.kept.clone();
         }
         prepared.candidate.attention = self.attention;
         let info = if prepared.publish {
@@ -317,7 +324,7 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::document::{Edit, SaveOutcome, SaveTarget, TextRange};
+    use crate::document::{Edit, Revision, SaveOutcome, SaveTarget, TextRange};
 
     /// Explicitly order Save capture, batch publication, and late Save acknowledgement.
     #[test]
@@ -361,5 +368,99 @@ mod tests {
         drop(saved);
         let report = document.save(&document.snapshot().unwrap(), SaveTarget::Current, &cancel);
         assert_eq!(report.outcome, SaveOutcome::Saved, "{:?}", report.error);
+    }
+
+    /// Put `text` in the place of everything.
+    fn replace(document: &mut Document, text: &str) {
+        let range = TextRange::new(0, document.current.root.entry.bytes).unwrap();
+        let revision = document.revision();
+        document
+            .apply(revision, [Edit { range, text }], &Cancellation::default())
+            .unwrap();
+    }
+
+    /// Change the first letter as Replace All does, in a document of its own.
+    fn replace_first(document: &mut Document, by: &str) {
+        let cancel = Cancellation::default();
+        let task = document.prepare_edit().unwrap();
+        let mut transaction = document.transaction(document.revision()).unwrap();
+        transaction
+            .replace(TextRange::new(0, 1).unwrap(), by.as_bytes(), &cancel)
+            .unwrap();
+        let prepared = task.run(transaction, &cancel).unwrap();
+        document.finish_edit(prepared, &cancel).unwrap();
+    }
+
+    fn kept(document: &Document, revision: Revision) -> Result<String, Error> {
+        let snapshot = document.kept_text(revision)?;
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("text");
+        let cancel = Cancellation::default();
+        let report = snapshot.export_retained(path.clone(), [None, None], Ok(None), false, &cancel);
+        assert_eq!(report.outcome, SaveOutcome::Saved, "{:?}", report.error);
+        Ok(std::fs::read_to_string(path).unwrap())
+    }
+
+    /// A text with which a save waits stays what it is while the user goes on,
+    /// for as long as that takes, and holds up nothing.
+    #[test]
+    fn a_text_that_a_save_waits_with_stays() {
+        let cancel = Cancellation::default();
+        let mut options = OpenOptions::default();
+        options.limits.undo_transactions = 1;
+        options.limits.undo_bytes = 128 << 10;
+        let mut document = Document::new(options).unwrap();
+        replace(&mut document, "first");
+        // Two saves of the same text, one of which is done.
+        let first = document.keep_text(vec![]);
+        assert_eq!(document.keep_text(vec![first]), first);
+        assert_eq!(document.kept.len(), 2);
+        document.kept.pop();
+        // Enough that the document has to compact several times.
+        let mut compacted = 0;
+        for index in 0..100 {
+            let text = if index % 2 == 0 { "a" } else { "b" }.repeat(64 << 10);
+            compacted += usize::from(document.requires_compaction().unwrap());
+            replace(&mut document, &text);
+        }
+        assert!(compacted > 1, "{compacted}");
+        assert_eq!(kept(&document, first).unwrap(), "first");
+        replace(&mut document, "second");
+        let second = document.keep_text(vec![first]);
+        replace_first(&mut document, "z");
+        assert_eq!(kept(&document, second).unwrap(), "second");
+        document.compact(&cancel).unwrap();
+        let task = document.prepare_edit().unwrap();
+        let prepared = task.compact(&cancel).unwrap();
+        document.finish_edit(prepared, &cancel).unwrap();
+        for (revision, text) in [(first, "first"), (second, "second")] {
+            assert_eq!(kept(&document, revision).unwrap(), text);
+        }
+        // One that comes while a private copy is made is not lost.
+        let task = document.prepare_edit().unwrap();
+        let third = document.keep_text(vec![first, second]);
+        let prepared = task.compact(&cancel).unwrap();
+        assert!(matches!(
+            document.finish_edit(prepared, &cancel),
+            Err(Error::StaleRevision)
+        ));
+        assert_eq!(kept(&document, third).unwrap(), "zecond");
+
+        // Only the wanted ones stay. One that was saved goes, but not that of
+        // another save of the same text.
+        document.keep_text(vec![second, third]);
+        assert!(matches!(kept(&document, first), Err(Error::StaleRevision)));
+        let folder = tempfile::tempdir().unwrap();
+        for (revision, text, left) in [(second, "second", 2), (third, "zecond", 1)] {
+            let path = folder.path().join(text);
+            let snapshot = document.kept_text(revision).unwrap();
+            let save = document.prepare_save(&snapshot, SaveTarget::New(path.clone()));
+            let report = document.finish_save(save.unwrap().run(&cancel, None));
+            assert_eq!(report.outcome, SaveOutcome::Saved, "{:?}", report.error);
+            assert_eq!(std::fs::read(path).unwrap(), text.as_bytes());
+            assert_eq!(document.kept.len(), left);
+            assert_eq!(kept(&document, third).unwrap(), "zecond");
+        }
+        assert!(!document.is_dirty());
     }
 }

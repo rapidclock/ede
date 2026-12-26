@@ -12,7 +12,7 @@ use crate::{
     },
     recovery::catalog::registry::KeptElsewhere,
     spool::Spool,
-    ssh::connections::Hold,
+    ssh::{address::Server, connections::Hold, schedule::Cause},
     syntax,
     text::{
         self, Checkpoints, MAX_SELECTIONS, Position, Reveal, Selections, Text, View, ViewRequest,
@@ -311,6 +311,10 @@ pub(crate) enum Action {
     OpenOnServer(Hold, PathBuf, PathBuf),
     /// Log in to the server of a tab that is not connected, and load the tab.
     Connect(TabId),
+    /// Log in to a server now, whatever ede tries by itself.
+    Reconnect(Server),
+    /// End the connection to a server, until the user wants it again.
+    Disconnect(Server),
     Follow(PathBuf),
     /// Open a read-only remote tab; the request carries the policy in force.
     OpenUrl(Box<crate::remote::Request>),
@@ -2546,6 +2550,13 @@ impl Coordinator {
             self.folder_delete(request);
             return Ok(());
         }
+        if let Action::Reconnect(server) = &action {
+            return self.reconnect(server);
+        }
+        if let Action::Disconnect(server) = &action {
+            self.servers.disconnect(server);
+            return Ok(());
+        }
         if let Some(export) = &mut self.export {
             match &action {
                 Action::Guard(after) | Action::Discard(after, _)
@@ -2564,6 +2575,12 @@ impl Coordinator {
         }
         if self.tab.capability == crate::search::Capability::ReadOnly && search::mutates(&action) {
             return Err(Error::ReadOnly);
+        }
+        if self.servers.are_used()
+            && search::mutates(&action)
+            && let Some(server) = self.session_server()
+        {
+            self.servers.try_again(&server, Cause::Typing);
         }
         if self.search.defer_lifecycle(&action, self.active_sequence) {
             return Ok(());
@@ -2706,7 +2723,10 @@ impl Coordinator {
             Action::OpenFolder(path) => self.open_folder(&path)?,
             Action::RenameSession(id, expected, name) => self.rename_session(id, expected, name)?,
             Action::SaveFolderPanel(id, panel) => self.save_folder_panel(id, panel)?,
-            Action::FolderEntry(_) | Action::FolderDelete(_) => {
+            Action::FolderEntry(_)
+            | Action::FolderDelete(_)
+            | Action::Reconnect(_)
+            | Action::Disconnect(_) => {
                 unreachable!("handled before tab dispatch")
             }
             Action::OpenRetained {

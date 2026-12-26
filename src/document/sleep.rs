@@ -203,6 +203,8 @@ impl Sleeping {
             store: Arc::new(Mutex::new(store)),
             current: self.current,
             baseline: self.baseline,
+            // No save of a document that sleeps waits.
+            kept: Vec::new(),
             attention: self.attention,
             history: History::open(history, self.history),
             id: self.id,

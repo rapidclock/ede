@@ -6,7 +6,7 @@
 use super::{
     ByteOffset, Cancellation, DocumentInfo, Error, OpenOptions, OpenProgress, Revision, Snapshot,
     history::{History, State},
-    model::{Baseline, Document, Place},
+    model::{Baseline, Document, Kept, Place},
     platform::{self, Version},
     resources::Resources,
     source::{HISTORY, Store, private_file},
@@ -83,6 +83,7 @@ pub(crate) fn open_observed(path: &Path) -> Result<(std::fs::File, FileObservati
 pub struct RefreshTask {
     before: Snapshot,
     baseline: Option<Baseline>,
+    kept: Vec<Kept>,
     history: History,
     info: DocumentInfo,
     options: OpenOptions,
@@ -272,6 +273,7 @@ impl RefreshTask {
                 store: Arc::new(Mutex::new(store)),
                 current: *self.before.state,
                 baseline: self.baseline.clone(),
+                kept: self.kept.clone(),
                 attention: false,
                 history,
                 id: self.before.document(),
@@ -498,6 +500,7 @@ impl Document {
         Ok(RefreshTask {
             before,
             baseline,
+            kept: self.kept.clone(),
             history: self.history.reader()?,
             info,
             options,
@@ -536,6 +539,11 @@ impl Document {
             return Err(Error::StaleRevision);
         }
         if let Some(mut replacement) = prepared.replacement.take() {
+            // Texts that saves wait with came or went meanwhile.
+            let revisions = |kept: &[Kept]| kept.iter().map(|kept| kept.0).collect::<Vec<_>>();
+            if revisions(&replacement.kept) != revisions(&self.kept) {
+                return Err(Error::StaleRevision);
+            }
             // Keep one session-wide lease budget across all still-live generations.
             replacement.leases = self.leases.clone();
             replacement.blocking_leases = self.blocking_leases.clone();
@@ -975,6 +983,34 @@ mod tests {
             SaveOutcome::NotCommitted
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "external");
+    }
+
+    /// A save can wait with the text of a document without changes. What others
+    /// wrote then comes into the document, and that text stays.
+    #[test]
+    fn a_refresh_leaves_the_text_that_a_save_waits_with() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file");
+        std::fs::write(&path, "old").unwrap();
+        let cancel = Cancellation::default();
+        let mut document = Document::open(&path, OpenOptions::default(), &cancel, |_| {}).unwrap();
+        std::fs::write(&path, "external").unwrap();
+        let prepared = document.prepare_refresh().unwrap().run(&cancel).unwrap();
+        // It came after the refresh had begun.
+        let old = document.keep_text(vec![]);
+        assert!(matches!(
+            document.finish_refresh(prepared, &cancel),
+            Err(Error::StaleRevision)
+        ));
+        let prepared = document.prepare_refresh().unwrap().run(&cancel).unwrap();
+        document.finish_refresh(prepared, &cancel).unwrap();
+        document.compact(&cancel).unwrap();
+        let read = |snapshot: crate::document::Snapshot| {
+            let window = snapshot.read_window(ByteOffset(0), 64).unwrap();
+            window.text().to_owned()
+        };
+        assert_eq!(read(document.snapshot().unwrap()), "external");
+        assert_eq!(read(document.kept_text(old).unwrap()), "old");
     }
 
     /// F03: the explicit old-text cap resets history rather than blocking a valid refresh.

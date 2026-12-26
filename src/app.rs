@@ -482,6 +482,10 @@ pub(crate) struct AppState {
     pub(crate) connections: Option<crate::ssh::connections::Connections>,
     /// The settings that the connections have, by their generation.
     configured: Option<u64>,
+    /// The last change of the connections that was drawn.
+    connections_seen: u64,
+    /// What the open Sessions pane says of servers that are away.
+    rows_away: Vec<String>,
     pub(crate) settings_generation: u64,
     clipboard_epoch: u64,
     pub(crate) desktop_clipboard: Option<Arc<Backend>>,
@@ -612,6 +616,8 @@ impl AppState {
             ssh: None,
             connections: None,
             configured: None,
+            connections_seen: 0,
+            rows_away: Vec::new(),
             settings_generation: 0,
             clipboard_epoch: 0,
             desktop_clipboard: None,
@@ -1048,6 +1054,10 @@ impl AppState {
                 } else if matches!(self.modal, Some(Modal::Tabs(_))) {
                     // The button that had it does not apply to the target.
                     Some(Control::TabList)
+                } else if matches!(self.modal, Some(Modal::Confirm(..))) {
+                    // Save goes away with the connection to its server. What
+                    // the user presses next must not be Discard.
+                    Some(Control::ConfirmCancel)
                 } else {
                     layout.next(None, false)
                 };
@@ -1439,8 +1449,14 @@ impl AppState {
             }
             Event::GuardSaveStopped(sequence) => {
                 if self.guard_request == Some(sequence) {
+                    let plan = self.close_plan;
                     self.restore_guard_surface();
                     self.dirty = true;
+                    return plan.map(|plan| {
+                        Intent::Editor(Action::CloseSession(
+                            crate::editor::shared::CloseCommand::Cancel(plan),
+                        ))
+                    });
                 }
             }
             Event::Saved(tab, result, message) => {
@@ -2113,6 +2129,15 @@ impl AppState {
             .and_then(After::target)
             .or(self.path_tab.filter(|tab| Some(*tab) != self.screen.tab))
             .map(|tab| self.tab_label(Some(tab)))
+    }
+
+    /// Whether `tab` is known to have no file yet.
+    pub(crate) fn is_untitled(&self, tab: Option<TabId>) -> bool {
+        let shown = self.screen.tabs.iter().find(|shown| Some(shown.id) == tab);
+        let shown = shown.map(|shown| &shown.path_hint);
+        shown
+            .or_else(|| Some(&self.hidden_tab(tab)?.path_hint))
+            .is_some_and(Option::is_none)
     }
 
     /// Provide enough native path context to distinguish matching basenames.
@@ -3294,6 +3319,9 @@ impl AppState {
                 self.open_picker(mode, None, None)
             }
             Command::Sessions => self.open_sessions(),
+            Command::DisconnectServer | Command::ReconnectServer => {
+                self.server_command(command).map(Intent::Editor)
+            }
             Command::Tabs => {
                 self.open_tabs();
                 None

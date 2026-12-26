@@ -1007,4 +1007,22 @@ mod tests {
             assert!(app.close_plan.is_none());
         }
     }
+    /// A save that has to wait for its server ends the close, and the editor
+    /// hears of that.
+    #[test]
+    fn a_save_that_stops_the_close_gives_up_its_plan() {
+        let mut app = sessions_app(vec![row("default", true)]);
+        app.modal = None;
+        app.guard_request = Some(10);
+        app.close_plan = Some(9);
+        assert!(app.event(Event::GuardSaveStopped(8)).is_none());
+        assert_eq!(app.close_plan, Some(9), "that is another question");
+        assert!(matches!(
+            app.event(Event::GuardSaveStopped(10)),
+            Some(Intent::Editor(Action::CloseSession(CloseCommand::Cancel(
+                9
+            ))))
+        ));
+        assert!(app.close_plan.is_none() && app.guard_request.is_none());
+    }
 }

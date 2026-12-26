@@ -371,6 +371,13 @@ impl Coordinator {
     }
 
     fn refresh_failed(&mut self, tab: TabId, error: Error) {
+        if matches!(error, Error::Disconnected) {
+            // ede looks again as soon as the server is back.
+            if let Some(state) = self.state_mut(tab) {
+                state.forget_observation();
+            }
+            return;
+        }
         if matches!(error, Error::Cancelled | Error::StaleRevision | Error::Busy) {
             return;
         }
@@ -410,7 +417,9 @@ impl Coordinator {
                 // save or refresh that has ended, may be its own. What
                 // still differs is found by the next look.
                 let tab = observation.target.tab;
+                // One that waits looks for itself first.
                 if self.saving_for(tab)
+                    || self.queued_for(tab)
                     || self
                         .state(tab)
                         .is_some_and(|state| state.known_file() != observation.target.known)

@@ -293,6 +293,8 @@ fn event_loop_impl(
                 ));
             }
             if let Some(screen) = bridge.screen() {
+                // What the editor says of a save that waits comes after the drop.
+                app.hear_connections();
                 let pending = bridge.pending(screen.acknowledged);
                 app.update(screen, pending);
                 if drag_scroll && !pending {

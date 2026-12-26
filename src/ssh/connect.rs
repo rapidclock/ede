@@ -18,7 +18,7 @@ use super::{
     probe::{self, LIMIT, NO_ANSWER, Version},
     process::{CLOSING, Process},
     secret::{Key, Owner, Secret, Vault},
-    sftp::{self, Client, NotUnderstood},
+    sftp::{self, Client, Job, NotUnderstood, Request},
 };
 use nix::{errno::Errno, poll::PollFlags};
 use std::{
@@ -31,7 +31,7 @@ use std::{
     sync::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, Sender, channel},
+        mpsc::{Receiver, Sender, TryRecvError, channel},
     },
     thread,
     time::{Duration, Instant},
@@ -136,6 +136,13 @@ impl Connection {
     pub(crate) fn end(&self) {
         self.shared.end();
     }
+
+    /// The computer was asleep. A server that gives no sign of life now has
+    /// lost the connection.
+    pub(super) fn check(&self) {
+        self.shared.doubted.store(true, Ordering::Release);
+        self.shared.wake();
+    }
 }
 
 impl Drop for Connection {
@@ -155,6 +162,8 @@ pub(crate) struct Shared {
     lost: AtomicBool,
     /// Who waits for the server does not believe that an answer comes.
     silent: AtomicBool,
+    /// Nobody knows whether the connection is still there.
+    doubted: AtomicBool,
     /// How to use the connection, while it is logged in.
     line: Mutex<Option<Line>>,
     /// How many commands run.
@@ -193,6 +202,13 @@ impl Shared {
         self.wake();
     }
 
+    /// Lose the connection, as when the network is gone.
+    #[cfg(test)]
+    pub(super) fn lose(&self) {
+        self.lost.store(true, Ordering::Release);
+        self.wake();
+    }
+
     /// Let the thread of the connection look at what is new.
     pub(super) fn wake(&self) {
         self.wake.wake();
@@ -209,7 +225,7 @@ impl Shared {
         let line = line.as_ref()?;
         if !line.socket.exists() {
             self.lost.store(true, Ordering::Release);
-            self.wake.wake();
+            self.wake();
             return None;
         }
         let mut command = Command::new(&line.program);
@@ -370,6 +386,7 @@ impl Ssh {
             ending: AtomicBool::new(false),
             lost: AtomicBool::new(false),
             silent: AtomicBool::new(false),
+            doubted: AtomicBool::new(false),
             line: Mutex::new(None),
             commands: Mutex::new(0),
             command_ended: Condvar::new(),
@@ -461,6 +478,34 @@ impl Listed {
     }
 }
 
+/// The question whether a server is still there, after the computer was asleep.
+struct Revival {
+    answer: Receiver<(u64, sftp::Reply)>,
+    /// When something came from the server last. A slow server can have much to
+    /// answer before this.
+    heard: Instant,
+}
+
+impl Revival {
+    fn ask(client: &mut Client) -> Self {
+        let (to, answer) = channel();
+        client.ask(Job {
+            request: Request::RealPath(b".".to_vec()),
+            tag: 0,
+            to,
+        });
+        Self {
+            answer,
+            heard: Instant::now(),
+        }
+    }
+
+    /// Whether the answer is still missing.
+    fn is_open(&self) -> bool {
+        matches!(self.answer.try_recv(), Err(TryRecvError::Empty))
+    }
+}
+
 /// One start of `ssh`, and what is known of it.
 struct Attempt<'a> {
     shared: &'a Shared,
@@ -470,6 +515,8 @@ struct Attempt<'a> {
     patience: Duration,
     /// How long a server can leave a request for files without any answer.
     silence: Duration,
+    /// How long it can take for a sign of life after a sleep.
+    revival: Duration,
     #[cfg(test)]
     reads_late: bool,
     process: Process,
@@ -634,6 +681,7 @@ impl<'a> Attempt<'a> {
             vault: ssh.vault(),
             patience: sources.patience,
             silence: sources.silence,
+            revival: sources.revival,
             #[cfg(test)]
             reads_late: sources.reads_late,
             process,
@@ -737,6 +785,7 @@ impl<'a> Attempt<'a> {
             return Event::Ended(Outcome::NotUnderstood);
         };
         let mut setup = Some(Setup::start(files, &mut client));
+        let mut revival: Option<Revival> = None;
         loop {
             woken.clear();
             if self.shared.is_ending() {
@@ -746,6 +795,9 @@ impl<'a> Attempt<'a> {
             self.read_messages();
             let mut taken = Ok(());
             self.read_output(|bytes| {
+                if let Some(revival) = &mut revival {
+                    revival.heard = Instant::now();
+                }
                 if taken.is_ok() {
                     taken = client.take(bytes);
                 }
@@ -772,15 +824,23 @@ impl<'a> Attempt<'a> {
             if has_ended || self.shared.lost.load(Ordering::Acquire) {
                 return Event::Dropped(self.reason.unwrap_or(ENDED));
             }
+            // What arrived before the computer slept has been read by now.
+            if self.shared.doubted.swap(false, Ordering::AcqRel) {
+                revival = Some(Revival::ask(&mut client));
+            }
+            revival = revival.filter(Revival::is_open);
             client.ask_all(|| files.jobs());
             let waits_to_send = self.send(&mut client);
-            let silence = client.silence();
-            if self.shared.silent.load(Ordering::Acquire)
-                || silence.is_some_and(|silence| silence >= self.silence)
-            {
+            let silence = client
+                .silence()
+                .map(|silence| self.silence.saturating_sub(silence));
+            let revived = revival
+                .as_ref()
+                .map(|revival| self.revival.saturating_sub(revival.heard.elapsed()));
+            let left = silence.into_iter().chain(revived).min();
+            if self.shared.silent.load(Ordering::Acquire) || left == Some(Duration::ZERO) {
                 return Event::Dropped(SILENT);
             }
-            let left = silence.map(|silence| self.silence.saturating_sub(silence));
             // `ssh` closes its output when it ends.
             let limit = if self.output.is_none() || self.input.is_none() {
                 Some(TICK)
@@ -910,7 +970,10 @@ impl<'a> Attempt<'a> {
         self.open = None;
         self.waiting.clear();
         if let Some((key, secret)) = self.candidate.take() {
-            self.vault.remember(key, secret);
+            // The user can end the connection at the same moment, and have
+            // what is remembered wiped with it.
+            self.vault
+                .remember(key, secret, || !self.shared.is_ending());
         }
         self.reason = Some(ENDED);
         *lock(&self.shared.line) = Some(Line {
@@ -1019,7 +1082,7 @@ impl<'a> Attempt<'a> {
         if !self.login.by_user {
             // Not refused before `ssh` was ended: it would go on without.
             self.waiting.push_front(asked);
-            return Err(Outcome::NeedsUser);
+            return Err(Outcome::NeedsUser(class));
         }
         let has_field = matches!(class, Class::Password | Class::Passphrase | Class::Other);
         let field = has_field.then(|| self.vault.secret()).flatten();
@@ -1704,7 +1767,7 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
                 let mut automatic = web1();
                 automatic.by_user = false;
                 let connection = ssh.connect(automatic.clone()).unwrap();
-                assert_eq!(ended(&connection), Outcome::NeedsUser);
+                assert_eq!(ended(&connection), Outcome::NeedsUser(Class::Password));
                 fs::remove_file(&new).unwrap();
                 assert!(!log_in_with(&ssh, automatic, ""));
             }
@@ -1793,7 +1856,8 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
             "Code: ",
         ] {
             fs::write(fixture.root().join("ssh.question"), question).unwrap();
-            assert_eq!(ended(&automatic()), Outcome::NeedsUser, "{question}");
+            let class = ask::class(ask::Prompt::Text, question);
+            assert_eq!(ended(&automatic()), Outcome::NeedsUser(class), "{question}");
             assert!(!fixture.root().join("ssh.on").exists());
         }
         fs::write(fixture.root().join("ssh.question"), PASSWORD).unwrap();
@@ -2123,6 +2187,39 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
         assert_eq!(question.before, [""; 0]);
         question.answer(Reply::Yes);
         assert_eq!(asked(&connection).before, ["Then this."]);
+    }
+
+    /// After a sleep, a server that is still there stays, and one that is not
+    /// is lost long before `ssh` notices it.
+    #[test]
+    fn a_connection_shows_that_it_survived_a_sleep() {
+        let answer = r"\0\0\0\26\150\0\0\0\0\0\0\0\1\0\0\0\1/\0\0\0\0\0\0\0\0";
+        for is_there in [true, false] {
+            let then = if is_there {
+                format!("printf '{answer}'")
+            } else {
+                ":".into()
+            };
+            let mut fixture = stand_in(&format!("greet; head -c 23 >&2; {then}; serve"));
+            fixture.revival = Duration::from_millis(400);
+            let connection = fixture.ssh().connect(web1()).unwrap();
+            assert!(!logged_in(&connection));
+            // Without a sleep nothing is asked.
+            thread::sleep(Duration::from_millis(500));
+            assert!(connection.event().is_none());
+            let asked = Instant::now();
+            connection.check();
+            if is_there {
+                thread::sleep(Duration::from_millis(800));
+                assert!(connection.event().is_none());
+            } else {
+                let Event::Dropped(reason) = next(&connection) else {
+                    panic!("it stays");
+                };
+                assert_eq!(reason, "the server stopped answering");
+                assert!(asked.elapsed() >= Duration::from_millis(400));
+            }
+        }
     }
 
     /// The last line that says why counts, in ede's words.

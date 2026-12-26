@@ -19,9 +19,11 @@ use crate::ssh::{
 };
 use std::{
     cell::Cell,
+    fs::File,
     io,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
+    thread,
     time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
@@ -31,6 +33,8 @@ const HEADROOM: u64 = 1024 * 1024;
 /// How long the last steps of a save may take, on a slow line too. Other saves
 /// to servers wait for them.
 const LAST_STEPS: Duration = Duration::from_secs(600);
+/// How often a save that waits for them looks again.
+const LOCK_RETRY: Duration = Duration::from_millis(5);
 /// How long the user waits for them after giving the save up.
 const GIVEN_UP: Duration = Duration::from_secs(5);
 /// Two times of a server that are no further apart can be the same moment.
@@ -215,6 +219,9 @@ pub(super) struct ServerSave<'a> {
     pub cancel: &'a Cancellation,
     /// The folder of the profile, which has the lock for the last steps.
     pub profile: Option<&'a Path>,
+    /// Whether an earlier try had no answer to its swap, so that the text can
+    /// be there already.
+    pub was_cut: bool,
 }
 
 impl ServerSave<'_> {
@@ -226,6 +233,14 @@ impl ServerSave<'_> {
         baseline: Option<&Baseline>,
         committed: &mut bool,
     ) -> Result<Baseline, Error> {
+        if self.was_cut {
+            // As long as nobody could look, the text can be there.
+            let arrived = self.arrived(target, baseline);
+            *committed = arrived.is_err();
+            if let Some(saved) = arrived? {
+                return Ok(saved);
+            }
+        }
         let saved = match (target, baseline) {
             (SaveTarget::New(path), _) => self.create(path, committed),
             (SaveTarget::Current, Some(baseline)) if baseline.place == Place::Server => {
@@ -239,6 +254,42 @@ impl ServerSave<'_> {
             }
             error => error,
         })
+    }
+
+    /// The file as the earlier try left it, if that has put the text there.
+    fn arrived(
+        &self,
+        target: &SaveTarget,
+        baseline: Option<&Baseline>,
+    ) -> Result<Option<Baseline>, Error> {
+        let supplied = match (target, baseline) {
+            (SaveTarget::New(path), _) => path,
+            (SaveTarget::Current, Some(baseline)) => &baseline.supplied,
+            (SaveTarget::Current, None) => return Ok(None),
+        };
+        let stop = &|| self.is_stopped();
+        self.files.step(Step::Arrived)?;
+        let look = || match observe(self.files, supplied, stop) {
+            Err(Error::UnsupportedType) => Ok(None),
+            Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            found => found.map(Some),
+        };
+        let Some((resolved, version)) = look()? else {
+            return Ok(None);
+        };
+        match self.compare(&resolved, self.state, stop) {
+            Err(Error::SaveConflict) => return Ok(None),
+            compared => compared?,
+        }
+        let seen = (resolved, version);
+        self.files.step(Step::LookAgain)?;
+        Ok((look()?.as_ref() == Some(&seen)).then(|| Baseline {
+            state: self.state,
+            supplied: supplied.clone(),
+            resolved: seen.0,
+            version: seen.1,
+            place: Place::Server,
+        }))
     }
 
     fn text(&self) -> Text<'_> {
@@ -319,11 +370,7 @@ impl ServerSave<'_> {
             .profile
             .map(crate::recovery::open_server_save_lock)
             .transpose()?;
-        let _guard = lock
-            .as_ref()
-            .map(|lock| crate::recovery::lock_file(lock, self.cancel))
-            .transpose()
-            .map_err(|error| self.cancel.check().err().unwrap_or(Error::Io(error)))?;
+        let _guard = lock.as_ref().map(|lock| self.wait_for(lock)).transpose()?;
         let last = self.patience();
         let stop = &|| self.is_stopped() || last.is_at_its_end();
         files.step(Step::SameAgain)?;
@@ -345,6 +392,22 @@ impl ServerSave<'_> {
             new.replace(&baseline.resolved, stop)
         })?;
         self.confirm(&baseline.supplied, &baseline.resolved, &written, &last)
+    }
+
+    /// Wait until no other save on a server is at its last steps. A connection
+    /// that ends meanwhile ends that too: the new file has to be on the list of
+    /// what is removed before the next one is there.
+    fn wait_for<'b>(&self, lock: &'b File) -> Result<crate::recovery::Lock<'b>, Error> {
+        loop {
+            self.cancel.check()?;
+            if self.files.are_gone() {
+                return Err(files::Error::Gone.into());
+            }
+            if let Some(held) = crate::recovery::try_lock_file(lock)? {
+                return Ok(held);
+            }
+            thread::sleep(LOCK_RETRY);
+        }
     }
 
     /// Save to a path where nothing is.
@@ -641,13 +704,27 @@ mod tests {
         }
 
         fn save_to(&self, document: &mut Document, target: SaveTarget) -> SaveReport {
+            self.save_as(document, target, false)
+        }
+
+        fn save_as(
+            &self,
+            document: &mut Document,
+            target: SaveTarget,
+            was_cut: bool,
+        ) -> SaveReport {
             let snapshot = document.snapshot().unwrap();
             let task = document.prepare_save(&snapshot, target).unwrap();
             let files = Some(self.remote.files());
             let done = task
-                .on_server(files)
+                .on_server(files, was_cut)
                 .run(&Cancellation::default(), Some(self.profile.path()));
             document.finish_save(done)
+        }
+
+        /// Save again after a save that had no answer to its last step.
+        fn save_again(&self, document: &mut Document) -> SaveReport {
+            self.save_as(document, SaveTarget::Current, true)
         }
 
         fn save(&self, document: &mut Document) -> SaveReport {
@@ -957,14 +1034,129 @@ mod tests {
             // The next login cleans up, before the Tab does anything.
             there.remote.connect_again();
             assert_eq!(there.remote.names(), ["file"], "{at:?}");
-            let report = there.save(&mut document);
-            if at == Step::Confirm {
-                assert!(matches!(report.error, Some(Error::SaveConflict)));
+            let number = || fs::metadata(&path).unwrap().ino();
+            let before = number();
+            let report = if report.outcome == SaveOutcome::CommittedDurabilityUncertain {
+                there.save_again(&mut document)
             } else {
-                saved(&report);
-                assert!(there.read("file") == new.as_bytes(), "{at:?}");
+                there.save(&mut document)
+            };
+            saved(&report);
+            assert!(!document.is_dirty(), "{at:?}");
+            assert!(there.read("file") == new.as_bytes(), "{at:?}");
+            // What had arrived is not written a second time.
+            assert_eq!(number() == before, at == Step::Confirm, "{at:?}");
+            assert_eq!(there.remote.names(), ["file"], "{at:?}");
+            // The file is the one that the next save expects.
+            write(&mut document, "more ");
+            saved(&there.save(&mut document));
+        }
+    }
+
+    /// C9: a save whose last step had no answer looks at the server's file
+    /// first. There is the text, or the old one, or that of somebody else.
+    #[test]
+    fn a_save_that_was_cut_off_finds_out_what_became_of_it() {
+        let Some(mut there) = There::new() else {
+            return;
+        };
+        for has_arrived in [true, false] {
+            for (theirs, is_conflict) in [(None, false), (Some("theirs\n"), true)] {
+                for is_new_name in [false, true] {
+                    let path = there.remote.write("file", b"text\n");
+                    let mut document = there.open("file");
+                    write(&mut document, "new ");
+                    let other = there.remote.path("other");
+                    let path = if is_new_name { &other } else { &path };
+                    let target = || match is_new_name {
+                        true => SaveTarget::New(other.clone()),
+                        false => SaveTarget::Current,
+                    };
+                    let what = format!("{has_arrived} {theirs:?} {is_new_name}");
+                    let at = [Step::Swap, Step::Confirm][usize::from(has_arrived)];
+                    let files = there.remote.files();
+                    let cut = files.clone();
+                    files.at_each_step(move |step| {
+                        if step == at {
+                            cut.cut();
+                        }
+                        Ok(())
+                    });
+                    let report = there.save_as(&mut document, target(), false);
+                    let uncertain = SaveOutcome::CommittedDurabilityUncertain;
+                    assert_eq!(report.outcome, uncertain, "{what}");
+                    if let Some(theirs) = theirs {
+                        fs::write(path, theirs).unwrap();
+                    }
+                    // A connection that ends again before the look changes
+                    // nothing.
+                    there.remote.connect_again();
+                    let files = there.remote.files();
+                    let cut = files.clone();
+                    files.at_each_step(move |step| {
+                        if step == Step::Arrived {
+                            cut.cut();
+                        }
+                        Ok(())
+                    });
+                    let report = there.save_as(&mut document, target(), true);
+                    assert_eq!(report.outcome, uncertain, "{what}");
+                    there.remote.connect_again();
+                    let report = there.save_as(&mut document, target(), true);
+                    if is_conflict {
+                        assert_eq!(report.outcome, SaveOutcome::NotCommitted, "{what}");
+                        assert!(document.is_dirty());
+                        assert_eq!(fs::read(path).unwrap(), theirs.unwrap().as_bytes());
+                    } else {
+                        saved(&report);
+                        assert!(!document.is_dirty(), "{what}");
+                        assert_eq!(fs::read(path).unwrap(), b"new text\n", "{what}");
+                    }
+                    let mut names = vec!["file"];
+                    names.extend(other.exists().then_some("other"));
+                    assert_eq!(there.remote.names(), names, "{what}");
+                    let _ = fs::remove_file(&other);
+                }
             }
         }
+    }
+
+    /// The look at the server's file costs nothing that a user would notice, and
+    /// what it finds has to stay the same meanwhile.
+    #[test]
+    fn a_file_that_changes_during_the_look_is_a_conflict() {
+        let Some(there) = There::new() else {
+            return;
+        };
+        there.remote.write("file", b"text\n");
+        let mut document = there.open("file");
+        write(&mut document, "new ");
+        // Longer than the text: the first look has to notice it.
+        there.remote.write("file", b"new text\nand more\n");
+        let report = there.save_again(&mut document);
+        assert_eq!(report.outcome, SaveOutcome::NotCommitted);
+        assert!(matches!(report.error, Some(Error::SaveConflict)));
+        assert_eq!(there.read("file"), b"new text\nand more\n");
+        // Somebody adds to it while its text is compared.
+        let path = there.remote.write("file", b"new text\n");
+        let files = there.remote.files();
+        files.at_each_step(move |step| {
+            if step == Step::LookAgain {
+                fs::write(&path, b"new text\nand more\n").unwrap();
+            }
+            Ok(())
+        });
+        let report = there.save_again(&mut document);
+        assert_eq!(report.outcome, SaveOutcome::NotCommitted);
+        assert!(matches!(report.error, Some(Error::SaveConflict)));
+        assert_eq!(there.read("file"), b"new text\nand more\n");
+        files.at_each_step(|_| Ok(()));
+        // The file is gone: the text of this save never arrived, or somebody
+        // removed it.
+        fs::remove_file(there.remote.path("file")).unwrap();
+        let report = there.save_again(&mut document);
+        assert!(matches!(report.error, Some(Error::SaveConflict)));
+        assert_eq!(there.remote.names(), [""; 0]);
     }
 
     /// Whoever looks at the file finds the whole old or the whole new text, at
@@ -1226,7 +1418,7 @@ mod tests {
         let snapshot = document.snapshot().unwrap();
         let task = document.prepare_save(&snapshot, SaveTarget::Current);
         let files = there.remote.files();
-        let task = task.unwrap().on_server(Some(files.clone()));
+        let task = task.unwrap().on_server(Some(files.clone()), false);
         let began = Instant::now();
         let done = task.run(&cancel, Some(there.profile.path()));
         assert!(began.elapsed() >= GIVEN_UP);
@@ -1562,7 +1754,7 @@ mod tests {
             let task = document
                 .prepare_save(&snapshot, SaveTarget::Current)
                 .unwrap()
-                .on_server(Some(files.clone()));
+                .on_server(Some(files.clone()), false);
             let profile = there.profile.path().to_owned();
             thread::spawn(move || task.run(&Cancellation::default(), Some(&profile)))
         };
@@ -1655,7 +1847,7 @@ mod tests {
         fn save_there(&mut self, snapshot: Snapshot, files: Files) -> Job {
             self.request += 1;
             self.service
-                .submit_save_on_server(self.request, snapshot, SaveTarget::Current, files)
+                .submit_save_on_server(self.request, snapshot, SaveTarget::Current, files, false)
                 .unwrap()
         }
 
