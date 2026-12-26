@@ -22,6 +22,7 @@
 //! - After the login `ssh` can end without a word. No line is shown then.
 
 use super::{
+    ask::Class,
     command::quoted,
     probe::{self, Refusal},
 };
@@ -341,8 +342,8 @@ pub(crate) struct ChangedKey {
 pub(crate) enum Outcome {
     /// The user ended it.
     Cancelled,
-    /// `ssh` asked something, and nobody was there to answer.
-    NeedsUser,
+    /// `ssh` asked something of this kind, and nobody was there to answer.
+    NeedsUser(Class),
     /// `ssh` can not be used here: why.
     Unavailable(String),
     /// `ssh` refuses the configuration, before it connects.
@@ -554,15 +555,37 @@ fn changed_host(line: &str) -> Option<&str> {
 
 impl Outcome {
     /// Whether ede must not try again by itself.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Stage 08 of 0.5.0 tries again by itself")
-    )]
     pub(crate) fn is_final(&self, by_user: bool) -> bool {
         match self {
             Self::Unreachable { .. } => false,
             Self::Other(_) => by_user,
             _ => true,
+        }
+    }
+
+    /// Why the server needs the user now, in a few words. They are ede's own.
+    pub(crate) fn need(&self, name: &str) -> String {
+        match self {
+            Self::NeedsUser(class) => match class {
+                Class::Password => "the server asks for a password",
+                Class::Passphrase => "the key needs its passphrase",
+                Class::NewServer => "ssh does not know the server yet",
+                Class::Notice => "the key has to be touched",
+                Class::Confirm | Class::Other => "the server asks a question",
+            }
+            .into(),
+            Self::Cancelled => "the login was cancelled".into(),
+            Self::Refused(_) => "the server refused the login".into(),
+            Self::ChangedKey(_) => "the server's key changed".into(),
+            Self::RefusedOnTheWay { .. } => "ssh could not log in on the way".into(),
+            Self::NotTrustedOnTheWay { .. } => "ssh did not trust a host on the way".into(),
+            Self::NotUnderstood => "the server sent an answer ede does not understand".into(),
+            _ => {
+                // The first sentence of what the user is told otherwise.
+                let line = self.lines(name).swap_remove(0);
+                let first = line.split(". ").next().unwrap_or_default();
+                first.trim_end_matches(['.', ':']).into()
+            }
         }
     }
 
@@ -580,7 +603,7 @@ impl Outcome {
         let one = |text: String| vec![text];
         match self {
             Self::Cancelled => one(format!("Login to {name} cancelled")),
-            Self::NeedsUser => one(format!(
+            Self::NeedsUser(_) => one(format!(
                 "{name} asks a question. Log in again to answer it."
             )),
             Self::Unavailable(reason) => one(clean(reason)),
@@ -711,6 +734,90 @@ mod tests {
 
     fn text(outcome: &Outcome) -> String {
         outcome.lines("web1").join("\n")
+    }
+
+    /// What is said in the list of sessions, where there is room for a few
+    /// words.
+    #[test]
+    fn every_result_has_a_short_reason() {
+        let way = || Way::Jump("jump".into());
+        let refusal = Refusal {
+            text: "Bad configuration option: x".into(),
+            origin: None,
+        };
+        let changed = ChangedKey {
+            host: "h".into(),
+            command: None,
+            offending: None,
+        };
+        for (outcome, expected) in [
+            (
+                Outcome::NeedsUser(Class::Password),
+                "the server asks for a password",
+            ),
+            (
+                Outcome::NeedsUser(Class::Passphrase),
+                "the key needs its passphrase",
+            ),
+            (
+                Outcome::NeedsUser(Class::NewServer),
+                "ssh does not know the server yet",
+            ),
+            (
+                Outcome::NeedsUser(Class::Other),
+                "the server asks a question",
+            ),
+            (
+                Outcome::NeedsUser(Class::Notice),
+                "the key has to be touched",
+            ),
+            (Outcome::Cancelled, "the login was cancelled"),
+            (
+                Outcome::Refused("rt@h: x".into()),
+                "the server refused the login",
+            ),
+            (Outcome::ChangedKey(changed), "the server's key changed"),
+            (
+                Outcome::RefusedOnTheWay {
+                    way: way(),
+                    line: "x".into(),
+                },
+                "ssh could not log in on the way",
+            ),
+            (
+                Outcome::NotTrustedOnTheWay {
+                    way: way(),
+                    lines: vec!["x".into()],
+                },
+                "ssh did not trust a host on the way",
+            ),
+            (
+                Outcome::NotUnderstood,
+                "the server sent an answer ede does not understand",
+            ),
+            (
+                Outcome::NotTrusted(Some("x".into())),
+                "ssh does not trust web.1",
+            ),
+            (Outcome::BadOptions(None), "ssh refused the options"),
+            (Outcome::Options(refusal), "ssh refused the options"),
+            (
+                Outcome::NoFileTransfer,
+                "web.1 does not offer file transfer (SFTP), which ede needs",
+            ),
+            (
+                Outcome::Garbled("Hello. You".into()),
+                "web.1 prints text when a program logs in, which breaks file transfer",
+            ),
+            (
+                Outcome::PasswordsOff,
+                "The key that identifies web.1 changed, so ssh turned password login off",
+            ),
+            (Outcome::Unavailable("no ssh".into()), "no ssh"),
+            (Outcome::Other(Ok("x".into())), "ssh stopped"),
+        ] {
+            assert_eq!(outcome.need("web.1"), expected);
+        }
     }
 
     fn changed(outcome: Outcome) -> ChangedKey {

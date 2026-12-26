@@ -73,6 +73,9 @@ impl Document {
         if let Some(saved) = &self.baseline {
             mark(saved.state)?;
         }
+        for (_, state) in &self.kept {
+            mark(*state)?;
+        }
         let nodes = tempfile::tempfile_in(fresh.directory.path())?;
         nodes.set_len(
             old.tree
@@ -142,6 +145,10 @@ impl Document {
         if let Some(saved) = &mut baseline {
             saved.state = copy_state(&old, &mut fresh, &maps, saved.state, cancel)?;
         }
+        let mut kept = self.kept.clone();
+        for (_, state) in &mut kept {
+            *state = copy_state(&old, &mut fresh, &maps, *state, cancel)?;
+        }
         cancel.check()?;
         if keep_text {
             // The last step, so that a compaction that fails leaves the old generation its
@@ -152,6 +159,7 @@ impl Document {
         self.store = Arc::new(Mutex::new(fresh));
         self.current = current;
         self.baseline = baseline;
+        self.kept = kept;
         self.history = history;
         Ok(())
     }

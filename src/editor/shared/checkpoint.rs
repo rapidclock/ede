@@ -313,7 +313,8 @@ impl Coordinator {
                             .state_of(tab)
                             .is_some_and(|state| !state.screen.loading)
                         && !self.saving_for(tab.id)
-                        && !self.queued_for(tab.id)
+                        // A save can wait for its server for ever.
+                        && (!self.queued_for(tab.id) || self.waits_for_server(tab.id))
                 })
             })
             .map(|tab| tab.id)
@@ -558,9 +559,13 @@ impl Coordinator {
                 }
             }
         }
+        // That a save waits is told only once.
+        let waits = self.waits_for_server(tab);
         if let Some(state) = self.state_mut(tab) {
             state.attention = false;
-            state.screen.report_routine("Scratch checkpoint retained");
+            if !waits {
+                state.screen.report_routine("Scratch checkpoint retained");
+            }
         }
         let shared = self.shared.as_mut().expect("shared profile");
         shared.refresh_after_publication();

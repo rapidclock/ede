@@ -242,9 +242,10 @@ is.
 
 **The connection.** Everything that this ede has open on a server uses one login.
 It ends with the last session on that server. When the connection is lost, your
-tabs and unsaved changes stay, and the next **Save** or **Open Remote** in the
-session logs in again. When ede starts it connects to no server by itself: the
-tabs of a server's session say `Not connected to web1. Press Enter to connect.`
+tabs and unsaved changes stay and ede reconnects by itself (see
+[When a connection drops](#when-a-connection-drops)). When ede starts it connects
+to no server by itself: the tabs of a server's session say
+`Not connected to web1. Press Enter to connect.`
 When a target is no longer in Settings, its sessions can not connect until you add
 it again, as the same name could lead to another computer.
 
@@ -1258,6 +1259,90 @@ Limits:
 - The list of hosts leaves out names with `*`, `?` or `!`, names that a target
   could not have, and everything after the first 1,000.
 
+#### When a connection drops
+
+A network that is gone for a moment, a server that restarts, a computer that
+sleeps: a connection can end at any time. The tabs of its sessions stay as they
+are, with their unsaved changes and their undo history. You can go on writing,
+and searching in the tabs that have loaded. ede tells it in the status line, tries
+to reconnect, and tells that too:
+
+```text
+Connection to web1 lost: the server stopped answering. Reconnecting…
+Reconnected to web1 after 42 s
+```
+
+What needs the server waits meanwhile and goes on when it is back:
+
+- **Save** and **Save As** (`Save of notes.txt waits for web1`). The file gets the
+  text that the tab had when you asked for it. When you save the tab again, only
+  the newer text is written. When somebody else changed the file meanwhile, you
+  get the usual `Save conflict`.
+- a file that is being opened, and the lists of **Open Remote** and **Save As**
+  (`Waiting for web1…`). Closing the tab or the dialog cancels that.
+- the check whether the file on screen changed on the server. It is done at once
+  when the connection is back.
+
+A search over all tabs leaves out those that have not loaded and says so.
+
+You can close a tab, a session or ede while a save waits. ede asks first, and
+**[Discard]** gives the save up. **[Save]** leaves it waiting, and the tab stays open.
+To quit there is no **[Save]**, because ede does not wait for the server then. A new
+tab that has no file yet keeps its text when you quit.
+
+When a save was cut off in its last step, nobody knows at first whether the server
+has done it (`Save of notes.txt was cut off. ede checks it when web1 is back.`).
+After the reconnect ede looks at the file. It is saved, or ede saves it now, or
+somebody else has changed it, which is a `Save conflict`.
+
+**When ede tries.** ede waits 1, 2, 4, 8 and 16 seconds before the first five
+tries, and 30 seconds before each later one. When ten minutes have passed since the
+drop it tries at 20, 30, 40, 50 and 60 minutes, and then it stops. It tries at
+once, and the times start over, when
+
+- the computer wakes up,
+- you switch to a session on that server,
+- you save a file of it, or type in one (for this at most once in 30 seconds),
+- you press **[Reconnect]**.
+
+A connection has to stay for a minute before a new drop starts with short waits
+again.
+
+**What is going on** stands behind the name of the session, and in more words in
+the **Sessions** pane, next to **[Reconnect]**:
+
+| State | Meaning |
+| --- | --- |
+| no word | ede is connected, or has not reached the server since you started ede. |
+| `(reconnecting)` | ede tries by itself. |
+| `(paused)` | An hour has passed without a connection. |
+| `(needs you)` | ede can not log in alone. |
+| `(disconnected)` | You have disconnected. |
+
+With `(needs you)` and `(disconnected)` nothing happens until you press
+**[Reconnect]** or pick the server in **Open Remote**. With `(paused)` each of the four causes above makes ede try again.
+In a window that is too narrow for the word, only the **Sessions** pane shows it.
+
+ede asks you nothing while it tries, so no dialog comes between you and your text.
+Where `ssh` would ask, or refuses to go on, ede stops trying and says why:
+`web1 needs you: the server asks for a password. Use Reconnect.` The same goes for
+a key with a passphrase, a server whose key changed or is unknown, a login that is
+refused, and a target that is no longer in Settings. **[Reconnect]** then shows the
+question or the whole reason. A key in your ssh-agent, a key without a passphrase
+and a password that ede remembers bring the connection back without you.
+
+**Menu → Sessions** has **Disconnect from Server** and **Reconnect to Server** for
+the server of the session on screen. Both have no shortcut at first (see
+[Command IDs](#command-ids-and-default-shortcuts)). **Disconnect from Server** ends
+the connection for all sessions on that server in this ede, and ede forgets the
+password. The tabs and their text stay.
+
+How soon a silent connection counts as dropped is set by **Drop a silent
+connection after**. A shorter time notices a dead network sooner. A longer one
+survives longer gaps without a reconnect. After the computer wakes up ede asks the
+server at once and waits 10 seconds for an answer. A changed time applies at the
+next login to each server.
+
 ### Command IDs and default shortcuts
 
 The following rows list stable IDs within each context. An em dash indicates
@@ -1274,6 +1359,7 @@ that a command starts unbound and is available when its surface permits it.
 | `global` | `close_tabs_to_left` | — |
 | `global` | `close_tabs_to_right` | — |
 | `global` | `collapse_tab_group` | — |
+| `global` | `disconnect_server` | — |
 | `global` | `export_retained` | — |
 | `global` | `find` | Ctrl+F / Cmd+F |
 | `global` | `find_next` | — |
@@ -1293,6 +1379,7 @@ that a command starts unbound and is available when its surface permits it.
 | `global` | `open_url` | — |
 | `global` | `previous_tab` | F7 |
 | `global` | `quit` | Ctrl+Q / Cmd+Q |
+| `global` | `reconnect_server` | — |
 | `global` | `recovery` | — |
 | `global` | `refresh_folder_panel` | — |
 | `global` | `refresh_remote` | — |

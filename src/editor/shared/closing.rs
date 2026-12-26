@@ -180,7 +180,10 @@ impl Coordinator {
                 continue;
             };
             let label = &tab.label;
-            if self.saving_for(tab.id)
+            // It can wait for ever. The user decides, as for unsaved changes.
+            if self.waits_for_server(tab.id) {
+                files += usize::from(state.screen.path.is_some());
+            } else if self.saving_for(tab.id)
                 || self.queued_for(tab.id)
                 || state.uncertain.is_some()
                 || state.pending_shared_save.is_some()
@@ -395,7 +398,9 @@ impl Coordinator {
                         .as_ref()
                         .is_some_and(|status| !status.stopped || status.retained > 0)
                         || (state.screen.path.is_some()
-                            && (state.screen.modified || state.uncertain.is_some()))
+                            && (state.screen.modified
+                                || state.uncertain.is_some()
+                                || self.waits_for_server(tab.id)))
                 })
             })
             .map(|tab| tab.id);
@@ -612,6 +617,12 @@ impl Coordinator {
         } && survey.tabs.iter().all(|row| known.contains(&row.id));
         if !unchanged {
             return Err(io::Error::other("Session changed. Review Close again.").into());
+        }
+        // Every text has been decided on, and with it the saves that wait.
+        let tabs = self.tabs.iter().filter(|tab| tab.scope == Some(target));
+        let waiting = tabs.filter(|tab| self.waits_for_server(tab.id));
+        for id in waiting.map(|tab| tab.id).collect::<Vec<_>>() {
+            self.drop_waiting_saves(id)?;
         }
         let surveyed: HashMap<Id, Option<u64>> = scratches(&survey.tabs);
         let mut captures = Vec::new();

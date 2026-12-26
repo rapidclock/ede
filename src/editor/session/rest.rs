@@ -240,6 +240,9 @@ impl Coordinator {
         if self.state(id).is_none_or(|state| state.rest == Rest::Awake) {
             return Ok(());
         }
+        // A search does not wait for a server, which can be away for long.
+        self.held_up(id)
+            .map_or(Ok(()), |reason| Err(Error::Server(reason)))?;
         self.need(id)
     }
 

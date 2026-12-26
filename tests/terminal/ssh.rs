@@ -489,3 +489,52 @@ fn ssh_addresses_open_at_launch() {
     server.wait_until_idle();
     desk.wait_for_ssh();
 }
+
+/// Check C16 of dropped connections, in real time: a server that is gone for a
+/// moment, and one that is gone for ten seconds in which the user saves.
+#[test]
+fn ssh_connection_comes_back() {
+    let Some(server) = Server::plain() else {
+        return;
+    };
+    let desk = Desk::real(&server);
+    let notes = server.path("notes.txt");
+    fs::write(&notes, "one\n").unwrap();
+    let address = format!("ssh://web1{}", notes.canonicalize().unwrap().display());
+    let mut process = desk.start(&[&address]);
+    process.expect("SSH: web1 · New server");
+    process.click_label("[Accept and Connect]", 1);
+    process.expect("[Session 1 @ web1]");
+    process.expect("1 one");
+
+    server.go();
+    process.expect("Connection to web1 lost: ");
+    process.expect("[Session 1 @ web1 (reconnecting)]");
+    server.come_back();
+    process.expect("Reconnected to web1 after ");
+    process.expect("[Session 1 @ web1] ");
+
+    let gone = Instant::now();
+    server.go();
+    process.expect("Connection to web1 lost: ");
+    process.send(b"more ");
+    process.expect("more one");
+    process.send(b"\x13");
+    process.expect("Save of notes.txt waits for web1");
+    process.send(b"and ");
+    process.expect("more and one");
+    thread::sleep(Duration::from_secs(10).saturating_sub(gone.elapsed()));
+    assert_eq!(fs::read(&notes).unwrap(), b"one\n");
+    server.come_back();
+    process.expect("[Session 1 @ web1] ");
+    process.expect("Saved captured revision; newer edits unsaved");
+    assert_eq!(fs::read(&notes).unwrap(), b"more one\n");
+    process.send(b"\x13");
+    process.expect("Saved notes.txt to web1");
+    assert_eq!(fs::read(&notes).unwrap(), b"more and one\n");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+    server.wait_until_idle();
+    desk.wait_for_ssh();
+}

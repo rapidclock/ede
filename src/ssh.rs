@@ -24,7 +24,9 @@
 //!   option that a message of `ssh` is about.
 //! - [`connect`]: logs in to a server, and keeps the connection.
 //! - [`connections`]: the one connection to each server that everything in this
-//!   Instance shares.
+//!   Instance shares, and what became of it when it dropped.
+//! - [`schedule`]: when ede tries again after that.
+//! - [`sleep`]: notices that the computer was asleep.
 //! - [`outcome`]: why a login did not succeed, by the messages of `ssh`.
 //! - [`ask`]: the questions of `ssh`, and ede as the program that `ssh` starts
 //!   to ask them.
@@ -58,8 +60,10 @@ pub(crate) mod outcome;
 mod pipe;
 pub(crate) mod probe;
 mod process;
+pub(crate) mod schedule;
 pub(crate) mod secret;
 mod sftp;
+mod sleep;
 #[cfg(test)]
 pub(crate) mod test_server;
 
@@ -100,6 +104,10 @@ const PATIENCE: Duration = Duration::from_secs(120);
 /// How long a server can leave a request for files without any answer.
 const SILENCE: Duration = Duration::from_secs(60);
 
+/// How long a server can take for a sign of life after the computer was asleep.
+/// `ssh` itself would wait longer for a connection that did not survive that.
+const REVIVAL: Duration = Duration::from_secs(10);
+
 /// Which program is `ssh`, and where its configuration files are.
 #[derive(Clone, Debug)]
 pub(crate) struct Sources {
@@ -116,6 +124,8 @@ pub(crate) struct Sources {
     pub patience: Duration,
     /// How long a server can leave a request for files without any answer.
     pub silence: Duration,
+    /// How long a server can take for a sign of life after a sleep.
+    pub revival: Duration,
     /// Read the messages of `ssh` only when a question has arrived, to force
     /// the order in which that could go wrong.
     #[cfg(test)]
@@ -146,6 +156,7 @@ impl Sources {
             home,
             patience: PATIENCE,
             silence: SILENCE,
+            revival: REVIVAL,
             #[cfg(test)]
             reads_late: false,
         }
@@ -523,6 +534,7 @@ pub(crate) mod tests {
         pub can_lock: bool,
         pub patience: Duration,
         pub silence: Duration,
+        pub revival: Duration,
         pub reads_late: bool,
     }
 
@@ -581,6 +593,7 @@ pub(crate) mod tests {
                 can_lock: true,
                 patience: PATIENCE,
                 silence: SILENCE,
+                revival: REVIVAL,
                 reads_late: false,
             }
         }
@@ -610,6 +623,7 @@ pub(crate) mod tests {
                     home: self.home.clone(),
                     patience: self.patience,
                     silence: self.silence,
+                    revival: self.revival,
                     reads_late: self.reads_late,
                 },
                 Vault::for_tests(self.can_lock),
@@ -1404,6 +1418,13 @@ pub(crate) mod tests {
         let mut looked_at = 0;
         for file in files {
             if file.ends_with("folder.rs") || file.ends_with("test_server.rs") {
+                continue;
+            }
+            // Only tests have a folder of their own.
+            if file.is_dir() {
+                let inside = fs::read_dir(&file).unwrap();
+                let inside: Vec<_> = inside.map(|entry| entry.unwrap().file_name()).collect();
+                assert_eq!(inside, ["tests.rs"], "{}", file.display());
                 continue;
             }
             looked_at += 1;

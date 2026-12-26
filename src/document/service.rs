@@ -123,6 +123,23 @@ pub enum Request {
         /// Explicit target intent.
         target: SaveTarget,
     },
+    /// Keep the text as it is now for a save that has to wait. Unlike a
+    /// snapshot it is no lease, so that everything else goes on. Answers with
+    /// [`Response::TextKept`].
+    KeepText {
+        /// Document whose text is kept.
+        document: DocumentId,
+        /// Those kept before that are still wanted.
+        beside: Vec<Revision>,
+    },
+    /// The text of this revision, which [`Request::KeepText`] has kept, for
+    /// [`Request::Save`]. A save that is done forgets its text.
+    KeptText {
+        /// Document whose text was kept.
+        document: DocumentId,
+        /// What the answer to the request said.
+        revision: Revision,
+    },
     /// Reclaim unreachable working data; external leases must first be released.
     Compact(DocumentId),
     /// Follow a rename on disk: a saved path at or inside `from` moves to the
@@ -204,7 +221,9 @@ impl Request {
             | Self::Apply { document, .. }
             | Self::Undo { document, .. }
             | Self::Redo { document, .. } => Some(*document),
-            Self::Refresh { document, .. }
+            Self::KeepText { document, .. }
+            | Self::KeptText { document, .. }
+            | Self::Refresh { document, .. }
             | Self::FinishEdit { document, .. }
             | Self::Sleep { document, .. }
             | Self::Retarget { document, .. } => Some(*document),
@@ -259,6 +278,8 @@ pub enum Response {
     },
     /// Precise pre/post-commit persistence outcome.
     Saved(SaveReport),
+    /// The text of this revision is kept for a save.
+    TextKept(Revision),
     /// Compaction finished without changing text, revision, or undo semantics.
     Compacted,
     /// The document's files are closed.
@@ -403,6 +424,8 @@ struct Envelope {
     save_copy: bool,
     /// The connection to save over, when the target is on a server.
     files: Option<Files>,
+    /// Whether an earlier try can have saved the text there already.
+    was_cut: bool,
     closed: Arc<AtomicBool>,
     progress: Arc<Mutex<Progress>>,
     admission: Admission,
@@ -414,6 +437,7 @@ struct Admit {
     detect_line_ending: bool,
     save_copy: bool,
     files: Option<Files>,
+    was_cut: bool,
 }
 /// The only worker-owned mutable document state and its resident metadata reservation.
 struct OwnedDocument {
@@ -787,26 +811,31 @@ impl StorageService {
         snapshot: Snapshot,
         path: PathBuf,
         files: Option<Files>,
+        was_cut: bool,
     ) -> Result<Job, Error> {
         let target = SaveTarget::New(path);
         let options = Admit {
             save_copy: true,
             files,
+            was_cut,
             ..Admit::default()
         };
         self.admit(request_id, Request::Save { snapshot, target }, options)
             .map_err(|(error, _)| error)
     }
-    /// Save a snapshot to the server of this connection.
+    /// Save a snapshot to the server of this connection. `was_cut` if an
+    /// earlier try can have put the text there already.
     pub(crate) fn submit_save_on_server(
         &mut self,
         request_id: u64,
         snapshot: Snapshot,
         target: SaveTarget,
         files: Files,
+        was_cut: bool,
     ) -> Result<Job, Error> {
         let options = Admit {
             files: Some(files),
+            was_cut,
             ..Admit::default()
         };
         self.admit(request_id, Request::Save { snapshot, target }, options)
@@ -891,6 +920,7 @@ impl StorageService {
             detect_line_ending: options.detect_line_ending,
             save_copy: options.save_copy,
             files: options.files,
+            was_cut: options.was_cut,
             closed: closed.clone(),
             progress: progress.clone(),
             admission,
@@ -1383,13 +1413,14 @@ fn worker(
         };
         let request = if let Request::Save { snapshot, target } = request {
             let files = envelope.files.clone();
+            let was_cut = envelope.was_cut;
             let task = if saving.iter().any(|save| save.holds_up(files.as_ref())) {
                 Err(Error::Busy)
             } else {
                 documents
                     .open(envelope.document)
                     .and_then(|document| document.prepare_save(&snapshot, target))
-                    .map(|task| task.on_server(files))
+                    .map(|task| task.on_server(files, was_cut))
             };
             if let Ok(task) = task {
                 let cancel = envelope.cancel.clone();
@@ -1531,6 +1562,12 @@ fn execute(
             let document = documents.open(envelope.document)?;
             match request {
                 Request::Snapshot(_) => Ok(Response::Snapshot(document.snapshot()?)),
+                Request::KeepText { beside, .. } => {
+                    Ok(Response::TextKept(document.keep_text(beside)))
+                }
+                Request::KeptText { revision, .. } => {
+                    Ok(Response::Snapshot(document.kept_text(revision)?))
+                }
                 Request::BackgroundSnapshot(_) => {
                     Ok(Response::Snapshot(document.background_snapshot()?))
                 }

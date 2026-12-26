@@ -43,6 +43,10 @@ pub(crate) enum Command {
     RetryFinish,
     ExportRetained,
     Sessions,
+    /// End the connection of the session's server.
+    DisconnectServer,
+    /// Log in to the session's server now.
+    ReconnectServer,
     Tabs,
     PreviousTab,
     NextTab,
@@ -247,6 +251,8 @@ impl Command {
             Self::ExportRetained => "export_retained",
             Self::Tabs => "tabs",
             Self::Sessions => "sessions",
+            Self::DisconnectServer => "disconnect_server",
+            Self::ReconnectServer => "reconnect_server",
             Self::PreviousTab => "previous_tab",
             Self::NextTab => "next_tab",
             Self::CloseTab => "close_tab",
@@ -390,6 +396,8 @@ impl Command {
             Self::ExportRetained => "Export Retained Copy…",
             Self::Tabs => "Tabs",
             Self::Sessions => "Sessions",
+            Self::DisconnectServer => "Disconnect from Server",
+            Self::ReconnectServer => "Reconnect to Server",
             Self::PreviousTab => "Previous tab",
             Self::NextTab => "Next tab",
             Self::CloseTab => "Close tab",

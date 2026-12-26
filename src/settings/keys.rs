@@ -278,6 +278,8 @@ impl Default for Keymap {
             C::RetryFinish,
             C::ExportRetained,
             C::Sessions,
+            C::DisconnectServer,
+            C::ReconnectServer,
             C::Tabs,
             C::TabDetails,
             C::TogglePinTab,

@@ -78,7 +78,14 @@ pub(crate) const GROUPS: &[(&str, &[Command])] = &[
             Command::MouseCapture,
         ],
     ),
-    ("Sessions", &[Command::Sessions]),
+    (
+        "Sessions",
+        &[
+            Command::Sessions,
+            Command::DisconnectServer,
+            Command::ReconnectServer,
+        ],
+    ),
     (
         "Folder",
         &[
