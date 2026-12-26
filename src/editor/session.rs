@@ -1751,15 +1751,12 @@ impl Coordinator {
     /// in which that stands.
     fn say_that_it_waits(&mut self, intent: &mut SaveIntent, server: &str, away: &Away) {
         let name = self.name_of(intent);
-        let mut text = if intent.was_cut {
-            format!("Save of {name} was cut off. ede checks it when {server} is back.")
+        let text = if !intent.was_cut {
+            away.holds_up(&name, server)
         } else {
-            format!("Save of {name} waits for {server}")
+            let user = if away.rests() { " Use Reconnect." } else { "" };
+            format!("Save of {name} was cut off. ede checks it when {server} is back.{user}")
         };
-        if away.rests() {
-            text.truncate(text.trim_end_matches('.').len());
-            text.push_str(". Use Reconnect.");
-        }
         if intent.told != text {
             if let Some(state) = self.state_mut(intent.tab) {
                 state.screen.report_news(text.clone());

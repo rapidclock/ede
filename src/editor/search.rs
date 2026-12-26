@@ -2291,10 +2291,11 @@ impl State {
                 run.asked = Some(tab);
                 unavailable = owner.borrow_tab(tab).err().map(|error| error.to_string());
             }
-            if owner.loads_file(tab) {
+            if owner.arrives(tab) {
                 self.run = Some(run);
                 return Ok(false);
             }
+            unavailable = unavailable.or_else(|| owner.held_up(tab));
         }
         run.next += 1;
         let eligible = owner.state(tab).filter(|s| {
@@ -2646,7 +2647,7 @@ impl State {
             };
             if state.is_none_or(|state| state.rest == super::session::Rest::Awake) {
                 if plan.count && editable {
-                    if owner.loads_file(tab) {
+                    if owner.arrives(tab) {
                         self.run = Some(run);
                         return Ok(false);
                     }
@@ -2879,7 +2880,7 @@ impl State {
                 }
             }
             let has_document = |state: &TabState| state.screen.document.is_some();
-            if owner.loads_file(tab) || owner.state(tab).is_some_and(has_document) {
+            if owner.arrives(tab) || owner.state(tab).is_some_and(has_document) {
                 // The next poll sees that it is loaded.
                 return Ok(false);
             }

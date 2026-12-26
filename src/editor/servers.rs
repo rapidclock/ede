@@ -202,6 +202,13 @@ impl Servers {
         }
     }
 
+    /// End the connection to this server because the user wants that.
+    pub(super) fn disconnect(&self, server: &Server) {
+        if let Some(hold) = self.find(server) {
+            hold.disconnect();
+        }
+    }
+
     fn download(&self, tab: TabId) -> Option<&Download> {
         self.downloads.iter().find(|download| download.tab == tab)
     }
@@ -317,6 +324,22 @@ impl Coordinator {
         let hold = hold.ok_or_else(|| Error::Server("SSH is not available".into()))?;
         hold.login();
         Ok(hold.clone())
+    }
+
+    /// Why the text of tab `id` does not come for now: ede was connected to its
+    /// server, and is not at the moment.
+    pub(super) fn held_up(&self, id: TabId) -> Option<String> {
+        let state = self.state(id)?;
+        let server = self
+            .file_server(id)
+            .filter(|_| state.screen.document.is_none())?;
+        self.servers.away(&server)?;
+        Some(format!("Not connected to {}", server.name))
+    }
+
+    /// Whether the file of tab `id` is being loaded, so that it is there soon.
+    pub(super) fn arrives(&self, id: TabId) -> bool {
+        self.loads_file(id) && self.held_up(id).is_none()
     }
 
     /// Whether tab `id` has no text because nobody has connected its server.

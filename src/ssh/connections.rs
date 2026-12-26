@@ -265,6 +265,16 @@ impl Away {
         }
     }
 
+    /// What it says of a save of the file `file`.
+    pub(crate) fn holds_up(&self, file: &str, name: &str) -> String {
+        let user = if self.rests() {
+            ". Use Reconnect."
+        } else {
+            ""
+        };
+        format!("Save of {file} waits for {name}{user}")
+    }
+
     /// Whether nothing goes on until the user wants it.
     pub(crate) fn rests(&self) -> bool {
         !matches!(self, Self::Reconnecting { .. })

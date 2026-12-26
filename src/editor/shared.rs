@@ -658,6 +658,9 @@ impl Coordinator {
         }
         self.reconcile_shared(view, &staged)?;
         if previous != Some(id) {
+            if let Some(server) = &server {
+                self.servers.try_again(server, Cause::Session);
+            }
             // A focus tab is shown even when its group was saved as collapsed.
             let mut tabs = self.tabs.iter().filter(|tab| tab.scope == Some(id));
             let fallback = tabs
