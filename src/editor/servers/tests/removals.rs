@@ -1,10 +1,11 @@
 //! Delete in the folder of a session on a server.
 
-use super::{entries::Gate, *};
-use crate::{
-    editor::shared::{Confirmed, DeleteReply, ROOT_NOT_DELETED},
-    ssh::removal::{Noted, note},
+use super::{
+    super::noted::{Noted, note},
+    entries::Gate,
+    *,
 };
+use crate::editor::shared::{Confirmed, DeleteReply, ROOT_NOT_DELETED};
 use std::{
     ffi::OsStr,
     os::unix::{ffi::OsStrExt, fs::symlink},

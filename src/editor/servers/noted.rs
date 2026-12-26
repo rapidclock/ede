@@ -15,7 +15,7 @@
 //! Nothing is tried again. What was asked for when the connection ended may have
 //! been done.
 
-use super::files::{Attributes, Error, Files, Name, Step, Stop};
+use crate::ssh::files::{Attributes, Error, Files, Name, Step, Stop};
 use std::{
     collections::HashSet,
     ffi::OsStr,
@@ -570,10 +570,8 @@ impl Removal<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        super::files::tests::{Remote, text},
-        *,
-    };
+    use super::*;
+    use crate::ssh::files::tests::{Remote, text};
     use std::{
         fs,
         os::unix::fs::{MetadataExt, PermissionsExt, symlink},

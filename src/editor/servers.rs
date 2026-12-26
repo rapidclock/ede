@@ -36,6 +36,7 @@ use crate::{
 use std::{io, sync::atomic::AtomicU64};
 
 mod entries;
+pub(crate) mod noted;
 mod removals;
 pub(crate) use entries::refused_without_connection;
 

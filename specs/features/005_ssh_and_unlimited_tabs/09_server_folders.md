@@ -351,8 +351,8 @@ faults are the implementer's.
 
 "panel" is `mod tests` of
 [`src/app/folder/remote.rs`](../../../src/app/folder/remote.rs), "files" and
-"removal" are those of [`src/ssh/files.rs`](../../../src/ssh/files.rs) and
-[`src/ssh/removal.rs`](../../../src/ssh/removal.rs), "catalog" is
+"noted" are those of [`src/ssh/files.rs`](../../../src/ssh/files.rs) and
+[`src/editor/servers/noted.rs`](../../../src/editor/servers/noted.rs), "catalog" is
 [`src/recovery/catalog/registry/server_tests.rs`](../../../src/recovery/catalog/registry/server_tests.rs),
 "editor" is [`src/editor/servers/tests/`](../../../src/editor/servers/tests),
 "window" is
@@ -369,11 +369,11 @@ which runs the whole program with a screen, and "terminal" is
 | C4 | panel: `what_can_not_be_listed_disturbs_nothing_else`. window: `the_panel_shows_a_folder_of_a_server` (the opened folder is gone, and Retry). |
 | C5 | editor: `something_new_is_made_on_the_server` (two file-creation masks). files: `entries_are_made_renamed_and_removed`. window: `the_panel_changes_a_folder_of_a_server`. |
 | C6 | editor: `tabs_follow_a_rename_on_their_server`, `a_rename_replaces_nothing`, `a_folder_that_moved_is_not_changed`, `a_rename_waits_for_nothing_that_goes_on`, `a_save_during_a_rename_goes_to_the_new_name`, `a_rename_that_tabs_can_not_follow_is_taken_back`, `an_answer_finds_the_user_elsewhere`, `quitting_waits_for_a_rename`. catalog: `a_rename_on_a_server_is_followed_on_that_server_only`, `a_save_on_the_server_holds_up_a_rename_there`. `src/document/server.rs`: `a_file_is_saved_after_a_rename_in_its_path`. |
-| C7 | removal: all of its tests, the swaps in `a_folder_that_is_swapped_for_a_link_ends_the_removal`. editor: `an_entry_of_a_server_is_deleted`, `what_changed_since_the_question_stays`, `a_swapped_folder_stops_the_deletion`, `the_opened_folder_stays`, `unsaved_edits_in_it_ask_again`, `a_save_and_a_deletion_do_not_meet`, `a_deletion_is_finished_before_the_end`. |
+| C7 | noted: all of its tests, the swaps in `a_folder_that_is_swapped_for_a_link_ends_the_removal`. editor: `an_entry_of_a_server_is_deleted`, `what_changed_since_the_question_stays`, `a_swapped_folder_stops_the_deletion`, `the_opened_folder_stays`, `unsaved_edits_in_it_ask_again`, `a_save_and_a_deletion_do_not_meet`, `a_deletion_is_finished_before_the_end`. |
 | C8 | editor: `nothing_is_changed_without_a_connection`, `a_deletion_needs_the_connection`. panel: `a_listing_that_was_cut_off_changes_nothing`. window: `the_panel_waits_for_the_connection`, `the_panel_says_what_a_lost_connection_leaves`. |
 | C9 | editor: `a_change_without_an_answer_is_looked_at_later`, `a_deletion_needs_the_connection`. window: `the_panel_says_what_a_lost_connection_leaves` (300 files). `src/app/notice.rs`: `an_outcome_outlasts_news_of_the_connection`. |
 | C10 | panel: `a_check_finds_what_others_changed_on_a_server`, `a_folder_that_just_changed_is_listed_once_more`. window: `the_panel_shows_a_folder_of_a_server`. |
-| C11 | editor: `names_keep_their_bytes`, `capitals_of_a_name_can_change`. removal: `every_name_is_removed_by_its_bytes`. |
+| C11 | editor: `names_keep_their_bytes`, `capitals_of_a_name_can_change`. noted: `every_name_is_removed_by_its_bytes`. |
 | C12 | window: `file_transfer_is_enough_for_the_panel`. |
 | C13 | `src/recovery/catalog/codec.rs`: `server_folder_sessions_round_trip`. catalog: `ede_0_4_refuses_a_folder_session_on_a_server`. window: `the_panel_of_a_saved_session_asks_first`. |
 | C14 | window: `a_large_folder_over_a_slow_connection`. |

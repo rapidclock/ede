@@ -39,7 +39,7 @@ pub(crate) mod remote_copy;
 use refresh::{Monitor, Watch};
 pub(crate) mod search;
 mod servers;
-pub(crate) use servers::refused_without_connection;
+pub(crate) use servers::{noted, refused_without_connection};
 mod session;
 pub(crate) mod shared;
 mod streams;

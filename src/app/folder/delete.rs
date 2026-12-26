@@ -10,7 +10,7 @@
 //! shows them and asks again with **Delete Anyway**.
 //!
 //! For an entry of a server the counter also makes the list of all that is in
-//! it (see [`removal`](crate::ssh::removal)). The request has that list, and
+//! it (see [`noted`](crate::editor::noted)). The request has that list, and
 //! what is on it is all that is deleted.
 //!
 //! Cancel, Escape and a click outside back out at either step. While the
@@ -19,13 +19,13 @@
 use super::tree;
 use crate::{
     editor::{
+        noted::{self, Amount, Noted},
         refused_without_connection,
         shared::{Confirmed, Count, Identity, UNSAVED_SHOWN, UnsavedFile, count, identify},
     },
     ssh::{
         address::Server,
         files::{Attributes, Error, Files},
-        removal::{self, Amount, Noted},
     },
     working_folder::WorkingFolder,
 };
@@ -197,7 +197,7 @@ fn survey_there(
             };
         });
     };
-    let counted = removal::note(files, path, work, &mut update, &is_stopped).and_then(|noted| {
+    let counted = noted::note(files, path, work, &mut update, &is_stopped).and_then(|noted| {
         let root = files.resolve(root, &is_stopped)?;
         Ok(Counted {
             is_outside: !noted.real().starts_with(root),

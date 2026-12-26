@@ -515,10 +515,10 @@ fn ssh_server_folder_is_opened_from_the_menu_and_changed() {
     process.click_label("Path ", 1);
     process.send(b"\x01");
     process.send(site.display().to_string().as_bytes());
-    process.expect("server/site");
+    process.expect("  README.md");
     process.click_label("[Open Folder]", 1);
     process.expect("Opened site in a new Session on web1");
-    process.expect("[site @ web1]");
+    process.expect("site @ web1           [⚙]");
     process.expect("> logs");
 
     // The stem is selected in the field, so typing replaces only `README`.
@@ -526,7 +526,9 @@ fn ssh_server_folder_is_opened_from_the_menu_and_changed() {
     process.send(b"\x12");
     process.send(b"NOTES\r");
     process.expect("- NOTES.md");
-    wait_until("the file kept its name", || !site.join("README.md").exists());
+    wait_until("the file kept its name", || {
+        !site.join("README.md").exists()
+    });
     assert_eq!(fs::read(site.join("NOTES.md")).unwrap(), b"# site\n");
 
     // Shift+F10 opens the menu for the selection, and Enter picks New File.
@@ -575,7 +577,7 @@ fn ssh_folder_address_opens_at_launch() {
     let mut process = desk.start(&[&address]);
     process.expect("SSH: web1 · New server");
     process.click_label("[Accept and Connect]", 1);
-    process.expect("[site @ web1]");
+    process.expect("site @ web1           [⚙]");
     process.expect("> logs");
     // Ctrl+T goes to the panel, and Right shows what is in the folder.
     process.send(b"\x14\x1b[C");
@@ -589,8 +591,11 @@ fn ssh_folder_address_opens_at_launch() {
     process.assert_restored();
     server.wait_until_idle();
 
+    // The `/` says that it is a folder, so no server has to be asked.
+    let address = format!("{address}/");
     let mut process = desk.start(&[&address, &address]);
-    process.expect("PLACEHOLDER");
+    process.expect("ede: open one folder at a time");
+    assert_eq!(process.wait().code(), Some(2));
     desk.wait_for_ssh();
 }
 

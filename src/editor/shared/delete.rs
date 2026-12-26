@@ -35,7 +35,8 @@
 
 use super::*;
 use crate::{
-    editor::session::is_same_computer, recovery::catalog::registry::Resolved, ssh::removal::Noted,
+    editor::{noted::Noted, session::is_same_computer},
+    recovery::catalog::registry::Resolved,
 };
 use nix::{
     dir::{Dir, Type},

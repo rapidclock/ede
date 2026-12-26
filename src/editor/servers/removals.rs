@@ -9,13 +9,14 @@
 //!    know of every tab in it with unsaved edits. The lock for saves on servers
 //!    is held for that, so that no save is at its last steps.
 //! 3. A thread removes what was counted, and nothing else (see
-//!    [`removal`](crate::ssh::removal)).
+//!    [`noted`](super::noted)).
 //!
 //! All of it needs a connection. When that ends in the middle, the rest stays on
 //! the server. Nothing is done later by itself.
 
 use super::{
     entries::{LOOKS, Looking, Places, look_for, reached},
+    noted::{Noted, Stopped},
     *,
 };
 use crate::{
@@ -24,7 +25,6 @@ use crate::{
         shown,
     },
     recovery::{ServerSaves, catalog::registry::Resolved},
-    ssh::removal::{Noted, Stopped},
 };
 
 /// A deletion that is not running yet.
