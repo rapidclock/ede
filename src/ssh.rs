@@ -23,6 +23,8 @@
 //! - [`probe`]: runs `ssh -V` and `ssh -G` with a time limit, and finds the
 //!   option that a message of `ssh` is about.
 //! - [`connect`]: logs in to a server, and keeps the connection.
+//! - [`connections`]: the one connection to each server that everything in this
+//!   Instance shares.
 //! - [`outcome`]: why a login did not succeed, by the messages of `ssh`.
 //! - [`ask`]: the questions of `ssh`, and ede as the program that `ssh` starts
 //!   to ask them.
@@ -46,6 +48,7 @@ pub(crate) mod address;
 pub(crate) mod ask;
 pub(crate) mod command;
 pub(crate) mod connect;
+pub(crate) mod connections;
 pub(crate) mod files;
 pub(crate) mod folder;
 pub(crate) mod hosts;
