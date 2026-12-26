@@ -668,23 +668,46 @@ impl Files {
         self.ask_all(paths.len(), &request, &mut take, stop)
     }
 
-    /// The full path that `path` leads to, and what there is at `path`, a link
-    /// when it is one. Both are asked at once.
-    pub(crate) fn place(&self, path: &Path, stop: Stop) -> Result<(PathBuf, Attributes), Error> {
-        let (mut real, mut found) = (None, None);
-        let request = |at: usize| match at {
-            0 => Request::Lstat(bytes(path)),
-            _ => Request::RealPath(bytes(path)),
-        };
-        let mut take = |_, answer: Result<Answer, Refused>| {
-            match answer? {
-                Answer::Attributes(attributes) => found = Some(attributes),
-                answer => real = Some(full_path(answer)?),
+    /// The full path that each path leads to, and what there is at the path
+    /// itself, a link when it is one. `found` gets each result with the place of
+    /// its path, in no certain order.
+    pub(crate) fn place_all(
+        &self,
+        paths: &[PathBuf],
+        found: &mut dyn FnMut(usize, Result<(PathBuf, Attributes), Error>),
+        stop: Stop,
+    ) -> Result<(), Error> {
+        // The first answer about each, until the second one is there.
+        let mut halves: HashMap<usize, Result<Answer, Refused>> = HashMap::new();
+        let request = |at: usize| {
+            let path = bytes(&paths[at / 2]);
+            if at.is_multiple_of(2) {
+                Request::Lstat(path)
+            } else {
+                Request::RealPath(path)
             }
+        };
+        let mut take = |at: usize, answer| {
+            let at = at / 2;
+            let Some(other) = halves.remove(&at) else {
+                halves.insert(at, answer);
+                return Ok(());
+            };
+            let both = other.and_then(|other| Ok((other, answer?)));
+            found(
+                at,
+                match both {
+                    Err(refused) => Err(refused.into()),
+                    Ok(
+                        (Answer::Attributes(attributes), real)
+                        | (real, Answer::Attributes(attributes)),
+                    ) => full_path(real).map(|real| (real, attributes)),
+                    Ok(_) => return Err(misfit()),
+                },
+            );
             Ok(())
         };
-        self.ask_all(2, &request, &mut take, stop)?;
-        real.zip(found).ok_or_else(misfit)
+        self.ask_all(2 * paths.len(), &request, &mut take, stop)
     }
 
     /// Give each name in a folder to `each`, until that is false. Names that
@@ -773,27 +796,28 @@ impl Files {
         self.done(Request::Replace(bytes(from), bytes(to)), stop)
     }
 
-    /// Remove files and links, all at once. `removed` gets the end of each with
-    /// the place of its path.
+    /// Remove files and links, or empty folders, all at once. `removed` gets the
+    /// end of each with the place of its path.
     pub(crate) fn remove_all(
         &self,
         paths: &[PathBuf],
+        are_folders: bool,
         removed: &mut dyn FnMut(usize, Result<(), Error>),
         stop: Stop,
     ) -> Result<(), Error> {
-        self.step(Step::Remove)?;
         let mut take = |at, answer: Result<Answer, Refused>| {
             removed(at, answer.map(drop).map_err(Error::from));
             Ok(())
         };
-        let request = |at: usize| Request::Remove(bytes(&paths[at]));
+        let request = |at: usize| {
+            let path = bytes(&paths[at]);
+            if are_folders {
+                Request::RemoveFolder(path)
+            } else {
+                Request::Remove(path)
+            }
+        };
         self.ask_all(paths.len(), &request, &mut take, stop)
-    }
-
-    /// Remove an empty folder.
-    pub(crate) fn remove_folder(&self, path: &Path, stop: Stop) -> Result<(), Error> {
-        self.step(Step::Remove)?;
-        self.done(Request::RemoveFolder(bytes(path)), stop)
     }
 
     /// Read the first `size` bytes of a file. `take` gets them in pieces, with
@@ -1352,10 +1376,27 @@ pub(crate) mod tests {
         }
         assert_eq!(real[201], Some(remote.path("folder")));
 
-        let (real, found) = files.place(&remote.path("link"), ON).unwrap();
-        assert!(real == remote.path("folder") && found.is_link());
-        let missing = files.place(&remote.path("missing/deep"), ON);
-        assert!(matches!(missing, Err(Error::NoSuchFile)));
+        let paths = ["link", "missing/deep", "folder", "link/."].map(|name| remote.path(name));
+        let mut places = Vec::new();
+        let mut found = |at: usize, place: Result<(PathBuf, Attributes), Error>| {
+            places.push((at, place.map_err(|error| error.to_string())));
+        };
+        files.place_all(&paths, &mut found, ON).unwrap();
+        places.sort_by_key(|(at, _)| *at);
+        let real = remote.path("folder");
+        let kinds: Vec<_> = places
+            .into_iter()
+            .map(|(_, place)| place.map(|(real, found)| (real, found.is_link())))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                Ok((real.clone(), true)),
+                Err("No such file".into()),
+                Ok((real.clone(), false)),
+                Ok((real, false)),
+            ]
+        );
     }
 
     /// What ede makes in a folder takes the place of nothing.
@@ -1387,20 +1428,27 @@ pub(crate) mod tests {
         files.respell(&remote.path("new"), &file, ON).unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"other");
 
+        let remove_folder = || {
+            let mut is_gone = false;
+            let mut removed = |_, end: Result<(), Error>| is_gone = end.is_ok();
+            let folder = [remote.path("moved")];
+            files.remove_all(&folder, true, &mut removed, ON)?;
+            Ok::<_, Error>(is_gone)
+        };
         let inside = remote.write("moved/inside", b"");
         symlink("../file", remote.path("moved/link")).unwrap();
-        assert!(files.remove_folder(&remote.path("moved"), ON).is_err());
+        assert!(!remove_folder().unwrap());
         let paths = [inside, remote.path("moved/link"), remote.path("missing")];
         let mut ends = vec![None; paths.len()];
         let mut removed = |at: usize, end: Result<(), Error>| {
             ends[at] = Some(end.map_err(|error| error.to_string()));
         };
-        files.remove_all(&paths, &mut removed, ON).unwrap();
+        files.remove_all(&paths, false, &mut removed, ON).unwrap();
         assert_eq!(
             ends,
             [Some(Ok(())), Some(Ok(())), Some(Err("No such file".into()))]
         );
-        files.remove_folder(&remote.path("moved"), ON).unwrap();
+        assert!(remove_folder().unwrap());
         // Only the link has gone, and not what it led to.
         assert_eq!(remote.names(), ["file"]);
     }

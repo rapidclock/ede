@@ -34,6 +34,7 @@
 //!   remembers of it until it closes.
 //! - [`command`]: runs a command on the server over a connection.
 //! - [`files`]: reads, writes and lists files of the server over a connection.
+//! - [`removal`]: removes a file or a folder of the server for good.
 //! - [`sftp`]: the packets of that.
 //! - [`loss`]: what a file would lose if a new one took its place.
 //! - [`pipe`] and [`process`]: pipes that never make a thread wait too long,
@@ -60,6 +61,7 @@ pub(crate) mod outcome;
 mod pipe;
 pub(crate) mod probe;
 mod process;
+pub(crate) mod removal;
 pub(crate) mod schedule;
 pub(crate) mod secret;
 mod sftp;
