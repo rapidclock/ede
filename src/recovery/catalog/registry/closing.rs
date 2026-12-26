@@ -200,7 +200,7 @@ impl Registry {
             return Err(changed());
         }
         let instances = self.options.root.join("instances");
-        let peers = self.peers()?;
+        let peers = self.peers(records)?;
         for row in &rows {
             if self
                 .state
@@ -435,6 +435,7 @@ pub(super) mod tests {
             Change::Create {
                 name: name.into(),
                 folder: None,
+                server: None,
             },
         )
         .unwrap();

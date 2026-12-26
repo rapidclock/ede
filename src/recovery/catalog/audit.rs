@@ -72,6 +72,7 @@ mod tests {
             membership: 1,
             focus: None,
             folder: None,
+            server: None,
         })
     }
 

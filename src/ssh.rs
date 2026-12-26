@@ -14,6 +14,7 @@
 //!
 //! The parts:
 //!
+//! - [`address`]: how the user names a server and a file on it.
 //! - [`options`]: targets and options, the rules for them, and the text of the
 //!   generated file. Reads and writes nothing.
 //! - [`hosts`]: the names of the hosts in the user's ssh config.
@@ -41,6 +42,7 @@
 //! ede never writes to the user's ssh config. The only place in this module
 //! that writes is [`folder`], in ede's own folder.
 
+pub(crate) mod address;
 pub(crate) mod ask;
 pub(crate) mod command;
 pub(crate) mod connect;
@@ -284,7 +286,7 @@ impl Ssh {
         };
         // The name is the last argument, where a leading `-` would make it an
         // option. No name in ede has one; this is the last look before `ssh`.
-        options::check_name(name).map_err(Answer::Unavailable)?;
+        options::check_host(name).map_err(Answer::Unavailable)?;
         let mut place = Place::First;
         loop {
             let generated = self.generate(config, place).map_err(Answer::Unavailable)?;

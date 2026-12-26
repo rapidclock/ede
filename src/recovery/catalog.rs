@@ -7,6 +7,7 @@ use super::{
 #[cfg(test)]
 use crate::document::Cancellation;
 use crate::document::{Format, IoPoint};
+use crate::ssh::address::Server;
 use codec::{MAGIC, truncated};
 pub(crate) use groups::{Group, Placement};
 use std::{
@@ -36,6 +37,9 @@ pub(crate) struct Session {
     pub(crate) focus: Option<Id>,
     /// The folder this session was opened for, or `None` for an ordinary session.
     pub(crate) folder: Option<Folder>,
+    /// The server that this session is tied to. Its named tabs are files there.
+    /// `None` when they are on this computer.
+    pub(crate) server: Option<Server>,
 }
 
 /// The directory a folder session is bound to.
@@ -350,6 +354,7 @@ fn default_session(id: Id, focus: Option<Id>, generation: u64) -> Session {
         membership: generation,
         focus,
         folder: None,
+        server: None,
     }
 }
 

@@ -378,7 +378,8 @@ impl Coordinator {
             return Ok(());
         };
         let target = if explicit || folder.is_some() {
-            let create = move |registry: &mut _| create_session(registry, String::new(), folder);
+            let create =
+                move |registry: &mut _| create_session(registry, String::new(), folder, None);
             Some(shared.profile.call(create)?)
         } else {
             None
@@ -472,7 +473,7 @@ impl Coordinator {
         let shared = self.shared.as_ref().ok_or(Error::InvalidRange)?;
         let id = shared
             .profile
-            .call(move |registry| create_session(registry, name, folder))?;
+            .call(move |registry| create_session(registry, name, folder, None))?;
         let result = self.attach_retrying(Some(id));
         if result.is_err() {
             self.discard_created(id);
@@ -2256,6 +2257,7 @@ pub(in crate::editor) mod tests {
         let create = Change::Create {
             name: name.into(),
             folder: None,
+            server: None,
         };
         transact(&mut peer, create).unwrap();
     }
@@ -2855,6 +2857,7 @@ mod capacity_tests {
                 Change::Create {
                     name: name.into(),
                     folder: None,
+                    server: None,
                 },
             )
             .unwrap();

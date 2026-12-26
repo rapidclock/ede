@@ -415,7 +415,7 @@ impl Registry {
         batch: FileBatch,
     ) -> io::Result<Update> {
         let mut session = require_session(rows, batch.session)?;
-        let peers = self.peers()?;
+        let peers = self.peers(rows)?;
         let mut open: HashSet<OsString> = rows
             .tabs()
             .filter(|tab| tab.session == session.id)
@@ -443,7 +443,7 @@ impl Registry {
                 if rows.is_taken(id) {
                     return Err(taken());
                 }
-                peers.check_path(&path)?;
+                peers.check_path(session.server.as_ref(), &path)?;
                 if open.contains(path.as_os_str()) {
                     return Err(duplicate());
                 }
@@ -477,7 +477,8 @@ impl Registry {
             TabChange::Add { session, id, kind } => {
                 let mut session = require_session(rows, session)?;
                 if let NewTab::Named(destination) = &kind {
-                    self.check_peer_path(destination)?;
+                    self.peers(rows)?
+                        .check_path(session.server.as_ref(), destination)?;
                 }
                 let order = new_order(rows, session.id, id, &kind)?;
                 let (kind, view) = self.install_kind(kind, generation)?;
@@ -527,7 +528,7 @@ impl Registry {
                 {
                     return Err(KeptElsewhere::error(read_elsewhere(label)));
                 }
-                self.check_peer_work(at.id, true)?;
+                self.peers(rows)?.check_work(at.id, true)?;
                 let mut session = require_session(rows, at.session)?;
                 session.focus = session.focus.filter(|id| *id != at.id);
                 session.membership = generation;
@@ -541,9 +542,10 @@ impl Registry {
             }
             TabChange::Convert { at, kind } => {
                 let mut tab = require_tab(rows, at)?.clone();
-                self.check_peer_work(at.id, true)?;
+                let peers = self.peers(rows)?;
+                peers.check_work(at.id, true)?;
                 if let NewTab::Named(destination) = &kind {
-                    self.check_peer_path(destination)?;
+                    peers.check_path(rows.server(at.session), destination)?;
                     check_path_duplicate(rows, at.session, at.id, destination)?;
                 }
                 let (kind, view) = self.install_kind(kind, generation)?;
@@ -565,7 +567,7 @@ impl Registry {
                 view,
             } => {
                 let mut tab = require_tab(rows, at)?.clone();
-                self.check_peer_work(at.id, false)?;
+                self.peers(rows)?.check_work(at.id, false)?;
                 let TabKind::Scratch { content, .. } = tab.kind else {
                     return Err(stale_tab());
                 };
@@ -663,7 +665,7 @@ impl Registry {
             }
             TabChange::RestoreRetained(at) => {
                 let mut tab = require_tab(rows, at)?.clone();
-                self.check_peer_work(at.id, true)?;
+                self.peers(rows)?.check_work(at.id, true)?;
                 let TabKind::Scratch { recovery, .. } = &mut tab.kind else {
                     return Err(stale_tab());
                 };

@@ -110,6 +110,7 @@ fn creation(name: &str) -> Change {
     Change::Create {
         name: name.into(),
         folder: None,
+        server: None,
     }
 }
 
@@ -246,6 +247,7 @@ fn history(rounds: usize) -> (Fixture, Vec<u8>, Vec<Step>) {
             let create = Change::Create {
                 name: String::new(),
                 folder: Some(work.options.root.join("project").join(round.to_string())),
+                server: None,
             };
             work.change(create).unwrap();
         });
@@ -1030,6 +1032,7 @@ fn a_long_journal_is_written_anew() {
     let create = Change::Create {
         name: String::new(),
         folder: Some("/project".into()),
+        server: None,
     };
     let generation = transact(&mut one, create).unwrap();
     let id = one.created_at(generation).unwrap();

@@ -13,6 +13,7 @@ use super::{
 use crate::{
     document::Cancellation,
     recovery::{Lock, PAGE_ENTRIES, try_lock_file},
+    ssh::address::Server,
 };
 use std::{
     collections::HashMap,
@@ -33,7 +34,7 @@ mod deletion;
 mod maintenance;
 pub(super) use maintenance::refuse_older;
 mod movement;
-pub(crate) use movement::{MoveBatch, MoveItem, MovedGroup, blocked_move};
+pub(crate) use movement::{MoveBatch, MoveItem, MovedGroup, blocked_move, wrong_computer};
 mod placement;
 pub(crate) use placement::{PlaceBatch, PlaceTab, PlaceTo, PlacementError, Section, Tabs};
 mod retarget;
@@ -154,6 +155,7 @@ pub(crate) enum Change {
     Create {
         name: String,
         folder: Option<PathBuf>,
+        server: Option<Server>,
     },
     Rename {
         id: Id,
@@ -549,16 +551,25 @@ impl Session {
         Cursor(self.ordinal != 0, self.created, self.ordinal, self.id)
     }
 
+    /// The name as the user sees it, with the server that the session is on.
     pub(crate) fn label(&self) -> String {
-        self.name.clone().unwrap_or_else(|| {
+        let mut label = self.name.clone().unwrap_or_else(|| {
             if self.ordinal == 0 {
                 "default".into()
             } else {
                 format!("Session {}", self.ordinal)
             }
-        })
+        });
+        if let Some(server) = &self.server {
+            label.push_str(SERVER_FOLLOWS);
+            label.push_str(&server.to_string());
+        }
+        label
     }
 }
+
+/// What stands between a session's name and its server.
+pub(crate) const SERVER_FOLLOWS: &str = " @ ";
 
 /// What a change replaces, adds and removes. Rows it does not name are kept,
 /// except that a group left without tabs is always removed.
@@ -668,13 +679,20 @@ fn prepare_session(rows: &Records, generation: u64, change: Change) -> io::Resul
             ..previous
         });
     }
-    let (target, expected, name, folder) = match change {
-        Change::Create { name, folder } => (None, None, name, folder),
+    let (target, expected, name, folder, server) = match change {
+        Change::Create {
+            name,
+            folder,
+            server,
+        } => (None, None, name, folder, server),
         Change::Rename {
             id,
             expected_name,
             name,
-        } => (Some(id), expected_name, name, None),
+        } => {
+            let server = rows.session(id).and_then(|session| session.server.clone());
+            (Some(id), expected_name, name, None, server)
+        }
         Change::FolderPanel { .. } => unreachable!("handled above"),
         Change::Tab(_)
         | Change::Files(_)
@@ -697,6 +715,14 @@ fn prepare_session(rows: &Records, generation: u64, change: Change) -> io::Resul
     } else {
         return Err(invalid("Invalid or reserved session name"));
     };
+    if server.is_some()
+        && let Some(name) = &name
+        && name.contains(SERVER_FOLLOWS)
+    {
+        return Err(invalid(
+            "The server follows the name by itself; type the name only",
+        ));
+    }
     let mut highest = 0u64;
     let mut previous = None;
     let mut others = Vec::new();
@@ -765,6 +791,7 @@ fn prepare_session(rows: &Records, generation: u64, change: Change) -> io::Resul
             membership: generation,
             focus: None,
             folder,
+            server,
         }
     })
 }
@@ -809,5 +836,7 @@ pub(super) fn instance_is_live(instances: &Path, instance: Id) -> io::Result<boo
 mod ede_0_4;
 #[cfg(test)]
 pub(crate) mod many;
+#[cfg(test)]
+mod server_tests;
 #[cfg(test)]
 mod store_tests;

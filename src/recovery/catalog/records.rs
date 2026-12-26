@@ -13,7 +13,10 @@ use super::{
     journal::{Key, Operation},
     valid_custom_name,
 };
-use crate::recovery::{Id, invalid};
+use crate::{
+    recovery::{Id, invalid},
+    ssh::address::Server,
+};
 use std::{
     collections::{BTreeMap, HashMap, hash_map::Entry},
     hash::Hash,
@@ -141,6 +144,12 @@ impl Records {
             Record::Session(session) => Some(session),
             _ => None,
         }
+    }
+
+    /// The server that the named tabs of `session` are on. `None` is this
+    /// computer, also for a session that is gone.
+    pub(super) fn server(&self, session: Id) -> Option<&Server> {
+        self.session(session)?.server.as_ref()
     }
 
     pub(super) fn tab(&self, id: Id) -> Option<&Tab> {
@@ -487,6 +496,7 @@ mod tests {
                         membership: revision,
                         focus: self.one_in(3).then(|| self.tab()),
                         folder: None,
+                        server: None,
                     })
                 }
                 2 => {
@@ -610,6 +620,7 @@ mod tests {
             membership: 1,
             focus: None,
             folder: None,
+            server: None,
         };
         records.push(Record::Session(default)).unwrap();
         let (mut made, mut touched) = (0, 0);
