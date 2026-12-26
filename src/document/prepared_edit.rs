@@ -325,6 +325,10 @@ impl Document {
 mod tests {
     use super::*;
     use crate::document::{Edit, Revision, SaveOutcome, SaveTarget, TextRange};
+    #[cfg(target_os = "linux")]
+    use std::sync::atomic::Ordering;
+    #[cfg(target_os = "linux")]
+    use waiting::Watched;
 
     /// Explicitly order Save capture, batch publication, and late Save acknowledgement.
     #[test]
@@ -462,5 +466,211 @@ mod tests {
             assert_eq!(kept(&document, third).unwrap(), "zecond");
         }
         assert!(!document.is_dirty());
+    }
+
+    /// Watches how much waits for the disk while a document is written.
+    #[cfg(target_os = "linux")]
+    mod waiting {
+        use crate::document::{FaultInjector, IoPoint};
+        use std::{
+            fs::{self, File},
+            io,
+            path::PathBuf,
+            sync::atomic::{AtomicBool, AtomicU64, Ordering},
+        };
+
+        /// The working files of one document, at each write to them.
+        #[derive(Debug, Default)]
+        pub(super) struct Watched {
+            /// Empty when only the syncs count.
+            pub(super) folder: PathBuf,
+            /// The most that waited in one file.
+            pub(super) most: AtomicU64,
+            pub(super) syncs: AtomicU64,
+            /// The next sync fails.
+            pub(super) sync_fails: AtomicBool,
+        }
+        impl Watched {
+            /// What waits now, in the file with the most of it.
+            pub(super) fn look(&self) -> u64 {
+                // A generation that is not needed any more goes meanwhile.
+                let files = |folder: PathBuf| fs::read_dir(folder).into_iter().flatten().flatten();
+                let waiting = files(self.folder.clone())
+                    .flat_map(|generation| files(generation.path()))
+                    .filter_map(|file| {
+                        crate::test_support::unsynced(&File::open(file.path()).ok()?)
+                    })
+                    .max()
+                    .unwrap_or(0);
+                self.most.fetch_max(waiting, Ordering::AcqRel);
+                waiting
+            }
+        }
+        impl FaultInjector for Watched {
+            fn check(&self, point: IoPoint) -> io::Result<()> {
+                if matches!(point, IoPoint::Write | IoPoint::Sync) {
+                    self.look();
+                }
+                if point == IoPoint::Sync {
+                    self.syncs.fetch_add(1, Ordering::AcqRel);
+                    if self.sync_fails.swap(false, Ordering::AcqRel) {
+                        return Err(io::Error::from_raw_os_error(nix::libc::EIO));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// A document with `lines` empty lines whose syncs are counted, and what
+    /// waits for the disk too if `look`.
+    #[cfg(target_os = "linux")]
+    fn watched(lines: u64, look: bool) -> (tempfile::TempDir, Arc<Watched>, Document) {
+        let folder = tempfile::tempdir().unwrap();
+        let mut disk = Watched::default();
+        if look {
+            disk.folder = folder.path().to_owned();
+        }
+        let disk = Arc::new(disk);
+        let mut document = Document::new(OpenOptions {
+            working_directory: Some(folder.path().to_owned()),
+            faults: Some(disk.clone()),
+            ..OpenOptions::default()
+        })
+        .unwrap();
+        replace(&mut document, &"\n".repeat(lines as usize));
+        (folder, disk, document)
+    }
+
+    /// Stage an `x` for the start of each of the first `lines` lines, all of
+    /// which have `width` letters.
+    #[cfg(target_os = "linux")]
+    fn stage(document: &Document, lines: u64, width: u64) -> StagedTransaction {
+        let mut transaction = document.transaction(document.revision()).unwrap();
+        for line in 0..lines {
+            let start = line * (width + 1);
+            let range = TextRange::new(start, start).unwrap();
+            let cancel = Cancellation::default();
+            transaction
+                .replace(range, b"x".as_slice(), &cancel)
+                .unwrap();
+        }
+        transaction
+    }
+
+    /// Linux counts what waits for the disk as memory of ede, and kills it when
+    /// a limit is reached before the disk has taken enough. Each replacement
+    /// writes about 40 KiB of the tree, and the next edit copies the tree.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn little_of_a_background_edit_waits_for_the_disk() {
+        const LINES: u64 = 1000;
+        let (_folder, disk, mut document) = watched(LINES, true);
+        if disk.look() == 0 {
+            eprintln!("the system does not say what waits: only the syncs are tested");
+        }
+        let cancel = Cancellation::default();
+        let edits = 4;
+        let mut syncs = 0;
+        for width in 0..edits {
+            let task = document.prepare_edit().unwrap();
+            let transaction = stage(&document, LINES, width);
+            let prepared = task.run(transaction, &cancel).unwrap();
+            document.finish_edit(prepared, &cancel).unwrap();
+            disk.look();
+            // It does not wait more often than it has to.
+            let bytes = document.store.lock().unwrap().tree.disk_bytes();
+            syncs += bytes / (8 << 20);
+            assert_eq!(disk.syncs.load(Ordering::Acquire), syncs);
+        }
+        assert!(syncs > 20, "{syncs} are not enough to test it");
+        // One page more, because it is written before it is counted.
+        let bound = (8 << 20) + (16 << 10);
+        let most = disk.most.load(Ordering::Acquire);
+        assert!(most <= bound, "{most} bytes wait");
+        let line = "x".repeat(edits as usize) + "\n";
+        let revision = document.revision();
+        document.keep_text(vec![]);
+        assert_eq!(
+            kept(&document, revision).unwrap(),
+            line.repeat(LINES as usize)
+        );
+    }
+
+    /// Typing with many carets writes as much, but there the user waits.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn typing_does_not_wait_for_the_disk() {
+        const CARETS: u64 = 1000;
+        let (_folder, disk, mut document) = watched(CARETS, false);
+        let cancel = Cancellation::default();
+        // The last ones have to compact first.
+        for width in 0..4 {
+            let transaction = stage(&document, CARETS, width);
+            document.apply_staged(transaction, &cancel).unwrap();
+        }
+        assert_eq!(disk.syncs.load(Ordering::Acquire), 0);
+        // It does not after a change in the background either.
+        let task = document.prepare_edit().unwrap();
+        let prepared = task.run(stage(&document, CARETS, 4), &cancel).unwrap();
+        document.finish_edit(prepared, &cancel).unwrap();
+        let before = disk.syncs.load(Ordering::Acquire);
+        assert!(before > 0);
+        let transaction = stage(&document, CARETS, 5);
+        document.apply_staged(transaction, &cancel).unwrap();
+        assert_eq!(disk.syncs.load(Ordering::Acquire), before);
+    }
+
+    /// Each of the many steps changes one leaf, and all that Undo needs of the
+    /// tree is written again by a compaction.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_compaction_waits_for_the_disk_only_in_the_background() {
+        const LINES: u64 = 400;
+        let (_folder, disk, mut document) = watched(LINES, false);
+        let cancel = Cancellation::default();
+        document
+            .apply_staged(stage(&document, LINES, 0), &cancel)
+            .unwrap();
+        for _ in 0..300 {
+            document
+                .apply_staged(stage(&document, 1, 0), &cancel)
+                .unwrap();
+        }
+        document.compact(&cancel).unwrap();
+        let bytes = document.store.lock().unwrap().tree.disk_bytes();
+        assert!(bytes > 9 << 20, "{bytes} bytes are not enough to test it");
+        assert_eq!(disk.syncs.load(Ordering::Acquire), 0);
+        // The tree is copied, and then written anew.
+        let task = document.prepare_edit().unwrap();
+        let prepared = task.compact(&cancel).unwrap();
+        document.finish_edit(prepared, &cancel).unwrap();
+        assert_eq!(disk.syncs.load(Ordering::Acquire), 2 * (bytes / (8 << 20)));
+    }
+
+    /// The disk reports an error once, for all that was written before, and
+    /// what it did not take reads as zeros later. So nothing of the edit is
+    /// used, whether the error comes while it copies or while it changes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_disk_error_leaves_the_document_as_it_was() {
+        const LINES: u64 = 1000;
+        let (_folder, disk, mut document) = watched(LINES, false);
+        let cancel = Cancellation::default();
+        for width in 0..2 {
+            let revision = document.revision();
+            disk.sync_fails.store(true, Ordering::Release);
+            let before = disk.syncs.load(Ordering::Acquire);
+            let task = document.prepare_edit().unwrap();
+            let failed = task.run(stage(&document, LINES, width), &cancel);
+            assert!(matches!(failed, Err(Error::Io(_))));
+            assert_eq!(disk.syncs.load(Ordering::Acquire), before + 1);
+            assert_eq!(document.revision(), revision);
+            assert_eq!(document.info().unwrap().len, LINES * (width + 1));
+            // The next try is a new one.
+            let task = document.prepare_edit().unwrap();
+            let prepared = task.run(stage(&document, LINES, width), &cancel).unwrap();
+            assert!(document.finish_edit(prepared, &cancel).unwrap().changed);
+        }
     }
 }

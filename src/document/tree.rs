@@ -6,6 +6,7 @@
 use super::{
     Cancellation, Error, IoPoint,
     cache::{Cache, Key},
+    platform::{self, Unsynced},
     source::Source,
 };
 use std::{
@@ -71,7 +72,11 @@ pub(super) struct Tree {
     capacity: usize,
     generation: u64,
     cache: Arc<Mutex<Cache>>,
+    /// Only a worker has this tree so far. It leaves the shared cache alone,
+    /// and waits for the disk while it writes.
     pub(super) uncached: bool,
+    /// What was written while it was [`Self::uncached`].
+    unsynced: Unsynced,
     pub(super) stream_reader: bool,
 }
 /// A [`Tree`] whose file is closed.
@@ -130,6 +135,7 @@ impl Tree {
             generation,
             cache,
             uncached: false,
+            unsynced: Unsynced::default(),
             stream_reader: false,
         }
     }
@@ -143,6 +149,7 @@ impl Tree {
             generation: self.generation,
             cache: self.cache.clone(),
             uncached: self.uncached,
+            unsynced: Unsynced::default(),
             stream_reader: self.stream_reader,
         })
     }
@@ -165,7 +172,7 @@ impl Tree {
             .acquire(source.limits.text_page_bytes)?;
         source.reserve(self.disk_bytes())?;
         let mut bytes = vec![0; source.limits.text_page_bytes];
-        super::platform::copy_prefix(
+        let unsynced = platform::copy_prefix(
             &self.file,
             &file,
             self.disk_bytes(),
@@ -181,6 +188,7 @@ impl Tree {
         );
         tree.pages = self.pages;
         tree.uncached = true;
+        tree.unsynced = unsynced;
         Ok(tree)
     }
     /// Allocated disk bytes, including not-yet-reclaimed old versions.
@@ -283,6 +291,13 @@ impl Tree {
             .pages
             .checked_add(1)
             .ok_or(Error::ResourceLimit("tree page IDs"))?;
+        // Someone who types with many carets writes as much for each letter, and
+        // must not wait for the disk.
+        if self.uncached {
+            let bytes = self.page_size as u64;
+            let faults = source.faults.as_deref();
+            self.unsynced.wrote(bytes, &self.file, faults)?;
+        }
         Ok(Root {
             entry,
             height: node.height,

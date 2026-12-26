@@ -43,7 +43,43 @@ pub(super) fn is_named(path: &Path, file: &File) -> bool {
     (named.dev(), named.ino()) == (held.dev(), held.ino())
 }
 
-/// Copy a captured immutable prefix without holding an owner or shared cache lock.
+/// How much a working file may get before its writer waits for the disk.
+pub(super) const UNSYNCED_BYTES: u64 = 8 << 20;
+
+/// What a worker has written to a working file that the disk may not have yet.
+///
+/// Linux counts it as memory of ede, and kills ede when a limit (of a container,
+/// of a service) is reached before the disk has taken enough. No other system
+/// needs the wait, and it is much slower on macOS, where a sync also empties
+/// the disk's own cache.
+#[derive(Default)]
+pub(super) struct Unsynced(u64);
+impl Unsynced {
+    /// Count `bytes` that were written to `file`, and wait for the disk each
+    /// time that [`UNSYNCED_BYTES`] have come together.
+    ///
+    /// An error is about all that was written to `file` until now, and is
+    /// reported once: what the disk did not take reads as zeros later.
+    pub(super) fn wrote(
+        &mut self,
+        bytes: u64,
+        file: &File,
+        faults: Option<&dyn super::FaultInjector>,
+    ) -> io::Result<()> {
+        self.0 += bytes;
+        if cfg!(target_os = "linux") && self.0 >= UNSYNCED_BYTES {
+            if let Some(faults) = faults {
+                faults.check(super::IoPoint::Sync)?;
+            }
+            file.sync_data()?;
+            self.0 = 0;
+        }
+        Ok(())
+    }
+}
+
+/// Copy a captured immutable prefix without holding an owner or shared cache
+/// lock, and tell what of it the disk may not have yet.
 pub(super) fn copy_prefix(
     input: &File,
     output: &File,
@@ -51,7 +87,8 @@ pub(super) fn copy_prefix(
     buffer: &mut [u8],
     cancel: &super::Cancellation,
     faults: Option<&dyn super::FaultInjector>,
-) -> Result<(), Error> {
+) -> Result<Unsynced, Error> {
+    let mut unsynced = Unsynced::default();
     let mut offset = 0;
     while offset < length {
         cancel.check()?;
@@ -64,10 +101,11 @@ pub(super) fn copy_prefix(
             faults.check(super::IoPoint::Write)?;
         }
         output.write_all_at(&buffer[..count], offset)?;
+        unsynced.wrote(count as u64, output, faults)?;
         offset += count as u64;
     }
     output.set_len(length)?;
-    Ok(())
+    Ok(unsynced)
 }
 
 /// File identity and observed version; contents are additionally compared on save.

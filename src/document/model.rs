@@ -466,6 +466,8 @@ impl Document {
             count: 0,
             last_end: 0,
             length: 0,
+            unsynced: 0,
+            lost: false,
             max_buffer: store.source.limits.text_page_bytes,
             reserve: store.source.limits.disk_reserve_bytes,
             resources: store.source.resources.clone(),
@@ -514,6 +516,9 @@ impl Document {
     ) -> Result<Revision, Error> {
         if transaction.document != self.id || transaction.expected != self.revision {
             return Err(Error::StaleRevision);
+        }
+        if transaction.lost {
+            return Err(Error::CorruptStorage);
         }
         cancel.check()?;
         let next_revision = self.next_revision()?;
