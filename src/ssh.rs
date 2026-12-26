@@ -1420,6 +1420,13 @@ pub(crate) mod tests {
             if file.ends_with("folder.rs") || file.ends_with("test_server.rs") {
                 continue;
             }
+            // Only tests have a folder of their own.
+            if file.is_dir() {
+                let inside = fs::read_dir(&file).unwrap();
+                let inside: Vec<_> = inside.map(|entry| entry.unwrap().file_name()).collect();
+                assert_eq!(inside, ["tests.rs"], "{}", file.display());
+                continue;
+            }
             looked_at += 1;
             let text = fs::read_to_string(&file).unwrap();
             let text = text.split("mod tests {").next().unwrap();
