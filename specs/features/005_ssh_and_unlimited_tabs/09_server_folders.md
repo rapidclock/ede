@@ -231,6 +231,156 @@ Mutation checks:
   without the look at the listing, C11's last case fails.
 - With a retry after a cut delete, C9 fails.
 
+## Implementation notes and amendments
+
+Each item says what the first text of this stage said, what is built, and
+why. All of them are choices or findings of the implementation. **The
+user has not seen them.** The body above is corrected where it said
+something else. No approved rule and no decision of the user is changed.
+
+### Opening
+
+- **A folder that is typed with files** (`ede ssh://web1/a ssh://web1/b/`)
+  is refused at once when its address says that it is a folder: it has no
+  path or ends with `/`. For the others ede has to ask the server first,
+  and the refusal comes in the window.
+
+### The panel
+
+- **How a change is noticed.** The first text said "when their time
+  changed". The time that SFTP reports has whole seconds, so a change in
+  the second of the listing would be missed. A folder that changed within
+  the last day is therefore listed once more, until a listing that is at
+  least 2 seconds younger had the same time.
+- **Folders that are not on screen are not checked,** and none is while
+  the panel is collapsed. A folder that comes on screen is checked at the
+  next round.
+- **Every link is asked for its real path** (`REALPATH`), not only a link
+  to a folder: the status line and the warning name it. A broken link reads
+  `Cannot read link target: No such file`.
+- **At most 50,000 entries, or 4 MiB of names, are read of one folder.**
+  The first text named no end, and a server can send names for ever. 5,000
+  are shown. The last row says `… N more not shown`, or `… N or more not
+  shown` when ede stopped reading.
+- **Four threads list,** and each asks about up to 32 entries at once. What
+  was asked when the connection dropped gets no answer and is asked again
+  after the reconnect.
+- **`Not connected to web1` with `[Retry]`** is shown in place of the tree
+  when nothing was listed yet and ede does not try by itself. The first
+  text had only the row `Waiting for web1…`.
+- **The heading** of a folder Session on a server is the Session's name with
+  its tail when there is room, and the state word behind it.
+
+### New File, New Folder, Rename
+
+- **They run beside the window.** The first text did not say. The steps
+  wait for the server on threads of their own, so that a slow server holds
+  up no key. Quit waits for a rename that was sent.
+- **The lock of the saves on servers** (`server-save.lock`,
+  [stage 07](07_server_files.md)) is held from the last look to the end of
+  the rename. A save of this ede to the same server waits while a rename
+  runs or its result is not known. Why: a save that has just swapped its
+  file would put the old name back.
+- **A Tab is matched by the real path of its file.** Before the rename ede
+  asks the server for the real path of each path that the profile has open
+  there, so that Tabs that were opened through a link follow too. When new
+  paths come up meanwhile it asks again, at most 3 times, and then says
+  `Tabs in NAME are opening. Try again.`
+- **A rename that the Tabs can not follow is taken back,** as locally.
+- **When the answer is lost** the status says `Connection to web1 lost. ede
+  checks later whether logs was renamed.` The first text named only the
+  result. When the server gives no answer to that question either:
+  `Unable to check whether logs was renamed`.
+- **A file that was made, but whose answer was lost,** does not open in a Tab
+  after the reconnect. The user may be somewhere else by then.
+
+### Delete
+
+- **The list of what was counted** is in memory up to 1 MiB, and in a file
+  without a name in the working folder beyond that. There is no limit of
+  100,000 entries as for a folder on this computer.
+- **The checks are made in rounds.** Up to 32 removals are sent together, and
+  each folder that they concern is checked right before the round. The first
+  text asked for one check for each folder. Why: 100 ms for each request make
+  a folder of 1,000 files last minutes.
+- **The entry is also checked against what the panel showed.** The way that
+  the panel shows must still lead to the noted real path when the deletion
+  begins. Otherwise `NAME changed on web1; nothing was deleted`.
+- **What holds the opened folder is not deleted,** also when it is reached
+  through a link: `The folder root cannot be deleted.`
+- **A save of this ede into the entry** is refused while the deletion runs
+  with `Wait for the delete to finish.`, and a deletion waits for no save:
+  `Wait for NAME to finish saving.`
+- **The lock of the saves** is given up as soon as the first entry is
+  removed. A deletion can last long, and the saves to all servers would
+  stand still. The catalog keeps other windows out of the entry until then,
+  as locally.
+- **The dialog.** A path that leads outside the opened folder reads `It is
+  outside site, at /srv/shared/logs`. A link says `Its target is not
+  touched.` A folder that could not be read says `Some folders could not be
+  read.`, as locally. When the connection drops while ede counts: `Cannot
+  delete NAME. Not connected to web1`.
+- **After a cut** the number is exact when all answers had come. Otherwise it
+  reads `after at least 37 entries`: a removal whose answer was lost may have
+  been made.
+
+### What the status line keeps
+
+- **What became of a change stays.** `Delete of logs was cut off after 37
+  entries…` and `Connection to web1 lost…` come at the same moment, and the
+  second took the place of the first. The news of a connection now leaves
+  such a line alone until the user's next key.
+
+### Find and Save As
+
+- **Find gave the folder's path to the search of this computer** before this
+  stage was complete: a folder with the same path here would have been
+  searched. It gets no folder now.
+- **Save As** starts in the opened folder of the server, for the Tabs of
+  that Session only. A Tab of another Session can be of another computer.
+
 ## Validation record
 
-Status: pending. Design draft; no check has been run.
+Status: implemented on `stage/server_folders` at `0.5.0-dev.9`, based on
+`e69161f` of `feat/ssh-and-unlimited-tabs`.
+
+The checks ran on Linux with OpenSSH_9.6p1. The results and the planted
+faults are the implementer's.
+
+### Tests for each check
+
+"panel" is `mod tests` of
+[`src/app/folder/remote.rs`](../../../src/app/folder/remote.rs), "files" and
+"removal" are those of [`src/ssh/files.rs`](../../../src/ssh/files.rs) and
+[`src/ssh/removal.rs`](../../../src/ssh/removal.rs), "catalog" is
+[`src/recovery/catalog/registry/server_tests.rs`](../../../src/recovery/catalog/registry/server_tests.rs),
+"editor" is [`src/editor/servers/tests/`](../../../src/editor/servers/tests),
+"window" is
+[`src/runtime/server_files/folders.rs`](../../../src/runtime/server_files/folders.rs),
+which runs the whole program with a screen, and "terminal" is
+[`tests/terminal/ssh.rs`](../../../tests/terminal/ssh.rs). They use a real
+`sshd` on this computer and are skipped where there is none.
+
+| Check | Tests |
+| --- | --- |
+| C1 | window: `open_folder_in_open_remote`. editor: `a_folder_of_a_server_opens_in_a_session_of_its_own`, `a_folder_of_a_server_can_be_named_at_launch`. catalog: `a_folder_session_on_a_server_is_named_after_its_folder`. `src/lib.rs`: the refusals at launch. |
+| C2 | panel: `folders_of_a_server_are_listed_as_those_here`, `a_large_folder_of_a_server_is_shown_in_part`, `many_folders_of_a_server_are_listed_side_by_side` (2,000 folders). files: `many_folders_are_listed_at_once`, `many_paths_are_asked_about_at_once`. |
+| C3 | panel: `links_of_a_server_are_followed_there`. window: `the_panel_shows_a_folder_of_a_server`. |
+| C4 | panel: `what_can_not_be_listed_disturbs_nothing_else`. window: `the_panel_shows_a_folder_of_a_server` (the opened folder is gone, and Retry). |
+| C5 | editor: `something_new_is_made_on_the_server` (two file-creation masks). files: `entries_are_made_renamed_and_removed`. window: `the_panel_changes_a_folder_of_a_server`. |
+| C6 | editor: `tabs_follow_a_rename_on_their_server`, `a_rename_replaces_nothing`, `a_folder_that_moved_is_not_changed`, `a_rename_waits_for_nothing_that_goes_on`, `a_save_during_a_rename_goes_to_the_new_name`, `a_rename_that_tabs_can_not_follow_is_taken_back`, `an_answer_finds_the_user_elsewhere`, `quitting_waits_for_a_rename`. catalog: `a_rename_on_a_server_is_followed_on_that_server_only`, `a_save_on_the_server_holds_up_a_rename_there`. `src/document/server.rs`: `a_file_is_saved_after_a_rename_in_its_path`. |
+| C7 | removal: all of its tests, the swaps in `a_folder_that_is_swapped_for_a_link_ends_the_removal`. editor: `an_entry_of_a_server_is_deleted`, `what_changed_since_the_question_stays`, `a_swapped_folder_stops_the_deletion`, `the_opened_folder_stays`, `unsaved_edits_in_it_ask_again`, `a_save_and_a_deletion_do_not_meet`, `a_deletion_is_finished_before_the_end`. |
+| C8 | editor: `nothing_is_changed_without_a_connection`, `a_deletion_needs_the_connection`. panel: `a_listing_that_was_cut_off_changes_nothing`. window: `the_panel_waits_for_the_connection`, `the_panel_says_what_a_lost_connection_leaves`. |
+| C9 | editor: `a_change_without_an_answer_is_looked_at_later`, `a_deletion_needs_the_connection`. window: `the_panel_says_what_a_lost_connection_leaves` (300 files). `src/app/notice.rs`: `an_outcome_outlasts_news_of_the_connection`. |
+| C10 | panel: `a_check_finds_what_others_changed_on_a_server`, `a_folder_that_just_changed_is_listed_once_more`. window: `the_panel_shows_a_folder_of_a_server`. |
+| C11 | editor: `names_keep_their_bytes`, `capitals_of_a_name_can_change`. removal: `every_name_is_removed_by_its_bytes`. |
+| C12 | window: `file_transfer_is_enough_for_the_panel`. |
+| C13 | `src/recovery/catalog/codec.rs`: `server_folder_sessions_round_trip`. catalog: `ede_0_4_refuses_a_folder_session_on_a_server`. window: `the_panel_of_a_saved_session_asks_first`. |
+| C14 | window: `a_large_folder_over_a_slow_connection`. |
+| C15 | window: `the_panel_changes_a_folder_of_a_server` (100 columns), `a_narrow_panel_changes_a_folder_of_a_server` (60 columns), `open_folder_in_open_remote`. |
+| C16 | terminal: `ssh_server_folder_is_opened_from_the_menu_and_changed`, `ssh_folder_address_opens_at_launch`. |
+| Find, Save As | window: `find_says_that_a_folder_of_a_server_is_not_searched`, `save_as_starts_in_the_opened_folder`. |
+
+FAULTS
+
+REGRESSION

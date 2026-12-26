@@ -490,6 +490,110 @@ fn ssh_addresses_open_at_launch() {
     desk.wait_for_ssh();
 }
 
+/// Check C16 of server folders: from the File menu to a folder of a server, in
+/// whose panel a file is renamed, a new one is made, and that one is deleted.
+#[test]
+fn ssh_server_folder_is_opened_from_the_menu_and_changed() {
+    let Some(server) = Server::plain() else {
+        return;
+    };
+    let desk = Desk::real(&server);
+    let site = server.path("site");
+    fs::create_dir_all(site.join("logs")).unwrap();
+    fs::write(site.join("README.md"), "# site\n").unwrap();
+    let site = site.canonicalize().unwrap();
+    let mut process = desk.start(&[]);
+    process.expect("New Scratch");
+    process.click_label("[Menu]", 1);
+    process.click_label_until("Open Remote…", "Pick an SSH server");
+    process.expect("ede target");
+    process.send(b"\r");
+    process.expect("SSH: web1 · New server");
+    process.click_label("[Accept and Connect]", 1);
+    process.expect(&format!("Server web1  {}@127.0.0.1", user()));
+    process.expect("[Change]");
+    process.click_label("Path ", 1);
+    process.send(b"\x01");
+    process.send(site.display().to_string().as_bytes());
+    process.expect("server/site");
+    process.click_label("[Open Folder]", 1);
+    process.expect("Opened site in a new Session on web1");
+    process.expect("[site @ web1]");
+    process.expect("> logs");
+
+    // The stem is selected in the field, so typing replaces only `README`.
+    process.click_label("- README.md", 1);
+    process.send(b"\x12");
+    process.send(b"NOTES\r");
+    process.expect("- NOTES.md");
+    wait_until("the file kept its name", || !site.join("README.md").exists());
+    assert_eq!(fs::read(site.join("NOTES.md")).unwrap(), b"# site\n");
+
+    // Shift+F10 opens the menu for the selection, and Enter picks New File.
+    process.send(b"\x1b[21;2~");
+    process.expect("New Folder");
+    process.send(b"\r");
+    process.send(b"todo.txt\r");
+    process.expect("todo.txt ×");
+    process.expect("- todo.txt");
+    process.send(b"buy tea");
+    process.expect("1 buy tea");
+    process.send(b"\x13");
+    process.expect("Saved todo.txt to web1");
+    assert_eq!(fs::read(site.join("todo.txt")).unwrap(), b"buy tea");
+
+    process.click_label("- todo.txt", 1);
+    process.send(b"\x1b[3~");
+    process.expect("Delete on web1");
+    process.expect("Delete the file todo.txt?");
+    process.click_label("[Delete]", 1);
+    process.expect("Deleted todo.txt on web1.");
+    process.expect_absent("- todo.txt");
+    assert!(!site.join("todo.txt").exists());
+    assert!(site.join("NOTES.md").exists());
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+    server.wait_until_idle();
+    desk.wait_for_ssh();
+}
+
+/// Check C16 of server folders: a launch with the address of a folder, which
+/// has to be the only one.
+#[test]
+fn ssh_folder_address_opens_at_launch() {
+    let Some(server) = Server::plain() else {
+        return;
+    };
+    let desk = Desk::real(&server);
+    let logs = server.path("site/logs");
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(logs.join("today.log"), "all is well\n").unwrap();
+    let site = server.path("site").canonicalize().unwrap();
+    let address = format!("ssh://web1{}", site.display());
+
+    let mut process = desk.start(&[&address]);
+    process.expect("SSH: web1 · New server");
+    process.click_label("[Accept and Connect]", 1);
+    process.expect("[site @ web1]");
+    process.expect("> logs");
+    // Ctrl+T goes to the panel, and Right shows what is in the folder.
+    process.send(b"\x14\x1b[C");
+    process.expect("v logs");
+    process.expect("- today.log");
+    process.send(b"\x1b[C\r");
+    process.expect("1 all is well");
+    process.expect("today.log ×");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+    server.wait_until_idle();
+
+    let mut process = desk.start(&[&address, &address]);
+    process.expect("PLACEHOLDER");
+    desk.wait_for_ssh();
+}
+
 /// Check C16 of dropped connections, in real time: a server that is gone for a
 /// moment, and one that is gone for ten seconds in which the user saves.
 #[test]
