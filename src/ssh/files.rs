@@ -1130,7 +1130,9 @@ pub(crate) mod tests {
 
     /// A server that answers with `answer` as soon as ede asked for something.
     fn answers(answer: &str, silence: Duration) -> (Fixture, Connection) {
-        let mut fixture = stand_in(&format!("greet; head -c 9 >&2; {answer}; serve"));
+        let mut fixture = stand_in(&format!(
+            "greet; head -c 9 >&2; head -c 1 >&2; {answer}; serve"
+        ));
         fixture.silence = silence;
         let web1 = login("web1", config([target("web1")]));
         let connection = fixture.ssh().connect(web1).unwrap();

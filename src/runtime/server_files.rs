@@ -741,6 +741,8 @@ fn change_goes_back_to_the_servers() {
     ede.sees("ede target");
     assert_eq!(ede.head().0, "Open Remote");
     ede.until("web1 is not selected", |_| ede.selected() == "web1");
+    // The hosts of the ssh config come later than the targets.
+    ede.sees("aaa");
     ede.click("aaa");
     assert_eq!(ede.selected(), "aaa");
     ede.click("web1");
@@ -1074,7 +1076,7 @@ fn the_files_of_a_server_in_a_small_window() {
     // Here is only one line for all that can be done.
     ede.resize(SMALL);
     ede.command(Command::OpenUrl);
-    ede.sees("notes.txt");
+    ede.sees("> notes.txt");
     let expected = [
         "",
         "> notes.txt",
@@ -1086,7 +1088,7 @@ fn the_files_of_a_server_in_a_small_window() {
     ede.sees("ede target");
     ede.press(KeyCode::Esc);
     ede.command(Command::SaveAs);
-    ede.sees("notes.txt");
+    ede.sees("> notes.txt");
     let expected = [
         "",
         "> notes.txt",
@@ -1281,6 +1283,7 @@ fn a_session_whose_target_is_gone() {
     let logins = desk.remote.server.logins();
     fs::write(desk.root.path().join("config/config.toml"), "").unwrap();
     let mut ede = desk.start();
+    ede.sees(">default<");
     ede.command(Command::Sessions);
     ede.sees("Session 1 @ web1");
     ede.press(KeyCode::Down);
