@@ -1028,9 +1028,8 @@ fn a_silent_server_is_noticed_after_the_time_of_the_settings() {
     while all.iter().any(|(.., noticed)| noticed.is_none()) {
         for (what, connections, hold, _, noticed) in &mut all {
             connections.poll();
-            if noticed.is_none() && hold.files().is_none() {
+            if noticed.is_none() && connections.away(hold.server()).is_some() {
                 *noticed = Some(start.elapsed());
-                connections.poll();
                 let told = connections.told().concat();
                 assert!(
                     told.contains("lost: the server stopped answering"),

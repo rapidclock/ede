@@ -23,19 +23,23 @@ share its state.
 | --- | --- | --- |
 | Connected | Logged in. | nothing |
 | Reconnecting | The connection dropped; ede is trying, or waiting for the next try. | `(reconnecting)` |
-| Paused | An hour passed without success; ede stopped trying. | `(paused)` |
+| Paused | An hour passed without a connection; ede stopped trying. | `(paused)` |
 | Needs you | Logging in needs an answer or a decision of the user. | `(needs you)` |
 | Disconnected | The user disconnected. | `(disconnected)` |
 
-- The word follows the Session's name wherever the name is shown: `site @
-  web1 (reconnecting)`.
+- These states begin with the first drop. A server that ede has never
+  reached in this Instance has no state and no word: a first login that
+  fails is not tried again (stage 07).
+- The word follows the Session's name on the button of the first row and
+  in the Sessions pane: `site @ web1 (reconnecting)`. Messages and
+  questions name the Session without it.
 - In the Sessions pane the row also shows, dim, what is going on, and a
   **[Reconnect]** button in every state but Connected:
 
 ```text
 ┌ Sessions ────────────────────────────────────────────────────────────────────┐
 │  default                                                                     │
-│> site @ web1 (reconnecting)        lost 3 min ago · next try in 12 s         │
+│> site @ web1 (reconnecting)     lost 3 min ago · next try in 12 s[Reconnect]│
 │  logs @ db-staging (needs you)     the server asks for a password [Reconnect]│
 │  Session 4 @ backup (paused)       no connection for 1 hour       [Reconnect]│
 ```
@@ -43,7 +47,9 @@ share its state.
   The dim texts: `lost N s|min ago · trying now`, `lost N s|min ago · next
   try in N s|min`, `no connection for 1 hour`, the reason of Needs you
   (below), `disconnected by you`. `[Reconnect]` on a Reconnecting row
-  tries at once.
+  tries at once. In a row that is too short for all of it, `lost … ago`
+  goes first, then the dim text ends in `…`; the word and the button
+  stay the longest.
 
 ## When a connection counts as dropped
 
@@ -62,7 +68,7 @@ share its state.
   ([stage 05](05_ssh_settings.md#edes-ssh-folder)): no command could
   reach that `ssh` again.
 - After the computer wakes (below), a server that gives no sign of life
-  within 10 seconds.
+  within 10 seconds. Whatever arrives from it is one.
 
 An answer ede does not understand (stage 07) also ends the Connection, but
 it is **not** a drop: a new login would meet the same server. The state
@@ -91,16 +97,19 @@ Times are measured from the drop.
   "needs you" does not say which kind of question it was; this stage
   adds the kind, for the reasons in the table below.
 - Only the result Unreachable (and Other) leads to the next try. Every
-  final result of stage 06 ends the schedule with the state Needs you:
+  final result of stage 06 ends the schedule with the state Needs you.
+  The same table holds after a Reconnect of the user, where Other is
+  final too:
 
   | Result | Reason shown |
   | --- | --- |
-  | A question ede may not answer | `the server asks for a password`, `the key needs its passphrase`, `the server asks a question`, `ssh does not know the server yet` |
+  | A question ede may not answer | `the server asks for a password`, `the key needs its passphrase`, `the server asks a question`, `ssh does not know the server yet`, `the key has to be touched` |
   | Refused | `the server refused the login` |
   | Changed key | `the server's key changed` |
   | Not trusted, Bad options, No file transfer, Garbled start | The first sentence of stage 06's text |
   | Refused on the way, Not trusted on the way | `ssh could not log in on the way`, `ssh did not trust a host on the way` |
   | The Session's ede target is gone (stage 07) | `buildbox is no longer a target in Settings > SSH` |
+  | The user cancelled the login of a Reconnect | `the login was cancelled` |
 
 - A server can write lines among `ssh`'s own, and `ssh` can end
   without a word after the login. Stage 06 has the rules for that
@@ -118,7 +127,8 @@ Times are measured from the drop.
   succeeds with the warning of stage 06.
 - **The schedule starts again from step 1**, with a try at once, when:
   - the computer wakes from sleep;
-  - the user switches to a Session on that target;
+  - the user switches to a Session on that target, or opens a dialog on
+    its files;
   - the user saves in such a Session;
   - the user types in a Tab of such a Session;
   - the user chooses Reconnect.
@@ -138,12 +148,16 @@ Times are measured from the drop.
   and drops at once is not asked every second for ever. The state shows
   Connected in between, and waiting saves run.
 - **Reconnect** makes a login attempt asked by the user: questions appear
-  as dialogs, and a failure shows the text of stage 06. From Needs you and
-  Disconnected it is the only way on.
+  as dialogs, and a failure shows the text of stage 06. When the server
+  can not be reached, the schedule goes on. From Paused, Needs you and
+  Disconnected it is the only way on. Picking the server in Open Remote
+  is the same.
 - **Waking.** ede notices a wake when the clock of the day moved at least
   10 seconds further than its own running time between two looks one
   second apart. It then asks every Connected server for a sign of life
-  (`REALPATH .`) and treats 10 seconds without an answer as a drop.
+  (`REALPATH .`) and treats 10 seconds without an answer as a drop. A
+  schedule that waits starts again; Paused, Needs you and Disconnected
+  stay.
 - A changed drop time (general or of a target) applies from the next
   login of each Connection, which includes the next try. The Connection
   page of Settings gains the dim line `Applies at the next login to each
@@ -155,8 +169,8 @@ Status line, once per change of state, whichever Session is on screen:
 
 | Moment | Text |
 | --- | --- |
-| Drop | `Connection to web1 lost: REASON. Reconnecting…` with [stage 06's reason of a drop](06_logging_in.md#results-on-the-way), which has only ede's words (for example `the server stopped answering`), or `no answer for 45 s` |
-| Success | `Reconnected to web1 after 42 s` |
+| Drop | `Connection to web1 lost: REASON. Reconnecting…` with [stage 06's reason of a drop](06_logging_in.md#results-on-the-way), which has only ede's words (for example `the server stopped answering`) |
+| Success | `Reconnected to web1 after 42 s`; after the user's own Disconnect `Reconnected to web1` |
 | Paused | `No connection to web1 for 1 hour. ede stopped trying; use Reconnect.` |
 | Needs you | `web1 needs you: REASON. Use Reconnect.` |
 | Disconnect | `Disconnected from web1` |
@@ -170,17 +184,22 @@ no key is taken from the user.
 | Action while not Connected | Behaviour |
 | --- | --- |
 | Typing, undo, redo, Find, Replace, Go To, copy, paste, moving between Tabs, pins, groups, sleeping and waking | As always. They use the working copy. |
-| **Save** | The save waits. Status: `Save of NAME waits for web1`. The Tab keeps its unsaved mark. Save again replaces the waiting save with the newer text. When the Connection is back, waiting saves run in the order they were asked, each with every check of stage 07. Result texts as usual. |
-| **Save As** on the server, **Open Remote** step 2 on that server | The dialog opens; its list shows `Waiting for web1…` and fills when the Connection is back. Typing a path and pressing the button makes the save or the open wait. |
+| **Save** | The save waits with the text of this moment, whatever the user types later. Status: `Save of NAME waits for web1`. The Tab keeps its unsaved mark. Save again replaces the waiting save with the newer text, and so does Save As. When the Connection is back, waiting saves run in the order they were asked, each with every check of stage 07. Result texts as usual. |
+| **Save As** on the server, **Open Remote** step 2 on that server | The dialog opens; its list shows `Waiting for web1…` and fills when the Connection is back. Typing a path and pressing the button makes the dialog wait with it: it closes when the server has answered, and until then Cancel gives it up. |
 | **Opening a file** | The Tab appears, loading, with `Waiting for web1…`. Closing it cancels. |
 | The 5-second check for changes by others | Stops. After a reconnect the Tab on screen is checked at once, the others when shown. |
-| **Save Copy to This Computer**, HTTP(S) Tabs, untitled Tabs | As always. |
-| Closing a Tab or a Session with a waiting save | The question for unsaved edits of 0.4.0. Discard drops the waiting save. |
+| **Find across the Session** | Looks through the Tabs that have loaded. The others are named as skipped, with `Not connected to web1`. |
+| **Save Copy to This Computer**, HTTP(S) Tabs, untitled Tabs | As always. A page that is saved to the server waits like any save. |
+| Closing a Tab or a Session with a waiting save | The question for unsaved edits of 0.4.0, whose second line reads `web1 is not connected, so Save waits until it is.` Discard drops the waiting save. A save that was cut off after the swap asks once more, as an uncertain save does in 0.4.0. |
 | **Quit** with waiting saves or unsaved server Tabs | **Until stage 11:** the quit question of 0.4.0, where for a server Tab whose Connection is not Connected the second line reads `web1 is not connected, so this file cannot be saved now.` and the buttons are `[Discard] >Cancel<`. Save is not offered, because it could only wait. |
 
 - A Tab with a waiting save does not sleep (stage 03: a queued save).
-- In the state Disconnected and Needs you, the same waiting applies; the
-  status text is `Save of NAME waits for web1. Use Reconnect.`
+- In the states Paused, Needs you and Disconnected the same waiting
+  applies; the texts are `Save of NAME waits for web1. Use Reconnect.`
+  and `Waiting for web1. Use Reconnect.` Saving does not start a try in
+  Needs you and Disconnected.
+- The status line says that a save waits on each Tab that has one, after
+  the text of the drop.
 
 ## A save that was cut off
 
@@ -193,6 +212,7 @@ A save has one step that changes the user's file: the swap (step 8 of
 - **Cut after the swap was sent, before its answer or the confirmation
   arrived.** ede does not know. The Tab shows today's uncertain save, with
   the status `Save of NAME was cut off. ede checks it when web1 is back.`
+  and without the dialog of 0.4.0.
   After the reconnect ede reads the server's file and compares:
 
   | The server's file is | Then |
@@ -208,27 +228,46 @@ A save has one step that changes the user's file: the swap (step 8 of
 The Sessions group of the menu gains two commands, enabled in a server's
 Session:
 
-- **Disconnect from Server.** Ends the Connection of this Session's
+- **Disconnect from Server.** Enabled while ede is connected or trying.
+  Ends the Connection of this Session's
   target for the whole Instance, wipes what ede remembers for that server
   (stage 06), and sets the state Disconnected. Nothing is lost: Tabs keep
   their working copies and unsaved edits; saves in flight are treated as
   cut off. ede does not reconnect by itself.
-- **Reconnect to Server.** Enabled when the state is not Connected. The
-  same as the `[Reconnect]` button.
+- **Reconnect to Server.** Enabled when the state is not Connected, also
+  before the first login. The same as the `[Reconnect]` button.
 
 Both can be given shortcuts in Settings > Keyboard Shortcuts; neither has
 one at first.
 
 ## Code
 
-- `src/ssh/schedule.rs`: the schedule as a function of the time since the
-  drop and the tries made, with no clock of its own, so that tests run it
-  with a clock they control.
-- `src/ssh/connect.rs`: the states; waiting requests are held per
-  Connection in the order asked and are cancelled through the
-  `Cancellation` they carry.
-- Waking: a look once a second on the `ede-ssh` thread of each Connection;
-  no new thread.
+- [`src/ssh/schedule.rs`](../../../src/ssh/schedule.rs): the schedule. It
+  has no clock of its own: whoever uses it says what time it is, so that
+  tests run an hour in no time.
+- [`src/ssh/sleep.rs`](../../../src/ssh/sleep.rs): notices a wake from two
+  clocks.
+- [`src/ssh/connections.rs`](../../../src/ssh/connections.rs): the states
+  (`Away`), in the Instance's table of Connections. `Connections::poll`
+  drives the schedule, looks for a wake once a second and starts the
+  tries; no new thread. Tests set its clock.
+- [`src/ssh/connect.rs`](../../../src/ssh/connect.rs): the sign of life
+  after a wake, on the `ede-ssh` thread. A login that nobody watches ends
+  at the first question, whose kind goes into the result
+  ([`src/ssh/outcome.rs`](../../../src/ssh/outcome.rs)).
+- What waits is held by whoever asked for it, not by the Connection:
+  saves in the queue of saves
+  ([`src/editor/session.rs`](../../../src/editor/session.rs)), Tabs that
+  load and files of a launch in
+  [`src/editor/servers.rs`](../../../src/editor/servers.rs), the lists in
+  the dialogs ([`src/picker.rs`](../../../src/picker.rs)). They go on when
+  the state changes.
+- The text of a waiting save stays in the document (`Document::kept`,
+  [`src/document/model.rs`](../../../src/document/model.rs)) while the user
+  goes on typing.
+- The check of a cut-off save is the first step of the next one
+  (`ServerSave::arrived`,
+  [`src/document/server.rs`](../../../src/document/server.rs)).
 
 ## README
 
@@ -239,10 +278,12 @@ relates to all of it.
 
 ## Acceptance and checks
 
-A test proxy stands between ede's `ssh` and the fixture server. A test can
-make it **freeze** (hold both directions, keep the connections), **cut**
-(close them), **refuse** (accept nothing), and **restore**. Drop times in
-these tests are 6 seconds unless a check says otherwise.
+The fixture server can **freeze** (stop answering, keep the connections),
+**cut** (close them), **refuse** (accept nothing), and **restore**
+([`tests/support/sshd.rs`](../../../tests/support/sshd.rs)). Where a check
+is about the times or the words of `ssh`, a script stands in for `ssh`.
+The time in these tests is one that the test moves on, except in C3, C4
+and C16.
 
 | Check | Criterion |
 | --- | --- |
@@ -250,7 +291,7 @@ these tests are 6 seconds unless a check says otherwise.
 | C2 | **Cut and restore.** With a Tab open and unsaved edits: cut. The state becomes Reconnecting within 2 seconds, typing, undo and Find keep working, the word shows after the Session's name. Restore: Connected within the next try, with the status text. The Tab's text, undo history and unsaved mark are as before. |
 | C3 | **Freeze.** Freeze: no change for the drop time, then Reconnecting, measured between 5 and 9 seconds. The interface answers keys within 100 ms throughout. |
 | C4 | **The drop time is a setting.** General 12 s: a freeze is noticed after 11 to 16 s. A target's own 6 s wins over a general 30 s. An ssh config that sets `ServerAliveInterval 2` and `ServerAliveCountMax 2` wins over the general value (4 to 7 s). A value changed in Settings while connected applies after the next login and not before. |
-| C5 | **Refuse for an hour**, with the controlled clock: the state is Paused after the last try, with its text; no try is made afterwards. Each restart cause (wake, switching to the Session, Save, typing, Reconnect) starts a try at once and the schedule over; two causes within 5 seconds make one try; steady typing for two minutes restarts it at most five times; a cause while a try is running starts none, and Reconnect ends the running try and starts its own. **A connection that does not hold:** a server that accepts the login and cuts after 2 seconds, every time, is tried on the schedule's times (5 tries in the first 31 seconds, not one per second), reaches Paused after the hour, and a waiting save that fits into a 2-second window is written. **Unreadable answer:** a stand-in that sends a wrong answer after the login gives Needs you with its reason and no further try. |
+| C5 | **Refuse for an hour**, with the controlled clock: the state is Paused after the last try, with its text; no try is made afterwards. Each restart cause (wake, switching to the Session, Save, typing, Reconnect) starts a try at once and the schedule over; two causes within 5 seconds make one try; steady typing for two minutes restarts it at most five times; a cause while a try is running starts none, and Reconnect ends the running try and starts its own. **A connection that does not hold:** a server that accepts the login and cuts after 2 seconds, every time, is tried on the schedule's times (at 1, 5, 11, 21 and 39 seconds, not one per second), reaches Paused after the hour, and a waiting save that fits into a 2-second window is written. **Unreadable answer:** a stand-in that sends a wrong answer after the login gives Needs you with its reason and no further try. |
 | C6 | **Needs you.** A server that asks for a password ede does not remember, one whose key changed, one that refuses the key, an unknown server, a key that needs its passphrase, a jump host that refuses the key, a jump host whose key changed, and a Session whose ede target was deleted each end the schedule at the first try with their reason; no dialog opens and no key press is lost (a test types through the whole episode and finds every character in the Tab). Reconnect then shows the dialog or the text of stage 06. |
 | C7 | **Remembered password.** With a remembered password (stand-in `ssh`), the automatic try logs in without a dialog. After the server starts refusing it, the try ends as Needs you and the password is wiped. |
 | C8 | **Waiting saves.** Save while cut: the save waits with its text; after restore the server's file has the text and the Tab is clean. Two saves of two Tabs run in the order asked. Save, edit, Save again while cut: only the newer text is written. A file changed by someone else during the drop gives the conflict dialog after the reconnect. |
@@ -286,6 +327,198 @@ Mutation checks:
 - Stage 11 adds the state after reopening ede (not connected, dimmed) and
   the quit dialog that can keep edits.
 
+## Implementation notes and amendments
+
+Each item says what the first text of this stage said, what is built, and
+why. All of them are choices or findings of the implementation. **The
+user has not seen them.** The body above is corrected and says what is
+built. No approved rule and no decision of the user is changed.
+
+### States
+
+- **`[Reconnect]` is on every row that is not Connected.** The first
+  picture had none on the Reconnecting row, while the text below it said
+  what the button does there. A row without room for all of it loses the
+  time since the drop first.
+- **Where the word stands.** The first text said "wherever the name is
+  shown". Built: on the button of the first row and in the Sessions pane.
+  Why: a question such as "Close Session 1 @ web1?" is about the Session,
+  and a word that changes while the question is open would only disturb.
+- **Before the first login** a server has no state. The first text did not
+  say. A first login that fails says why, as in stage 07, and is not
+  repeated: a mistyped address would be tried for an hour.
+- **A changed key** has no button of its own in the pane. Reconnect opens
+  the dialog of stage 06.
+
+### The schedule
+
+- **The wake is noticed in `Connections::poll`**, not on the thread of
+  each Connection. The first text had a look on each `ede-ssh` thread. Why:
+  a schedule that waits has no such thread, and it has to start again too.
+- **Anything that arrives after a wake counts as a sign of life**, not
+  only the answer to `REALPATH .`. Why: a long read that goes on shows the
+  same.
+- **The time asleep counts in `lost N min ago`.** The first text did not
+  say. ede's own clock stands still meanwhile.
+- **A second drop within 60 seconds** starts `lost N ago` anew, although
+  the schedule goes on. Why: the user reads how long this connection has
+  been gone.
+- **The times of a connection that does not hold.** The first text said
+  "5 tries in the first 31 seconds". Each try also lasts the 2 seconds
+  that the connection stayed, so they come at 1, 5, 11, 21 and 39
+  seconds.
+- **A Reconnect that does not reach the server** leaves the schedule
+  going, from its start. The first text did not say. A failure that `ssh`
+  does not explain (Other) is final after a Reconnect, because the user
+  has just read it.
+- **Two more causes for a try:** a dialog on the files of the server is
+  opened, and the server is picked in Open Remote. The second is a
+  Reconnect, with its questions.
+- **Two more reasons of Needs you:** `the key has to be touched` (a
+  security key) and `the login was cancelled`.
+
+### What the user sees
+
+- **`no answer for 45 s`** is no text of its own: `ssh` ends the
+  connection then, and stage 06 has the words `the server stopped
+  answering`.
+- **`Reconnected to web1`** has no time after the user's own Disconnect.
+- **The text of the drop comes first**, then that a save waits. Both
+  appear at nearly the same moment, and the second would else be covered.
+
+### What waits
+
+- **The text of a waiting save is that of the moment of Save.** The first
+  text did not say so in the table; C8 speaks of "the newer text" after a
+  second Save. The document keeps that text while the user goes on, also
+  through a refresh and while its memory is tidied up.
+- **Each Tab says that its save waits.** The first text had one status
+  text, and only one Tab said it.
+- **The dialog waits, not the open behind it.** In Open Remote and Save As
+  the button starts a look at the server, and the dialog closes after it,
+  as in stage 07. Built the same way without a Connection: the dialog says
+  `Waiting for web1…` and can be cancelled. The first text spoke of a
+  waiting open.
+- **Find across the Session** skips Tabs whose text is still on the
+  server. The first text did not have the case.
+- **Closing a Session** whose saves wait asks instead of refusing. Stage
+  07 refused with `Finish saving NAME in this window first.`, which would
+  hold for as long as the server is away.
+- **A page that is saved to a server** waits like a save. Known and left:
+  while it waits, other exports of a page answer that ede is busy.
+- **A Tab with a waiting save** can be closed at any time; Save in that
+  question leaves the save waiting and the Tab open.
+
+### A save that was cut off
+
+- **No dialog.** The uncertain save of 0.4.0 tells the user in a dialog
+  to look at the file. Here ede looks itself, so only the status line and
+  the mark of the Tab say it.
+- **The look is the first step of the save that runs again.** The text
+  that ede was saving is compared byte for byte; the file that was there
+  before is recognised as in step 1 of
+  [stage 07](07_server_files.md#saving).
+- **A second Save does not replace a save that was cut off.** It comes
+  behind it, because the check needs the text that may have arrived.
+
+### Checks
+
+- **No proxy.** The fixture server of stage 06 can stop, cut and refuse by
+  itself, so that nothing stands between it and `ssh`.
+- **C9** cuts at each step through the hook of stage 07. Whether the swap
+  happened is decided by the step at which the cut is made and by what the
+  test then does with the file; no stand-in server is needed.
+- **Mutations.** 18 were added.
+
 ## Validation record
 
-Status: pending. Design draft; no check has been run.
+Status: implemented on `stage/dropped_connections` at `0.5.0-dev.8`,
+based on `5d5aa11` of `feat/ssh-and-unlimited-tabs`.
+
+The checks ran on Linux with OpenSSH_9.6p1. The results and the planted
+faults are the implementer's.
+
+### Tests for each check
+
+"schedule", "sleep", "outcome" and "connect" are `mod tests` of the files
+of that name in `src/ssh/`. "connections" is
+[`src/ssh/connections/tests.rs`](../../../src/ssh/connections/tests.rs),
+"document" is `mod tests` of the files in `src/document/`, "editor" is
+[`src/editor/servers/tests.rs`](../../../src/editor/servers/tests.rs),
+"window" is
+[`src/runtime/server_files/dropped.rs`](../../../src/runtime/server_files/dropped.rs),
+which runs the whole program with a screen, and "terminal" is
+[`tests/terminal/ssh.rs`](../../../tests/terminal/ssh.rs). Tests that need
+the real `ssh` or `sshd` are skipped where there is none.
+
+| Check | Tests, and what has none |
+| --- | --- |
+| C1 | schedule: `tries_come_at_the_agreed_times` (tries that fail at once and tries of 15 seconds), `a_restart_starts_over`. connections: `a_server_that_is_gone_is_tried_for_an_hour`, `a_sleep_is_part_of_the_time_without_a_connection` (what the dim text says). |
+| C2 | connections: `a_connection_comes_back_by_itself`. editor: `a_dropped_connection_changes_nothing_about_a_tab` (text, undo, Find, the unsaved mark). window: `the_window_says_how_a_connection_stands`. |
+| C3 | connections: `a_silent_server_is_noticed_after_the_time_of_the_settings`. window: `a_silent_server_holds_up_no_key` (each key within 100 ms). |
+| C4 | connections: `a_silent_server_is_noticed_after_the_time_of_the_settings` (the general value, a target's own, an ssh config's, and one that changes while connected). |
+| C5 | connections: `a_server_that_is_gone_is_tried_for_an_hour`, `each_cause_begins_a_try_and_starts_over`, `causes_that_come_together_make_one_try`, `a_try_that_goes_on_is_the_one`, `a_connection_that_does_not_hold_follows_the_schedule`, `a_connection_that_holds_ends_the_schedule`, `an_answer_that_ede_does_not_understand_ends_the_tries`, `a_first_login_that_fails_is_not_repeated`. schedule: `restarts_are_held_back` (typing), `a_restart_during_a_try_begins_no_other`, `a_connection_that_does_not_hold_changes_nothing`. editor: `the_user_makes_ede_try_at_once` (typing, Save and switching to the Session), `a_save_fits_into_a_connection_that_does_not_hold`. |
+| C6 | connections: `a_login_that_needs_the_user_waits_for_the_user` (each reason, with a script for `ssh`), `a_real_server_that_changed_needs_the_user`. outcome: `every_result_has_a_short_reason`. window: `typing_goes_on_while_a_login_needs_the_user` (an unknown server and a changed key; then Reconnect). |
+| C7 | connections: `a_remembered_password_brings_the_connection_back`. |
+| C8 | editor: `saves_wait_for_the_server` (two Tabs in order), `a_second_save_takes_the_place_of_one_that_waits`, `a_save_that_waited_can_be_a_conflict`, `save_as_waits_for_the_server`, `a_save_that_waits_does_not_keep_a_tab`. document: `a_text_that_a_save_waits_with_stays`, `a_refresh_leaves_the_text_that_a_save_waits_with`. window: `a_page_is_saved_when_the_server_is_back`, `a_session_with_a_waiting_save_can_be_closed`, `a_session_with_a_new_tab_that_waits_can_be_closed`. |
+| C9 | document: `a_save_can_be_cut_at_every_step`, `a_save_that_was_cut_off_finds_out_what_became_of_it` (the three rows), `a_file_that_changes_during_the_look_is_a_conflict`. editor: `a_save_that_is_cut_off_goes_on` (each step, no file left over, no word of a result before the check), `a_save_that_is_cut_off_can_be_a_conflict`. window: `a_session_with_a_cut_off_save_can_be_closed`. |
+| C10 | editor: `opening_waits_for_the_server` (also closing the Tab), `a_launch_goes_on_when_the_server_is_back`. window: `the_dialogs_wait_for_the_server`. |
+| C11 | connections: `a_remembered_password_brings_the_connection_back` (Disconnect wipes it), `disconnect_ends_the_tries`. editor: `disconnect_leaves_the_text`. |
+| C12 | connections: `a_connection_is_checked_when_the_computer_wakes`. connect: `a_connection_shows_that_it_survived_a_sleep`. sleep: `a_sleep_is_noticed_once`, `a_fast_clock_is_no_sleep`. |
+| C13 | connections: `a_drop_is_the_same_for_everybody`, `nobody_is_reached_for_nobody`. |
+| C14 | editor: `a_change_during_a_drop_reaches_the_tab`. |
+| C15 | connections: `a_state_is_told_in_a_few_words`. window: `the_window_says_how_a_connection_stands`, `the_state_has_room_in_a_small_window`, `disconnect_and_reconnect_are_in_the_menu`, `quit_offers_no_save_without_the_server`. |
+| C16 | terminal: `ssh_connection_comes_back`. |
+| Find across the Session | editor: `a_search_does_not_wait_for_a_server`. |
+| Regression | The tests of stages 05 to 07. Those that expected a lost connection to stay lost now expect the new states. |
+
+**Without a test:** a real wake of a computer (the clocks are moved by the
+test), and a real key that has to be touched.
+
+### Planted faults
+
+Run on 2026-12-26. Each fault was noticed by the tests named.
+
+| Fault | Tests that failed |
+| --- | --- |
+| A cut-off save is assumed saved | `a_save_can_be_cut_at_every_step`, `a_save_that_was_cut_off_finds_out_what_became_of_it`, `a_save_that_is_cut_off_goes_on`, `a_save_that_is_cut_off_can_be_a_conflict` |
+| A cut-off save is assumed not saved | The same four |
+| Final results tried again like Unreachable | `a_login_that_needs_the_user_waits_for_the_user`, `a_real_server_that_changed_needs_the_user`, `a_remembered_password_brings_the_connection_back` |
+| A dialog may open during an automatic try | `typing_goes_on_while_a_login_needs_the_user`, `a_login_that_needs_the_user_waits_for_the_user` |
+| No end after 60 minutes | `a_server_that_is_gone_is_tried_for_an_hour` |
+| Every success ends the schedule at once | `a_connection_that_does_not_hold_follows_the_schedule`, `a_connection_that_holds_ends_the_schedule` |
+| An unreadable answer is a drop | `an_answer_that_ede_does_not_understand_ends_the_tries` |
+| Disconnect keeps the password | `a_remembered_password_brings_the_connection_back` |
+
+Added to those that the stage asks for:
+
+| Fault | Tests that failed |
+| --- | --- |
+| Restarts are not held apart | `restarts_are_held_back`, `causes_that_come_together_make_one_try` |
+| Reconnect waits for the try that goes on | `a_try_that_goes_on_is_the_one` |
+| No look at the server after a wake | `a_connection_is_checked_when_the_computer_wakes` |
+| The time asleep is not counted | `a_sleep_is_part_of_the_time_without_a_connection` |
+| A try goes on after Disconnect | `a_remembered_password_brings_the_connection_back` |
+| A waiting save writes the text of now | `saves_wait_for_the_server` |
+| The waiting text is lost when the document is tidied up | `a_text_that_a_save_waits_with_stays` |
+| The waiting text is lost in a refresh | `a_refresh_leaves_the_text_that_a_save_waits_with` |
+| Two saves of a Tab wait, not one | `a_second_save_takes_the_place_of_one_that_waits` |
+| Only the first Tab says that its save waits | `saves_wait_for_the_server` |
+| That a save was cut off is forgotten | `a_save_that_is_cut_off_goes_on`, `a_save_that_is_cut_off_can_be_a_conflict` |
+| An open that was cut fails | `opening_waits_for_the_server` |
+| A file of a launch that was cut fails | `a_launch_goes_on_when_the_server_is_back` |
+| The Tab on screen is not looked at after a reconnect | `a_change_during_a_drop_reaches_the_tab` |
+| Quit offers Save without the server | `quit_offers_no_save_without_the_server` |
+| A closing Session keeps the save that waits | `a_session_with_a_new_tab_that_waits_can_be_closed` |
+| A closing Session keeps the mark of a cut-off save | `a_session_with_a_new_tab_that_waits_can_be_closed` |
+| A save says that it waits before the drop is told | `a_session_with_a_cut_off_save_can_be_closed`, in 2 of 40 runs: the two moments are close |
+
+### Regression
+
+REGRESSION
+
+### Not run
+
+- The runs side by side and the planted faults on a Mac.
+- A computer that really sleeps, and a network that really goes away:
+  the live checks of [stage 12](12_final_checks.md) have them.
