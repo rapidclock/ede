@@ -1,0 +1,92 @@
+# Defect Spec: Linux kills ede while it lists very many matches
+
+Fixed on the way to 0.5.0, in `feat/ssh-and-unlimited-tabs`. It has no version
+of its own.
+
+## Observed behavior
+
+A search that finds a huge number of matches in a huge file can end ede: where
+Linux limits the memory of a program (a container, a service) and the disk is
+slow, the kernel kills it. Unsaved edits are lost.
+
+It was seen in GitHub's check "Search and replacement with constrained memory,
+dense corpus", which gives ede 256 MB: a file of 1 GiB with half a billion
+lines `x`, and a search for `x`. The check failed now and then with
+`oom-kill`, for example at 79a5220, 5abac1b and 06d0bc7. It also failed with
+the code of stage 6 (9ec6e2c), so it is older than the stages in which it was
+noticed. The writing code is the same in 0.4.0.
+
+## Confirmed cause
+
+The matches of a search go to a working file, 16 bytes for each
+(`src/editor/search/results.rs`). ede wrote them without ever waiting for the
+disk. Linux counts what is written but not yet on the disk as memory of the
+program, and cannot free it before the disk has taken it.
+
+The kernel's report of one kill (run 51927532879, job "Dense stage6 3", kernel
+7.0.0-1024-azure) shows this directly:
+
+- The thread `ede-search-scan` was in `pwrite64`, with 64 KiB for the offset
+  `0xed30000`, which is 248.7 MB (decimal) into the file.
+- 240.7 MB waited for the disk and 8.4 MB were on their way, together 249.1 MB.
+  So all results that had been written were still in memory.
+- ede's own memory was 2.4 MB.
+
+Opening a file and replacing in it wait for the disk after every 8 MiB
+(`document::source`, `document::transaction`). Only the list of matches did
+not.
+
+## Expected behavior and acceptance criteria
+
+1. While a search lists its matches, no more than 8 MiB of them wait in memory
+   for the disk on Linux. That holds for all tabs of a search together, because
+   they share the file.
+2. When the disk reports an error while ede waits for it, the list is given up
+   as it is when a write fails: the search and its count go on, and nothing
+   that may be lost is listed.
+3. A search with fewer than about half a million matches (8 MiB) is as fast as
+   before. `full_scan_ms` of the benchmark does not change.
+4. The benchmark is no longer killed on GitHub's machines.
+5. macOS is unchanged. It has no such limit, and a sync is much slower there.
+
+## Decision: `sync_data` and not `sync_file_range`
+
+`sync_file_range` lets the search go on while the disk works, and costs less
+(32 MiB of `x`, 16.8 million matches: 0.45 s against 0.57 s, and 0.41 s without
+either). But it does nothing for a file in overlayfs, which is what a container
+has: of 32 MB written there, 32 MB were still waiting after it, and none after
+`fdatasync`. Containers are where the limit is most common, so ede uses
+`sync_data`, as for the text of a document.
+
+## Validation record
+
+Linux x86_64, 4 cores, ext4, Rust from `rust-toolchain.toml`.
+
+- Criterion 1. `editor::search::results::tests::few_results_wait_for_the_disk`
+  asks the kernel (`cachestat`) what waits, while one tab gets 24 MiB of results
+  and 64 tabs get 24 MiB between them. It failed before the fix ("8454144 bytes
+  wait") and passes with it. It skips itself, and says so, on a kernel before
+  Linux 6.5.
+- Criterion 2. `results_that_cannot_be_synced_are_not_listed` writes to a file
+  that takes every write and cannot be synced. It failed before the fix.
+- Criterion 3. Without a memory limit, on a disk that writes 1.5 GB/s, from
+  Enter until the count shows, median of 5:
+
+  | Matches | Before | After |
+  | --- | --- | --- |
+  | 0.5 million | 0.04 s | 0.04 s |
+  | 2 million | 0.06 s | 0.10 s |
+  | 17 million | 0.41 s | 0.59 s |
+  | 67 million | 1.61 s | 2.41 s |
+
+  On a disk limited to 100 MB/s, 4 million matches took 0.15 s before and
+  0.71 s after, which is the time the disk needs for them.
+
+  `large_search_and_replace_benchmark` (dense, 1 GiB), two runs each:
+  `full_scan_ms` 402 and 360 before, 341 and 397 after. It searches for a word
+  with 1,024 matches. The search for `x`, which writes the many results, is
+  cancelled in it after a moment.
+- Criterion 4. Pending.
+- Criterion 5. The sync is compiled for Linux only.
+- `cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings`
+  and `cargo test --locked` passed.

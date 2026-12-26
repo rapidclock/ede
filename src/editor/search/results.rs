@@ -109,6 +109,23 @@ impl Matches {
         let end = AtomicU64::new(0);
         Some(Arc::new(Self { file, end }))
     }
+
+    /// Write `bytes` at `at`, and wait for the disk each time that the file
+    /// grows over another [`UNSYNCED_BYTES`]. That counts for all tabs
+    /// together, so that many with few matches do not pile up either.
+    ///
+    /// Only Linux needs it, and it is much slower on macOS, where a sync also
+    /// empties the cache of the disk. `sync_file_range` would be a little
+    /// faster than this, but does nothing in the file system of a container
+    /// (overlayfs).
+    fn write(&self, bytes: &[u8], at: u64) -> std::io::Result<()> {
+        self.file.write_all_at(bytes, at)?;
+        let end = at + bytes.len() as u64;
+        if cfg!(target_os = "linux") && at / UNSYNCED_BYTES != end / UNSYNCED_BYTES {
+            self.file.sync_data()?;
+        }
+        Ok(())
+    }
 }
 
 /// How the ranges of a search are kept.
@@ -123,6 +140,13 @@ pub(super) enum Keep {
 
 /// What is written of one tab at once.
 const WRITE_BYTES: usize = 64 << 10;
+
+/// How much of [`Matches`] may wait in memory for the disk.
+///
+/// A search can write matches much faster than a disk takes them. Linux counts
+/// what waits as memory of ede, and where that is limited, as in a container,
+/// it kills ede when the limit is reached.
+const UNSYNCED_BYTES: u64 = 8 << 20;
 
 /// The ranges of one tab, written in canonical order. Feedback writes only
 /// actual text changes.
@@ -191,7 +215,7 @@ impl Writer {
             return;
         };
         let at = self.start + self.written;
-        if matches.file.write_all_at(&self.buffer, at).is_err() {
+        if matches.write(&self.buffer, at).is_err() {
             self.fail();
             return;
         }
@@ -890,5 +914,100 @@ impl Results {
             handle,
         });
         Ok(true)
+    }
+}
+
+/// Only Linux needs the results on the disk, see [`UNSYNCED_BYTES`].
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod tests {
+    use super::*;
+
+    /// More ranges than fit into what may wait for the disk.
+    const MANY: u64 = 3 * UNSYNCED_BYTES / 16;
+
+    fn writer(matches: &Arc<Matches>) -> Writer {
+        Writer::new(&Keep::In(matches.clone()))
+    }
+
+    fn origin() -> Origin {
+        Origin::Document(DocumentId(1), document::Revision(1))
+    }
+
+    /// How many bytes of `file` are in memory and not on the disk, or `None`
+    /// when the kernel cannot say (before Linux 6.5, or where a sandbox forbids
+    /// the question).
+    fn unsynced(file: &File) -> Option<u64> {
+        use nix::libc;
+        use std::os::fd::AsRawFd;
+        /// `cachestat` has this number on every architecture, and libc has no
+        /// name for it.
+        const CACHESTAT: libc::c_long = 451;
+        // Offset and length; no length stands for the whole file.
+        let range = [0_u64; 2];
+        // Pages in the cache, dirty, being written, evicted, recently evicted.
+        let mut pages = [0_u64; 5];
+        // SAFETY: The kernel reads `range` and writes `pages`. Both have the
+        // layout of its `cachestat_range` and `cachestat`, and outlive the call.
+        let result = unsafe {
+            libc::syscall(
+                CACHESTAT,
+                file.as_raw_fd(),
+                range.as_ptr(),
+                pages.as_mut_ptr(),
+                0,
+            )
+        };
+        // SAFETY: It takes no pointer.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        (result == 0).then(|| (pages[1] + pages[2]) * page as u64)
+    }
+
+    /// Linux counts what waits for the disk as memory of ede, and kills it when
+    /// a limit is reached before the disk has taken enough.
+    #[test]
+    fn few_results_wait_for_the_disk() {
+        let folder = tempfile::tempdir().unwrap();
+        let matches = Matches::new(folder.path()).unwrap();
+        if unsynced(&matches.file).is_none() {
+            eprintln!("skipped: this kernel does not say what waits for the disk");
+            return;
+        }
+        // One tab with many matches, and then many tabs with few: they share
+        // the file, and so what may wait.
+        let few = MANY / 64;
+        for (tab, count) in std::iter::once(MANY).chain([few; 64]).enumerate() {
+            let mut index = writer(&matches);
+            for at in 0..count {
+                index.push(&(at..at + 1));
+                if at % 4096 == 0 {
+                    let waiting = unsynced(&matches.file).unwrap();
+                    assert!(waiting <= UNSYNCED_BYTES, "{waiting} bytes wait");
+                }
+            }
+            assert!(!index.failed);
+            let index = index.finish(TabId(tab as u64), origin(), None).unwrap();
+            assert_eq!(index.range(0).unwrap(), 0..1);
+            assert_eq!(index.range(count - 1).unwrap(), count - 1..count);
+        }
+    }
+
+    /// What could not be brought to the disk may be gone from memory too, so it
+    /// must not be listed.
+    #[test]
+    fn results_that_cannot_be_synced_are_not_listed() {
+        // It takes every write and cannot be synced.
+        let file = File::options().write(true).open("/dev/null").unwrap();
+        let end = AtomicU64::new(0);
+        let matches = Arc::new(Matches { file, end });
+        let mut index = writer(&matches);
+        let below = UNSYNCED_BYTES / 16 - 1;
+        for at in 0..below {
+            index.push(&(at..at + 1));
+        }
+        assert!(!index.failed, "nothing had to be synced yet");
+        index.push(&(below..below + 1));
+        assert!(index.failed);
+        assert!(index.finish(TabId(0), origin(), None).is_none());
     }
 }
