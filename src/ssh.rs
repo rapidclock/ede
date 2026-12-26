@@ -28,7 +28,8 @@
 //! - [`secret`]: the locked memory for what the user types, and what ede
 //!   remembers of it until it closes.
 //! - [`command`]: runs a command on the server over a connection.
-//! - [`sftp`]: the file transfer of a connection.
+//! - [`files`]: reads, writes and lists files of the server over a connection.
+//! - [`sftp`]: the packets of that.
 //! - [`pipe`] and [`process`]: pipes that never make a thread wait too long,
 //!   and an `ssh` that runs for longer.
 //!
@@ -42,6 +43,7 @@
 pub(crate) mod ask;
 pub(crate) mod command;
 pub(crate) mod connect;
+pub(crate) mod files;
 pub(crate) mod folder;
 pub(crate) mod hosts;
 pub(crate) mod options;
@@ -54,6 +56,7 @@ mod sftp;
 #[cfg(test)]
 pub(crate) mod test_server;
 
+use connect::Destination;
 use folder::Folder;
 use hosts::Host;
 use nix::unistd::{User, getuid};
@@ -61,6 +64,7 @@ use options::{Config, Origin, Part, Place};
 use probe::{Ended, Found, LIMIT, Refusal};
 use secret::Vault;
 use std::{
+    collections::HashMap,
     ffi::OsString,
     fmt, io,
     path::PathBuf,
@@ -86,6 +90,9 @@ const NO_HOST: &str = "ede-check.invalid";
 /// How long a login can go on without progress, while no question is open.
 const PATIENCE: Duration = Duration::from_secs(120);
 
+/// How long a server can leave a request for files without any answer.
+const SILENCE: Duration = Duration::from_secs(60);
+
 /// Which program is `ssh`, and where its configuration files are.
 #[derive(Clone, Debug)]
 pub(crate) struct Sources {
@@ -100,6 +107,8 @@ pub(crate) struct Sources {
     pub home: PathBuf,
     /// How long a login can go on without progress.
     pub patience: Duration,
+    /// How long a server can leave a request for files without any answer.
+    pub silence: Duration,
     /// Read the messages of `ssh` only when a question has arrived, to force
     /// the order in which that could go wrong.
     #[cfg(test)]
@@ -129,6 +138,7 @@ impl Sources {
             system: "/etc/ssh/ssh_config".into(),
             home,
             patience: PATIENCE,
+            silence: SILENCE,
             #[cfg(test)]
             reads_late: false,
         }
@@ -172,6 +182,8 @@ struct State {
     vault: Vault,
     /// The connections that are not at their end, also those that log in.
     connections: Mutex<Vec<Arc<connect::Shared>>>,
+    /// The files that ede made on a server and could not remove.
+    unfinished: Mutex<HashMap<Destination, files::Unfinished>>,
 }
 
 impl fmt::Debug for Ssh {
@@ -503,6 +515,7 @@ pub(crate) mod tests {
         /// Whether the system lets ede lock memory.
         pub can_lock: bool,
         pub patience: Duration,
+        pub silence: Duration,
         pub reads_late: bool,
     }
 
@@ -560,6 +573,7 @@ pub(crate) mod tests {
                 program: program.into(),
                 can_lock: true,
                 patience: PATIENCE,
+                silence: SILENCE,
                 reads_late: false,
             }
         }
@@ -588,6 +602,7 @@ pub(crate) mod tests {
                     system: self.root.path().join("system"),
                     home: self.home.clone(),
                     patience: self.patience,
+                    silence: self.silence,
                     reads_late: self.reads_late,
                 },
                 Vault::for_tests(self.can_lock),

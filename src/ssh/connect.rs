@@ -10,6 +10,7 @@ use super::{
     Answer, Ssh,
     ask::{self, Asked, Class, Ticket},
     command::{Allowed, Commands},
+    files::{Counter, Files, Setup, Unfinished},
     folder::{Pipe, Written},
     options::{self, Config},
     outcome::{self, End, KeyPlace, Messages, Notes, Outcome, Way, clean},
@@ -17,9 +18,9 @@ use super::{
     probe::{self, LIMIT, NO_ANSWER, Version},
     process::{CLOSING, Process},
     secret::{Key, Owner, Secret, Vault},
-    sftp,
+    sftp::{self, Client, NotUnderstood},
 };
-use nix::poll::PollFlags;
+use nix::{errno::Errno, poll::PollFlags};
 use std::{
     collections::VecDeque,
     ffi::OsString,
@@ -45,6 +46,9 @@ const GARBLED: Duration = Duration::from_millis(100);
 const GARBLED_CHARS: usize = 60;
 /// Why a connection was lost, when `ssh` does not say it.
 const ENDED: &str = "the connection ended";
+/// The same, when requests for files stay without an answer. `ssh` does not
+/// notice that: the server itself can still be there.
+const SILENT: &str = "the server stopped answering";
 /// How many lines are shown above a question.
 const LINES_BEFORE: usize = 4;
 /// How long [`Ssh::close`] waits for the connections. This is more than
@@ -66,6 +70,24 @@ pub(crate) struct Login {
     pub by_user: bool,
 }
 
+/// A server as the user named it.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct Destination {
+    pub owner: Owner,
+    pub user: Option<String>,
+    pub port: Option<u16>,
+}
+
+impl Login {
+    pub(crate) fn destination(&self) -> Destination {
+        Destination {
+            owner: self.owner.clone(),
+            user: self.user.clone(),
+            port: self.port,
+        }
+    }
+}
+
 /// What happened to a connection.
 #[derive(Debug)]
 pub(crate) enum Event {
@@ -73,17 +95,17 @@ pub(crate) enum Event {
     Asked(Question),
     /// The login succeeded.
     LoggedIn {
-        /// The user on the server.
-        user: String,
+        /// The user, the host name and the port, as `ssh` reports them.
+        server: [String; 3],
         /// The server has another key than the one that `ssh` saved, and the
         /// user's options allow that.
         key_changed: bool,
     },
-    /// The login did not succeed, or the user ended the connection. This is
-    /// the last event.
+    /// The login did not succeed, the user ended the connection, or the server
+    /// sent something that ede does not understand. This is the last event.
     Ended(Outcome),
-    /// The connection was lost after the login, for this reason. This is the
-    /// last event.
+    /// The connection was lost once `ssh` had logged in, for this reason. This
+    /// is the last event.
     Dropped(&'static str),
 }
 
@@ -103,6 +125,11 @@ impl Connection {
     /// The means to run commands on the server.
     pub(crate) fn commands(&self) -> Commands {
         Commands(self.shared.clone())
+    }
+
+    /// The files of the server. They can be used from the login on.
+    pub(crate) fn files(&self) -> Files {
+        Files(self.shared.clone())
     }
 
     /// End it. The last event tells when that is done.
@@ -134,6 +161,8 @@ pub(crate) struct Shared {
     command_ended: Condvar,
     /// Whether the login allows commands, once that is known.
     pub(super) allowed: OnceLock<Allowed>,
+    /// What others want of the server's files.
+    pub(super) files: Counter,
 }
 
 /// What another `ssh` needs to use the connection.
@@ -149,8 +178,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
-    fn end(&self) {
+    pub(super) fn end(&self) {
         self.ending.store(true, Ordering::Release);
+        self.wake();
+    }
+
+    /// Let the thread of the connection look at what is new.
+    pub(super) fn wake(&self) {
         self.wake.wake();
     }
 
@@ -329,6 +363,7 @@ impl Ssh {
             commands: Mutex::new(0),
             command_ended: Condvar::new(),
             allowed: OnceLock::new(),
+            files: Counter::new(self.unfinished(&login.destination())),
         });
         // `close` says that ede ends before it looks at this list.
         let mut connections = lock(&self.0.connections);
@@ -353,6 +388,12 @@ impl Ssh {
             shared,
             events: received,
         })
+    }
+
+    /// The files that ede could not remove from this server.
+    fn unfinished(&self, server: &Destination) -> Unfinished {
+        let mut unfinished = lock(&self.0.unfinished);
+        unfinished.entry(server.clone()).or_default().clone()
     }
 
     /// End all connections and wait for that.
@@ -388,15 +429,15 @@ impl Listed {
             Err(_) if self.shared.is_ending() => return Event::Ended(Outcome::Cancelled),
             Err(outcome) => return Event::Ended(outcome),
         };
-        if let Err(outcome) = attempt.log_in(woken, events) {
-            attempt.process.end(Duration::ZERO, || {});
-            return Event::Ended(outcome);
-        }
-        let _ = events.send(Event::LoggedIn {
-            user: attempt.server[0].clone(),
-            key_changed: attempt.notes.key_changed,
-        });
-        let last = attempt.stay(woken);
+        let received = match attempt.log_in(woken, events) {
+            Ok(received) => received,
+            Err(outcome) => {
+                attempt.process.end(Duration::ZERO, || {});
+                return Event::Ended(outcome);
+            }
+        };
+        let last = attempt.stay(woken, received, events);
+        self.shared.files.close();
         // Without the line no command starts, and those that run end.
         *lock(&self.shared.line) = None;
         self.shared.ending.store(true, Ordering::Release);
@@ -415,6 +456,8 @@ struct Attempt<'a> {
     vault: &'a Vault,
     /// How long it can go on without progress.
     patience: Duration,
+    /// How long a server can leave a request for files without any answer.
+    silence: Duration,
     #[cfg(test)]
     reads_late: bool,
     process: Process,
@@ -562,6 +605,7 @@ impl<'a> Attempt<'a> {
         // An `ssh` that has already ended says why in its messages.
         drop(greeted);
         for pipe in [
+            input.as_ref().map(AsFd::as_fd),
             output.as_ref().map(AsFd::as_fd),
             other.as_ref().map(AsFd::as_fd),
         ] {
@@ -577,6 +621,7 @@ impl<'a> Attempt<'a> {
             login,
             vault: ssh.vault(),
             patience: sources.patience,
+            silence: sources.silence,
             #[cfg(test)]
             reads_late: sources.reads_late,
             process,
@@ -613,9 +658,10 @@ impl<'a> Attempt<'a> {
         })
     }
 
-    /// Wait until the server is ready for file transfer. An error is why that
-    /// will not happen; `ssh` can still run then.
-    fn log_in(&mut self, woken: &Woken, events: &Sender<Event>) -> Result<(), Outcome> {
+    /// Wait until the server is ready for file transfer. The result is what it
+    /// sent, from its greeting on. An error is why that will not happen; `ssh`
+    /// can still run then.
+    fn log_in(&mut self, woken: &Woken, events: &Sender<Event>) -> Result<Vec<u8>, Outcome> {
         let mut received = Vec::new();
         let mut progress = Instant::now();
         loop {
@@ -629,13 +675,13 @@ impl<'a> Attempt<'a> {
             if !self.reads_late() {
                 self.read_messages();
             }
-            self.read_output(&mut received);
+            self.read_output(|bytes| received.extend_from_slice(bytes));
             // Text alone is no progress. A server could write it without end.
             let mut went_on = self.notes != notes;
             match sftp::start(&received) {
                 sftp::Start::Greeted => {
                     self.logged_in();
-                    return Ok(());
+                    return Ok(received);
                 }
                 sftp::Start::Garbled => return Err(self.garbled(received)),
                 sftp::Start::Incomplete => {}
@@ -670,8 +716,15 @@ impl<'a> Attempt<'a> {
         }
     }
 
-    /// Stay logged in until the connection ends. The result is the last event.
-    fn stay(&mut self, woken: &Woken) -> Event {
+    /// Stay logged in until the connection ends, and carry the requests for
+    /// files. `received` is what the server has sent. The result is the last
+    /// event.
+    fn stay(&mut self, woken: &Woken, received: Vec<u8>, events: &Sender<Event>) -> Event {
+        let files = &self.shared.files;
+        let Ok(mut client) = Client::new(received, self.shared.wake.clone()) else {
+            return Event::Ended(Outcome::NotUnderstood);
+        };
+        let mut setup = Some(Setup::start(files, &mut client));
         loop {
             woken.clear();
             if self.shared.is_ending() {
@@ -679,15 +732,69 @@ impl<'a> Attempt<'a> {
             }
             let has_ended = self.process.status().is_some();
             self.read_messages();
-            // Nothing asks for file transfer yet, so nothing of it arrives.
-            self.read_output(&mut Vec::new());
+            let mut taken = Ok(());
+            self.read_output(|bytes| {
+                if taken.is_ok() {
+                    taken = client.take(bytes);
+                }
+            });
+            if let Some(doing) = &mut setup
+                && taken.is_ok()
+            {
+                match doing.go_on(&mut client) {
+                    Ok(true) => {
+                        setup = None;
+                        files.open(client.offers());
+                        let _ = events.send(Event::LoggedIn {
+                            server: self.server.clone(),
+                            key_changed: self.notes.key_changed,
+                        });
+                    }
+                    Ok(false) => {}
+                    Err(NotUnderstood) => taken = Err(NotUnderstood),
+                }
+            }
+            if taken.is_err() {
+                return Event::Ended(Outcome::NotUnderstood);
+            }
             if has_ended || self.shared.lost.load(Ordering::Acquire) {
                 return Event::Dropped(self.reason.unwrap_or(ENDED));
             }
+            files.jobs().into_iter().for_each(|job| client.ask(job));
+            let waits_to_send = self.send(&mut client);
+            let silence = client.silence();
+            if silence.is_some_and(|silence| silence >= self.silence) {
+                return Event::Dropped(SILENT);
+            }
+            let left = silence.map(|silence| self.silence.saturating_sub(silence));
             // `ssh` closes its output when it ends.
-            let limit = self.output.is_none().then_some(TICK);
-            self.wait(woken, None, limit);
+            let limit = if self.output.is_none() || self.input.is_none() {
+                Some(TICK)
+            } else {
+                left
+            };
+            let input = self.input.as_ref().filter(|_| waits_to_send);
+            let input = input.map(|input| (input.as_fd(), PollFlags::POLLOUT));
+            self.wait(woken, input, limit);
         }
+    }
+
+    /// Send what `ssh` takes now. True when more is left.
+    fn send(&mut self, client: &mut Client) -> bool {
+        while let Some(input) = &self.input {
+            let bytes = client.to_send();
+            if bytes.is_empty() {
+                return false;
+            }
+            match nix::unistd::write(input, bytes) {
+                Ok(count) => client.sent(count),
+                Err(Errno::EINTR) => {}
+                Err(Errno::EAGAIN) => return true,
+                // `ssh` is about to end, and says why.
+                Err(_) => self.input = None,
+            }
+        }
+        false
     }
 
     /// End `ssh` after the login. No command runs any more.
@@ -718,7 +825,7 @@ impl<'a> Attempt<'a> {
     fn wait(
         &self,
         woken: &Woken,
-        helper: Option<(BorrowedFd, PollFlags)>,
+        another: Option<(BorrowedFd, PollFlags)>,
         limit: Option<Duration>,
     ) {
         let mut pipes = vec![
@@ -735,7 +842,7 @@ impl<'a> Attempt<'a> {
                 .flatten()
                 .map(|pipe| (pipe, PollFlags::POLLIN)),
         );
-        pipes.extend(helper);
+        pipes.extend(another);
         pipe::wait(&pipes, limit);
     }
 
@@ -776,9 +883,9 @@ impl<'a> Attempt<'a> {
     }
 
     /// Read what the server sent.
-    fn read_output(&mut self, received: &mut Vec<u8>) {
+    fn read_output(&mut self, take: impl FnMut(&[u8])) {
         if let Some(pipe) = &mut self.output
-            && !read(pipe, |bytes| received.extend_from_slice(bytes))
+            && !read(pipe, take)
         {
             self.output = None;
         }
@@ -805,7 +912,7 @@ impl<'a> Attempt<'a> {
         let until = Instant::now() + GARBLED;
         while received.len() < GARBLED_CHARS && Instant::now() < until && self.output.is_some() {
             thread::sleep(TICK / 10);
-            self.read_output(&mut received);
+            self.read_output(|bytes| received.extend_from_slice(bytes));
         }
         received.truncate(GARBLED_CHARS);
         let text = clean(&String::from_utf8_lossy(&received).replace('\n', " "));
@@ -1115,7 +1222,10 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
         let ssh = fixture.ssh();
         let connection = ssh.connect(login("web1", settings)).unwrap();
         match next(&connection) {
-            Event::LoggedIn { user, key_changed } => {
+            Event::LoggedIn {
+                server: [user, ..],
+                key_changed,
+            } => {
                 assert_eq!(user, test_server::user());
                 assert!(!key_changed);
             }
@@ -1385,7 +1495,7 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
         assert_eq!(question.before, ["Permission denied, please try again."]);
         type_in(question, &password, true);
         match next(&connection) {
-            Event::LoggedIn { user, .. } => assert_eq!(user, account),
+            Event::LoggedIn { server, .. } => assert_eq!(server[0], account),
             other => panic!("{other:?}"),
         }
         assert_eq!(connection.commands().are_allowed(), Some(Allowed::Yes));

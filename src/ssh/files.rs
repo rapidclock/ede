@@ -1,0 +1,1073 @@
+//! The files of a server, for the threads that want something of them.
+//!
+//! [`Files`] asks over a connection that is logged in and waits for the
+//! answers, so its calls belong on a thread of their own. The thread of the
+//! connection carries the requests (see [`super::connect`]); many of them can be
+//! on the way at a time, also of several threads.
+//!
+//! Paths are bytes. ede changes nothing about them.
+
+use super::{
+    connect::Shared,
+    outcome,
+    sftp::{
+        AT_ONCE, Answer, Attributes, Client, Handle, Job, Name, NotUnderstood, Offers, Open,
+        Refused, Reply, Request, WRITE, space,
+    },
+};
+use std::{
+    collections::HashMap,
+    fmt, io,
+    os::unix::ffi::{OsStrExt, OsStringExt},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock,
+        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
+    },
+    time::Duration,
+};
+
+/// How often a waiting thread looks at whether to stop.
+const TICK: Duration = Duration::from_millis(20);
+/// How many requests for more names of a folder are on the way at a time.
+const LISTS: usize = 8;
+/// How much is shown of a server's own words.
+const REASON: usize = 200;
+
+/// The bits of [`Attributes::mode`] that say what kind of file it is.
+const KIND: u32 = 0o170_000;
+const FOLDER: u32 = 0o040_000;
+const REGULAR: u32 = 0o100_000;
+const LINK: u32 = 0o120_000;
+
+impl Attributes {
+    /// Whether it is a regular file. A server that does not say is not
+    /// believed to have one.
+    pub(crate) fn is_file(&self) -> bool {
+        self.mode.is_some_and(|mode| mode & KIND == REGULAR)
+    }
+
+    pub(crate) fn is_folder(&self) -> bool {
+        self.mode.is_some_and(|mode| mode & KIND == FOLDER)
+    }
+
+    pub(crate) fn is_link(&self) -> bool {
+        self.mode.is_some_and(|mode| mode & KIND == LINK)
+    }
+
+    /// The permissions, with the special ones.
+    pub(crate) fn permissions(&self) -> Option<u32> {
+        self.mode.map(|mode| mode & 0o7777)
+    }
+}
+
+/// Why something with the files of a server was not done.
+#[derive(Debug)]
+pub(crate) enum Error {
+    /// There is nothing of this name.
+    NoSuchFile,
+    /// The server does not permit it.
+    Denied,
+    /// Another reason of the server, which is safe to show.
+    Refused(String),
+    /// The connection is not there, or ended before the answer.
+    Gone,
+    /// Nobody wants it any more.
+    Stopped,
+    /// Something on this computer went wrong.
+    Here(io::Error),
+}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self::Here(error)
+    }
+}
+
+impl From<Refused> for Error {
+    fn from(refused: Refused) -> Self {
+        // The usual reasons are told in ede's words.
+        match refused.code {
+            Refused::NO_SUCH_FILE => return Self::NoSuchFile,
+            Refused::DENIED => return Self::Denied,
+            _ => {}
+        }
+        let text = String::from_utf8_lossy(&refused.text).replace('\n', " ");
+        let text: String = outcome::clean(&text).chars().take(REASON).collect();
+        Self::Refused(match (text.trim(), refused.code) {
+            ("", Refused::UNSUPPORTED) => "The server can not do that".into(),
+            ("", Refused::END) => "The file ended".into(),
+            ("", code) => format!("Failure ({code})"),
+            (text, _) => text.into(),
+        })
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoSuchFile => formatter.write_str("No such file"),
+            Self::Denied => formatter.write_str("Permission denied"),
+            Self::Refused(text) => formatter.write_str(text),
+            Self::Gone => formatter.write_str("the connection ended"),
+            Self::Stopped => formatter.write_str("cancelled"),
+            Self::Here(error) => error.fmt(formatter),
+        }
+    }
+}
+
+/// The steps of reading and saving a file, where a test can cut the connection
+/// or let the step fail.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Step {
+    /// Reading: where the path leads to, and what is there.
+    Look,
+    Read,
+    /// Whether the file stayed the same meanwhile.
+    LookAgain,
+    /// Saving: whether it is still the file that was opened.
+    Same,
+    /// Whether a new file can take its place without a loss.
+    Faithful,
+    Room,
+    Create,
+    Write,
+    Permissions,
+    Sync,
+    /// Whether it is still the same file, just before the swap.
+    SameAgain,
+    Swap,
+    Confirm,
+}
+
+/// Files that ede made on a server and could not remove. They belong to a
+/// destination and not to a connection: the next one removes them.
+pub(super) type Unfinished = Arc<Mutex<Vec<PathBuf>>>;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|lock| lock.into_inner())
+}
+
+/// What the thread of a connection and those who want files of it share.
+#[derive(Default)]
+pub(super) struct Counter {
+    /// The requests that the thread has not taken yet. `None` as long as the
+    /// connection is not ready for them, and after its end.
+    jobs: Mutex<Option<Vec<Job>>>,
+    offers: OnceLock<Offers>,
+    unfinished: Unfinished,
+    #[cfg(test)]
+    pub(super) hook: Mutex<Option<Hook>>,
+}
+
+/// What a test does at each step. An error is the result of the step.
+#[cfg(test)]
+pub(crate) type Hook = Box<dyn FnMut(Step) -> Result<(), Error> + Send>;
+
+impl Counter {
+    pub(super) fn new(unfinished: Unfinished) -> Self {
+        Self {
+            unfinished,
+            ..Self::default()
+        }
+    }
+
+    /// Requests are taken from now on.
+    pub(super) fn open(&self, offers: Offers) {
+        let _ = self.offers.set(offers);
+        *lock(&self.jobs) = Some(Vec::new());
+    }
+
+    /// The requests that came since the last look.
+    pub(super) fn jobs(&self) -> Vec<Job> {
+        lock(&self.jobs)
+            .as_mut()
+            .map_or_else(Vec::new, std::mem::take)
+    }
+
+    /// No request is taken any more. Who waits for one that was not carried
+    /// out learns that the connection ended.
+    pub(super) fn close(&self) {
+        for job in lock(&self.jobs).take().into_iter().flatten() {
+            let _ = job.to.send((job.tag, None));
+        }
+    }
+}
+
+/// What a connection does before everybody else: it asks how much the server
+/// allows, and removes what an earlier connection left there.
+pub(super) struct Setup {
+    unfinished: Unfinished,
+    to: Sender<(u64, Reply)>,
+    from: Receiver<(u64, Reply)>,
+    /// What each tag is about. `None` stands for the limits.
+    asked: Vec<Option<PathBuf>>,
+    /// How many answers are missing.
+    open: usize,
+}
+
+impl Setup {
+    pub(super) fn start(counter: &Counter, client: &mut Client) -> Self {
+        let (to, from) = channel();
+        let mut setup = Self {
+            unfinished: counter.unfinished.clone(),
+            to,
+            from,
+            asked: Vec::new(),
+            open: 0,
+        };
+        if client.has_limits() {
+            setup.ask(client, Request::Limits, None);
+        }
+        let left = lock(&setup.unfinished).clone();
+        for path in left {
+            setup.ask(client, Request::Lstat(bytes(&path)), Some(path));
+        }
+        setup
+    }
+
+    fn ask(&mut self, client: &mut Client, request: Request, path: Option<PathBuf>) {
+        client.ask(Job {
+            request,
+            tag: self.asked.len() as u64,
+            to: self.to.clone(),
+        });
+        self.asked.push(path);
+        self.open += 1;
+    }
+
+    /// Take in the answers. True when nothing is left to do.
+    pub(super) fn go_on(&mut self, client: &mut Client) -> Result<bool, NotUnderstood> {
+        while let Ok((tag, reply)) = self.from.try_recv() {
+            self.open -= 1;
+            let path = self.asked[usize::try_from(tag).expect("a tag of ede")].take();
+            match (path, reply) {
+                (None, Some(Ok(Answer::Extended(limits)))) => client.allow(&limits)?,
+                (Some(path), Some(Ok(Answer::Attributes(found)))) if found.is_file() => {
+                    let remove = Request::Remove(bytes(&path));
+                    self.ask(client, remove, Some(path));
+                }
+                // Removed, not there any more, or something else by now.
+                (Some(path), Some(Ok(_))) => forget(&self.unfinished, &path),
+                (Some(path), Some(Err(refused))) if refused.code == Refused::NO_SUCH_FILE => {
+                    forget(&self.unfinished, &path);
+                }
+                _ => {}
+            }
+        }
+        Ok(self.open == 0)
+    }
+}
+
+fn forget(unfinished: &Unfinished, path: &Path) {
+    lock(unfinished).retain(|other| other != path);
+}
+
+fn bytes(path: &Path) -> Vec<u8> {
+    path.as_os_str().as_bytes().to_vec()
+}
+
+/// Says whether somebody still waits.
+pub(crate) type Stop<'a> = &'a dyn Fn() -> bool;
+
+/// The files of the server at the other end of a connection. Clones share the
+/// connection.
+#[derive(Clone)]
+pub(crate) struct Files(pub(super) Arc<Shared>);
+
+impl fmt::Debug for Files {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("Files").finish_non_exhaustive()
+    }
+}
+
+/// A new file that ede made and that is not finished. It is removed when it is
+/// dropped before [`Self::replace`] or [`Self::rename`] gave it its name; what
+/// can not be removed then is removed at the next login.
+pub(crate) struct New<'a> {
+    files: &'a Files,
+    path: PathBuf,
+    handle: Option<Handle>,
+}
+
+impl Drop for New<'_> {
+    fn drop(&mut self) {
+        // Still in the list when it has not got its name.
+        let counter = &self.files.0.files;
+        if lock(&counter.unfinished).contains(&self.path) {
+            self.handle = None;
+            // The time limit of the connection is the limit here too.
+            if let Ok(()) | Err(Error::NoSuchFile) = self
+                .files
+                .done(Request::Remove(bytes(&self.path)), &|| false)
+            {
+                forget(&counter.unfinished, &self.path);
+            }
+        }
+    }
+}
+
+/// Several requests on their way.
+struct Batch<'a> {
+    files: &'a Files,
+    to: Sender<(u64, Reply)>,
+    from: Receiver<(u64, Reply)>,
+    open: usize,
+}
+
+impl Batch<'_> {
+    fn send(&mut self, tag: u64, request: Request) -> Result<(), Error> {
+        let job = Job {
+            request,
+            tag,
+            to: self.to.clone(),
+        };
+        let shared = &self.files.0;
+        let mut jobs = lock(&shared.files.jobs);
+        let jobs = jobs.as_mut().ok_or(Error::Gone)?;
+        // The thread is woken by the first of those that it takes together.
+        if jobs.is_empty() {
+            shared.wake();
+        }
+        jobs.push(job);
+        self.open += 1;
+        Ok(())
+    }
+
+    /// Wait for the next answer, whichever it is.
+    fn next(&mut self, stop: Stop) -> Result<(u64, Result<Answer, Refused>), Error> {
+        loop {
+            if stop() {
+                return Err(Error::Stopped);
+            }
+            match self.from.recv_timeout(TICK) {
+                Ok((tag, reply)) => {
+                    self.open -= 1;
+                    return Ok((tag, reply.ok_or(Error::Gone)?));
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(Error::Gone),
+            }
+        }
+    }
+}
+
+/// An answer that does not fit was already found by the client.
+fn misfit() -> Error {
+    Error::Refused("The server sent another answer".into())
+}
+
+impl Files {
+    /// The name of the server, as the user knows it.
+    pub(crate) fn server(&self) -> &str {
+        &self.0.name
+    }
+
+    fn batch(&self) -> Batch<'_> {
+        let (to, from) = channel();
+        Batch {
+            files: self,
+            to,
+            from,
+            open: 0,
+        }
+    }
+
+    /// Ask for one thing and wait for the answer.
+    fn ask(&self, request: Request, stop: Stop) -> Result<Answer, Error> {
+        let mut batch = self.batch();
+        batch.send(0, request)?;
+        Ok(batch.next(stop)?.1?)
+    }
+
+    fn done(&self, request: Request, stop: Stop) -> Result<(), Error> {
+        self.ask(request, stop).map(drop)
+    }
+
+    fn attributes(&self, request: Request, stop: Stop) -> Result<Attributes, Error> {
+        match self.ask(request, stop)? {
+            Answer::Attributes(attributes) => Ok(attributes),
+            _ => Err(misfit()),
+        }
+    }
+
+    fn handle(&self, request: Request, stop: Stop) -> Result<Handle, Error> {
+        match self.ask(request, stop)? {
+            Answer::Handle(handle) => Ok(handle),
+            _ => Err(misfit()),
+        }
+    }
+
+    fn offers(&self) -> Result<Offers, Error> {
+        self.0.files.offers.get().copied().ok_or(Error::Gone)
+    }
+
+    /// A step of reading or saving begins.
+    #[allow(clippy::unused_self, clippy::unnecessary_wraps)] // Outside of tests.
+    pub(crate) fn step(&self, step: Step) -> Result<(), Error> {
+        #[cfg(test)]
+        if let Some(hook) = &mut *lock(&self.0.files.hook) {
+            return hook(step);
+        }
+        let _ = step;
+        Ok(())
+    }
+
+    /// The full path that `path` leads to.
+    pub(crate) fn resolve(&self, path: &Path, stop: Stop) -> Result<PathBuf, Error> {
+        let Answer::Names(names) = self.ask(Request::RealPath(bytes(path)), stop)? else {
+            return Err(misfit());
+        };
+        let path = names.into_iter().next().ok_or_else(misfit)?.name;
+        let bytes = path.as_bytes();
+        if bytes.first() != Some(&b'/') || bytes.contains(&0) {
+            return Err(Error::Refused("The server gave no full path".into()));
+        }
+        Ok(path.into())
+    }
+
+    /// The folder that a login starts in, the home folder of the user.
+    pub(crate) fn home(&self, stop: Stop) -> Result<PathBuf, Error> {
+        self.resolve(Path::new("."), stop)
+    }
+
+    /// What there is at `path`, a link when it is one.
+    pub(crate) fn look(&self, path: &Path, stop: Stop) -> Result<Attributes, Error> {
+        self.attributes(Request::Lstat(bytes(path)), stop)
+    }
+
+    /// What there is where `path` leads to.
+    pub(crate) fn look_through(&self, path: &Path, stop: Stop) -> Result<Attributes, Error> {
+        self.attributes(Request::Stat(bytes(path)), stop)
+    }
+
+    /// Give each name in a folder to `each`, until that is false. Names that
+    /// can not be of something in the folder are left out.
+    pub(crate) fn list(
+        &self,
+        path: &Path,
+        each: &mut dyn FnMut(Name) -> bool,
+        stop: Stop,
+    ) -> Result<(), Error> {
+        let folder = self.handle(Request::OpenDir(bytes(path)), stop)?;
+        let mut batch = self.batch();
+        // One answer holds about a hundred names. More than one is asked for
+        // when the folder has more than that.
+        let mut most = 1;
+        let mut is_over = false;
+        loop {
+            while !is_over && batch.open < most {
+                batch.send(0, Request::ReadDir(folder.bytes()))?;
+            }
+            if batch.open == 0 {
+                return Ok(());
+            }
+            match batch.next(stop)?.1 {
+                Ok(Answer::Names(names)) if !names.is_empty() => {
+                    for name in names {
+                        let text = name.name.as_bytes();
+                        let is_name = !matches!(text, b"" | b"." | b"..")
+                            && !text.iter().any(|byte| matches!(byte, 0 | b'/'));
+                        if is_name && !each(name) {
+                            return Ok(());
+                        }
+                    }
+                    most = LISTS;
+                }
+                Ok(_) => is_over = true,
+                Err(refused) if refused.code == Refused::END => is_over = true,
+                Err(refused) => return Err(refused.into()),
+            }
+        }
+    }
+
+    /// Read the first `size` bytes of a file. `take` gets them in pieces, with
+    /// the place of each, in no certain order. False when the file has fewer
+    /// or more bytes than that.
+    pub(crate) fn read(
+        &self,
+        path: &Path,
+        size: u64,
+        take: &mut dyn FnMut(u64, &[u8]) -> io::Result<()>,
+        stop: Stop,
+    ) -> Result<bool, Error> {
+        let file = self.handle(Request::Open(bytes(path), Open::Read), stop)?;
+        let most = self.offers()?.read;
+        let mut batch = self.batch();
+        // What was asked for at each place, and the rests of short answers.
+        let mut asked = HashMap::new();
+        let mut rests: Vec<(u64, u32)> = Vec::new();
+        let mut next = 0;
+        let mut is_end_asked = false;
+        loop {
+            while batch.open < AT_ONCE {
+                let (place, length) = if let Some(rest) = rests.pop() {
+                    rest
+                } else if next < size {
+                    let length = u32::try_from(size - next).unwrap_or(most).min(most);
+                    let place = next;
+                    next += u64::from(length);
+                    (place, length)
+                } else if !is_end_asked {
+                    is_end_asked = true;
+                    (size, 1)
+                } else {
+                    break;
+                };
+                asked.insert(place, length);
+                batch.send(place, Request::Read(file.bytes(), place, length))?;
+            }
+            if batch.open == 0 {
+                return Ok(true);
+            }
+            let (place, answer) = batch.next(stop)?;
+            let length = asked.remove(&place).ok_or_else(misfit)?;
+            match answer {
+                Ok(Answer::Data(_)) if place >= size => return Ok(false),
+                Ok(Answer::Data(data)) => {
+                    take(place, &data)?;
+                    // No longer than what was asked for.
+                    let got = u32::try_from(data.len()).unwrap_or(length);
+                    if got < length {
+                        rests.push((place + u64::from(got), length - got));
+                    }
+                }
+                Ok(_) => return Err(misfit()),
+                Err(refused) if refused.code == Refused::END => {
+                    if place < size {
+                        return Ok(false);
+                    }
+                }
+                Err(refused) => return Err(refused.into()),
+            }
+        }
+    }
+
+    /// How many bytes there is room for where `path` is. `None` when the server
+    /// does not say.
+    pub(crate) fn space(&self, path: &Path, stop: Stop) -> Result<Option<u64>, Error> {
+        if !self.offers()?.space {
+            return Ok(None);
+        }
+        match self.ask(Request::Space(bytes(path)), stop) {
+            Ok(Answer::Extended(answer)) => Ok(space(&answer)),
+            Err(error @ (Error::Gone | Error::Stopped)) => Err(error),
+            _ => Ok(None),
+        }
+    }
+
+    /// Whether a file can take the place of another in one step.
+    pub(crate) fn can_replace(&self) -> Result<bool, Error> {
+        Ok(self.offers()?.replace)
+    }
+
+    /// Make a new file that only the user can read. It fails when there is
+    /// something of that name.
+    pub(crate) fn create(&self, path: PathBuf, stop: Stop) -> Result<New<'_>, Error> {
+        let counter = &self.0.files;
+        let request = Request::Open(bytes(&path), Open::New(0o600));
+        // Noted before it exists: the connection can end before the answer.
+        lock(&counter.unfinished).push(path.clone());
+        match self.handle(request, stop) {
+            Ok(handle) => Ok(New {
+                files: self,
+                path,
+                handle: Some(handle),
+            }),
+            Err(error) => {
+                if !matches!(error, Error::Gone | Error::Stopped) {
+                    // It is not there, or it is not ede's.
+                    forget(&counter.unfinished, &path);
+                } else if matches!(error, Error::Stopped) {
+                    drop(New {
+                        files: self,
+                        path,
+                        handle: None,
+                    });
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
+impl New<'_> {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn handle(&self) -> Result<Vec<u8>, Error> {
+        self.handle.as_ref().map(Handle::bytes).ok_or(Error::Gone)
+    }
+
+    /// Write `size` bytes. `give` fills each piece, in order.
+    pub(crate) fn write(
+        &self,
+        size: u64,
+        give: &mut dyn FnMut(u64, &mut [u8]) -> io::Result<()>,
+        stop: Stop,
+    ) -> Result<(), Error> {
+        let handle = self.handle()?;
+        let mut batch = self.files.batch();
+        let mut next = 0;
+        loop {
+            while batch.open < AT_ONCE && next < size {
+                let length = (size - next).min(WRITE as u64);
+                let mut piece = vec![0; usize::try_from(length).expect("a short piece")];
+                give(next, &mut piece)?;
+                batch.send(next, Request::Write(handle.clone(), next, piece))?;
+                next += length;
+            }
+            if batch.open == 0 {
+                return Ok(());
+            }
+            batch.next(stop)?.1?;
+        }
+    }
+
+    pub(crate) fn look(&self, stop: Stop) -> Result<Attributes, Error> {
+        self.files.attributes(Request::Fstat(self.handle()?), stop)
+    }
+
+    /// Give it these permissions, or this owner and group.
+    pub(crate) fn change(&self, attributes: Attributes, stop: Stop) -> Result<(), Error> {
+        self.files
+            .done(Request::Fsetstat(self.handle()?, attributes), stop)
+    }
+
+    /// Have the server write it to its disk, when it can, and close it.
+    pub(crate) fn finish(&mut self, stop: Stop) -> Result<(), Error> {
+        if self.files.offers()?.sync {
+            self.files.done(Request::Sync(self.handle()?), stop)?;
+        }
+        let handle = self.handle.take().ok_or(Error::Gone)?;
+        self.files.done(handle.close(), stop)
+    }
+
+    /// Let it take the place of the file `path`, in one step.
+    pub(crate) fn replace(&self, path: &Path, stop: Stop) -> Result<(), Error> {
+        self.named(Request::Replace(bytes(&self.path), bytes(path)), stop)
+    }
+
+    /// Give it the name `path`, which must not be there.
+    pub(crate) fn rename(&self, path: &Path, stop: Stop) -> Result<(), Error> {
+        self.named(Request::Rename(bytes(&self.path), bytes(path)), stop)
+    }
+
+    fn named(&self, request: Request, stop: Stop) -> Result<(), Error> {
+        self.files.done(request, stop)?;
+        forget(&self.files.0.files.unfinished, &self.path);
+        Ok(())
+    }
+}
+
+/// A path of bytes, for tests and for what a server printed.
+pub(crate) fn path(bytes: Vec<u8>) -> PathBuf {
+    std::ffi::OsString::from_vec(bytes).into()
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    //! Files of a real server, which is this computer, and answers that only a
+    //! broken server gives.
+
+    use super::super::{
+        Ssh,
+        connect::{
+            Connection, Event,
+            tests::{logged_in, login, next, stand_in, target},
+        },
+        outcome::Outcome,
+        test_server::{Server, config},
+        tests::Fixture,
+    };
+    use super::*;
+    use crate::test_support::deadline;
+    use std::{
+        ffi::OsStr,
+        fs,
+        os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+        thread,
+        time::Instant,
+    };
+
+    const ON: Stop = &|| false;
+
+    /// A server with a folder of its own, and a connection to it.
+    pub(crate) struct Remote {
+        pub fixture: Fixture,
+        pub ssh: Ssh,
+        pub server: Server,
+        pub connection: Connection,
+        folder: PathBuf,
+    }
+
+    impl Remote {
+        pub(crate) fn new() -> Option<Self> {
+            Self::with("Subsystem sftp internal-sftp\n", |_| {})
+        }
+
+        /// With these options of the server, and after a change of the test.
+        pub(crate) fn with(options: &str, change: impl FnOnce(&mut Fixture)) -> Option<Self> {
+            let mut fixture = Fixture::real()?;
+            change(&mut fixture);
+            let server = Server::start(options)?;
+            let ssh = fixture.ssh();
+            let folder = server.path("files");
+            fs::create_dir(&folder).unwrap();
+            let connection = connect(&fixture, &ssh, &server);
+            Some(Self {
+                folder: folder.canonicalize().unwrap(),
+                fixture,
+                ssh,
+                server,
+                connection,
+            })
+        }
+
+        fn files(&self) -> Files {
+            self.connection.files()
+        }
+
+        pub(crate) fn path(&self, name: impl AsRef<OsStr>) -> PathBuf {
+            self.folder.join(name.as_ref())
+        }
+
+        fn write(&self, name: impl AsRef<OsStr>, text: &[u8]) -> PathBuf {
+            let path = self.path(name);
+            fs::write(&path, text).unwrap();
+            path
+        }
+
+        fn names(&self) -> Vec<String> {
+            let names = fs::read_dir(&self.folder).unwrap();
+            let names = names.map(|name| name.unwrap().file_name().to_string_lossy().into_owned());
+            let mut names: Vec<_> = names.collect();
+            names.sort();
+            names
+        }
+    }
+
+    fn connect(fixture: &Fixture, ssh: &Ssh, server: &Server) -> Connection {
+        let known = fixture.home.join("known");
+        server.make_known(&known, &server.host());
+        let settings = config([server.target("web1", &known)]);
+        let connection = ssh.connect(login("web1", settings)).unwrap();
+        assert!(!logged_in(&connection));
+        connection
+    }
+
+    fn read_all(files: &Files, path: &Path, size: u64) -> Result<Option<Vec<u8>>, Error> {
+        let mut all = vec![0; usize::try_from(size).unwrap()];
+        let mut take = |place: u64, piece: &[u8]| {
+            let place = usize::try_from(place).unwrap();
+            all[place..place + piece.len()].copy_from_slice(piece);
+            Ok(())
+        };
+        let is_all = files.read(path, size, &mut take, ON)?;
+        Ok(is_all.then_some(all))
+    }
+
+    /// Bytes of which no two places of one page look alike.
+    fn text(size: usize) -> Vec<u8> {
+        (0..size).map(|at| (at / 251 + at) as u8).collect()
+    }
+
+    fn write_all(new: &New, text: &[u8]) -> Result<(), Error> {
+        let mut give = |place: u64, piece: &mut [u8]| {
+            let place = usize::try_from(place).unwrap();
+            piece.copy_from_slice(&text[place..place + piece.len()]);
+            Ok(())
+        };
+        new.write(text.len() as u64, &mut give, ON)
+    }
+
+    #[test]
+    fn files_of_every_size_arrive_whole() {
+        let Some(remote) = Remote::new() else {
+            return;
+        };
+        let files = remote.files();
+        for size in [0, 1, 65_535, 65_536, 65_537, 20_000_000] {
+            let text = text(size);
+            let path = remote.write("from", &text);
+            let found = files.look(&path, ON).unwrap();
+            assert!(found.is_file() && !found.is_folder() && !found.is_link());
+            assert_eq!(found.size, Some(size as u64));
+            let read = read_all(&files, &path, size as u64).unwrap();
+            assert!(read.unwrap() == text, "{size}");
+
+            let mut new = files.create(remote.path("new"), ON).unwrap();
+            write_all(&new, &text).unwrap();
+            assert_eq!(new.look(ON).unwrap().size, Some(size as u64));
+            new.finish(ON).unwrap();
+            new.replace(&path, ON).unwrap();
+            drop(new);
+            assert!(fs::read(&path).unwrap() == text, "{size}");
+            assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o600);
+            assert_eq!(remote.names(), ["from"]);
+        }
+        // The size that was asked for is not the size that is there.
+        let path = remote.write("other", &text(100_000));
+        for size in [0, 99_999, 100_001, 200_000] {
+            assert!(read_all(&files, &path, size).unwrap().is_none(), "{size}");
+        }
+    }
+
+    #[test]
+    fn what_is_there_is_told() {
+        let Some(remote) = Remote::new() else {
+            return;
+        };
+        let files = remote.files();
+        let file = remote.write("file", b"text");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        symlink("file", remote.path("link")).unwrap();
+        fs::create_dir(remote.path("folder")).unwrap();
+        let own = fs::metadata(&file).unwrap();
+        let found = files.look(&file, ON).unwrap();
+        assert_eq!(found.owner, Some((own.uid(), own.gid())));
+        assert_eq!(found.permissions(), Some(0o640));
+        assert_eq!(found.times.unwrap().1, own.mtime() as u32);
+        assert!(files.look(&remote.path("link"), ON).unwrap().is_link());
+        let through = files.look_through(&remote.path("link"), ON).unwrap();
+        assert_eq!(through, found);
+        assert!(files.look(&remote.path("folder"), ON).unwrap().is_folder());
+        assert_eq!(files.resolve(&remote.path("link"), ON).unwrap(), file);
+        assert!(files.home(ON).unwrap().is_absolute());
+        assert!(files.space(&file, ON).unwrap().unwrap() > 0);
+        let missing = files.look(&remote.path("missing"), ON);
+        assert!(matches!(missing, Err(Error::NoSuchFile)));
+        let not_text = files.read(&remote.path("folder"), 1, &mut |_, _| Ok(()), ON);
+        assert_eq!(not_text.unwrap_err().to_string(), "Failure");
+    }
+
+    #[test]
+    fn a_folder_lists_its_names_and_nothing_else() {
+        let Some(remote) = Remote::new() else {
+            return;
+        };
+        let files = remote.files();
+        let list = |most: usize| {
+            let mut names = Vec::new();
+            let mut each = |name: Name| {
+                assert!(!name.line.is_empty());
+                names.push(name.name.into_vec());
+                names.len() < most
+            };
+            files.list(&remote.folder, &mut each, ON).unwrap();
+            names.sort();
+            names
+        };
+        assert!(list(9).is_empty());
+        let mut expected: Vec<Vec<u8>> = (0..1000).map(|at| format!("{at}").into()).collect();
+        expected.extend([
+            b"-rf".to_vec(),
+            b" a 'b' ".to_vec(),
+            b"line\nbreak".to_vec(),
+        ]);
+        #[cfg(target_os = "linux")]
+        expected.push(b"\xff\xfe".to_vec());
+        for name in &expected {
+            remote.write(OsStr::from_bytes(name), b"");
+        }
+        expected.sort();
+        assert_eq!(list(usize::MAX), expected);
+        assert_eq!(list(500).len(), 500);
+        let missing = files.list(&remote.path("missing"), &mut |_| true, ON);
+        assert!(matches!(missing, Err(Error::NoSuchFile)));
+    }
+
+    #[test]
+    fn a_new_file_takes_no_name_that_is_there() {
+        let Some(remote) = Remote::new() else {
+            return;
+        };
+        let files = remote.files();
+        let there = remote.write("there", b"old");
+        assert!(files.create(there.clone(), ON).is_err());
+        let mut new = files.create(remote.path("new"), ON).unwrap();
+        write_all(&new, b"new").unwrap();
+        new.change(
+            Attributes {
+                mode: Some(0o644),
+                ..Attributes::default()
+            },
+            ON,
+        )
+        .unwrap();
+        assert_eq!(new.look(ON).unwrap().permissions(), Some(0o644));
+        new.finish(ON).unwrap();
+        assert!(new.rename(&there, ON).is_err());
+        assert_eq!(fs::read(&there).unwrap(), b"old");
+        // It can still get another name, and goes away without one.
+        new.rename(&remote.path("free"), ON).unwrap();
+        drop(new);
+        assert_eq!(remote.names(), ["free", "there"]);
+        drop(files.create(remote.path("new"), ON).unwrap());
+        assert_eq!(remote.names(), ["free", "there"]);
+    }
+
+    /// What a connection could not remove, the next one to the same server
+    /// does, before it is used. It leaves alone what is something else by then.
+    #[test]
+    fn an_unfinished_file_is_removed_at_the_next_login() {
+        let Some(mut remote) = Remote::new() else {
+            return;
+        };
+        let files = remote.files();
+        let new: Vec<_> = ["one", "two", "three"]
+            .iter()
+            .map(|name| files.create(remote.path(name), ON).unwrap())
+            .collect();
+        remote.server.stop_connections();
+        assert!(matches!(next(&remote.connection), Event::Dropped(_)));
+        assert!(matches!(files.look(&remote.folder, ON), Err(Error::Gone)));
+        drop(new);
+        assert_eq!(remote.names(), ["one", "three", "two"]);
+        fs::remove_file(remote.path("two")).unwrap();
+        fs::create_dir(remote.path("two")).unwrap();
+        fs::remove_file(remote.path("three")).unwrap();
+        remote.connection = connect(&remote.fixture, &remote.ssh, &remote.server);
+        assert_eq!(remote.names(), ["two"]);
+        let left = remote.connection.files().0.files.unfinished.clone();
+        assert!(lock(&left).is_empty());
+    }
+
+    #[test]
+    fn stopping_and_ending_leave_nobody_waiting() {
+        let Some(remote) = Remote::new() else {
+            return;
+        };
+        let files = remote.files();
+        let path = remote.write("file", &text(3_000_000));
+        let calls = std::cell::Cell::new(0);
+        let stop = || {
+            calls.set(calls.get() + 1);
+            calls.get() > 5
+        };
+        let read = files.read(&path, 3_000_000, &mut |_, _| Ok(()), &stop);
+        assert!(matches!(read, Err(Error::Stopped)));
+        // The connection is as good as before.
+        assert!(read_all(&files, &path, 3_000_000).unwrap().is_some());
+
+        let mut count = 0;
+        let mut take = |_: u64, _: &[u8]| {
+            count += 1;
+            if count == 3 {
+                remote.server.stop_connections();
+            }
+            thread::sleep(Duration::from_millis(1));
+            Ok(())
+        };
+        let started = Instant::now();
+        let read = files.read(&path, 3_000_000, &mut take, ON);
+        assert!(matches!(read, Err(Error::Gone)) || read.is_ok());
+        assert!(matches!(files.home(ON), Err(Error::Gone)));
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    /// Several threads at a time do not disturb each other.
+    #[test]
+    fn many_ask_at_the_same_time() {
+        let Some(remote) = Remote::new() else {
+            return;
+        };
+        let texts: Vec<_> = (1..5).map(|at| text(at * 700_000)).collect();
+        thread::scope(|scope| {
+            for (at, text) in texts.iter().enumerate() {
+                let path = remote.write(at.to_string(), text);
+                let files = remote.files();
+                scope.spawn(move || {
+                    let read = read_all(&files, &path, text.len() as u64).unwrap();
+                    assert!(read.unwrap() == *text);
+                });
+            }
+            let files = remote.files();
+            for _ in 0..50 {
+                assert!(files.look(&remote.folder, ON).unwrap().is_folder());
+            }
+        });
+    }
+
+    #[test]
+    fn the_words_of_a_server_are_made_safe() {
+        let refused = |code: u32, text: &str| {
+            Error::from(Refused {
+                code,
+                text: text.into(),
+            })
+            .to_string()
+        };
+        assert_eq!(refused(2, "Saved"), "No such file");
+        assert_eq!(refused(3, "Saved"), "Permission denied");
+        assert_eq!(refused(4, ""), "Failure (4)");
+        assert_eq!(refused(8, ""), "The server can not do that");
+        assert_eq!(refused(4, "a\x1b[2J\nb\u{202e}\r"), "a[2J b");
+        assert_eq!(refused(4, &"x".repeat(999)).len(), REASON);
+    }
+
+    /// A server that answers with `answer` as soon as ede asked for something.
+    fn answers(answer: &str, silence: Duration) -> (Fixture, Connection) {
+        let mut fixture = stand_in(&format!("greet; head -c 9 >&2; {answer}; serve"));
+        fixture.silence = silence;
+        let web1 = login("web1", config([target("web1")]));
+        let connection = fixture.ssh().connect(web1).unwrap();
+        assert!(!logged_in(&connection));
+        (fixture, connection)
+    }
+
+    #[test]
+    fn a_server_that_answers_nonsense_is_left() {
+        for answer in [
+            // 300 KiB.
+            r"printf '\0\4\260\0'",
+            // The number of no request.
+            r"printf '\0\0\0\11\145\0\0\0\11\0\0\0\4'",
+            // The type of the answer to another request.
+            r"printf '\0\0\0\11\146\0\0\0\0\0\0\0\0'",
+        ] {
+            let (_fixture, connection) = answers(answer, Duration::from_secs(60));
+            let files = connection.files();
+            assert!(matches!(files.look(Path::new("/x"), ON), Err(Error::Gone)));
+            match next(&connection) {
+                Event::Ended(Outcome::NotUnderstood) => {}
+                other => panic!("{answer}: {other:?}"),
+            }
+        }
+    }
+
+    /// The server is there, but its file transfer hangs.
+    #[test]
+    fn a_server_that_answers_nothing_is_left() {
+        let (_fixture, connection) = answers(":", Duration::from_millis(300));
+        // Nothing was asked: the connection stays.
+        thread::sleep(Duration::from_millis(600));
+        assert!(connection.event().is_none());
+        let files = connection.files();
+        let started = Instant::now();
+        assert!(matches!(files.look(Path::new("/x"), ON), Err(Error::Gone)));
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        match next(&connection) {
+            Event::Dropped(reason) => assert_eq!(reason, "the server stopped answering"),
+            other => panic!("{other:?}"),
+        }
+        assert!(Instant::now() < deadline());
+    }
+
+    #[test]
+    fn a_server_that_can_do_less_says_so() {
+        let options = "Subsystem sftp internal-sftp -P posix-rename,fsync,statvfs,limits\n";
+        let Some(remote) = Remote::with(options, |_| {}) else {
+            return;
+        };
+        let files = remote.files();
+        assert!(!files.can_replace().unwrap());
+        assert!(files.space(&remote.folder, ON).unwrap().is_none());
+        let mut new = files.create(remote.path("new"), ON).unwrap();
+        write_all(&new, b"new").unwrap();
+        new.finish(ON).unwrap();
+        new.rename(&remote.path("file"), ON).unwrap();
+        assert_eq!(remote.names(), ["file"]);
+    }
+}
