@@ -427,3 +427,70 @@ fn a_silent_server_holds_up_no_key() {
     ede.sees(&line);
     desk.remote.server.come_back();
 }
+
+/// C8: a page becomes a file of the server when that is back. Its save says
+/// what it waits for.
+#[test]
+fn a_page_is_saved_when_the_server_is_back() {
+    let Some(desk) = Desk::new() else { return };
+    desk.remote.write("notes.txt", b"one\n");
+    desk.configure(HTTP);
+    let (address, answer) = page();
+    let mut ede = desk.start();
+    open(&mut ede, &desk, "notes.txt");
+    ede.command(Command::OpenUrl);
+    ede.sees("[Change]");
+    ede.click("[Change]");
+    ede.sees("ede target");
+    ede.write(&address);
+    ede.press(KeyCode::Enter);
+    ede.has_closed();
+    ede.sees("1 page");
+    answer.join().unwrap();
+    ede.command(Command::SaveAs);
+    ede.until("not the server", |_| ede.row("Path").starts_with("HOME/"));
+    ede.write("~/saved.txt");
+    ede.lose(&desk);
+    ede.press(KeyCode::Enter);
+    ede.sees("Waiting for web1…");
+    desk.remote.server.come_back();
+    if let Away::Reconnecting { next, .. } = ede.hold().away() {
+        ede.connections.pass(next.unwrap());
+    }
+    ede.has_closed();
+    ede.sees("Saved saved.txt to web1");
+    let saved = fs::read(desk.remote.path("saved.txt")).unwrap();
+    assert_eq!(saved, b"page\n");
+}
+
+/// A session can be closed while saves in it wait for the server: the user is
+/// asked, and what they discard is not written later.
+#[test]
+fn a_session_with_a_waiting_save_can_be_closed() {
+    let Some(desk) = Desk::new() else { return };
+    let notes = desk.remote.write("notes.txt", b"one\n");
+    let mut ede = desk.start();
+    open(&mut ede, &desk, "notes.txt");
+    ede.lose(&desk);
+    ede.write("new ");
+    ede.command(Command::Save);
+    ede.sees("Save of notes.txt waits for web1");
+    ede.command(Command::Sessions);
+    ede.sees("[Close Session]");
+    ede.click("[Close Session]");
+    ede.sees("1 unsaved file will ask to save first.");
+    ede.click("[Confirm]");
+    ede.sees("web1 is not connected, so Save waits until it is.");
+    ede.click("[Discard]");
+    ede.sees("Closed Session 1 @ web1");
+    ede.sees("No open tabs");
+    // Nobody needs the server any more, so nothing is tried when it is back.
+    desk.remote.server.come_back();
+    let logins = desk.remote.server.logins();
+    for _ in 0..5 {
+        ede.connections.pass(60 * SECOND);
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(desk.remote.server.logins(), logins);
+    assert_eq!(fs::read(&notes).unwrap(), b"one\n");
+}
