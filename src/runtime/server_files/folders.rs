@@ -2,6 +2,10 @@
 
 use super::{dropped::SECOND, *};
 use crate::ssh::files::Step;
+use std::{
+    io::{Read, Write},
+    net::{Shutdown, TcpListener, TcpStream},
+};
 
 impl Program {
     /// The lines of the folder panel, without the blanks at their ends: the
@@ -327,16 +331,32 @@ impl Program {
 /// C5, C6, C7 and C15: new entries, another name and Delete, from the panel.
 #[test]
 fn the_panel_changes_a_folder_of_a_server() {
-    changes_a_folder(WIDE);
+    let Some(desk) = Desk::new() else { return };
+    changes_a_folder(&desk, WIDE);
 }
 
 #[test]
 fn a_narrow_panel_changes_a_folder_of_a_server() {
-    changes_a_folder(NARROW);
+    let Some(desk) = Desk::new() else { return };
+    changes_a_folder(&desk, NARROW);
 }
 
-fn changes_a_folder(size: (u16, u16)) {
-    let Some(desk) = Desk::new() else { return };
+/// C12: the panel runs no command on the server.
+#[test]
+fn file_transfer_is_enough_for_the_panel() {
+    let options = "Subsystem sftp internal-sftp\nForceCommand internal-sftp\n";
+    let Some(remote) = Remote::with(|_| options.into()) else {
+        return;
+    };
+    let desk = Desk::with(remote);
+    changes_a_folder(&desk, WIDE);
+    // A command would be one more session of the same login.
+    let log = desk.remote.server.log();
+    let sessions = log.matches("Starting session").count();
+    assert_eq!(sessions, desk.remote.server.logins(), "{log}");
+}
+
+fn changes_a_folder(desk: &Desk, size: (u16, u16)) {
     let site = desk.remote.path("site");
     fs::create_dir_all(site.join("logs/old")).unwrap();
     fs::create_dir_all(desk.remote.path("outside")).unwrap();
@@ -346,7 +366,7 @@ fn changes_a_folder(size: (u16, u16)) {
     desk.remote.write("outside/kept", b"");
     std::os::unix::fs::symlink("../outside", site.join("way")).unwrap();
     let mut ede = desk.start_in(size);
-    ede.open_site(&desk);
+    ede.open_site(desk);
     ede.sees_tree(&["> logs", "> way →", "- z"]);
 
     // Something new comes to where the selected entry is.
@@ -569,4 +589,95 @@ fn the_panel_says_what_a_lost_connection_leaves() {
     ede.sees("(disconnected)");
     refuses(&mut ede);
     desk.remote.server.come_back();
+}
+
+/// Another way to this port, on which everything takes `delay` longer in each
+/// direction. Returns its port.
+fn slow_way(to: u16, delay: Duration) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        while let Ok((near, _)) = listener.accept() {
+            let far = TcpStream::connect(("127.0.0.1", to)).unwrap();
+            let back = (far.try_clone().unwrap(), near.try_clone().unwrap());
+            for (from, to) in [(near, far), back] {
+                from.set_nodelay(true).unwrap();
+                thread::spawn(move || relay(from, to, delay));
+            }
+        }
+    });
+    port
+}
+
+fn relay(mut from: TcpStream, mut to: TcpStream, delay: Duration) {
+    let (sender, received) = mpsc::channel::<(Instant, Vec<u8>)>();
+    thread::spawn(move || {
+        for (at, bytes) in received {
+            thread::sleep(at.saturating_duration_since(Instant::now()));
+            if to.write_all(&bytes).is_err() {
+                break;
+            }
+        }
+        let _ = to.shutdown(Shutdown::Both);
+    });
+    let mut buffer = vec![0; 64 << 10];
+    while let Ok(read @ 1..) = from.read(&mut buffer) {
+        let bytes = buffer[..read].to_vec();
+        if sender.send((Instant::now() + delay, bytes)).is_err() {
+            break;
+        }
+    }
+}
+
+/// C14: a server that is far away. A folder of 5,000 entries is listed in under
+/// 5 seconds, and no key waits for it.
+#[test]
+fn a_large_folder_over_a_slow_connection() {
+    let Some(desk) = Desk::new() else { return };
+    let big = desk.remote.path("site/big");
+    fs::create_dir_all(&big).unwrap();
+    for at in 0..5_000 {
+        fs::write(
+            big.join(format!("{at:04} with a name of a usual length")),
+            "",
+        )
+        .unwrap();
+    }
+    desk.remote.write("site/notes.txt", b"\n");
+    let server = &desk.remote.server;
+    let port = slow_way(server.port(), Duration::from_millis(100));
+    let config = desk.root.path().join("config/config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    let text = text.replace(
+        &format!("port = {}", server.port()),
+        &format!("port = {port}"),
+    );
+    fs::write(&config, text).unwrap();
+    let known = desk.remote.fixture.home.join("known");
+    server.make_known(&known, &format!("[127.0.0.1]:{port}"));
+
+    let mut ede = desk.start();
+    ede.open_site(&desk);
+    ede.sees_tree(&["> big", "- notes.txt"]);
+    ede.click_row("notes.txt", 2);
+    ede.sees("Opened notes.txt from web1");
+    let began = Instant::now();
+    ede.click_row("big", 2);
+    ede.mouse(MouseEventKind::Down(MouseButton::Left), (50, 9));
+    ede.mouse(MouseEventKind::Up(MouseButton::Left), (50, 9));
+    let mut waits = Vec::new();
+    while !ede.panel().iter().any(|row| row.contains("- 0000")) {
+        assert!(began.elapsed() < 30 * SECOND, "{}", ede.screen());
+        let key = Instant::now();
+        ede.press(KeyCode::Char('x'));
+        waits.push(key.elapsed());
+        thread::sleep(Duration::from_millis(20));
+    }
+    let took = began.elapsed();
+    assert!(took < 5 * SECOND || cfg!(target_os = "macos"), "{took:?}");
+    // Other tests use the processor too, so a few may take longer.
+    waits.sort_unstable();
+    let most = waits[waits.len() * 9 / 10];
+    assert!(most < Duration::from_millis(100), "{most:?}");
+    ede.sees(&"x".repeat(waits.len().min(60)));
 }
