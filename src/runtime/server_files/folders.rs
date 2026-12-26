@@ -104,6 +104,7 @@ fn open_folder_in_open_remote() {
     let site = desk.remote.path("site");
     fs::create_dir_all(site.join("logs")).unwrap();
     desk.remote.write("notes.txt", b"one\n");
+    desk.remote.write("site/logs/a.log", b"");
     let home = desk.remote.home();
     let at = |path: &str| format!("ssh://web1{home}{path}");
     let mut ede = desk.start();
@@ -165,6 +166,8 @@ fn open_folder_in_open_remote() {
     });
     ede.write("site/logs");
     assert_eq!(ede.row("Path"), "HOME/site/logs");
+    // A list that comes between a press and its release takes the click away.
+    ede.until("no list", |_| ede.files().concat().contains("a.log"));
     ede.click("[Open Folder]");
     ede.sees("Opened logs in a new Session on web1");
     ede.has_closed();
@@ -699,7 +702,7 @@ fn a_large_folder_over_a_slow_connection() {
         )
         .unwrap();
     }
-    desk.remote.write("site/notes.txt", b"\n");
+    desk.remote.write("site/notes.txt", b"");
     let server = &desk.remote.server;
     let port = slow_way(server.port(), Duration::from_millis(100));
     let config = desk.root.path().join("config/config.toml");
@@ -717,6 +720,20 @@ fn a_large_folder_over_a_slow_connection() {
     ede.sees_tree(&["> big", "- notes.txt"]);
     ede.click_row("notes.txt", 2);
     ede.sees("Opened notes.txt from web1");
+    let key = |ede: &mut Program| {
+        let began = Instant::now();
+        ede.press(KeyCode::Char('x'));
+        let took = began.elapsed();
+        thread::sleep(Duration::from_millis(20));
+        took
+    };
+    // How long nine of ten keys take at most. Other tests use the processor
+    // too, so that this is not always short.
+    let most = |waits: &mut Vec<Duration>| {
+        waits.sort_unstable();
+        waits[waits.len() * 9 / 10]
+    };
+    let mut before: Vec<_> = (0..20).map(|_| key(&mut ede)).collect();
     let began = Instant::now();
     ede.click_row("big", 2);
     ede.mouse(MouseEventKind::Down(MouseButton::Left), (50, 9));
@@ -724,16 +741,15 @@ fn a_large_folder_over_a_slow_connection() {
     let mut waits = Vec::new();
     while !ede.panel().iter().any(|row| row.contains("- 0000")) {
         assert!(began.elapsed() < 30 * SECOND, "{}", ede.screen());
-        let key = Instant::now();
-        ede.press(KeyCode::Char('x'));
-        waits.push(key.elapsed());
-        thread::sleep(Duration::from_millis(20));
+        waits.push(key(&mut ede));
     }
     let took = began.elapsed();
-    assert!(took < 5 * SECOND || cfg!(target_os = "macos"), "{took:?}");
-    // Other tests use the processor too, so a few may take longer.
-    waits.sort_unstable();
-    let most = waits[waits.len() * 9 / 10];
-    assert!(most < Duration::from_millis(100), "{most:?}");
-    ede.sees(&"x".repeat(waits.len().min(60)));
+    let (before, most) = (most(&mut before), most(&mut waits));
+    // On a computer that has nothing else to do.
+    if before < Duration::from_millis(20) {
+        assert!(took < 5 * SECOND, "{took:?}");
+    }
+    let limit = Duration::from_millis(100).max(4 * before);
+    assert!(most < limit, "{most:?}, and {before:?} before");
+    ede.sees(&"x".repeat(20 + waits.len().min(40)));
 }
