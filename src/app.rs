@@ -274,7 +274,6 @@ pub(crate) enum Modal {
         row: usize,
     },
     GoTo(String),
-    /// The Open Remote File… field.
     /// Step 1 of Open Remote. Step 2 is [`Self::Open`].
     OpenRemote(Box<open_remote::Dialog>),
     Open(Box<picker::Dialog>),

@@ -258,7 +258,8 @@ impl Desk {
                 ),
             ],
         };
-        program.until("ede did not start", |screen| screen.contains("File"));
+        // The settings are read, and an editor is there.
+        program.sees("User config");
         program
     }
 }
@@ -542,8 +543,11 @@ fn open_remote_without_servers_asks_for_an_address() {
     let mut ede = desk.start();
     ede.command(Command::OpenUrl);
     ede.sees("No SSH servers yet.");
-    let expected = " No SSH servers yet. Add one in Settings > SSH, or type an address b…";
-    assert_eq!(ede.dialog()[2], expected);
+    let expected = [
+        " No SSH servers yet. Add one in Settings > SSH, or type an address",
+        " below.",
+    ];
+    assert_eq!(ede.dialog()[2..4], expected);
     ede.write("x");
     assert_eq!(ede.row("Address"), "x");
 }
@@ -1334,7 +1338,8 @@ fn a_launch_with_the_files_of_a_server() {
     });
     ede.sees("two.txt");
     ede.sees("page.txt");
-    println!("{}", ede.screen());
+    ede.sees("[Session 1 @ web1]");
+    ede.sees("1 text");
     answer.join().unwrap();
     assert_eq!(desk.remote.server.logins(), logins + 1);
 }

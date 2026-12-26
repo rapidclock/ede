@@ -123,7 +123,7 @@ pub(super) fn render(
             y: inner.y + message,
             ..inner
         };
-        frame.render_widget(Paragraph::new(fit_cells(text, inner.width)).style(DIM), row);
+        render_message(frame, text, DIM, row, layout.list_rows.min(2));
     }
     if let Some(rule) = layout.picker_rule {
         let line = "─".repeat(usize::from(edges.width));

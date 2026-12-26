@@ -796,9 +796,9 @@ fn remote_url_argument_opens_read_only_tab() {
         Some(root.path()),
         None,
     );
-    disabled.expect("Remote file opening is disabled");
+    disabled.expect("HTTP(S) is turned off");
     disabled.send(b"\x1b");
-    disabled.expect_absent("Remote file opening is disabled");
+    disabled.expect_absent("HTTP(S) is turned off");
     disabled.send(b"\x11");
     assert!(disabled.wait().success());
 
@@ -874,7 +874,7 @@ fn remote_tab_returns_from_its_cache_after_a_restart() {
     assert!(restored.wait().success());
 }
 
-/// Open Remote File, then Ctrl+S on the remote tab: it asks for a new file,
+/// Open Remote with an address over HTTP, then Ctrl+S on the remote tab: it asks for a new file,
 /// writes the download there, and turns the tab into that editable file,
 /// which the session then restores.
 #[test]
@@ -902,8 +902,8 @@ fn saving_a_remote_tab_switches_it_to_the_local_copy() {
     let mut process = launch();
     process.expect_status("No open tabs");
     run_action(&mut process, "File", 2);
-    process.expect("Open Remote File");
-    process.expect("Must be http:// or https://.");
+    process.expect("Open Remote");
+    process.expect("No SSH servers yet.");
     process.send(url.as_bytes());
     process.send(b"\r");
     process.expect("@ main.rs");
