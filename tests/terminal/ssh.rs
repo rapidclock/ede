@@ -538,6 +538,7 @@ fn ssh_server_folder_is_opened_from_the_menu_and_changed() {
     process.send(b"todo.txt\r");
     process.expect("todo.txt ×");
     process.expect("- todo.txt");
+    process.expect("Ln 1, Col 1 ");
     process.send(b"buy tea");
     process.expect("1 buy tea");
     process.send(b"\x13");
