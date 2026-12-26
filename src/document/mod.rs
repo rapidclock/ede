@@ -18,6 +18,7 @@ mod prepared_edit;
 mod refresh;
 mod resources;
 mod save;
+mod server;
 mod service;
 mod sleep;
 mod snapshot;
@@ -34,9 +35,11 @@ pub use model::Document;
 pub(crate) use platform::{Version as FileVersion, open_regular};
 pub use prepared_edit::{EditReport, EditTask, PreparedEdit};
 pub use refresh::{FileObservation, PreparedRefresh, RefreshProgress, RefreshReport, RefreshTask};
-pub(crate) use refresh::{observe, open_observed};
+pub(crate) use refresh::{observe, observe_on, open_observed};
 pub(crate) use resources::Permit;
 pub use save::{SaveOutcome, SaveReport, SaveTarget};
+pub use server::Fetched;
+pub(crate) use server::fetch;
 pub use service::{
     Completion, DocumentInfo, Job, Request, Response, Shutdown, StorageService, SubmissionError,
 };

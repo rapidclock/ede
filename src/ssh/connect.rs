@@ -163,6 +163,8 @@ pub(crate) struct Shared {
     pub(super) allowed: OnceLock<Allowed>,
     /// What others want of the server's files.
     pub(super) files: Counter,
+    /// Whether the server is a Mac, once that is known.
+    pub(super) is_mac: OnceLock<bool>,
 }
 
 /// What another `ssh` needs to use the connection.
@@ -364,6 +366,7 @@ impl Ssh {
             command_ended: Condvar::new(),
             allowed: OnceLock::new(),
             files: Counter::new(self.unfinished(&login.destination())),
+            is_mac: OnceLock::new(),
         });
         // `close` says that ede ends before it looks at this list.
         let mut connections = lock(&self.0.connections);

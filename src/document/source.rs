@@ -15,7 +15,7 @@ use std::{
     path::Path,
     sync::Arc,
 };
-use tempfile::TempDir;
+use tempfile::{NamedTempFile, TempDir};
 
 /// The name of a document's text in its own folder.
 ///
@@ -314,6 +314,21 @@ pub(super) struct StoreData {
     pub cloned: bool,
     pub(super) captured: Option<super::live::Payload>,
 }
+/// Where the text of a new generation comes from.
+pub(super) enum Original {
+    /// A file that stays as it is. It is cloned when the file system can.
+    Copy(File),
+    /// A file in the same folder for working files, which becomes the text.
+    Take(NamedTempFile),
+}
+impl Original {
+    pub(super) fn file(&self) -> &File {
+        match self {
+            Self::Copy(file) => file,
+            Self::Take(file) => file.as_file(),
+        }
+    }
+}
 /// Last-reference disposal transfers the complete generation to its bounded worker.
 pub(super) struct Store {
     data: Option<StoreData>,
@@ -381,7 +396,8 @@ impl Store {
         let _permit = resources
             .buffers
             .acquire(options.limits.text_page_bytes * 2)?;
-        let (mut fresh, cloned) = Self::empty(options, resources, Some(&reader.source.file))?;
+        let original = Original::Copy(reader.source.file.try_clone()?);
+        let (mut fresh, cloned) = Self::empty(options, resources, Some(original))?;
         fresh.source.uncached = true;
         fresh
             .source
@@ -407,10 +423,12 @@ impl Store {
         Ok(fresh)
     }
     /// Create owner-scoped working files (directory 0700, files 0600).
+    ///
+    /// Also tells whether the text is there already.
     pub(super) fn empty(
         options: &OpenOptions,
         resources: Arc<Resources>,
-        original: Option<&File>,
+        original: Option<Original>,
     ) -> Result<(Self, bool), Error> {
         // Private from the start: a folder that is made private a moment later
         // can be opened by others in between.
@@ -424,13 +442,14 @@ impl Store {
         };
         platform::secure_directory(directory.path())?;
         let path = directory.path().join(TEXT);
-        let cloned = if !options.force_copy {
-            original
-                .map(|file| platform::clone_file(file, &path))
-                .transpose()?
-                .flatten()
-        } else {
-            None
+        let cloned = match original {
+            Some(Original::Take(file)) => {
+                Some(file.persist_noclobber(&path).map_err(|error| error.error)?)
+            }
+            Some(Original::Copy(file)) if !options.force_copy => {
+                platform::clone_file(&file, &path)?
+            }
+            _ => None,
         };
         let is_clone = cloned.is_some();
         let file = match cloned {

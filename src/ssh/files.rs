@@ -8,17 +8,19 @@
 //! Paths are bytes. ede changes nothing about them.
 
 use super::{
+    ask::random,
+    command::Commands,
     connect::Shared,
     outcome,
     sftp::{
-        AT_ONCE, Answer, Attributes, Client, Handle, Job, Name, NotUnderstood, Offers, Open,
-        Refused, Reply, Request, WRITE, space,
+        AT_ONCE, Answer, Client, Handle, Job, NotUnderstood, Offers, Open, Refused, Reply, Request,
+        WRITE, space,
     },
 };
 use std::{
     collections::HashMap,
     fmt, io,
-    os::unix::ffi::{OsStrExt, OsStringExt},
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock,
@@ -26,6 +28,8 @@ use std::{
     },
     time::Duration,
 };
+
+pub(crate) use super::sftp::{Attributes, Name};
 
 /// How often a waiting thread looks at whether to stop.
 const TICK: Duration = Duration::from_millis(20);
@@ -162,7 +166,7 @@ pub(super) struct Counter {
 
 /// What a test does at each step. An error is the result of the step.
 #[cfg(test)]
-pub(crate) type Hook = Box<dyn FnMut(Step) -> Result<(), Error> + Send>;
+pub(crate) type Hook = Arc<dyn Fn(Step) -> Result<(), Error> + Send + Sync>;
 
 impl Counter {
     pub(super) fn new(unfinished: Unfinished) -> Self {
@@ -363,6 +367,26 @@ impl Files {
         &self.0.name
     }
 
+    /// The means to run commands on the same server.
+    pub(crate) fn commands(&self) -> Commands {
+        Commands(self.0.clone())
+    }
+
+    /// Do this at each step from now on.
+    #[cfg(test)]
+    pub(crate) fn at_each_step(
+        &self,
+        hook: impl Fn(Step) -> Result<(), Error> + Send + Sync + 'static,
+    ) {
+        *lock(&self.0.files.hook) = Some(Arc::new(hook));
+    }
+
+    /// End the connection, as when the network is gone.
+    #[cfg(test)]
+    pub(crate) fn cut(&self) {
+        self.0.end();
+    }
+
     fn batch(&self) -> Batch<'_> {
         let (to, from) = channel();
         Batch {
@@ -406,8 +430,11 @@ impl Files {
     #[allow(clippy::unused_self, clippy::unnecessary_wraps)] // Outside of tests.
     pub(crate) fn step(&self, step: Step) -> Result<(), Error> {
         #[cfg(test)]
-        if let Some(hook) = &mut *lock(&self.0.files.hook) {
-            return hook(step);
+        {
+            let hook = lock(&self.0.files.hook).clone();
+            if let Some(hook) = hook {
+                return hook(step);
+            }
         }
         let _ = step;
         Ok(())
@@ -592,10 +619,6 @@ impl Files {
 }
 
 impl New<'_> {
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
-    }
-
     fn handle(&self) -> Result<Vec<u8>, Error> {
         self.handle.as_ref().map(Handle::bytes).ok_or(Error::Gone)
     }
@@ -661,9 +684,9 @@ impl New<'_> {
     }
 }
 
-/// A path of bytes, for tests and for what a server printed.
-pub(crate) fn path(bytes: Vec<u8>) -> PathBuf {
-    std::ffi::OsString::from_vec(bytes).into()
+/// A name for a file that is not finished. Nobody else has one like it.
+pub(crate) fn new_name() -> io::Result<String> {
+    Ok(format!(".ede-save-{}", &random()?[..8]))
 }
 
 #[cfg(test)]
@@ -673,12 +696,13 @@ pub(crate) mod tests {
 
     use super::super::{
         Ssh,
+        command::tests::sftp_server,
         connect::{
             Connection, Event,
             tests::{logged_in, login, next, stand_in, target},
         },
         outcome::Outcome,
-        test_server::{Server, config},
+        test_server::{Server, config, make_program},
         tests::Fixture,
     };
     use super::*;
@@ -686,6 +710,7 @@ pub(crate) mod tests {
     use std::{
         ffi::OsStr,
         fs,
+        os::unix::ffi::OsStringExt,
         os::unix::fs::{MetadataExt, PermissionsExt, symlink},
         thread,
         time::Instant,
@@ -704,14 +729,13 @@ pub(crate) mod tests {
 
     impl Remote {
         pub(crate) fn new() -> Option<Self> {
-            Self::with("Subsystem sftp internal-sftp\n", |_| {})
+            Self::with(|_| "Subsystem sftp internal-sftp\n".into())
         }
 
-        /// With these options of the server, and after a change of the test.
-        pub(crate) fn with(options: &str, change: impl FnOnce(&mut Fixture)) -> Option<Self> {
+        /// With the options that the test makes for the server.
+        pub(crate) fn with(options: impl FnOnce(&mut Fixture) -> String) -> Option<Self> {
             let mut fixture = Fixture::real()?;
-            change(&mut fixture);
-            let server = Server::start(options)?;
+            let server = Server::start(&options(&mut fixture))?;
             let ssh = fixture.ssh();
             let folder = server.path("files");
             fs::create_dir(&folder).unwrap();
@@ -725,21 +749,49 @@ pub(crate) mod tests {
             })
         }
 
-        fn files(&self) -> Files {
+        /// A server that runs this script in the place of `ls`.
+        pub(crate) fn with_ls(script: &str) -> Option<Self> {
+            Self::with(|fixture| {
+                let programs = fixture.root().join("programs");
+                fs::create_dir(&programs).unwrap();
+                make_program(&programs.join("ls"), &format!("#!/bin/sh\n{script}\n"));
+                let force = fixture.program(
+                    "force",
+                    &format!(
+                        "#!/bin/sh\ncase $SSH_ORIGINAL_COMMAND in *sftp*) exec {};; esac\n\
+                         PATH='{}':$PATH exec $SSH_ORIGINAL_COMMAND\n",
+                        sftp_server(),
+                        programs.display(),
+                    ),
+                );
+                format!(
+                    "Subsystem sftp internal-sftp\nForceCommand exec {}\n",
+                    force.display()
+                )
+            })
+        }
+
+        pub(crate) fn files(&self) -> Files {
             self.connection.files()
+        }
+
+        /// Log in once more.
+        pub(crate) fn connect_again(&mut self) {
+            self.connection = connect(&self.fixture, &self.ssh, &self.server);
         }
 
         pub(crate) fn path(&self, name: impl AsRef<OsStr>) -> PathBuf {
             self.folder.join(name.as_ref())
         }
 
-        fn write(&self, name: impl AsRef<OsStr>, text: &[u8]) -> PathBuf {
+        pub(crate) fn write(&self, name: impl AsRef<OsStr>, text: &[u8]) -> PathBuf {
             let path = self.path(name);
             fs::write(&path, text).unwrap();
             path
         }
 
-        fn names(&self) -> Vec<String> {
+        /// What is in the folder.
+        pub(crate) fn names(&self) -> Vec<String> {
             let names = fs::read_dir(&self.folder).unwrap();
             let names = names.map(|name| name.unwrap().file_name().to_string_lossy().into_owned());
             let mut names: Vec<_> = names.collect();
@@ -769,7 +821,7 @@ pub(crate) mod tests {
     }
 
     /// Bytes of which no two places of one page look alike.
-    fn text(size: usize) -> Vec<u8> {
+    pub(crate) fn text(size: usize) -> Vec<u8> {
         (0..size).map(|at| (at / 251 + at) as u8).collect()
     }
 
@@ -928,7 +980,7 @@ pub(crate) mod tests {
         fs::remove_file(remote.path("two")).unwrap();
         fs::create_dir(remote.path("two")).unwrap();
         fs::remove_file(remote.path("three")).unwrap();
-        remote.connection = connect(&remote.fixture, &remote.ssh, &remote.server);
+        remote.connect_again();
         assert_eq!(remote.names(), ["two"]);
         let left = remote.connection.files().0.files.unfinished.clone();
         assert!(lock(&left).is_empty());
@@ -1058,7 +1110,7 @@ pub(crate) mod tests {
     #[test]
     fn a_server_that_can_do_less_says_so() {
         let options = "Subsystem sftp internal-sftp -P posix-rename,fsync,statvfs,limits\n";
-        let Some(remote) = Remote::with(options, |_| {}) else {
+        let Some(remote) = Remote::with(|_| options.into()) else {
             return;
         };
         let files = remote.files();

@@ -213,6 +213,10 @@ pub enum Error {
     Asleep,
     /// A working file of a sleeping document is gone or was cut short.
     WorkingCopyLost,
+    /// Why a file on a server can not be read or saved, in words for the user.
+    Server(String),
+    /// The connection to the server ended, or there is none.
+    Disconnected,
     /// Underlying filesystem failure.
     Io(io::Error),
 }
@@ -243,6 +247,8 @@ impl fmt::Display for Error {
             Self::WorkingCopyLost => f.write_str(
                 "ede's working copy is missing or damaged. Edits that were not saved are lost.",
             ),
+            Self::Server(reason) => f.write_str(reason),
+            Self::Disconnected => f.write_str("The connection to the server ended"),
             Self::Io(error) => error.fmt(f),
         }
     }

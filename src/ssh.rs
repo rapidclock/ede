@@ -30,6 +30,7 @@
 //! - [`command`]: runs a command on the server over a connection.
 //! - [`files`]: reads, writes and lists files of the server over a connection.
 //! - [`sftp`]: the packets of that.
+//! - [`loss`]: what a file would lose if a new one took its place.
 //! - [`pipe`] and [`process`]: pipes that never make a thread wait too long,
 //!   and an `ssh` that runs for longer.
 //!
@@ -46,6 +47,7 @@ pub(crate) mod connect;
 pub(crate) mod files;
 pub(crate) mod folder;
 pub(crate) mod hosts;
+pub(crate) mod loss;
 pub(crate) mod options;
 pub(crate) mod outcome;
 mod pipe;

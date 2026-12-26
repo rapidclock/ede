@@ -4,11 +4,13 @@
 use super::{
     Cancellation, DocumentId, Error, IoPoint, Revision,
     history::State,
-    model::{Baseline, Document},
+    model::{Baseline, Document, Place},
     platform::{self, Version},
+    server::ServerSave,
     snapshot::Snapshot,
     source::Reader,
 };
+use crate::ssh::files::Files;
 use std::{
     fs::{self, File},
     io::{self, Write},
@@ -89,6 +91,7 @@ impl Document {
             baseline: self.baseline.clone(),
             target,
             excluded: [None, None],
+            files: None,
         })
     }
     /// Reconcile precisely the state published by a save, preserving newer edits.
@@ -127,6 +130,7 @@ impl Snapshot {
                 baseline: None,
                 target: SaveTarget::New(path),
                 excluded: sources.map(|source| source.map(Path::to_owned)),
+                files: None,
             })
         })();
         match result {
@@ -149,6 +153,9 @@ pub(super) struct SaveTask {
     baseline: Option<Baseline>,
     target: SaveTarget,
     excluded: [Option<PathBuf>; 2],
+    /// The files of the server where the target is. `None` for a target on
+    /// this computer.
+    files: Option<Files>,
 }
 /// Worker result, reconciled on the mutable document owner before acknowledgement.
 pub(super) struct SaveCompletion {
@@ -165,6 +172,12 @@ impl SaveCompletion {
 }
 
 impl SaveTask {
+    /// Save to the server with these files, when there are any.
+    pub(super) fn on_server(mut self, files: Option<Files>) -> Self {
+        self.files = files;
+        self
+    }
+
     /// Perform all potentially slow filesystem work using immutable read handles.
     pub(super) fn run(self, cancel: &Cancellation, profile: Option<&Path>) -> SaveCompletion {
         let mut committed = false;
@@ -209,6 +222,19 @@ impl SaveTask {
             ),
             SaveTarget::New(_) => None,
         };
+        if let Some(files) = &self.files {
+            return ServerSave {
+                files,
+                reader: store,
+                state: self.state,
+                cancel,
+                profile,
+            }
+            .run(target, expected, committed);
+        }
+        if expected.is_some_and(|baseline| baseline.place == Place::Server) {
+            return Err(Error::Disconnected);
+        }
         let supplied = match target {
             SaveTarget::Current => expected
                 .expect("current target has baseline")
@@ -341,6 +367,7 @@ impl SaveTask {
             supplied,
             resolved: destination,
             version,
+            place: Place::Here,
         };
         // The published descriptor is externally writable. Its freshly observed metadata
         // cannot by itself prove that it still contains the state we serialized. Compare

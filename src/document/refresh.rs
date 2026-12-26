@@ -6,13 +6,14 @@
 use super::{
     ByteOffset, Cancellation, DocumentInfo, Error, OpenOptions, OpenProgress, Revision, Snapshot,
     history::{History, State},
-    model::{Baseline, Document},
+    model::{Baseline, Document, Place},
     platform::{self, Version},
     resources::Resources,
     source::{HISTORY, Store, private_file},
     tree::Entry,
     types::identity,
 };
+use crate::ssh::files::Files;
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -57,6 +58,16 @@ pub(crate) fn observe(path: &Path) -> Result<FileObservation, Error> {
     Ok(FileObservation { resolved, version })
 }
 
+/// The same for a file of a server.
+pub(crate) fn observe_on(
+    files: &Files,
+    path: &Path,
+    cancel: &Cancellation,
+) -> Result<FileObservation, Error> {
+    let (resolved, version) = super::server::observe(files, path, cancel)?;
+    Ok(FileObservation { resolved, version })
+}
+
 /// Open a file to read it, with the observation that a document loaded from it
 /// now would have (see [`DocumentInfo::file_observation`]).
 pub(crate) fn open_observed(path: &Path) -> Result<(std::fs::File, FileObservation), Error> {
@@ -74,6 +85,8 @@ pub struct RefreshTask {
     resources: Arc<Resources>,
     expected: Option<FileObservation>,
     pruned: u64,
+    /// The files of the server where the document's file is.
+    files: Option<Files>,
 }
 
 /// A complete private replacement with exact metadata and original publication guards.
@@ -85,6 +98,7 @@ pub struct PreparedRefresh {
     report: RefreshReport,
     admission: Option<(Arc<AtomicU64>, u64)>,
     verified: bool,
+    files: Option<Files>,
 }
 
 /// Exact owner-acknowledged refresh; metadata needs no fallible postcommit read.
@@ -120,6 +134,12 @@ impl RefreshTask {
         self
     }
 
+    /// Read the file from the server with these files, when there are any.
+    pub(crate) fn on_server(mut self, files: Option<Files>) -> Self {
+        self.files = files;
+        self
+    }
+
     /// Prepare without holding the mutation owner or its store/cache locks during I/O.
     pub fn run(self, cancel: &Cancellation) -> Result<PreparedRefresh, Error> {
         self.run_with_progress(cancel, |_| {})
@@ -133,21 +153,37 @@ impl RefreshTask {
     ) -> Result<PreparedRefresh, Error> {
         cancel.check()?;
         let baseline = self.baseline.as_ref().ok_or(Error::InvalidRange)?;
-        let candidate = Document::open_shared(
-            &baseline.supplied,
-            self.options.clone(),
-            self.resources.clone(),
-            cancel,
-            |update| {
+        let (options, resources) = (self.options.clone(), self.resources.clone());
+        let mut each = |completed: u64, total: u64| {
+            progress(RefreshProgress {
+                importing: false,
+                completed,
+                total,
+            });
+        };
+        let candidate = if baseline.place == Place::Server {
+            let files = self.files.as_ref().ok_or(Error::Disconnected)?;
+            let folder = options
+                .working_directory
+                .as_deref()
+                .ok_or(Error::InvalidRange)?;
+            let headroom = options.limits.disk_reserve_bytes;
+            let fetched = super::fetch(
+                files,
+                &baseline.supplied,
+                folder,
+                headroom,
+                cancel,
+                &mut each,
+            )?;
+            Document::open_fetched(fetched, options, resources, cancel, |_| {})?
+        } else {
+            Document::open_shared(&baseline.supplied, options, resources, cancel, |update| {
                 if let OpenProgress::Preparing { completed, total } = update {
-                    progress(RefreshProgress {
-                        importing: false,
-                        completed,
-                        total,
-                    });
+                    each(completed, total);
                 }
-            },
-        )?;
+            })?
+        };
         let destination = candidate.baseline.clone().ok_or(Error::CorruptStorage)?;
         let observation = candidate.file_observation().ok_or(Error::CorruptStorage)?;
         if self
@@ -279,6 +315,7 @@ impl RefreshTask {
             report,
             admission: None,
             verified: false,
+            files: self.files,
         };
         prepared.validate_source(cancel)?;
         prepared.verified = false;
@@ -399,7 +436,13 @@ impl PreparedRefresh {
         cancel.check()?;
         self.before.reader.source.check(super::IoPoint::Verify)?;
         if let Some(destination) = &self.destination {
-            let observed = observe(&destination.supplied)?;
+            let observed = match destination.place {
+                Place::Here => observe(&destination.supplied)?,
+                Place::Server => {
+                    let files = self.files.as_ref().ok_or(Error::Disconnected)?;
+                    observe_on(files, &destination.supplied, cancel)?
+                }
+            };
             if observed.resolved != destination.resolved || observed.version != destination.version
             {
                 return Err(Error::SourceChanged);
@@ -457,6 +500,7 @@ impl Document {
             resources: store.source.resources.clone(),
             expected: None,
             pruned: self.pruned,
+            files: None,
         })
     }
 
