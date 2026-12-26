@@ -43,14 +43,18 @@ part of this one.
 
 ## Expected behavior and acceptance criteria
 
-1. While a search lists its matches, no more than 8 MiB of them wait in memory
-   for the disk on Linux. That holds for all tabs of a search together, because
-   they share the file.
+1. While a search lists its matches, no more than 8 MiB of them, and the 64 KiB
+   that are being written, wait in memory for the disk on Linux. That holds for
+   all tabs of a search together, because they share the file, and also after a
+   tab that was not finished.
 2. When the disk reports an error while ede waits for it, the search and its
    count go on, and the list says that it is incomplete. The kernel reports such
    an error once, for all that was written before, and what is lost reads as
    zeros without an error. So the results of all tabs in the file go, not only
-   those of the tab that was being searched.
+   those of the tab that was being searched. The list also says so when the
+   search is cancelled or stops before that tab is finished. An error in what is
+   written after the last wait of a search (less than 8 MiB) is not noticed, as
+   before.
 3. A search with fewer than about half a million matches (8 MiB) is as fast as
    before. `full_scan_ms` of the benchmark does not change.
 4. The benchmark is no longer killed on GitHub's machines.
@@ -70,18 +74,20 @@ has: of 32 MB written there, 32 MB were still waiting after it, and none after
 Linux x86_64, 4 cores, ext4, Rust from `rust-toolchain.toml`.
 
 - Criterion 1. `editor::search::results::tests::few_results_wait_for_the_disk`
-  asks the kernel (`cachestat`) after each write what waits, while one tab gets
-  24 MiB of results and 64 tabs get 24 MiB between them. No part but the first
-  begins or ends at a multiple of a page. It failed before the fix ("8454144
-  bytes wait"). It tests nothing where the system does not say what waits: before
-  Linux 6.5, and with the temporary folder on tmpfs or overlayfs.
-- Criterion 2. `a_failed_sync_loses_the_results_of_all_tabs` and
-  `editor::search::tests::a_disk_error_empties_the_list_and_not_the_count`, with
-  an injected error.
-- Seven faults planted one at a time were each noticed by one of these tests: no
-  sync, the count of what waits not set back, the loss not noted, a lost file
-  still read, its parts still listed, a later tab still written to it, and the
-  error of the sync ignored.
+  asks the kernel (`cachestat`) after each write what waits, for one match, a
+  part that is cut off, one tab with 24 MiB of results and 64 tabs with 24 MiB
+  between them. It failed before the fix ("8454144 bytes wait"). It tests nothing
+  where the system does not say what waits: before Linux 6.5, and with the
+  temporary folder on tmpfs or overlayfs.
+- Criterion 2, with injected errors:
+  `editor::search::results::tests::a_failed_sync_loses_the_results_of_all_tabs`,
+  and in `editor::search::tests` `a_disk_error_empties_the_list_and_not_the_count`
+  and `a_cancelled_search_says_what_a_disk_error_took`.
+- Ten faults planted one at a time were each noticed by one of these tests: no
+  sync, the count of what waits not set back, a sync by position in the file and
+  not by count, the error of the sync ignored, the loss not noted, a lost file
+  still read, a later tab still written to it, its parts still listed, and the
+  loss of matches or of changes not said.
 - Criterion 3. Without a memory limit, on a disk that writes 1.5 GB/s, from
   Enter until the count shows, median of 5:
 
@@ -103,5 +109,7 @@ Linux x86_64, 4 cores, ext4, Rust from `rust-toolchain.toml`.
 - Criterion 5. The sync is compiled for Linux only.
 - `cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings`
   and `cargo test --locked` passed.
-- A separate review of the first version found criterion 2 only met for the last
-  tab, two weak tests, and the open defect of Replace All named above.
+- Two separate reviews. The first found criterion 2 only met for the last tab,
+  weak tests, and the defect of Replace All named above. The second found that a
+  cancelled search did not say what was lost. All of it but Replace All is fixed
+  here.

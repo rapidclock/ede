@@ -113,6 +113,9 @@ pub(super) struct Matches {
     /// Tests only: the next sync fails.
     #[cfg(test)]
     pub(super) sync_fails: AtomicBool,
+    /// Tests only: how often it has waited for the disk.
+    #[cfg(test)]
+    syncs: AtomicU64,
 }
 
 impl Matches {
@@ -126,6 +129,8 @@ impl Matches {
             lost: AtomicBool::new(false),
             #[cfg(test)]
             sync_fails: AtomicBool::new(false),
+            #[cfg(test)]
+            syncs: AtomicU64::new(0),
         }))
     }
 
@@ -150,8 +155,11 @@ impl Matches {
 
     fn sync(&self) -> io::Result<()> {
         #[cfg(test)]
-        if self.sync_fails.swap(false, Ordering::AcqRel) {
-            return Err(io::Error::other("injected sync failure"));
+        {
+            self.syncs.fetch_add(1, Ordering::AcqRel);
+            if self.sync_fails.swap(false, Ordering::AcqRel) {
+                return Err(io::Error::other("injected sync failure"));
+            }
         }
         self.file.sync_data()
     }
@@ -313,6 +321,12 @@ pub(super) struct Index {
 }
 
 impl Index {
+    /// Tests only: leave its file as a failed sync does.
+    #[cfg(test)]
+    pub(super) fn lose(&self) {
+        self.matches.lost.store(true, Ordering::Release);
+    }
+
     fn range(&self, row: u64) -> Result<Range<u64>, Error> {
         if self.matches.is_lost() {
             return Err(Error::CorruptStorage);
@@ -617,14 +631,23 @@ impl Results {
         })
     }
 
-    /// Drop the results of tabs that were closed or have another text now, and
-    /// those in a file that the disk did not take ([`Matches`]).
+    /// Drop the results that are in a file that the disk did not take
+    /// ([`Matches`]). Returns whether there were live ones and changes.
+    pub(super) fn drop_lost(&mut self) -> (bool, bool) {
+        let drop_from = |indices: &mut Vec<Index>| {
+            let before = indices.len();
+            indices.retain(|index| !index.matches.is_lost());
+            before != indices.len()
+        };
+        (drop_from(&mut self.live), drop_from(&mut self.changes))
+    }
+
+    /// Drop the results of tabs that were closed or have another text now.
     pub(super) fn prune(&mut self, owner: &Coordinator) -> bool {
         let before = self.live.len() + self.changes.len();
         for indices in [&mut self.live, &mut self.changes] {
             indices.retain(|index| {
-                let state = owner.state(index.tab).filter(|_| !index.matches.is_lost());
-                state.is_some_and(|state| match index.of {
+                owner.state(index.tab).is_some_and(|state| match index.of {
                     Origin::Unread(_) => state.screen.document.is_none(),
                     Origin::Document(document, revision) => {
                         !state.screen.loading
@@ -969,7 +992,7 @@ mod tests {
 
     /// Have `count` ranges in `matches` for another tab, and look at the file
     /// after each write.
-    fn list(matches: &Arc<Matches>, count: u64, mut look: impl FnMut()) -> Option<Index> {
+    fn list(matches: &Arc<Matches>, count: u64, look: &mut impl FnMut()) -> Option<Index> {
         let mut index = writer(matches);
         for at in 0..count {
             index.push(&(at..at + 1));
@@ -1025,22 +1048,28 @@ mod tests {
             eprintln!("skipped: the system does not say what waits for the disk");
             return;
         }
-        // One match, so that no later part begins or ends at a round place,
-        // with one tab that has many, and then many tabs with few.
-        let many = 3 * UNSYNCED_BYTES / 16;
-        for counts in [vec![1, many], vec![many / 64 + 1; 64]] {
-            let mut most = 0;
-            for count in counts {
-                let look = || most = most.max(unsynced(&matches.file).unwrap());
-                let part = list(&matches, count, look).expect("a list, with 513 MiB free");
-                assert_eq!(part.range(0).unwrap(), 0..1);
-                assert_eq!(part.range(count - 1).unwrap(), count - 1..count);
-            }
-            // The kernel counts whole pages.
-            let bound = UNSYNCED_BYTES + WRITE_BYTES as u64;
-            assert!(most <= bound, "{most} bytes wait");
-            assert!(most > bound / 2, "synced more often than it has to be");
+        let mut most = 0;
+        let mut look = || most = most.max(unsynced(&matches.file).unwrap());
+        // One match, so that no later part begins or ends at a round place.
+        list(&matches, 1, &mut look).unwrap();
+        // A part that is not finished. The next one is written over it.
+        let mut cut = writer(&matches);
+        for at in 0..(2 * UNSYNCED_BYTES - 2 * WRITE_BYTES as u64) / 16 {
+            cut.push(&(at..at + 1));
         }
+        list(&matches, UNSYNCED_BYTES / 16 - 2, &mut look).unwrap();
+        // One tab with many matches, and then many tabs with few.
+        let many = 3 * UNSYNCED_BYTES / 16;
+        for count in [many].into_iter().chain([many / 64 + 1; 64]) {
+            let part = list(&matches, count, &mut look).expect("a list, with 513 MiB free");
+            assert_eq!(part.range(0).unwrap(), 0..1);
+            assert_eq!(part.range(count - 1).unwrap(), count - 1..count);
+        }
+        // The kernel counts whole pages, so allow one write more.
+        let bound = UNSYNCED_BYTES + WRITE_BYTES as u64;
+        assert!(most <= bound, "{most} bytes wait");
+        // It does not wait more often than it has to.
+        assert_eq!(matches.syncs.load(Ordering::Acquire), 8);
     }
 
     /// The disk reports an error once, for all that was written before, and
@@ -1050,11 +1079,11 @@ mod tests {
     fn a_failed_sync_loses_the_results_of_all_tabs() {
         let folder = tempfile::tempdir().unwrap();
         let matches = Matches::new(folder.path()).unwrap();
-        let before = list(&matches, 3, || {}).unwrap();
+        let before = list(&matches, 3, &mut || {}).unwrap();
         assert_eq!(before.range(2).unwrap(), 2..3);
         matches.sync_fails.store(true, Ordering::Release);
-        assert!(list(&matches, UNSYNCED_BYTES / 16, || {}).is_none());
+        assert!(list(&matches, UNSYNCED_BYTES / 16, &mut || {}).is_none());
         assert!(matches!(before.range(2), Err(Error::CorruptStorage)));
-        assert!(list(&matches, 3, || {}).is_none());
+        assert!(list(&matches, 3, &mut || {}).is_none());
     }
 }

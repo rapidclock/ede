@@ -575,6 +575,9 @@ enum Unseen {
 const LOOK_AT: usize = 64;
 const LOOK_FOR: Duration = Duration::from_millis(50);
 
+/// What the list says when results are missing from it.
+const INCOMPLETE: &str = "Occurrence index incomplete";
+
 /// How often all results are compared with their tabs when nothing seems to have
 /// happened to these. A change by another window to a tab that rests is only
 /// noticed then. No result is used without a check of its own.
@@ -1210,6 +1213,16 @@ impl State {
         let successful = reason.is_none() && !run.cancel.is_cancelled();
         if !successful {
             self.decorations_enabled = false;
+        }
+        // The disk may have failed in a tab that was not finished, but the
+        // results of the tabs before it are in the same file.
+        let (live, changes) = self.results.drop_lost();
+        if live || changes {
+            if live {
+                self.status.rows.error = Some(INCOMPLETE.into());
+            }
+            self.status.rows.feedback_incomplete |= changes;
+            self.results.reset_page(&mut self.status.rows);
         }
         let decorating = run.request.operation == Operation::Decorate;
         if !decorating {
@@ -2801,7 +2814,7 @@ impl State {
                 self.results.reset_page(&mut self.status.rows);
             }
             if failed {
-                self.status.rows.error = Some("Occurrence index incomplete".into());
+                self.status.rows.error = Some(INCOMPLETE.into());
             }
         }
         let tally = seen.tally;
@@ -3742,39 +3755,103 @@ mod tests {
         }
     }
 
+    /// A window with the files `a`, `b` and `c`, in this order, that have `one`
+    /// so many times.
+    fn three_tabs(dir: &Path, counts: [usize; 3], loaded: bool) -> Coordinator {
+        let paths = ["a", "b", "c"].map(|name| dir.join(name));
+        for (path, count) in paths.iter().zip(counts) {
+            fs::write(path, "one\n".repeat(count)).unwrap();
+        }
+        let mut worker = coordinator(OpenOptions::default());
+        if loaded {
+            for path in &paths {
+                worker.open_and_switch(path).unwrap();
+            }
+        } else {
+            worker.add_new().unwrap();
+            worker.add_files(paths.to_vec());
+        }
+        worker
+    }
+
     /// When the disk does not take the results of one tab, those of the tabs
     /// before it may be gone too. The search goes on and counts them, and says
-    /// that the list is incomplete.
+    /// that the list is incomplete. That is so for tabs that are searched one by
+    /// one, and for those that are not loaded, many of which are searched at a
+    /// time.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_disk_error_empties_the_list_and_not_the_count() {
         let dir = tempfile::tempdir().unwrap();
-        // The second tab has more than may wait for the disk.
-        for (name, count) in [("a", 3), ("b", 600_000), ("c", 2)] {
-            fs::write(dir.path().join(name), "one\n".repeat(count)).unwrap();
+        // The last tab has more than may wait for the disk.
+        let counts = [3, 2, 600_000];
+        for (loaded, operation) in [
+            (true, Operation::First),
+            (false, Operation::First),
+            (false, Operation::List),
+        ] {
+            let mut worker = three_tabs(dir.path(), counts, loaded);
+            for (fails, listed) in [(true, 0), (false, 600_005)] {
+                worker.search.sync_fails = fails;
+                let request = SearchRequest {
+                    folder: None,
+                    ..find(dir.path(), operation)
+                };
+                worker.action(Action::Search(request)).unwrap();
+                settle(&mut worker);
+                let status = &worker.search.status;
+                assert_eq!((status.total(), status.rows.count), (600_005, listed));
+                assert_eq!(status.rows.error.as_deref(), fails.then_some(INCOMPLETE));
+                assert!(status.message.contains("600005 "), "{}", status.message);
+            }
         }
-        let mut worker = coordinator(OpenOptions::default());
-        for name in ["a", "b", "c"] {
-            worker.open_and_switch(&dir.path().join(name)).unwrap();
-        }
-        for (fails, listed) in [(true, 0), (false, 600_005)] {
-            worker.search.sync_fails = fails;
-            let request = SearchRequest {
-                folder: None,
-                ..find(dir.path(), Operation::First)
-            };
-            worker.action(Action::Search(request)).unwrap();
-            settle(&mut worker);
-            let status = &worker.search.status;
-            assert_eq!(status.total(), 600_005);
-            assert_eq!(status.rows.count, listed);
-            assert_eq!(
-                status.rows.error.is_some(),
-                fails,
-                "{:?}",
-                status.rows.error
-            );
-            assert!(status.current.is_some(), "the first match is still chosen");
+    }
+
+    /// The same when the user ends the search before the tab is finished in
+    /// which the disk failed: the list must not get shorter without a word.
+    #[test]
+    fn a_cancelled_search_says_what_a_disk_error_took() {
+        for operation in [Operation::First, Operation::ReplaceAll] {
+            for lost in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut worker = three_tabs(dir.path(), [3, 2, 200_000], true);
+                let request = SearchRequest {
+                    folder: None,
+                    ..find(dir.path(), operation)
+                };
+                worker.action(Action::Search(request)).unwrap();
+                let deadline = crate::test_support::deadline();
+                let done = |worker: &Coordinator| {
+                    let results = &worker.search.results;
+                    let done = results.live.first().or(results.changes.first()).cloned();
+                    done.filter(|_| worker.search.run.is_some())
+                };
+                let first = loop {
+                    if let Some(first) = done(&worker) {
+                        break first;
+                    }
+                    assert!(Instant::now() < deadline, "the first tab was not listed");
+                    worker.poll_background();
+                };
+                if lost {
+                    first.lose();
+                }
+                worker.action(Action::CancelSearch).unwrap();
+                settle(&mut worker);
+                let status = &worker.search.status;
+                assert!(
+                    status.message.starts_with("Cancelled"),
+                    "{}",
+                    status.message
+                );
+                assert_eq!(status.rows.count == 0, lost);
+                let says = if operation == Operation::First {
+                    status.rows.error.is_some()
+                } else {
+                    status.rows.feedback_incomplete
+                };
+                assert_eq!(says, lost);
+            }
         }
     }
 
