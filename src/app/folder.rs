@@ -2767,6 +2767,7 @@ mod tests {
             default: false,
             folder: Some(root.to_path_buf()),
             folder_error: None,
+            server: None,
             panel: Some(panel.unwrap_or_default()),
         }
     }

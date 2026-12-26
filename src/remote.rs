@@ -341,7 +341,8 @@ pub(crate) struct Policy {
 
 impl Policy {
     /// Message shown when the feature is off.
-    pub(crate) const DISABLED: &'static str = "Remote file opening is disabled (Settings > Remote)";
+    pub(crate) const DISABLED: &'static str =
+        "HTTP(S) is turned off. Turn it on in Settings > Remote > HTTP.";
 
     fn allows_scheme(&self, scheme: Scheme) -> bool {
         match scheme {

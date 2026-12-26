@@ -270,6 +270,7 @@ impl Default for Keymap {
             C::ReplaceAll,
             C::CancelSearch,
             C::OpenUrl,
+            C::SaveCopy,
             C::FollowFile,
             C::ToggleFollow,
             C::TogglePoll,

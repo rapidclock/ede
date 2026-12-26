@@ -1311,7 +1311,7 @@ fn settings_ssl_skip_list_saves_from_the_remote_pages() {
     process.send(b"\x1b[B\x1b[B");
     process.expect("Remote › HTTP");
     process.send(b"\x1b[C");
-    process.expect(">Open remote files · Off");
+    process.expect(">Open HTTP(S) addresses · Off");
     process.send(&b"\x1b[B".repeat(8));
     process.expect(">Skip SSL Verification · Off");
     process.send(b"\r");

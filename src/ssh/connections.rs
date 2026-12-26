@@ -14,7 +14,7 @@ use super::{
     Ssh,
     address::{self, Kind, Server},
     connect::{Connection, Event, Login, Question},
-    files::Files,
+    files::{Files, Stop},
     options::{self, Config},
     outcome::{ChangedKey, Outcome, clean},
 };
@@ -25,7 +25,12 @@ use std::{
         Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicU64, Ordering},
     },
+    thread,
+    time::Duration,
 };
+
+/// How often a waiting thread looks again.
+const TICK: Duration = Duration::from_millis(5);
 
 /// The usual port of ssh, which no text names.
 const PORT: &str = "22";
@@ -364,6 +369,7 @@ impl Hold {
     }
 
     /// End a login that is under way.
+    #[cfg(test)]
     pub(crate) fn cancel(&self) {
         self.with(|connections, table, at| {
             let stage = &mut table.entries[at].stage;
@@ -385,7 +391,23 @@ impl Hold {
         })
     }
 
+    /// Wait for the end of a login that goes on, for a thread that may wait.
+    /// `None` when it was stopped, and the reason when there is no connection.
+    pub(crate) fn wait(&self, stop: Stop) -> Result<Option<Files>, String> {
+        let name = &self.server().name;
+        while !stop() {
+            match self.state() {
+                State::LoggedIn(files, _) => return Ok(Some(files)),
+                State::LoggingIn => thread::sleep(TICK),
+                State::Down(down) => return Err(down.line(name)),
+                State::New => return Err(format!("Not connected to {name}")),
+            }
+        }
+        Ok(None)
+    }
+
     /// The files of the server, while the connection is there.
+    #[cfg(test)]
     pub(crate) fn files(&self) -> Option<Files> {
         match self.state() {
             State::LoggedIn(files, _) => Some(files),

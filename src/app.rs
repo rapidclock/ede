@@ -21,8 +21,9 @@ use crossterm::event::{
 };
 use std::{
     collections::VecDeque,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    thread,
     time::{Duration, Instant},
 };
 pub(crate) mod clicks;
@@ -33,6 +34,7 @@ pub(crate) mod groups;
 mod line_numbers;
 pub(crate) mod menu;
 mod notice;
+pub(crate) mod open_remote;
 pub(crate) mod question;
 pub(crate) mod recovery;
 pub(crate) mod search;
@@ -253,6 +255,10 @@ pub(crate) struct TabStrip {
     /// Where the strip starts.
     start: StripStart,
 }
+/// What Save Copy to This Computer says in a session of this computer.
+const NOT_ON_SERVER: &str =
+    "Save Copy to This Computer is for Sessions on a server. Use Save As here.";
+
 /// Only one overlay owns keyboard and pointer interaction at a time.
 #[derive(Clone, Debug)]
 pub(crate) enum Modal {
@@ -269,7 +275,8 @@ pub(crate) enum Modal {
     },
     GoTo(String),
     /// The Open Remote File… field.
-    OpenUrl(String),
+    /// Step 1 of Open Remote. Step 2 is [`Self::Open`].
+    OpenRemote(Box<open_remote::Dialog>),
     Open(Box<picker::Dialog>),
     Tabs(tabs::Pane),
     GroupChooser(Box<groups::Chooser>),
@@ -938,7 +945,7 @@ impl AppState {
             self.modal,
             Some(
                 Modal::GoTo(_)
-                    | Modal::OpenUrl(_)
+                    | Modal::OpenRemote(_)
                     | Modal::Open(_)
                     | Modal::SessionName { .. }
                     | Modal::GroupChooser(_)
@@ -991,6 +998,9 @@ impl AppState {
         }
         if let Some(Modal::Open(picker)) = &mut self.modal {
             picker.top = picker.list_start(layout.list_rows());
+        }
+        if let Some(Modal::OpenRemote(dialog)) = &mut self.modal {
+            dialog.top = dialog.list_start(layout.list_rows());
         }
         if let Some(Modal::Tabs(pane)) = &mut self.modal
             && layout.overlay.is_some()
@@ -1936,15 +1946,6 @@ impl AppState {
         self.dirty = true;
     }
 
-    fn open_url_field(&mut self) {
-        if self.modal.is_none() {
-            self.opener = self.focus;
-        }
-        self.reset_path_field();
-        self.modal = Some(Modal::OpenUrl(String::new()));
-        self.focus = Some(Control::PathField);
-    }
-
     /// Open command-line URLs once settings are applied, in argument order.
     ///
     /// A URL the editor queue cannot take yet stays pending for the next poll.
@@ -2259,6 +2260,10 @@ impl AppState {
                     self.edit_field(FieldEdit::Text(text));
                     return Some(self.search_field_changed());
                 }
+                if layout.overlay.is_some() && self.focus_address() {
+                    self.edit_field(FieldEdit::Text(text));
+                    return None;
+                }
                 if layout.overlay.is_some()
                     && matches!(self.modal, Some(Modal::Open(_)))
                     && matches!(
@@ -2288,6 +2293,7 @@ impl AppState {
                 if self.paste.is_none() {
                     self.focus_picker_paste(layout);
                     self.focus_tabs_filter();
+                    self.focus_address();
                 }
                 let target = match self.paste.take() {
                     Some((cancel, _)) if cancel.is_cancelled() => {
@@ -2350,6 +2356,7 @@ impl AppState {
             Input::PasteStarted(cancel) => {
                 let picker = self.focus_picker_paste(layout);
                 self.focus_tabs_filter();
+                self.focus_address();
                 self.paste = Some((cancel, self.paste_target()));
                 self.dirty = true;
                 picker.then_some(Intent::CancelPicker)
@@ -2425,7 +2432,9 @@ impl AppState {
         } else {
             map.command(context, key).or_else(|| {
                 // Dialogs have no keys for these two edits of a field.
-                let edits = self.rename_field_focused() || self.tabs_filter_focused();
+                let edits = self.rename_field_focused()
+                    || self.tabs_filter_focused()
+                    || self.address_focused();
                 let edit = map.command(Context::Picker, key).filter(|command| {
                     edits && matches!(command, Command::Delete | Command::SelectAll)
                 });
@@ -2710,6 +2719,9 @@ impl AppState {
             if self.clear_tabs_filter() {
                 return None;
             }
+            if self.cancel_login() {
+                return Some(Intent::CancelPicker);
+            }
             if matches!(self.modal, Some(Modal::GroupChooser(_))) {
                 self.cancel_group_chooser();
                 return None;
@@ -2838,42 +2850,11 @@ impl AppState {
             self.dirty = true;
             return None;
         }
-        if matches!(self.modal, Some(Modal::GoTo(_) | Modal::OpenUrl(_)))
-            && command == Command::Backspace
-        {
-            self.edit_field(FieldEdit::Backspace);
-            return None;
+        if matches!(self.modal, Some(Modal::OpenRemote(_))) {
+            return self.open_remote_command(command, layout);
         }
-        if let Some(Modal::OpenUrl(field)) = &self.modal {
-            match command {
-                Command::Newline | Command::Activate if layout.overlay.is_some() => {
-                    if self.focus == Some(Control::PathCancel) {
-                        return self.command(Command::Cancel, layout);
-                    }
-                    if let Some(pending) = &mut self.field_paste {
-                        pending.submit = true;
-                        return None;
-                    }
-                    if field.trim().is_empty() {
-                        self.field_message("Enter an http:// or https:// URL");
-                        return None;
-                    }
-                    match self.remote_request(field) {
-                        Ok(request) => {
-                            self.modal = None;
-                            self.focus = Some(Control::Content);
-                            self.dirty = true;
-                            return Some(Intent::Editor(Action::OpenUrl(Box::new(request))));
-                        }
-                        Err(error) => self.field_message(&error),
-                    }
-                }
-                Command::Tab | Command::FocusNext | Command::FocusPrevious => {
-                    self.focus = layout.next(self.focus, command == Command::FocusPrevious);
-                    self.dirty = true;
-                }
-                _ => {}
-            }
+        if matches!(self.modal, Some(Modal::GoTo(_))) && command == Command::Backspace {
+            self.edit_field(FieldEdit::Backspace);
             return None;
         }
         if let Some(Modal::GoTo(field)) = &self.modal {
@@ -3229,6 +3210,7 @@ impl AppState {
                     | Command::Recovery
                     | Command::GoTo
                     | Command::SaveAs
+                    | Command::SaveCopy
                     | Command::ExportRetained
                     | Command::Help
             ) {
@@ -3246,6 +3228,13 @@ impl AppState {
             return None;
         }
         match command {
+            Command::Newline
+                if self.screen.unconnected.is_some()
+                    && self.switching.is_none()
+                    && self.focus == Some(Control::Content) =>
+            {
+                Some(Intent::Editor(Action::Connect(self.screen.tab?)))
+            }
             Command::Settings => {
                 self.open_settings();
                 None
@@ -3411,9 +3400,13 @@ impl AppState {
                 self.open_go_to();
                 None
             }
-            Command::OpenUrl if self.switching.is_none() => {
-                self.open_url_field();
+            Command::OpenUrl if self.switching.is_none() => self.open_remote(),
+            Command::SaveCopy if self.session_server().is_none() => {
+                self.message(NOT_ON_SERVER);
                 None
+            }
+            Command::SaveCopy if self.ready() && self.screen.tab.is_some() => {
+                self.open_picker(picker::Mode::Copy, self.screen.tab, None)
             }
             Command::SaveAs if self.ready() && self.screen.tab.is_some() => {
                 if !self.screen.can_replace {
@@ -3422,7 +3415,11 @@ impl AppState {
                 }
                 self.open_picker(picker::Mode::Save, self.screen.tab, None)
             }
-            Command::Save | Command::GoTo | Command::SaveAs | Command::OpenUrl => None,
+            Command::Save
+            | Command::GoTo
+            | Command::SaveAs
+            | Command::SaveCopy
+            | Command::OpenUrl => None,
             Command::Suspend => Some(Intent::Suspend),
             Command::ToggleLineNumbers => {
                 self.toggle_line_numbers();
@@ -3872,6 +3869,7 @@ impl AppState {
                     matches!(
                         capture.control,
                         Control::PickerRow(_)
+                            | Control::ServerRow(_)
                             | Control::TabsRow(_)
                             | Control::SessionRow(_)
                             | Control::GroupRow(_)
@@ -3999,6 +3997,16 @@ impl AppState {
                         {
                             self.rename_field_click(mouse.column.saturating_sub(area.x), area);
                             return None;
+                        }
+                        if capture.control == Control::PathField
+                            && let Some(area) = layout.target_area(Control::PathField)
+                            && matches!(self.modal, Some(Modal::OpenRemote(_)))
+                        {
+                            self.address_click(mouse.column.saturating_sub(area.x), area.width);
+                            return None;
+                        }
+                        if let Control::ServerRow(row) = capture.control {
+                            return self.server_click(row, mouse.row);
                         }
                         if self.dialog_click(capture.control) {
                             return None;
@@ -4163,7 +4171,7 @@ impl AppState {
                 | Modal::Open(_)
                 | Modal::Recovery(_)
                 | Modal::GoTo(_)
-                | Modal::OpenUrl(_)
+                | Modal::OpenRemote(_)
                 | Modal::Details(..)
                 | Modal::SearchDetails(_)
                 | Modal::TabDetails { .. }
@@ -4500,6 +4508,9 @@ impl AppState {
         if target.is_none() && matches!(self.modal, Some(Modal::Tabs(_))) {
             return self.tabs_filter_edit(edit.with_caret());
         }
+        if target.is_none() && matches!(self.modal, Some(Modal::OpenRemote(_))) {
+            return self.address_edit(edit.with_caret());
+        }
         if target.is_none()
             && let Some(Modal::Open(dialog)) = &mut self.modal
         {
@@ -4532,11 +4543,7 @@ impl AppState {
             }
         } else {
             match &mut self.modal {
-                Some(
-                    Modal::GoTo(field)
-                    | Modal::OpenUrl(field)
-                    | Modal::SessionName { text: field, .. },
-                ) => field,
+                Some(Modal::GoTo(field) | Modal::SessionName { text: field, .. }) => field,
                 Some(Modal::GroupChooser(dialog)) => &mut dialog.name,
                 Some(Modal::Settings) => match &mut self.settings_ui {
                     Some(draft) if draft.editing() => &mut draft.field,
@@ -4910,6 +4917,7 @@ pub(crate) mod tests {
             default: true,
             folder: None,
             folder_error: None,
+            server: None,
             panel: None,
         });
         let toggles = |intent: Option<Intent>| {
@@ -5087,7 +5095,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Open Remote File… validates against Remote settings before reaching the editor,
+    /// Open Remote… validates against Remote settings before reaching the editor,
     /// and Tab Details describes a remote tab.
     #[test]
     fn open_url_checks_settings_and_details_describe_remote_tabs() {
@@ -5097,7 +5105,7 @@ pub(crate) mod tests {
         let area = Rect::new(0, 0, 80, 24);
         let layout = LayoutSnapshot::for_app(area, &app, 1);
         app.input(Input::Command(Command::OpenUrl), &layout);
-        assert!(matches!(app.modal, Some(Modal::OpenUrl(_))));
+        assert!(matches!(app.modal, Some(Modal::OpenRemote(_))));
         let layout = LayoutSnapshot::for_app(area, &app, 2);
         app.input(Input::Text("https://example.com/a.rs".into()), &layout);
         assert!(
@@ -5775,9 +5783,8 @@ mod coverage_tests {
     /// The text of the open single-line field dialog.
     fn field(app: &AppState) -> String {
         match &app.modal {
-            Some(Modal::GoTo(text) | Modal::OpenUrl(text) | Modal::SessionName { text, .. }) => {
-                text.clone()
-            }
+            Some(Modal::GoTo(text) | Modal::SessionName { text, .. }) => text.clone(),
+            Some(Modal::OpenRemote(dialog)) => dialog.address.text.clone(),
             other => panic!("no field dialog: {other:?}"),
         }
     }
@@ -5902,11 +5909,9 @@ mod coverage_tests {
                         "confirm"
                     }
                     _ => {
-                        app.open_url_field();
-                        if let Some(Modal::OpenUrl(field)) = &mut app.modal {
-                            field.push_str("https://example.com/a");
-                        }
-                        "open url"
+                        app.open_remote();
+                        app.edit_field(FieldEdit::Text("https://example.com/a".into()));
+                        "open remote"
                     }
                 };
                 let tiny = layout(&mut app, Rect::new(0, 0, 39, 7));
@@ -5958,7 +5963,7 @@ mod coverage_tests {
     #[test]
     fn field_paste_for_a_closed_dialog_is_dropped() {
         let mut app = two_tabs();
-        app.open_url_field();
+        app.open_remote();
         let wide = layout(&mut app, WIDE);
         app.input(Input::PasteStarted(Cancellation::default()), &wide);
         assert!(matches!(app.paste, Some((_, PasteTarget::Field(_)))));
@@ -6141,7 +6146,7 @@ mod coverage_tests {
         assert_eq!(app.field_error.as_deref(), Some("Enter a line number"));
     }
 
-    /// Backspace in the Go To, Open URL and session-name fields deletes a
+    /// Backspace in the Go To, Open Remote and session-name fields deletes a
     /// whole grapheme, as the search and path fields do. (Settings fields:
     /// `settings_ui::tests::backspace_deletes_a_whole_grapheme_in_a_settings_field`.)
     #[test]
@@ -6150,7 +6155,7 @@ mod coverage_tests {
             let mut app = two_tabs();
             match setup {
                 0 => app.open_go_to(),
-                1 => app.open_url_field(),
+                1 => assert!(app.open_remote().is_none()),
                 _ => {
                     app.modal = Some(Modal::SessionName {
                         session: None,

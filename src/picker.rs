@@ -2,11 +2,13 @@
 
 mod field;
 mod path;
+mod place;
 
 use crate::{document::Cancellation, input::CLICK_INTERVAL, text::safe};
+use place::{At, Kind, NoConnection};
 use std::{
     collections::BTreeSet,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs, io,
     ops::Range,
     path::{Path, PathBuf},
@@ -17,6 +19,7 @@ use std::{
 
 pub(crate) use field::{Field, FieldEdit};
 pub(crate) use path::paint;
+pub(crate) use place::{Place, Remote};
 
 const PAGE_SIZE: usize = 128;
 
@@ -46,6 +49,8 @@ pub(crate) struct Page {
     pub previous: bool,
     pub next: bool,
     pub prefix: Option<String>,
+    /// How many entries were read of a folder that has more.
+    pub cut: Option<usize>,
 }
 
 #[cfg(test)]
@@ -75,6 +80,7 @@ impl Page {
             previous: false,
             next: false,
             prefix: None,
+            cut: None,
         }
     }
 }
@@ -88,7 +94,7 @@ pub(crate) enum Browse {
     At(Entry),
 }
 
-/// Behavior and labels shared by all four file dialogs.
+/// Behavior and labels shared by all file dialogs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Mode {
     Open,
@@ -97,18 +103,20 @@ pub(crate) enum Mode {
     Export,
     /// Save or Save As on a remote tab: a new file the tab then becomes.
     SaveRemote,
+    /// A copy on this computer, which leaves the tab as it is.
+    Copy,
 }
 
 impl Mode {
     pub fn destination(self) -> bool {
-        matches!(self, Self::Save | Self::Export | Self::SaveRemote)
+        !matches!(self, Self::Open | Self::Follow)
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Open => "Open",
             Self::Follow => "Follow",
-            Self::Save | Self::SaveRemote => "Save",
+            Self::Save | Self::SaveRemote | Self::Copy => "Save",
             Self::Export => "Export",
         }
     }
@@ -125,7 +133,10 @@ pub(crate) enum Inspect {
 /// A revocable operation on either native paths or editable text.
 #[derive(Clone, Debug)]
 pub(crate) enum Operation {
+    /// Wait for the login that the user began.
+    LogIn,
     Browse {
+        /// No path stands for the home folder.
         directory: PathBuf,
         page: Browse,
         prefix: Option<String>,
@@ -146,6 +157,7 @@ pub(crate) enum Operation {
 #[derive(Clone, Debug)]
 pub(crate) struct Request {
     pub generation: u64,
+    pub place: Place,
     pub operation: Operation,
 }
 
@@ -178,6 +190,7 @@ pub(crate) struct Segment {
 /// Ready-to-display listing, advisory draft result, or checked file target.
 #[derive(Clone, Debug)]
 pub(crate) enum Outcome {
+    LoggedIn,
     Page {
         page: Page,
         enter: bool,
@@ -241,14 +254,20 @@ impl Picker {
                     slot.active = Some(cancel.clone());
                     drop(slot);
                     let result = reader(&request, &cancel).map_err(|error| {
+                        let reason = safe(&error.to_string());
                         let path = match &request.operation {
+                            _ if NoConnection::is(&error) => return reason,
+                            Operation::LogIn => return reason,
                             Operation::Browse { directory, .. } => directory.to_string_lossy(),
                             Operation::Inspect { draft, .. } => draft.as_str().into(),
                             Operation::Activate(path, _)
                             | Operation::Parent(path)
                             | Operation::Folder(path) => path.to_string_lossy(),
                         };
-                        format!("{} — {}", safe(&error.to_string()), safe(&path))
+                        if path.is_empty() {
+                            return reason;
+                        }
+                        format!("{reason} — {}", safe(&path))
                     });
                     let mut slot = lock.lock().unwrap();
                     slot.active = None;
@@ -316,29 +335,52 @@ impl Drop for Picker {
 
 /// Dispatch filesystem operations on the picker thread.
 pub(crate) fn read(request: &Request, cancel: &Cancellation) -> io::Result<Outcome> {
+    let at = &request.place.at(cancel)?;
+    // Whoever goes into a folder sees it as it is now.
+    let is_look = matches!(
+        request.operation,
+        Operation::Browse { enter: false, .. }
+            | Operation::Inspect {
+                purpose: Inspect::Preview | Inspect::Complete(_),
+                ..
+            }
+    );
+    if !is_look {
+        request.place.forget();
+    }
+    let first = |folder: &Path| {
+        Ok(Outcome::Page {
+            page: list(at, folder, &Browse::First, None)?,
+            enter: true,
+        })
+    };
     match &request.operation {
+        Operation::LogIn => Ok(Outcome::LoggedIn),
         Operation::Browse {
             directory,
             page,
             prefix,
             enter,
-        } => Ok(Outcome::Page {
-            page: list(directory, page, prefix.as_deref(), cancel)?,
-            enter: *enter,
-        }),
+        } => {
+            let home;
+            let directory = if directory.as_os_str().is_empty() {
+                home = at.home()?;
+                &home
+            } else {
+                directory
+            };
+            Ok(Outcome::Page {
+                page: list(at, directory, page, prefix.as_deref())?,
+                enter: *enter,
+            })
+        }
         Operation::Inspect {
             base,
             draft,
             mode,
             purpose,
-        } => path::inspect(base, draft, *mode, *purpose, cancel),
-        Operation::Parent(directory) => {
-            let parent = path::native_parent(directory)?;
-            Ok(Outcome::Page {
-                page: list(&parent, &Browse::First, None, cancel)?,
-                enter: true,
-            })
-        }
+        } => path::inspect(at, base, draft, *mode, *purpose),
+        Operation::Parent(directory) => first(&at.parent(directory)?),
         Operation::Folder(path) => {
             // Check the folder the session will store: `.` and `..` resolved
             // lexically, as `open_folder` does, so a `link/..` that means
@@ -358,85 +400,48 @@ pub(crate) fn read(request: &Request, cancel: &Cancellation) -> io::Result<Outco
             Ok(Outcome::Folder(path.clone()))
         }
         Operation::Activate(path, mode) => {
-            let kind = fs::metadata(path)
-                .map_err(|error| {
-                    if mode.destination() && fs::symlink_metadata(path).is_ok() {
-                        io::Error::other("Destination exists. Enter a new name")
-                    } else {
-                        error
-                    }
-                })?
-                .file_type();
-            if kind.is_dir() {
-                Ok(Outcome::Page {
-                    page: list(path, &Browse::First, None, cancel)?,
-                    enter: true,
-                })
-            } else if mode.destination() {
-                Err(io::Error::other("Destination exists. Enter a new name"))
-            } else if kind.is_file() {
-                Ok(Outcome::File(path.clone()))
-            } else {
-                Err(io::Error::other("Choose a regular file or a directory"))
+            let kind = at.kind(path).map_err(|error| {
+                if mode.destination() && at.find(path).is_ok() {
+                    io::Error::other(EXISTS)
+                } else {
+                    error
+                }
+            })?;
+            match kind {
+                Kind::Folder => first(path),
+                _ if mode.destination() => Err(io::Error::other(EXISTS)),
+                Kind::File => Ok(Outcome::File(path.clone())),
+                Kind::Other => Err(io::Error::other(NOT_A_FILE)),
             }
         }
     }
 }
 
+const EXISTS: &str = "Destination exists. Enter a new name";
+const NOT_A_FILE: &str = "Choose a regular file or a directory";
+
 /// Scan with at most 128 retained names, using a boundary to reach any page.
-fn list(
-    path: &Path,
-    browse: &Browse,
-    prefix: Option<&str>,
-    cancel: &Cancellation,
-) -> io::Result<Page> {
-    scan(path, browse, prefix, cancel, |_| {})
+fn list(at: &At, path: &Path, browse: &Browse, prefix: Option<&str>) -> io::Result<Page> {
+    scan(at, path, browse, prefix, |_, _| {})
 }
 
-/// Scan matching entries and optionally observe every match, including off-page names.
+/// Scan matching entries and optionally observe every match, including off-page
+/// names, with the means to say whether it can be opened.
 fn scan(
+    at: &At,
     path: &Path,
     browse: &Browse,
     prefix: Option<&str>,
-    cancel: &Cancellation,
-    mut observe: impl FnMut(&Entry),
+    mut observe: impl FnMut(&Entry, &dyn Fn() -> bool),
 ) -> io::Result<Page> {
     let mut names = BTreeSet::new();
     let mut previous = false;
     let mut next = false;
     let backwards = matches!(browse, Browse::Previous(_));
-    for entry in fs::read_dir(path)? {
-        if cancel.is_cancelled() {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        let entry = entry?;
-        let name = entry.file_name();
-        if prefix.is_some_and(|prefix| !name.to_str().is_some_and(|name| name.starts_with(prefix)))
-        {
-            continue;
-        }
-        let kind = entry.file_type()?;
-        // Keep broken links selectable so activation can report the attempted path.
-        let dir = kind.is_dir()
-            || (kind.is_symlink()
-                && fs::metadata(entry.path()).is_ok_and(|metadata| metadata.is_dir()));
-        let item = Entry { file: !dir, name };
-        observe(&item);
-        match browse {
-            Browse::Next(anchor) if &item <= anchor => {
-                previous = true;
-                continue;
-            }
-            Browse::Previous(anchor) if &item >= anchor => {
-                next = true;
-                continue;
-            }
-            Browse::At(anchor) if &item < anchor => {
-                previous = true;
-                continue;
-            }
-            _ => {}
-        }
+    let is_wanted = |name: &OsStr| {
+        prefix.is_none_or(|prefix| name.to_str().is_some_and(|name| name.starts_with(prefix)))
+    };
+    let mut add = |names: &mut BTreeSet<Entry>, item: Entry| {
         names.insert(item);
         if names.len() > PAGE_SIZE {
             if backwards {
@@ -447,11 +452,25 @@ fn scan(
                 next = true;
             }
         }
-    }
+    };
+    let (mut before, mut after) = (false, false);
+    let cut = at.each(path, is_wanted, |item, can_open| {
+        observe(&item, can_open);
+        match browse {
+            Browse::Next(anchor) if &item <= anchor => before = true,
+            Browse::Previous(anchor) if &item >= anchor => after = true,
+            Browse::At(anchor) if &item < anchor => before = true,
+            _ => add(&mut names, item),
+        }
+    })?;
     if let Browse::At(anchor) = browse
         && !names.contains(anchor)
     {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "Entry disappeared"));
+        if cut.is_none() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "Entry disappeared"));
+        }
+        // It is one of those that were not read.
+        add(&mut names, anchor.clone());
     }
     if names.is_empty() && !matches!(browse, Browse::First) {
         return Err(io::Error::other(
@@ -461,9 +480,10 @@ fn scan(
     Ok(Page {
         directory: path.to_owned(),
         entries: names.into_iter().collect(),
-        previous,
-        next,
+        previous: previous || before,
+        next: next || after,
         prefix: prefix.map(str::to_owned),
+        cut,
     })
 }
 
@@ -471,6 +491,7 @@ fn scan(
 #[derive(Clone, Debug)]
 pub(crate) struct Dialog {
     pub mode: Mode,
+    pub place: Place,
     pub base: PathBuf,
     pub directory: PathBuf,
     pub page: Option<Page>,
@@ -479,6 +500,8 @@ pub(crate) struct Dialog {
     pub top: usize,
     pub field: Field,
     pub loading: bool,
+    /// The rows wait for another folder, and none can be picked meanwhile.
+    pub reading: bool,
     pub generation: u64,
     /// Component colors for the current field text, possibly partial while a check is pending.
     pub paint: Vec<Segment>,
@@ -498,17 +521,32 @@ struct Click {
 }
 
 impl Dialog {
-    /// A dialog for `directory`, uncolored until its first listing arrives.
+    /// A dialog for a directory of this computer.
+    #[cfg(test)]
     pub fn new(directory: PathBuf, mode: Mode) -> Self {
+        Self::on(Place::Here, directory, mode)
+    }
+
+    /// A dialog for `directory`, uncolored until its first listing arrives. No
+    /// path stands for the home folder.
+    pub fn on(place: Place, directory: PathBuf, mode: Mode) -> Self {
+        let is_home = directory.as_os_str().is_empty() && place.hold().is_some();
+        let field = if is_home {
+            Field::empty(usize::MAX)
+        } else {
+            Field::from_path(&directory, true)
+        };
         Self {
             mode,
+            place,
             base: directory.clone(),
-            field: Field::from_path(&directory, true),
+            field,
             directory,
             page: None,
             highlight: 0,
             top: 0,
             loading: false,
+            reading: false,
             generation: 0,
             paint: Vec::new(),
             field_target: mode.destination(),
@@ -582,15 +620,53 @@ impl Dialog {
             .paint
             .iter()
             .find(|segment| segment.tint == Tint::Directory && segment.range.contains(&offset))?;
-        path::resolve(&self.base, text, segment.range.end)
+        path::resolve(&self.place, &self.base, text, segment.range.end)
+    }
+
+    /// The page on screen.
+    fn shown(&self) -> Option<&Page> {
+        self.page.as_ref().filter(|_| !self.reading)
     }
 
     pub fn row(&self, index: usize) -> Option<&Entry> {
-        self.page.as_ref()?.entries.get(index)
+        self.shown()?.entries.get(index)
     }
 
     pub fn count(&self) -> usize {
-        self.page.as_ref().map_or(0, |page| page.entries.len())
+        self.shown().map_or(0, |page| page.entries.len())
+    }
+
+    /// How many entries were read of a folder on a server that has more.
+    pub fn cut(&self) -> Option<usize> {
+        self.shown()?.cut
+    }
+
+    /// An answer has arrived: whichever it is, the rows are those of the last
+    /// page again.
+    pub fn answered(&mut self) {
+        self.loading = false;
+        if std::mem::take(&mut self.reading) {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// The server that the dialog lists.
+    pub fn remote(&self) -> Option<&Remote> {
+        match &self.place {
+            Place::Here => None,
+            Place::Server(remote) => Some(remote),
+        }
+    }
+
+    /// Whether carrying this out goes to another folder.
+    pub fn leaves(&self, operation: &Operation) -> bool {
+        match operation {
+            Operation::Browse { enter, .. } => *enter,
+            Operation::Parent(_) => true,
+            // The row says whether it is a folder.
+            Operation::Activate(..) => self.row(self.highlight).is_some_and(|row| !row.file),
+            Operation::LogIn | Operation::Inspect { .. } | Operation::Folder(_) => false,
+        }
     }
 
     /// Reveal keyboard selection without moving rows after an in-viewport mouse click.
@@ -660,7 +736,7 @@ impl Dialog {
     pub fn folder_target(&self) -> PathBuf {
         if self.field_target && !self.field.native_only && !self.field.text.is_empty() {
             let text = &self.field.text;
-            if let Some(path) = path::resolve(&self.base, text, text.len()) {
+            if let Some(path) = path::resolve(&self.place, &self.base, text, text.len()) {
                 return path;
             }
         }
@@ -689,7 +765,7 @@ impl Dialog {
     }
 
     pub fn page_request(&self, backwards: bool) -> Option<Browse> {
-        let page = self.page.as_ref()?;
+        let page = self.shown()?;
         if backwards && page.previous {
             page.entries.first().cloned().map(Browse::Previous)
         } else if !backwards && page.next {
@@ -724,7 +800,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("a"), "a").unwrap();
         fs::write(dir.path().join("b"), "b").unwrap();
-        let page = || list(dir.path(), &Browse::First, None, &Cancellation::default()).unwrap();
+        let page = || {
+            list(
+                &At::here(&Cancellation::default()),
+                dir.path(),
+                &Browse::First,
+                None,
+            )
+            .unwrap()
+        };
         let mut dialog = Dialog::new(dir.path().to_path_buf(), Mode::Open);
         dialog.accept(page(), true);
         let start = Instant::now();
@@ -763,7 +847,15 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let page = || list(dir.path(), &Browse::First, None, &Cancellation::default()).unwrap();
+        let page = || {
+            list(
+                &At::here(&Cancellation::default()),
+                dir.path(),
+                &Browse::First,
+                None,
+            )
+            .unwrap()
+        };
         for (mode, file) in [(Mode::Open, Tint::File), (Mode::Save, Tint::Invalid)] {
             let mut dialog = Dialog::new(dir.path().to_path_buf(), mode);
             assert!(dialog.paint.is_empty(), "the start directory is unread");
@@ -857,29 +949,30 @@ mod tests {
         symlink(directory.join("gone"), directory.join("zz-broken")).unwrap();
         nix::unistd::mkfifo(&directory.join("pipe"), nix::sys::stat::Mode::S_IRUSR).unwrap();
         let cancel = Cancellation::default();
-        let first = list(directory, &Browse::First, None, &cancel).unwrap();
+        let at = &At::here(&cancel);
+        let first = list(at, directory, &Browse::First, None).unwrap();
         assert_eq!(first.entries.len(), PAGE_SIZE);
         assert_eq!(first.entries[0].label(), "a-link/");
         assert_eq!(first.entries[1].label(), "z-dir/");
         assert!(!first.entries[2].label().contains('\t'));
         let second = list(
+            at,
             directory,
             &Browse::Next(first.entries.last().unwrap().clone()),
             None,
-            &cancel,
         )
         .unwrap();
         assert!(second.previous && second.next);
         let previous = list(
+            at,
             directory,
             &Browse::Previous(second.entries[0].clone()),
             None,
-            &cancel,
         )
         .unwrap();
         assert_eq!(previous.entries, first.entries);
         let boundary = Browse::Next(second.entries.last().unwrap().clone());
-        let last = list(directory, &boundary, None, &cancel).unwrap();
+        let last = list(at, directory, &boundary, None).unwrap();
         assert!(last.previous && !last.next);
         assert_eq!(
             first.entries.len() + second.entries.len() + last.entries.len(),
@@ -888,16 +981,18 @@ mod tests {
         for item in &last.entries {
             fs::remove_file(directory.join(&item.name)).unwrap();
         }
-        assert!(list(directory, &boundary, None, &cancel).is_err());
+        assert!(list(at, directory, &boundary, None).is_err());
         for name in ["pipe", "zz-broken", "gone"] {
             let request = Request {
                 generation: 1,
+                place: Place::Here,
                 operation: Operation::Activate(directory.join(name), Mode::Open),
             };
             assert!(read(&request, &cancel).is_err());
         }
         let request = Request {
             generation: 1,
+            place: Place::Here,
             operation: Operation::Activate(directory.join("a-link"), Mode::Open),
         };
         assert!(
@@ -927,6 +1022,7 @@ mod tests {
         .unwrap();
         let request = |generation| Request {
             generation,
+            place: Place::Here,
             operation: Operation::Activate(format!("request-{generation}").into(), Mode::Open),
         };
         picker.request(request(1));
@@ -972,7 +1068,7 @@ mod tests {
         let path = temp.path().join(&name);
         fs::write(&path, "native text").unwrap();
         let cancel = Cancellation::default();
-        let listing = list(temp.path(), &Browse::First, None, &cancel).unwrap();
+        let listing = list(&At::here(&cancel), temp.path(), &Browse::First, None).unwrap();
         assert_eq!(listing.entries[0].name, name);
         let mut dialog = Dialog::new(temp.path().to_path_buf(), Mode::Open);
         dialog.accept(listing, true);
@@ -981,6 +1077,7 @@ mod tests {
         assert_eq!(dialog.selected_path().as_deref(), Some(path.as_path()));
         let request = Request {
             generation: 1,
+            place: Place::Here,
             operation: Operation::Activate(dialog.selected_path().unwrap(), Mode::Open),
         };
         assert!(matches!(read(&request, &cancel), Ok(Outcome::File(selected)) if selected == path));
@@ -995,6 +1092,7 @@ mod tests {
             read(
                 &Request {
                     generation: 1,
+                    place: Place::Here,
                     operation: Operation::Folder(path),
                 },
                 &Cancellation::default(),
@@ -1017,6 +1115,7 @@ mod tests {
         let reply = read(
             &Request {
                 generation: 1,
+                place: Place::Here,
                 operation: Operation::Parent(fixture.path().join("child")),
             },
             &Cancellation::default(),

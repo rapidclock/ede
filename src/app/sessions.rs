@@ -454,6 +454,7 @@ mod tests {
             default,
             folder: None,
             folder_error: None,
+            server: None,
             panel: None,
         }
     }
@@ -793,6 +794,7 @@ mod tests {
             default: false,
             folder: None,
             folder_error: None,
+            server: None,
             panel: None,
         };
         let mut app = AppState::new();

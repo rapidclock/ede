@@ -16,7 +16,7 @@ impl AppState {
             connections.configure(&self.settings.applied.ssh_config());
             self.configured = generation;
         }
-        connections.poll();
+        self.dirty |= connections.poll();
         while let Some(news) = connections.news() {
             self.ask(match news {
                 News::Asked(question) => About::Question(question),

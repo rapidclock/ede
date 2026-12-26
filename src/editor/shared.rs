@@ -62,6 +62,8 @@ pub(crate) struct SessionRow {
     /// Why the folder cannot be used, as of the last listing. Such a row can
     /// be renamed or closed but not switched to.
     pub(crate) folder_error: Option<String>,
+    /// The server of a session on one. The label ends with it.
+    pub(crate) server: Option<Server>,
     /// A folder session's saved side panel state, as of the last snapshot.
     pub(crate) panel: Option<FolderPanel>,
 }
@@ -2016,6 +2018,7 @@ fn session_row(session: &Session) -> SessionRow {
         default: session.ordinal == 0,
         folder: session.folder.as_ref().map(|folder| folder.root.clone()),
         folder_error: None,
+        server: session.server.clone(),
         panel: session.folder.as_ref().map(|folder| folder.panel.clone()),
     }
 }

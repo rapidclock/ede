@@ -60,6 +60,7 @@ impl Attributes {
     }
 
     /// The permissions, with the special ones.
+    #[cfg(test)]
     pub(crate) fn permissions(&self) -> Option<u32> {
         self.mode.map(|mode| mode & 0o7777)
     }
@@ -471,6 +472,34 @@ impl Files {
     /// What there is where `path` leads to.
     pub(crate) fn look_through(&self, path: &Path, stop: Stop) -> Result<Attributes, Error> {
         self.attributes(Request::Stat(bytes(path)), stop)
+    }
+
+    /// The same for many paths at once. `found` gets each result with the place
+    /// of its path, in no certain order. Nothing for a path that leads nowhere.
+    pub(crate) fn look_through_all(
+        &self,
+        paths: &[PathBuf],
+        found: &mut dyn FnMut(usize, Option<Attributes>),
+        stop: Stop,
+    ) -> Result<(), Error> {
+        let mut batch = self.batch();
+        let mut next = 0;
+        loop {
+            while batch.open < AT_ONCE && next < paths.len() {
+                batch.send(next as u64, Request::Stat(bytes(&paths[next])))?;
+                next += 1;
+            }
+            if batch.open == 0 {
+                return Ok(());
+            }
+            let (tag, answer) = batch.next(stop)?;
+            let attributes = match answer {
+                Ok(Answer::Attributes(attributes)) => Some(attributes),
+                Ok(_) => return Err(misfit()),
+                Err(_) => None,
+            };
+            found(usize::try_from(tag).expect("a tag of ede"), attributes);
+        }
     }
 
     /// Give each name in a folder to `each`, until that is false. Names that

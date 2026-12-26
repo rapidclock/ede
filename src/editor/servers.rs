@@ -185,16 +185,8 @@ pub(super) fn not_connected(server: &Server) -> String {
 /// The files of a server, once the login that goes on has ended. For threads
 /// that may wait.
 pub(super) fn wait_for_login(hold: &Hold, cancel: &Cancellation) -> Result<Files, Error> {
-    let name = &hold.server().name;
-    loop {
-        cancel.check()?;
-        match hold.state() {
-            State::LoggedIn(files, _) => return Ok(files),
-            State::LoggingIn => thread::sleep(Duration::from_millis(5)),
-            State::Down(down) => return Err(Error::Server(down.line(name))),
-            State::New => return Err(Error::Server(format!("Not connected to {name}"))),
-        }
-    }
+    let files = hold.wait(&|| cancel.is_cancelled());
+    files.map_err(Error::Server)?.ok_or(Error::Cancelled)
 }
 
 /// `DONE of TOTAL MiB`, or in KiB for a small file.

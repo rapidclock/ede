@@ -516,6 +516,7 @@ pub(crate) mod tests {
             default: true,
             folder: None,
             folder_error: None,
+            server: None,
             panel: None,
         });
         app.screen = follow(&app, tabs);
@@ -1783,9 +1784,12 @@ pub(crate) mod tests {
             }
 
             let app = close(tabs, kept, |app| {
-                app.modal = Some(Modal::OpenUrl("mine".into()));
+                assert!(app.open_remote().is_none());
+                app.edit_field(FieldEdit::Text("mine".into()));
             });
-            assert!(matches!(&app.modal, Some(Modal::OpenUrl(text)) if text == "mine"));
+            assert!(
+                matches!(&app.modal, Some(Modal::OpenRemote(dialog)) if dialog.address.text == "mine")
+            );
             assert!(app.tab_close.is_none());
             assert_eq!(app.status.text(), told);
 

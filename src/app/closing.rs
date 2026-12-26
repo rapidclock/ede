@@ -411,6 +411,7 @@ mod tests {
             default,
             folder: None,
             folder_error: None,
+            server: None,
             panel: None,
         }
     }
