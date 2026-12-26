@@ -4,6 +4,7 @@ use super::*;
 use crate::ssh::{
     address::{Kind, Server},
     connections::{Away, Hold},
+    files::Step,
 };
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -493,4 +494,91 @@ fn a_session_with_a_waiting_save_can_be_closed() {
     }
     assert_eq!(desk.remote.server.logins(), logins);
     assert_eq!(fs::read(&notes).unwrap(), b"one\n");
+}
+
+/// The same when nobody knows whether the save has arrived. The user decides
+/// that it does not matter.
+#[test]
+fn a_session_with_a_cut_off_save_can_be_closed() {
+    let Some(desk) = Desk::new() else { return };
+    let notes = desk.remote.write("notes.txt", b"one\n");
+    let mut ede = desk.start();
+    open(&mut ede, &desk, "notes.txt");
+    ede.connections.pass(Duration::ZERO);
+    let files = ede.hold().files().unwrap();
+    let cut = files.clone();
+    files.at_each_step(move |step| {
+        if step == Step::Confirm {
+            cut.cut();
+        }
+        Ok(())
+    });
+    ede.write("new ");
+    ede.command(Command::Save);
+    // The reason comes first, and this after it.
+    ede.sees("Save of notes.txt was cut off. ede checks it when web1 is back.");
+    desk.remote.server.go();
+    ede.command(Command::Sessions);
+    ede.sees("[Close Session]");
+    ede.click("[Close Session]");
+    ede.sees("1 unsaved file will ask to save first.");
+    ede.click("[Confirm]");
+    ede.sees("web1 is not connected, so Save waits until it is.");
+    ede.click("[Discard]");
+    ede.sees("Discard acknowledges this.");
+    // Not with a second quick click.
+    ede.command(Command::FocusPrevious);
+    ede.command(Command::Activate);
+    ede.sees("Closed Session 1 @ web1");
+    ede.sees("No open tabs");
+    assert_eq!(fs::read(&notes).unwrap(), b"new one\n");
+}
+
+/// A new Tab whose first save waits, or was cut off, does not hold up the end of
+/// its Session either.
+#[test]
+fn a_session_with_a_new_tab_that_waits_can_be_closed() {
+    let Some(desk) = Desk::new() else { return };
+    desk.remote.write("notes.txt", b"one\n");
+    for (at, text, written) in [
+        (Step::Create, "Save of new.txt waits for web1", None),
+        (
+            Step::Confirm,
+            "Save of new.txt was cut off. ede checks it when web1 is back.",
+            Some("new"),
+        ),
+    ] {
+        let mut ede = desk.start();
+        open(&mut ede, &desk, "notes.txt");
+        ede.command(Command::New);
+        ede.write("new");
+        ede.command(Command::SaveAs);
+        ede.until("not the server", |_| ede.row("Path") == "HOME/");
+        ede.write("new.txt");
+        ede.connections.pass(Duration::ZERO);
+        let files = ede.hold().files().unwrap();
+        let cut = files.clone();
+        files.at_each_step(move |step| {
+            if step == at {
+                cut.cut();
+            }
+            Ok(())
+        });
+        ede.press(KeyCode::Enter);
+        ede.sees(text);
+        desk.remote.server.go();
+        ede.command(Command::Sessions);
+        ede.sees("[Close Session]");
+        ede.click("[Close Session]");
+        ede.sees("[Discard All]");
+        ede.click("[Discard All]");
+        ede.sees("[Confirm]");
+        ede.click("[Confirm]");
+        ede.sees("Closed Session 1 @ web1");
+        let path = desk.remote.path("new.txt");
+        let found = fs::read_to_string(path).ok();
+        assert_eq!(found.as_deref(), written);
+        drop(ede);
+        desk.remote.server.come_back();
+    }
 }

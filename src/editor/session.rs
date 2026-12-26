@@ -1748,8 +1748,11 @@ impl Coordinator {
     }
 
     /// Have each tab whose save waits for `server` say so, once for each way in
-    /// which that stands.
+    /// which that stands. The drop itself is told first.
     fn say_that_they_wait(&mut self, server: &Server, away: &Away) {
+        if !self.servers.is_lost(server) {
+            return;
+        }
         let mut saves = std::mem::take(&mut self.saves);
         for intent in saves.iter_mut().filter(|it| it.goes_to(Some(server))) {
             let name = self.name_of(intent);

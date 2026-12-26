@@ -115,6 +115,15 @@ impl AppState {
             self.configured = generation;
         }
         self.dirty |= connections.poll();
+        self.hear_connections();
+        self.follow_connections(connections.changes());
+    }
+
+    /// Show what the connections have for the user.
+    pub(crate) fn hear_connections(&mut self) {
+        let Some(connections) = self.connections.clone() else {
+            return;
+        };
         while let Some(news) = connections.news() {
             match news {
                 News::Asked(question) => self.ask(About::Question(question)),
@@ -124,6 +133,5 @@ impl AppState {
                 News::Told(text) => self.message(&text),
             }
         }
-        self.follow_connections(connections.changes());
     }
 }

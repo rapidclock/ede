@@ -194,6 +194,13 @@ impl Servers {
         }
     }
 
+    /// Whether that is so and the window has the reason. Files can be gone a
+    /// moment before it.
+    pub(super) fn is_lost(&self, server: &Server) -> bool {
+        let connections = self.connections.as_ref();
+        connections.is_some_and(|connections| connections.away(server).is_some())
+    }
+
     /// The user is back at something of this server. A connection that dropped
     /// is worth a try now.
     pub(super) fn try_again(&self, server: &Server, cause: Cause) {

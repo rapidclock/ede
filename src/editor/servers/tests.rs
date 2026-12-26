@@ -1399,10 +1399,17 @@ fn a_second_save_takes_the_place_of_one_that_waits() {
     // The save goes on waiting while the user has to do something, and says so.
     setup.remote.server.replace_host_key();
     setup.remote.server.come_back();
-    let hold = window.connections.hold(&web1());
-    window.connections.pass(hold.next_try());
     let user = format!("{waits}. Use Reconnect.");
-    window.until("not told", |window| window.message() == user);
+    window.until("not told", |window| {
+        // The try after the last Save can find the server there already.
+        if let Some(Away::Reconnecting {
+            next: Some(next), ..
+        }) = window.away()
+        {
+            window.connections.pass(next);
+        }
+        window.message() == user
+    });
     window.act(Action::Disconnect(web1()));
     window.insert("d ");
     window.ask_to_save();
