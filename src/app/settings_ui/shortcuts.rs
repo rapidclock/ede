@@ -45,6 +45,7 @@ impl Category {
                 | C::OpenUrl
                 | C::Save
                 | C::SaveAs
+                | C::SaveCopy
                 | C::RetryRefresh
                 | C::Recovery => Self::Files,
                 C::Tabs

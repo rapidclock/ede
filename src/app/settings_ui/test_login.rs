@@ -134,7 +134,10 @@ impl Test {
                     Some(Event::Asked(question)) => {
                         news.push(News::Ask(About::Question(question)));
                     }
-                    Some(Event::LoggedIn { user, key_changed }) => {
+                    Some(Event::LoggedIn {
+                        server: [user, ..],
+                        key_changed,
+                    }) => {
                         break Some(Next::Ask(logged_in(name, &user, key_changed)));
                     }
                     Some(Event::Ended(outcome)) => {

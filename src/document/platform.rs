@@ -105,6 +105,23 @@ impl Version {
             flags: flags(metadata),
         }
     }
+    /// What a server says about one of its files. It has no numbers that tell
+    /// one file from another, and its times are whole seconds.
+    pub(super) fn on_server(file: &crate::ssh::files::Attributes) -> Self {
+        let (uid, gid) = file.owner.unwrap_or((u32::MAX, u32::MAX));
+        Self {
+            dev: 0,
+            ino: 0,
+            len: file.size.unwrap_or_default(),
+            mode: file.mode.unwrap_or_default(),
+            uid,
+            gid,
+            links: 1,
+            modified: (file.times.map_or(-1, |(_, changed)| changed.into()), 0),
+            changed: (0, 0),
+            flags: 0,
+        }
+    }
     /// Whether two observations refer to the same filesystem object.
     pub fn same_object(&self, other: &Self) -> bool {
         self.dev == other.dev && self.ino == other.ino

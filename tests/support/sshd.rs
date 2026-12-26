@@ -136,10 +136,15 @@ impl Server {
         self.cuts.store(true, Ordering::Release);
     }
 
+    /// How many connections there are now.
+    pub fn connections(&self) -> usize {
+        self.open.load(Ordering::Acquire)
+    }
+
     /// Wait until every connection has ended.
     pub fn wait_until_idle(&self) {
         let until = deadline();
-        while self.open.load(Ordering::Acquire) > 0 {
+        while self.connections() > 0 {
             assert!(Instant::now() < until, "{}", self.log());
             thread::sleep(Duration::from_millis(5));
         }

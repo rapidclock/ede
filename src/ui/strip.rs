@@ -1103,6 +1103,7 @@ mod tests {
             default: false,
             folder: None,
             folder_error: None,
+            server: None,
             panel: None,
         });
         let mut groups: Vec<GroupSummary> = Vec::new();

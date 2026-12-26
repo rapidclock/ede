@@ -25,8 +25,10 @@ impl Registry {
     pub(crate) fn delete_survey(&self, target: &DeleteTarget) -> io::Result<DeleteSurvey> {
         let catalog = self.catalog.verify()?;
         let mut rows = HashMap::new();
-        for tab in catalog.records().tabs() {
+        let records = catalog.records();
+        for tab in records.tabs() {
             if let TabKind::Named { path: file, .. } = &tab.kind
+                && records.server(tab.session).is_none()
                 && target.contains(file)
             {
                 rows.insert(tab.id, file.clone());
@@ -36,6 +38,10 @@ impl Registry {
         self.scan_peers(
             |_| Ok(()),
             |_, claim| {
+                // A path of a server is not one of this computer.
+                if records.server(claim.at.session).is_some() {
+                    return Ok(());
+                }
                 if let Some(file) = rows.get(&claim.at.id) {
                     if claim.transition.is_some() {
                         survey.saving.get_or_insert_with(|| file.clone());

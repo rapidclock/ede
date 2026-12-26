@@ -1244,7 +1244,7 @@ mod tests {
     fn what_is_below_a_question_takes_no_input() {
         let mut window = Window::new(USUAL);
         window.app.command(Command::OpenUrl, &window.shown.clone());
-        assert!(matches!(window.app.modal, Some(Modal::OpenUrl(_))));
+        assert!(matches!(window.app.modal, Some(Modal::OpenRemote(_))));
         window.layout();
         window.text("https://a");
         let below = window.screen();
@@ -1266,10 +1266,10 @@ mod tests {
         window.press(KeyCode::Esc);
         assert_eq!(window.app.focus, focus);
         assert_eq!(window.screen(), below);
-        let Some(Modal::OpenUrl(field)) = &window.app.modal else {
+        let Some(Modal::OpenRemote(dialog)) = &window.app.modal else {
             panic!("the dialog below is gone");
         };
-        assert_eq!(field, "https://a");
+        assert_eq!(dialog.address.text, "https://a");
     }
 
     /// One question at a time, in the order they came.

@@ -22,6 +22,7 @@ pub(crate) fn add_session(
         membership: generation,
         focus: None,
         folder: None,
+        server: None,
     };
     let id = session.id;
     rows.push(Record::Session(session));

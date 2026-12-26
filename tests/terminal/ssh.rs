@@ -110,17 +110,23 @@ impl Desk {
         self.root.path().join(name)
     }
 
-    /// Start ede and show the page of the target.
-    fn open(&self) -> PtyChild {
+    /// Start ede with these arguments.
+    fn start(&self, arguments: &[&str]) -> PtyChild {
         let mut process = PtyChild::other_editor(
             self.path("bin/ede").as_os_str(),
             Some("xterm-256color"),
-            std::iter::empty::<&str>(),
+            arguments,
             Some(&self.path("state")),
             Some(&self.path("config")),
             None,
         );
         process.resize(100, 30);
+        process
+    }
+
+    /// Start ede and show the page of the target.
+    fn open(&self) -> PtyChild {
+        let mut process = self.start(&[]);
         process.expect("New Scratch");
         process.send(b"\x1b[15~");
         process.expect("Show line numbers");
@@ -405,4 +411,81 @@ fn ssh_password_is_in_memory_only() {
     process.send(b"\x11");
     assert!(process.wait().success());
     nowhere(&process);
+}
+
+/// Check C19 of server files: from the File menu to a saved file of a server
+/// that nobody has logged in to before.
+#[test]
+fn ssh_server_file_is_opened_from_the_menu_and_saved() {
+    let Some(server) = Server::plain() else {
+        return;
+    };
+    let desk = Desk::real(&server);
+    let notes = server.path("notes.txt");
+    fs::write(&notes, "one\n").unwrap();
+    let notes = notes.canonicalize().unwrap();
+    let mut process = desk.start(&[]);
+    process.expect("New Scratch");
+    process.click_label("[Menu]", 1);
+    process.click_label_until("Open Remote…", "Pick an SSH server");
+    process.expect("ede target");
+    process.send(b"\r");
+    process.expect("SSH: web1 · New server");
+    process.click_label("[Accept and Connect]", 1);
+    process.expect(&format!("Server web1  {}@127.0.0.1", user()));
+    process.expect("[Change]");
+    process.click_label("Path ", 1);
+    process.send(b"\x01");
+    process.send(notes.display().to_string().as_bytes());
+    process.expect("notes.txt");
+    process.send(b"\r");
+    process.expect("Opened notes.txt in a new Session on web1");
+    process.expect("[Session 1 @ web1]");
+    process.send(b"more ");
+    process.expect("more one");
+    process.send(b"\x13");
+    process.expect("Saved notes.txt to web1");
+    assert_eq!(fs::read(&notes).unwrap(), b"more one\n");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+    server.wait_until_idle();
+    desk.wait_for_ssh();
+}
+
+/// Check C19 of server files: a launch with addresses. The questions of `ssh`
+/// come over the empty session, and a bad address starts nothing.
+#[test]
+fn ssh_addresses_open_at_launch() {
+    let Some(server) = Server::plain() else {
+        return;
+    };
+    let desk = Desk::real(&server);
+    let mut addresses = Vec::new();
+    for (name, text) in [("one.md", "# one"), ("two.txt", "two")] {
+        let path = server.path(name);
+        fs::write(&path, text).unwrap();
+        addresses.push(format!(
+            "ssh://web1{}",
+            path.canonicalize().unwrap().display()
+        ));
+    }
+    let mut process = desk.start(&["README.md", &addresses[0]]);
+    process.expect("ede: files on this computer and on web1 cannot be opened together");
+    assert_eq!(process.wait().code(), Some(2));
+    assert!(!desk.path("pids").exists());
+
+    let mut process = desk.start(&[&addresses[0], &addresses[1]]);
+    process.expect("SSH: web1 · New server");
+    process.click_label("[Accept and Connect]", 1);
+    process.expect("[Session 1 @ web1]");
+    process.expect("two.txt ×");
+    process.expect("1 # one");
+    // It is highlighted like any other file.
+    crate::syntax_color(&mut process, 2, 2, vt100::Color::Idx(13));
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+    server.wait_until_idle();
+    desk.wait_for_ssh();
 }

@@ -10,6 +10,7 @@ use super::{
 };
 use crate::document::{Format, Newline};
 use crate::recovery::{Id, View, invalid};
+use crate::ssh::address::{Kind, Server};
 use std::{
     fs::File,
     io::{self, BufReader, Read, Seek, SeekFrom, Write},
@@ -30,6 +31,9 @@ const FOLDER_LAYOUT: u8 = 2;
 /// so they are written only for a session that uses pins or groups.
 const GROUP_LAYOUT: u8 = 1;
 const PLACED_LAYOUT: u8 = 1;
+/// Layout of the record of a session on a server (kind 7), introduced in 0.5.0.
+/// Older versions refuse a catalog that has one.
+const SERVER_LAYOUT: u8 = 1;
 
 /// The error for a catalog that ends too early, or whose bytes are not what was
 /// written. It is refused and left as it is: only a whole, synchronized base
@@ -163,10 +167,13 @@ pub(super) fn write_record(output: &mut impl Write, record: Record) -> io::Resul
         Record::Session(session) => {
             // Ordinary sessions keep kind 1 so 0.2.x can still read a profile
             // without folder sessions. Kind 4 (introduced in 0.3.0) adds a
-            // layout version and the folder fields after the common ones.
-            bytes.byte(if session.folder.is_some() { 4 } else { 1 });
-            if session.folder.is_some() {
-                bytes.byte(FOLDER_LAYOUT);
+            // layout version and the folder fields after the common ones, and
+            // kind 7 those of a server.
+            match (&session.folder, &session.server) {
+                (None, None) => bytes.byte(1),
+                (Some(_), None) => bytes.0.extend([4, FOLDER_LAYOUT]),
+                (None, Some(_)) => bytes.0.extend([7, SERVER_LAYOUT]),
+                (Some(_), Some(_)) => return Err(invalid("A folder session is on this computer")),
             }
             bytes.id(session.id);
             bytes.word(session.ordinal);
@@ -186,6 +193,16 @@ pub(super) fn write_record(output: &mut impl Write, record: Record) -> io::Resul
                 for path in panel.expanded {
                     bytes.bytes(path.as_os_str().as_bytes())?;
                 }
+            }
+            if let Some(server) = session.server {
+                bytes.string(server.name)?;
+                bytes.string(server.user.unwrap_or_default())?;
+                bytes.word(server.port.unwrap_or(0).into());
+                bytes.byte(match server.kind {
+                    Kind::Target => 1,
+                    Kind::Host => 2,
+                    Kind::Other => 3,
+                });
             }
         }
         Record::Tab(tab) => {
@@ -232,10 +249,13 @@ pub(super) fn write_record(output: &mut impl Write, record: Record) -> io::Resul
 
 fn decode(mut data: &[u8]) -> io::Result<Record> {
     let record = match data.byte()? {
-        kind @ (1 | 4) => {
-            let layout = if kind == 4 { data.byte()? } else { 0 };
+        kind @ (1 | 4 | 7) => {
+            let layout = if kind == 1 { 0 } else { data.byte()? };
             if kind == 4 && !(1..=FOLDER_LAYOUT).contains(&layout) {
                 return Err(invalid("Unknown folder session layout"));
+            }
+            if kind == 7 && layout != SERVER_LAYOUT {
+                return Err(invalid("Unknown server session layout"));
             }
             let mut session = Session {
                 id: data.id()?,
@@ -245,7 +265,15 @@ fn decode(mut data: &[u8]) -> io::Result<Record> {
                 membership: data.word()?,
                 focus: data.optional_id()?,
                 folder: None,
+                server: None,
             };
+            if kind == 7 {
+                let server = decode_server(&mut data)?;
+                if !server.is_valid() || session.ordinal == 0 {
+                    return Err(invalid("Invalid server session"));
+                }
+                session.server = Some(server);
+            }
             if kind == 4 {
                 let root = PathBuf::from(std::ffi::OsString::from_vec(data.field()?.to_vec()));
                 if !root.is_absolute() || session.ordinal == 0 {
@@ -533,6 +561,25 @@ impl Encoder {
     }
 }
 
+/// Read the fields of a session record that are about its server.
+fn decode_server(data: &mut &[u8]) -> io::Result<Server> {
+    Ok(Server {
+        name: data.string()?,
+        user: Some(data.string()?).filter(|user| !user.is_empty()),
+        port: match u16::try_from(data.word()?) {
+            Ok(0) => None,
+            Ok(port) => Some(port),
+            Err(_) => return Err(invalid("Invalid server session")),
+        },
+        kind: match data.byte()? {
+            1 => Kind::Target,
+            2 => Kind::Host,
+            3 => Kind::Other,
+            _ => return Err(invalid("Invalid server session")),
+        },
+    })
+}
+
 /// Read the side panel fields of a layout 2 folder session record.
 fn decode_panel(data: &mut &[u8]) -> io::Result<FolderPanel> {
     let width = u16::try_from(data.word()?).map_err(|_| invalid("Invalid folder panel width"))?;
@@ -748,6 +795,69 @@ mod tests {
             membership: 4,
             focus: Some(Id(5)),
             folder,
+            server: None,
+        }
+    }
+
+    /// C17: a session on a server keeps what was typed and what the name was.
+    #[test]
+    fn server_sessions_round_trip() {
+        for (user, port, kind) in [
+            (None, None, Kind::Target),
+            (Some("rt@corp"), Some(2222), Kind::Host),
+            (Some("rt"), None, Kind::Other),
+            (None, Some(65_535), Kind::Other),
+        ] {
+            let server = Server {
+                name: "web1".into(),
+                user: user.map(str::to_owned),
+                port,
+                kind,
+            };
+            let row = Session {
+                server: Some(server),
+                ..session(None)
+            };
+            let bytes = encode(row.clone());
+            assert_eq!(bytes[4..6], [7, SERVER_LAYOUT]);
+            assert_eq!(decode(&bytes[4..]).unwrap(), Record::Session(row));
+        }
+        let mut both = session(Some(Folder::default()));
+        both.server = Some(Server::picked("web1", Kind::Target));
+        assert!(write_record(&mut Vec::new(), Record::Session(both)).is_err());
+    }
+
+    /// What the audit refuses about a server's session.
+    #[test]
+    fn a_server_session_without_a_usable_server_is_refused() {
+        let good = Session {
+            server: Some(Server::picked("web1", Kind::Target)),
+            ..session(None)
+        };
+        let with = |change: &dyn Fn(&mut Session)| {
+            let mut row = good.clone();
+            change(&mut row);
+            let error = decode(&encode(row)[4..]).unwrap_err();
+            assert_eq!(error.to_string(), "Invalid server session");
+        };
+        for name in ["", "-oProxyCommand=x", "a b", "a\nb"] {
+            with(&|row| row.server.as_mut().unwrap().name = name.into());
+        }
+        with(&|row| row.server.as_mut().unwrap().user = Some("-l".into()));
+        with(&|row| row.ordinal = 0);
+
+        let bytes = encode(good);
+        let end = bytes.len();
+        for (at, value, message) in [
+            (5, 2, "Unknown server session layout"),
+            (end - 1, 0, "Invalid server session"),
+            (end - 1, 4, "Invalid server session"),
+            (end - 2, 1, "Invalid server session"),
+        ] {
+            let mut bytes = bytes.clone();
+            bytes[at] = value;
+            let error = decode(&bytes[4..]).unwrap_err();
+            assert_eq!(error.to_string(), message);
         }
     }
 
@@ -899,6 +1009,7 @@ mod tests {
                 membership: 2,
                 focus,
                 folder,
+                server: None,
             })
         };
         let folder = Folder {

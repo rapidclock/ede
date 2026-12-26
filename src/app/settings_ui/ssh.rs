@@ -635,6 +635,18 @@ impl Pane {
     }
 }
 
+/// The address of a target, and whether the ssh config has a host of its name.
+pub(crate) fn target_text(target: &Target, hosts: &[Host]) -> String {
+    let mut text = target.address();
+    if hosts.iter().any(|host| host.name == target.name) {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str("· also in ssh config");
+    }
+    text
+}
+
 /// The options on the page `view`: the Global ones, or those of its target.
 fn options_of(revision: &Revision, view: View) -> Option<&Options> {
     match view {
@@ -1281,14 +1293,7 @@ impl Draft {
                 let Some(target) = self.revision.ssh.targets.get(index) else {
                     return Cells::default();
                 };
-                let mut text = target.address();
-                if self.ssh.hosts.iter().any(|host| host.name == target.name) {
-                    if !text.is_empty() {
-                        text.push(' ');
-                    }
-                    text.push_str("· also in ssh config");
-                }
-                set(&target.name, &text)
+                set(&target.name, &target_text(target, &self.ssh.hosts))
             }
             Spot::Host(index) => match self.ssh.hosts.get(index) {
                 Some(host) => set(&host.name, &host.address()),

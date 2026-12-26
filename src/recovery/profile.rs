@@ -5,6 +5,7 @@ use super::{
     Id, Options,
     catalog::registry::{Change, ChangeStatus, DeadStream, FileBatch, ObjectWriter, Registry},
 };
+use crate::ssh::address::Server;
 use std::{
     collections::HashSet,
     io,
@@ -140,8 +141,13 @@ pub(crate) fn create_session(
     registry: &mut Registry,
     name: String,
     folder: Option<PathBuf>,
+    server: Option<Server>,
 ) -> io::Result<Id> {
-    let change = Change::Create { name, folder };
+    let change = Change::Create {
+        name,
+        folder,
+        server,
+    };
     let (generation, _) = transact_made(registry, Id::fresh()?, change)?;
     registry.created_at(generation)
 }

@@ -13,7 +13,7 @@ pub(crate) use shortcuts::group_label;
 use shortcuts::{Category, command_label};
 mod ssh;
 mod test_login;
-pub(crate) use ssh::{Cell, Row, RowState, Spot, SshPage, WIDE};
+pub(crate) use ssh::{Cell, Row, RowState, Spot, SshPage, WIDE, target_text};
 use ssh::{Edit, Pane};
 
 /// One general (non-shortcut) row of the Settings list.
@@ -2809,7 +2809,7 @@ mod tests {
             (Section::Recovery, "Checkpoint interval"),
             (Section::Remote, "HTTP · On"),
             (Section::Remote, "HTTPS · On"),
-            (Section::Remote, "Open remote files · Off"),
+            (Section::Remote, "Open HTTP(S) addresses · Off"),
             (Section::Remote, "Follow redirects · On"),
             (Section::Remote, "Max redirects 5"),
             (Section::Remote, "Redirects may leave allowed domains · Off"),

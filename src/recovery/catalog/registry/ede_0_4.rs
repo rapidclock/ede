@@ -20,6 +20,8 @@ use std::{
     path::Path,
 };
 
+mod records;
+
 /// The groups that still have a tab once `update` is applied.
 fn occupied_groups(update: &Update, rows: &[Record]) -> HashSet<Id> {
     let mut occupied = HashSet::new();
@@ -152,7 +154,13 @@ impl Reader {
         self.bytes_remaining -= length as u64 + 4;
         let mut buffer = vec![0; length];
         self.input.read_exact(&mut buffer).map_err(truncated)?;
-        codec::read_payload(&buffer)
+        records::decode(&buffer).map_err(|error| {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                invalid("Invalid session record")
+            } else {
+                error
+            }
+        })
     }
 }
 

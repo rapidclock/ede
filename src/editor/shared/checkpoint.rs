@@ -1026,7 +1026,7 @@ mod tests {
         local.action(Action::Save(Some(path.clone()))).unwrap();
         local.action(Action::Insert(" and more".into())).unwrap();
         pump(&mut local, |local| {
-            local.saving.is_none() && local.completed_save.is_none()
+            local.saving.is_none() && local.completed_saves.is_empty()
         });
         assert!(fail.is_over());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "text");

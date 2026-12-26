@@ -1,10 +1,27 @@
 //! Periodic observations, private-generation preparation, and short guarded refresh handoffs.
+//!
+//! The files of this computer and those of servers are looked after apart, each
+//! by a [`Monitor`], so that a server that takes its time holds up nothing else.
+//! Of the files of servers, only the one on screen is looked at.
 
 use super::*;
+use crate::ssh::{connections::State, files::Files};
 use std::{io, time::Instant};
 
-/// What the row says until a clean tab has its file's new contents.
-const REFRESHING: &str = "Changed on disk; refreshing";
+/// What the row says until a clean tab has its file's new contents. `place` is
+/// "disk" or the name of the server.
+fn refreshing(place: &str) -> String {
+    format!("Changed on {place}; refreshing")
+}
+
+fn is_refreshing(warning: &str) -> bool {
+    warning.starts_with("Changed on ") && warning.ends_with("; refreshing")
+}
+
+/// How often the files of this computer are looked at, and the one of a server
+/// that is on screen.
+const EVERY: Duration = Duration::from_secs(1);
+const EVERY_ON_SERVER: Duration = Duration::from_secs(5);
 
 /// Say `warning` about the file of `screen` in the row, also when another
 /// message has taken its place. Only what differs from the warning `before` is
@@ -13,7 +30,7 @@ fn warn(screen: &mut Screen, warning: &str, before: Option<&str>) {
     if screen.message == warning {
         return;
     }
-    if warning == REFRESHING || before == Some(warning) {
+    if is_refreshing(warning) || before == Some(warning) {
         screen.report_routine(warning);
     } else {
         screen.report_news(warning);
@@ -38,6 +55,9 @@ pub(super) struct Target {
     pub(super) tab: TabId,
     document: DocumentId,
     path: PathBuf,
+    /// Those of the server where the file is. `None` for a file of this
+    /// computer.
+    files: Option<Files>,
     /// The version of the file that the tab had when it asked.
     known: Option<document::FileObservation>,
 }
@@ -50,9 +70,9 @@ impl TabState {
             warning, uncertain, ..
         } = std::mem::take(&mut self.watch);
         self.watch.uncertain = uncertain;
-        if warning.as_deref() != Some(REFRESHING) {
+        if !warning.as_deref().is_some_and(is_refreshing) {
             self.watch.warning = warning;
-        } else if self.screen.message == REFRESHING {
+        } else if is_refreshing(&self.screen.message) {
             self.screen.message = READY.into();
         }
     }
@@ -104,6 +124,12 @@ struct Preparing {
 
 /// One metadata worker and one preparation/mapping worker, with bounded retained state.
 pub(super) struct Monitor {
+    /// Whether it looks after the files of servers.
+    on_server: bool,
+    /// Ends the look that goes on.
+    cancel: Cancellation,
+    /// The tab that was on screen at the last look.
+    shown: Option<TabId>,
     sender: Option<SyncSender<Vec<Target>>>,
     inbox: Receiver<Vec<Observation>>,
     worker: Option<JoinHandle<()>>,
@@ -116,7 +142,9 @@ pub(super) struct Monitor {
 }
 
 impl Monitor {
-    pub(super) fn new(permit: document::Permit) -> io::Result<Self> {
+    pub(super) fn new(permit: document::Permit, on_server: bool) -> io::Result<Self> {
+        let cancel = Cancellation::default();
+        let running = cancel.clone();
         let (sender, receiver) = mpsc::sync_channel::<Vec<Target>>(1);
         let (outbox, inbox) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
@@ -125,10 +153,17 @@ impl Monitor {
                 for targets in receiver {
                     let observations = targets
                         .into_iter()
-                        .map(|target| {
-                            let result =
-                                document::observe(&target.path).map_err(|error| error.to_string());
-                            Observation { target, result }
+                        .filter_map(|target| {
+                            let result = match &target.files {
+                                None => document::observe(&target.path),
+                                Some(files) => document::observe_on(files, &target.path, &running),
+                            };
+                            // That says nothing about the file.
+                            if let Err(Error::Disconnected | Error::Cancelled) = result {
+                                return None;
+                            }
+                            let result = result.map_err(|error| error.to_string());
+                            Some(Observation { target, result })
                         })
                         .collect();
                     if outbox.send(observations).is_err() {
@@ -137,6 +172,9 @@ impl Monitor {
                 }
             })?;
         Ok(Self {
+            on_server,
+            cancel,
+            shown: None,
             sender: Some(sender),
             inbox,
             worker: Some(worker),
@@ -151,6 +189,7 @@ impl Monitor {
     /// Join only on coordinator shutdown, after terminal restoration can proceed independently.
     pub(super) fn shutdown(mut self) {
         self.sender.take();
+        self.cancel.cancel();
         if let Some(mut preparing) = self.preparing.take() {
             preparing.cancel.cancel();
             if let Some(worker) = preparing.worker.take() {
@@ -167,6 +206,7 @@ impl Monitor {
 impl Drop for Monitor {
     fn drop(&mut self) {
         self.sender.take();
+        self.cancel.cancel();
         if let Some(preparing) = &self.preparing {
             preparing.cancel.cancel();
         }
@@ -209,15 +249,31 @@ pub(super) fn map_view(
 impl Coordinator {
     /// Look at the files of the tabs without waiting for the next turn.
     pub(super) fn look_at_file_now(&mut self) {
-        if let Some(monitor) = &mut self.monitor {
+        let monitors = [&mut self.monitor, &mut self.server_monitor];
+        for monitor in monitors.into_iter().flatten() {
             monitor.due = Instant::now();
         }
+    }
+
+    /// Where the file of `tab` is: "disk", or the name of the server.
+    fn place_of(&self, tab: TabId) -> String {
+        let server = self.file_server(tab);
+        server.map_or_else(|| "disk".into(), |server| server.name.clone())
     }
 
     /// The files to look for changes in. Those of tabs that rest are looked at
     /// when the tabs are needed again.
     pub(super) fn watched_files(&self) -> Vec<Target> {
-        let watched = self.tabs_in_use().into_iter().filter_map(|tab| {
+        self.watched(self.tabs_in_use(), false)
+    }
+
+    /// The file of a server that is on screen, if ede is connected to it.
+    pub(super) fn watched_server_file(&self) -> Vec<Target> {
+        self.watched(self.tab.screen.tab.into_iter().collect(), true)
+    }
+
+    fn watched(&self, tabs: Vec<TabId>, on_server: bool) -> Vec<Target> {
+        let watched = tabs.into_iter().filter_map(|tab| {
             let state = self.state(tab)?;
             if state.rest != super::session::Rest::Awake
                 || state.screen.loading
@@ -226,8 +282,18 @@ impl Coordinator {
             {
                 return None;
             }
+            let files = match self.file_server(tab) {
+                None if on_server => return None,
+                None => None,
+                Some(_) if !on_server => return None,
+                Some(server) => match self.servers.state(&server) {
+                    State::LoggedIn(files, _) => Some(files),
+                    _ => return None,
+                },
+            };
             Some(Target {
                 tab,
+                files,
                 document: state.screen.document?,
                 path: state.screen.path.clone()?,
                 known: state.known_file(),
@@ -238,18 +304,18 @@ impl Coordinator {
 
     /// Whether the new contents of the tab's file are being prepared.
     pub(super) fn refreshing(&self, tab: TabId) -> bool {
-        let preparing = self.monitor.as_ref().and_then(|m| m.preparing.as_ref());
-        preparing.is_some_and(|preparing| preparing.tab == tab)
+        self.preparing(tab).is_some()
+    }
+
+    fn preparing(&self, tab: TabId) -> Option<&Preparing> {
+        let monitors = [&self.monitor, &self.server_monitor].into_iter().flatten();
+        let mut preparing = monitors.filter_map(|monitor| monitor.preparing.as_ref());
+        preparing.find(|preparing| preparing.tab == tab)
     }
 
     /// Background readers own old immutable generations, so cancellation never waits on their I/O.
     pub(super) fn yield_refresh_for_edit(&mut self, tab: TabId) -> Result<(), Error> {
-        if let Some(preparing) = self
-            .monitor
-            .as_ref()
-            .and_then(|monitor| monitor.preparing.as_ref())
-            .filter(|preparing| preparing.tab == tab)
-        {
+        if let Some(preparing) = self.preparing(tab) {
             preparing.cancel.cancel();
         }
         Ok(())
@@ -270,9 +336,7 @@ impl Coordinator {
         }
         state.watch.retry = None;
         state.watch.failures = 0;
-        if let Some(monitor) = &mut self.monitor {
-            monitor.due = Instant::now();
-        }
+        self.look_at_file_now();
         Ok(())
     }
 
@@ -290,10 +354,7 @@ impl Coordinator {
                 && state.watch.observed.as_ref() == Some(&preparing.observation)
                 && !self.view_cancel.receiving_for(preparing.tab)
         }) && !self.saves.iter().any(|save| save.tab == preparing.tab)
-            && !self
-                .saving
-                .as_ref()
-                .is_some_and(|save| save.intent.tab == preparing.tab)
+            && !self.saving_for(preparing.tab)
     }
 
     pub(super) fn refresh_view(&self, tab: TabId) -> Result<RefreshView, Error> {
@@ -325,330 +386,352 @@ impl Coordinator {
 
     /// Observe and prepare without letting filesystem work occupy the interactive coordinator.
     pub(super) fn poll_refreshes(&mut self) -> Result<bool, Error> {
-        let Some(mut monitor) = self.monitor.take() else {
-            return Ok(false);
-        };
-        let result = (|| {
-            let mut changed = false;
-            if let Ok(observations) = monitor.inbox.try_recv() {
-                monitor.probing = false;
-                for observation in observations {
-                    // A save changes the file before the tab knows the new
-                    // version. What is seen until then, or was seen before a
-                    // save or refresh that has ended, may be its own. What
-                    // still differs is found by the next look.
-                    let tab = observation.target.tab;
-                    if self.saving_for(tab)
-                        || self
-                            .state(tab)
-                            .is_some_and(|state| state.known_file() != observation.target.known)
-                    {
-                        continue;
-                    }
-                    if let Some(preparing) = monitor
-                        .preparing
+        let mut changed = false;
+        if let Some(mut monitor) = self.monitor.take() {
+            let result = self.poll_monitor(&mut monitor);
+            self.monitor = Some(monitor);
+            changed |= result?;
+        }
+        if let Some(mut monitor) = self.server_monitor.take() {
+            let result = self.poll_monitor(&mut monitor);
+            self.server_monitor = Some(monitor);
+            changed |= result?;
+        }
+        Ok(changed)
+    }
+
+    fn poll_monitor(&mut self, monitor: &mut Monitor) -> Result<bool, Error> {
+        let mut changed = false;
+        if let Ok(observations) = monitor.inbox.try_recv() {
+            monitor.probing = false;
+            for observation in observations {
+                // A save changes the file before the tab knows the new
+                // version. What is seen until then, or was seen before a
+                // save or refresh that has ended, may be its own. What
+                // still differs is found by the next look.
+                let tab = observation.target.tab;
+                if self.saving_for(tab)
+                    || self
+                        .state(tab)
+                        .is_some_and(|state| state.known_file() != observation.target.known)
+                {
+                    continue;
+                }
+                if let Some(preparing) = monitor
+                    .preparing
+                    .as_ref()
+                    .filter(|preparing| preparing.tab == observation.target.tab)
+                    && !observation
+                        .result
                         .as_ref()
-                        .filter(|preparing| preparing.tab == observation.target.tab)
-                        && !observation
-                            .result
+                        .is_ok_and(|observed| observed == &preparing.observation)
+                {
+                    preparing.cancel.cancel();
+                }
+                let place = self.place_of(tab);
+                let Some(state) = self.state_mut(observation.target.tab) else {
+                    continue;
+                };
+                if state.screen.document != Some(observation.target.document)
+                    || state.screen.path.as_deref() != Some(&observation.target.path)
+                {
+                    continue;
+                }
+                let watch = &mut state.watch;
+                let before = watch.warning.clone();
+                match observation.result {
+                    Ok(observed)
+                        if state
+                            .info
                             .as_ref()
-                            .is_ok_and(|observed| observed == &preparing.observation)
+                            .and_then(|info| info.file_observation.as_ref())
+                            == Some(&observed) =>
                     {
-                        preparing.cancel.cancel();
-                    }
-                    let Some(state) = self.state_mut(observation.target.tab) else {
-                        continue;
-                    };
-                    if state.screen.document != Some(observation.target.document)
-                        || state.screen.path.as_deref() != Some(&observation.target.path)
-                    {
-                        continue;
-                    }
-                    let watch = &mut state.watch;
-                    let before = watch.warning.clone();
-                    match observation.result {
-                        Ok(observed)
-                            if state
-                                .info
-                                .as_ref()
-                                .and_then(|info| info.file_observation.as_ref())
-                                == Some(&observed) =>
+                        watch.observed = None;
+                        watch.stable = None;
+                        watch.confirmed = false;
+                        watch.retry = None;
+                        watch.failures = 0;
+                        // A recovered file must not keep showing the old warning.
+                        if let Some(warning) = watch.warning.take()
+                            && state.screen.message == warning
                         {
-                            watch.observed = None;
-                            watch.stable = None;
+                            state.screen.message = READY.into();
+                        }
+                    }
+                    Ok(observed) => {
+                        if watch.observed.as_ref() != Some(&observed) {
+                            watch.observed = Some(observed);
+                            watch.stable = Some(Instant::now() + Duration::from_millis(250));
                             watch.confirmed = false;
                             watch.retry = None;
                             watch.failures = 0;
-                            // A recovered file must not keep showing the old warning.
-                            if let Some(warning) = watch.warning.take()
-                                && state.screen.message == warning
-                            {
-                                state.screen.message = READY.into();
-                            }
+                            monitor.due =
+                                monitor.due.min(Instant::now() + Duration::from_millis(250));
+                        } else if watch.stable.is_some_and(|stable| Instant::now() >= stable) {
+                            watch.confirmed = true;
                         }
-                        Ok(observed) => {
-                            if watch.observed.as_ref() != Some(&observed) {
-                                watch.observed = Some(observed);
-                                watch.stable = Some(Instant::now() + Duration::from_millis(250));
-                                watch.confirmed = false;
-                                watch.retry = None;
-                                watch.failures = 0;
-                                monitor.due =
-                                    monitor.due.min(Instant::now() + Duration::from_millis(250));
-                            } else if watch.stable.is_some_and(|stable| Instant::now() >= stable) {
-                                watch.confirmed = true;
-                            }
-                            if state.screen.modified || watch.failures == 0 {
-                                watch.warning = Some(
-                                    if state.screen.modified {
-                                        "Changed on disk; local edits preserved"
-                                    } else {
-                                        REFRESHING
-                                    }
-                                    .into(),
-                                );
-                            }
-                        }
-                        Err(error) => {
-                            watch.warning = Some(format!("File refresh unavailable: {error}"));
-                            watch.confirmed = false;
+                        if state.screen.modified || watch.failures == 0 {
+                            watch.warning = Some(if state.screen.modified {
+                                format!("Changed on {place}; local edits preserved")
+                            } else {
+                                refreshing(&place)
+                            });
                         }
                     }
-                    if let Some(warning) = &watch.warning
-                        && watch.uncertain.as_ref() != Some(&state.screen.message)
-                    {
-                        // A warning that waited is news now.
-                        let before = before.filter(|_| watch.uncertain.take().is_none());
-                        warn(&mut state.screen, warning, before.as_deref());
+                    Err(error) => {
+                        watch.warning = Some(format!("File refresh unavailable: {error}"));
+                        watch.confirmed = false;
                     }
-                    changed = true;
                 }
-            }
-            if let Some(preparing) = &mut monitor.preparing
-                && self.refresh_eligible(preparing)
-                && let Some(progress) = preparing
-                    .progress
-                    .lock()
-                    .ok()
-                    .and_then(|mut slot| slot.take())
-                && let Some(state) = self.state_mut(preparing.tab)
-            {
-                let said = format!(
-                    "Refresh {} {}/{} bytes",
-                    if progress.importing {
-                        "import"
-                    } else {
-                        "preparation"
-                    },
-                    progress.completed,
-                    progress.total
-                );
-                state.screen.report_routine(said.as_str());
-                preparing.said = Some(said);
+                if let Some(warning) = &watch.warning
+                    && watch.uncertain.as_ref() != Some(&state.screen.message)
+                {
+                    // A warning that waited is news now.
+                    let before = before.filter(|_| watch.uncertain.take().is_none());
+                    warn(&mut state.screen, warning, before.as_deref());
+                }
                 changed = true;
             }
-            if monitor.preparing.as_ref().is_some_and(|preparing| {
-                preparing.ready.is_some()
-                    || preparing
-                        .worker
-                        .as_ref()
-                        .is_some_and(JoinHandle::is_finished)
-            }) {
-                let mut preparing = monitor.preparing.take().ok_or(Error::CorruptStorage)?;
-                let (tab, said) = (preparing.tab, preparing.said.clone());
-                let stage = if let Some(ready) = preparing.ready.take() {
-                    Ok(PreparedStage::Root(ready))
+        }
+        if let Some(preparing) = &mut monitor.preparing
+            && self.refresh_eligible(preparing)
+            && let Some(progress) = preparing
+                .progress
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+            && let Some(state) = self.state_mut(preparing.tab)
+        {
+            let said = format!(
+                "Refresh {} {}/{} bytes",
+                if progress.importing {
+                    "import"
                 } else {
-                    preparing
-                        .worker
-                        .take()
-                        .ok_or(Error::CorruptStorage)?
-                        .join()
-                        .unwrap_or(Err(Error::CorruptStorage))
-                };
-                if self.refresh_eligible(&preparing) {
-                    match stage {
-                        Ok(PreparedStage::Root(prepared)) => {
-                            if self
+                    "preparation"
+                },
+                progress.completed,
+                progress.total
+            );
+            state.screen.report_routine(said.as_str());
+            preparing.said = Some(said);
+            changed = true;
+        }
+        if monitor.preparing.as_ref().is_some_and(|preparing| {
+            preparing.ready.is_some()
+                || preparing
+                    .worker
+                    .as_ref()
+                    .is_some_and(JoinHandle::is_finished)
+        }) {
+            let mut preparing = monitor.preparing.take().ok_or(Error::CorruptStorage)?;
+            let (tab, said) = (preparing.tab, preparing.said.clone());
+            let stage = if let Some(ready) = preparing.ready.take() {
+                Ok(PreparedStage::Root(ready))
+            } else {
+                preparing
+                    .worker
+                    .take()
+                    .ok_or(Error::CorruptStorage)?
+                    .join()
+                    .unwrap_or(Err(Error::CorruptStorage))
+            };
+            if self.refresh_eligible(&preparing) {
+                match stage {
+                    Ok(PreparedStage::Root(prepared)) => {
+                        if self
+                            .state(preparing.tab)
+                            .ok_or(Error::Closed)?
+                            .input
+                            .pending
+                            .load(Ordering::Acquire)
+                            != 0
+                        {
+                            preparing.ready = Some(prepared);
+                        } else {
+                            let view = self.refresh_view(preparing.tab)?;
+                            let admitted = self
                                 .state(preparing.tab)
                                 .ok_or(Error::Closed)?
                                 .input
-                                .pending
-                                .load(Ordering::Acquire)
-                                != 0
-                            {
-                                preparing.ready = Some(prepared);
-                            } else {
-                                let view = self.refresh_view(preparing.tab)?;
-                                let admitted = self
-                                    .state(preparing.tab)
-                                    .ok_or(Error::Closed)?
-                                    .input
-                                    .value
-                                    .clone();
-                                let cancel = Cancellation::default()
-                                    .for_epoch(admitted.clone(), view.publication);
-                                let running = cancel.clone();
-                                preparing.cancel = cancel;
-                                preparing.worker = Some(
-                                    thread::Builder::new()
-                                        .name("ede-refresh-view".into())
-                                        .spawn(move || {
-                                            let mut prepared = prepared;
-                                            let view =
-                                                map_view(&mut prepared, view, admitted, &running);
-                                            Ok(PreparedStage::Mapped { prepared, view })
-                                        })?,
-                                );
+                                .value
+                                .clone();
+                            let cancel = Cancellation::default()
+                                .for_epoch(admitted.clone(), view.publication);
+                            let running = cancel.clone();
+                            preparing.cancel = cancel;
+                            preparing.worker = Some(
+                                thread::Builder::new()
+                                    .name("ede-refresh-view".into())
+                                    .spawn(move || {
+                                        let mut prepared = prepared;
+                                        let view =
+                                            map_view(&mut prepared, view, admitted, &running);
+                                        Ok(PreparedStage::Mapped { prepared, view })
+                                    })?,
+                            );
+                        }
+                        monitor.preparing = Some(preparing);
+                    }
+                    Ok(PreparedStage::Mapped { prepared, view }) => match view {
+                        Ok(view)
+                            if self.state(preparing.tab).is_some_and(|state| {
+                                state.input.pending.load(Ordering::Acquire) == 0
+                                    && state.input.value.load(Ordering::Acquire) == view.publication
+                            }) =>
+                        {
+                            if let Err(error) = self.commit_refresh(
+                                preparing.tab,
+                                preparing.document,
+                                prepared,
+                                view,
+                            ) {
+                                self.refresh_failed(preparing.tab, error);
                             }
+                        }
+                        Ok(_) | Err(Error::Cancelled | Error::StaleRevision) => {
+                            preparing.ready = Some(prepared);
                             monitor.preparing = Some(preparing);
                         }
-                        Ok(PreparedStage::Mapped { prepared, view }) => match view {
-                            Ok(view)
-                                if self.state(preparing.tab).is_some_and(|state| {
-                                    state.input.pending.load(Ordering::Acquire) == 0
-                                        && state.input.value.load(Ordering::Acquire)
-                                            == view.publication
-                                }) =>
-                            {
-                                if let Err(error) = self.commit_refresh(
-                                    preparing.tab,
-                                    preparing.document,
-                                    prepared,
-                                    view,
-                                ) {
-                                    self.refresh_failed(preparing.tab, error);
-                                }
-                            }
-                            Ok(_) | Err(Error::Cancelled | Error::StaleRevision) => {
-                                preparing.ready = Some(prepared);
-                                monitor.preparing = Some(preparing);
-                            }
-                            Err(error) => self.refresh_failed(preparing.tab, error),
-                        },
                         Err(error) => self.refresh_failed(preparing.tab, error),
-                    }
-                }
-                // A refresh that was given up leaves no progress in the row.
-                if monitor.preparing.is_none()
-                    && let Some(state) = self.state_mut(tab)
-                    && said.is_some_and(|said| state.screen.message == said)
-                {
-                    match state.watch.warning.clone() {
-                        Some(warning) => state.screen.report_routine(warning),
-                        None => state.screen.message = READY.into(),
-                    }
-                }
-                changed = true;
-            }
-            if !monitor.probing && Instant::now() >= monitor.due {
-                let targets = self.watched_files();
-                if !targets.is_empty() {
-                    monitor
-                        .sender
-                        .as_ref()
-                        .ok_or(Error::Closed)?
-                        .try_send(targets)
-                        .map_err(|_| Error::Busy)?;
-                    monitor.probing = true;
-                }
-                monitor.due = Instant::now() + Duration::from_secs(1);
-            }
-            let tabs = self.tabs_in_use();
-            let loading = |tab: &TabId| self.state(*tab).is_some_and(|state| state.screen.loading);
-            if monitor.preparing.is_none() && self.opening.is_none() && !tabs.iter().any(loading) {
-                let turn = tabs.iter().position(|tab| Some(*tab) == monitor.turn);
-                let (before, after) = tabs.split_at(turn.map_or(0, |last| last + 1));
-                for &tab in after.iter().chain(before) {
-                    let Some(state) = self.state(tab) else {
-                        continue;
-                    };
-                    if state.rest != super::session::Rest::Awake
-                        || !state.watch.confirmed
-                        || state.input.pending.load(Ordering::Acquire) != 0
-                        || self.view_cancel.receiving_for(tab)
-                        || state.screen.modified
-                        || state.pending_edit.is_some()
-                        || state
-                            .watch
-                            .retry
-                            .is_some_and(|retry| Instant::now() < retry)
-                        || self.saves.iter().any(|save| save.tab == tab)
-                        || self
-                            .saving
-                            .as_ref()
-                            .is_some_and(|save| save.intent.tab == tab)
-                    {
-                        continue;
-                    }
-                    let Some(document) = state.screen.document else {
-                        continue;
-                    };
-                    let Some(path) = state.screen.path.clone() else {
-                        continue;
-                    };
-                    let revision = state.info.as_ref().ok_or(Error::Busy)?.revision;
-                    let observation = state.watch.observed.clone().ok_or(Error::Busy)?;
-                    let task = match self.call_background(Request::PrepareRefresh(document)) {
-                        Ok(Response::RefreshTask(task)) => {
-                            (*task).expect_observation(observation.clone())
-                        }
-                        Err(
-                            Error::Busy
-                            | Error::Cancelled
-                            | Error::StaleRevision
-                            | Error::SaveConflict,
-                        ) => continue,
-                        Err(error) => {
-                            self.refresh_failed(tab, error);
-                            continue;
-                        }
-                        _ => return Err(Error::CorruptStorage),
-                    };
-                    let cancel = Cancellation::default();
-                    let running = cancel.clone();
-                    let progress = Arc::new(Mutex::new(None));
-                    let updates = progress.clone();
-                    let worker =
-                        thread::Builder::new()
-                            .name("ede-refresh".into())
-                            .spawn(move || {
-                                task.run_with_progress(&running, |progress| {
-                                    if let Ok(mut slot) = updates.lock() {
-                                        *slot = Some(progress);
-                                    }
-                                })
-                                .map(PreparedStage::Root)
-                            })?;
-                    monitor.preparing = Some(Preparing {
-                        tab,
-                        document,
-                        path,
-                        revision,
-                        observation,
-                        cancel,
-                        worker: Some(worker),
-                        ready: None,
-                        progress,
-                        said: None,
-                    });
-                    monitor.turn = Some(tab);
-                    break;
+                    },
+                    Err(error) => self.refresh_failed(preparing.tab, error),
                 }
             }
-            if self
-                .tab
-                .view_retry
-                .is_some_and(|retry| Instant::now() >= retry)
-                && self.tab.input.pending.load(Ordering::Acquire) == 0
+            // A refresh that was given up leaves no progress in the row.
+            if monitor.preparing.is_none()
+                && let Some(state) = self.state_mut(tab)
+                && said.is_some_and(|said| state.screen.message == said)
             {
-                self.render_refreshed();
-                changed = true;
+                match state.watch.warning.clone() {
+                    Some(warning) => state.screen.report_routine(warning),
+                    None => state.screen.message = READY.into(),
+                }
             }
-            Ok(changed)
-        })();
-        self.monitor = Some(monitor);
-        result
+            changed = true;
+        }
+        if monitor.on_server && monitor.shown != self.tab.screen.tab {
+            monitor.shown = self.tab.screen.tab;
+            monitor.due = Instant::now();
+        }
+        if !monitor.probing && Instant::now() >= monitor.due {
+            let targets = if monitor.on_server {
+                self.watched_server_file()
+            } else {
+                self.watched_files()
+            };
+            if !targets.is_empty() {
+                monitor
+                    .sender
+                    .as_ref()
+                    .ok_or(Error::Closed)?
+                    .try_send(targets)
+                    .map_err(|_| Error::Busy)?;
+                monitor.probing = true;
+            }
+            let every = if monitor.on_server {
+                EVERY_ON_SERVER
+            } else {
+                EVERY
+            };
+            monitor.due = Instant::now() + every;
+        }
+        let mut tabs = self.tabs_in_use();
+        tabs.retain(|tab| {
+            let on_server = self.file_server(*tab).is_some();
+            on_server == monitor.on_server && (!on_server || Some(*tab) == self.tab.screen.tab)
+        });
+        let loading = |tab: &TabId| self.state(*tab).is_some_and(|state| state.screen.loading);
+        if monitor.preparing.is_none() && self.opening.is_none() && !tabs.iter().any(loading) {
+            let turn = tabs.iter().position(|tab| Some(*tab) == monitor.turn);
+            let (before, after) = tabs.split_at(turn.map_or(0, |last| last + 1));
+            for &tab in after.iter().chain(before) {
+                let Some(state) = self.state(tab) else {
+                    continue;
+                };
+                if state.rest != super::session::Rest::Awake
+                    || !state.watch.confirmed
+                    || state.input.pending.load(Ordering::Acquire) != 0
+                    || self.view_cancel.receiving_for(tab)
+                    || state.screen.modified
+                    || state.pending_edit.is_some()
+                    || state
+                        .watch
+                        .retry
+                        .is_some_and(|retry| Instant::now() < retry)
+                    || self.saves.iter().any(|save| save.tab == tab)
+                    || self.saving_for(tab)
+                {
+                    continue;
+                }
+                let Some(document) = state.screen.document else {
+                    continue;
+                };
+                let Some(path) = state.screen.path.clone() else {
+                    continue;
+                };
+                let files = match self.file_server(tab).map(|on| self.servers.state(&on)) {
+                    None => None,
+                    Some(State::LoggedIn(files, _)) => Some(files),
+                    Some(_) => continue,
+                };
+                let revision = state.info.as_ref().ok_or(Error::Busy)?.revision;
+                let observation = state.watch.observed.clone().ok_or(Error::Busy)?;
+                let task = match self.call_background(Request::PrepareRefresh(document)) {
+                    Ok(Response::RefreshTask(task)) => {
+                        let task = (*task).expect_observation(observation.clone());
+                        task.on_server(files)
+                    }
+                    Err(
+                        Error::Busy | Error::Cancelled | Error::StaleRevision | Error::SaveConflict,
+                    ) => continue,
+                    Err(error) => {
+                        self.refresh_failed(tab, error);
+                        continue;
+                    }
+                    _ => return Err(Error::CorruptStorage),
+                };
+                let cancel = Cancellation::default();
+                let running = cancel.clone();
+                let progress = Arc::new(Mutex::new(None));
+                let updates = progress.clone();
+                let worker =
+                    thread::Builder::new()
+                        .name("ede-refresh".into())
+                        .spawn(move || {
+                            task.run_with_progress(&running, |progress| {
+                                if let Ok(mut slot) = updates.lock() {
+                                    *slot = Some(progress);
+                                }
+                            })
+                            .map(PreparedStage::Root)
+                        })?;
+                monitor.preparing = Some(Preparing {
+                    tab,
+                    document,
+                    path,
+                    revision,
+                    observation,
+                    cancel,
+                    worker: Some(worker),
+                    ready: None,
+                    progress,
+                    said: None,
+                });
+                monitor.turn = Some(tab);
+                break;
+            }
+        }
+        if self
+            .tab
+            .view_retry
+            .is_some_and(|retry| Instant::now() >= retry)
+            && self.tab.input.pending.load(Ordering::Acquire) == 0
+        {
+            self.render_refreshed();
+            changed = true;
+        }
+        Ok(changed)
     }
 
     /// The owner returns exact prepared metadata; all coordinator updates are infallible.
@@ -673,6 +756,8 @@ impl Coordinator {
             Response::Refreshed(report) => report,
             _ => return Err(Error::CorruptStorage),
         };
+        let server = self.file_server(tab).map(|server| server.name.clone());
+        let place = self.place_of(tab);
         let state = self.state_mut(tab).ok_or(Error::Closed)?;
         state.apply_info(report.info);
         let before = state.selections();
@@ -689,9 +774,13 @@ impl Coordinator {
         state.screen.view = None;
         if report.undo_reset {
             state.screen.message =
-                "Refreshed from disk; previous contents exceeded the undo limit".into();
+                format!("Refreshed from {place}; previous contents exceeded the undo limit");
         } else if report.changed {
-            state.screen.report_routine("Refreshed from disk");
+            let message = format!("Refreshed from {place}");
+            state.screen.report_routine(message);
+        } else if let Some(server) = server {
+            let message = format!("The file on {server} has the same text");
+            state.screen.report_routine(message);
         } else {
             state.screen.report_routine("Disk baseline updated");
         }
@@ -754,6 +843,8 @@ mod tests {
 
     use super::*;
     use crate::editor::recovery::tests::{coordinator, shutdown};
+
+    const REFRESHING: &str = "Changed on disk; refreshing";
 
     /// F02: input in B cannot indefinitely defer an inactive clean A's refresh.
     #[test]
@@ -986,6 +1077,7 @@ mod tests {
                     tab,
                     document: worker.tab.screen.document.unwrap(),
                     path: path.clone(),
+                    files: None,
                     known: Some(before.clone()),
                 },
                 result: Ok(before),
@@ -1376,6 +1468,7 @@ mod tests {
                     tab,
                     document,
                     path: path.clone(),
+                    files: None,
                     known: worker.tab.known_file(),
                 },
                 result: Ok(document::observe(&path).unwrap()),
@@ -1423,6 +1516,7 @@ mod tests {
                     tab: worker.tab.screen.tab.unwrap(),
                     document: worker.document().unwrap(),
                     path: path.clone(),
+                    files: None,
                     known: worker.tab.known_file(),
                 };
                 let result = Ok(document::observe(&path).unwrap());

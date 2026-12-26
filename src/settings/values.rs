@@ -195,7 +195,7 @@ impl Flag {
     /// Row label in Settings.
     pub const fn label(self) -> &'static str {
         match self {
-            Self::RemoteEnabled => "Open remote files",
+            Self::RemoteEnabled => "Open HTTP(S) addresses",
             Self::Http => "HTTP",
             Self::Https => "HTTPS",
             Self::FollowRedirects => "Follow redirects",

@@ -29,6 +29,7 @@ use unicode_width::UnicodeWidthStr;
 mod folder;
 pub(crate) use folder::FolderLayout;
 mod groups;
+mod open_remote;
 mod question;
 mod search;
 mod ssh;
@@ -47,6 +48,8 @@ const PICKER_ERROR_STYLE: Style = Style::new().fg(Color::LightYellow).bg(Color::
 const PICKER_RULED_HEIGHT: u16 = 7;
 /// Label in front of the file picker's path field.
 const PICKER_PATH_LABEL: &str = "Path ";
+/// Row label before the server that a dialog lists.
+const PICKER_SERVER_LABEL: &str = "Server ";
 /// Link to the previous page, drawn at the left end of the picker's rule.
 const PICKER_PREVIOUS_LINK: &str = "‹ Prev ";
 /// Link to the next page, drawn at the right end of the picker's rule.
@@ -196,6 +199,11 @@ pub(crate) enum Control {
     PickerOpenFolder,
     PickerPrevious,
     PickerNext,
+    /// Goes back from the files of a server to the list of servers.
+    PickerChange,
+    /// The servers of Open Remote.
+    ServerList,
+    ServerRow(usize),
     HelpQuit,
     HelpSuspend,
     HelpClose,
@@ -309,6 +317,7 @@ impl Control {
             | Self::GroupNew
             | Self::GroupName
             | Self::Question(_)
+            | Self::ServerRow(_)
             | Self::PickerRow(_) => None,
             Self::RecoveryRow(_) | Self::RecoveryList => None,
             Self::RetryRefresh => Some(Command::RetryRefresh),
@@ -480,6 +489,8 @@ impl Control {
             Self::PickerOpenFolder => PICKER_OPEN_FOLDER,
             Self::PickerPrevious => "Prev",
             Self::PickerNext => "Next",
+            Self::PickerChange => "Change",
+            Self::ServerList | Self::ServerRow(_) => "",
             Self::Menu => "Menu",
             Self::Quit | Self::HelpQuit => "Quit",
             Self::HelpSuspend => "Suspend",
@@ -608,6 +619,8 @@ pub(crate) struct LayoutSnapshot {
     /// The file picker's separator row between its list and Path field, when
     /// the picker is tall enough to draw one.
     picker_rule: Option<u16>,
+    /// The row that names the server of a file dialog.
+    picker_server: Option<u16>,
     /// The tab strip's window, when the workspace shows one.
     pub(crate) tab_scroll: Option<TabScroll>,
     /// The cells of the rule under the strip that show a group's color.
@@ -772,6 +785,7 @@ impl LayoutSnapshot {
             dialog_button_rows: 1,
             notice_rows: 0,
             picker_rule: None,
+            picker_server: None,
             tab_scroll: None,
             group_rules: Vec::new(),
             folder: None,
@@ -804,7 +818,12 @@ impl LayoutSnapshot {
             Some(Modal::SyntaxTheme { row, .. }) => (14, *row as u64),
             // The box widens with the line count in its title.
             Some(Modal::GoTo(_)) => (2, app.active_line_count().unwrap_or(0)),
-            Some(Modal::OpenUrl(_)) => (23, 0),
+            Some(Modal::OpenRemote(dialog)) => {
+                // The lines of the message push the list down.
+                let mut row = DefaultHasher::new();
+                app.field_error.hash(&mut row);
+                (30, row.finish().rotate_left(16) ^ dialog.highlight as u64)
+            }
             Some(Modal::Confirm(after, _)) => (3, after.target().map_or(0, |tab| tab.0)),
             // The buttons depend on the named tab's state, which can
             // arrive after the dialog opened.
@@ -879,6 +898,7 @@ impl LayoutSnapshot {
         };
         let (picker_revision, picker_request) = match app.surface() {
             Some(Modal::Open(dialog)) => (dialog.revision, dialog.generation),
+            Some(Modal::OpenRemote(dialog)) => (dialog.revision, 0),
             Some(Modal::Recovery(dialog) | Modal::DiscardRecovery(dialog, _)) => {
                 (dialog.revision, dialog.generation)
             }
@@ -1298,21 +1318,7 @@ impl LayoutSnapshot {
                 }
                 result.add(Control::PathCancel, Rect::new(overlay.x + 1, y, 10, 1));
             }
-            Some(Modal::OpenUrl(_)) => {
-                // `URL: ` labels the field on its own row; the notes follow.
-                let label = OPEN_URL_LABEL.width() as u16;
-                result.add(
-                    Control::PathField,
-                    Rect::new(
-                        overlay.x + 1 + label,
-                        overlay.y + 1,
-                        overlay.width.saturating_sub(2 + label),
-                        1,
-                    ),
-                );
-                result.add(Control::PathSubmit, Rect::new(overlay.x + 2, y, 6, 1));
-                result.add(Control::PathCancel, Rect::new(overlay.x + 11, y, 10, 1));
-            }
+            Some(Modal::OpenRemote(dialog)) => result.add_open_remote(app, overlay, dialog),
             Some(Modal::GoTo(_)) => {
                 // Field, then `[Go]` at the right of the field row; `[×]` on
                 // the top border's right end, where Find keeps its own.
@@ -1558,10 +1564,15 @@ impl LayoutSnapshot {
             }
             Some(Modal::Tabs(pane)) => result.add_tabs_pane(overlay, app, pane),
             Some(Modal::Open(dialog)) => {
-                // Rows: border, message, list, [rule], Path, buttons, border.
-                // A box too short for one list row beside the rule drops it.
-                let ruled = overlay.height >= PICKER_RULED_HEIGHT;
-                let rows = overlay.height.saturating_sub(5 + u16::from(ruled));
+                // Rows: border, message, list, [rule], [Server], Path, buttons,
+                // border. A box too short for one list row beside the rule
+                // drops it, and one that is shorter still drops the server.
+                let is_remote = dialog.remote().is_some();
+                let changes = is_remote && dialog.mode == picker::Mode::Open;
+                let server = u16::from(is_remote);
+                let ruled = overlay.height >= PICKER_RULED_HEIGHT + server;
+                let server = server * u16::from(overlay.height >= PICKER_RULED_HEIGHT);
+                let rows = overlay.height.saturating_sub(5 + u16::from(ruled) + server);
                 result.list_rows = rows;
                 let x = overlay.x + 1;
                 let width = overlay.width - 2;
@@ -1580,7 +1591,7 @@ impl LayoutSnapshot {
                 let previous = dialog.page_request(true).is_some();
                 let next = dialog.page_request(false).is_some();
                 if ruled {
-                    let rule = y - 2;
+                    let rule = y - 2 - server;
                     result.picker_rule = Some(rule);
                     let link = PICKER_PREVIOUS_LINK.width() as u16;
                     if previous {
@@ -1594,12 +1605,28 @@ impl LayoutSnapshot {
                         );
                     }
                 }
-                let label = PICKER_PATH_LABEL.width() as u16;
+                // Only what is inside the edges has the padding.
+                let pad = picker_padding(dialog, overlay);
+                let (x, width) = (x + pad, width - 2 * pad);
+                let mut group = Vec::new();
+                if server > 0 {
+                    result.picker_server = Some(y - 2);
+                }
+                let label = picker_label_width(dialog);
                 result.add(
                     Control::PathField,
                     Rect::new(x + label, y - 1, width - label, 1),
                 );
-                let mut group = Vec::new();
+                // After the field, which Tab reaches from the list as it does
+                // in the dialogs for this computer.
+                if changes {
+                    let (control, cells) = button(Control::PickerChange);
+                    if server > 0 {
+                        result.add(control, Rect::new(x + width - cells, y - 2, cells, 1));
+                    } else {
+                        group.push((control, cells));
+                    }
+                }
                 if !ruled && previous {
                     group.push((Control::PickerPrevious, 3));
                 }
@@ -1607,7 +1634,7 @@ impl LayoutSnapshot {
                     group.push((Control::PickerNext, 3));
                 }
                 group.push((Control::PickerOpen, dialog.mode.label().width() as u16 + 2));
-                if dialog.mode == picker::Mode::Open {
+                if dialog.mode == picker::Mode::Open && !is_remote {
                     group.push(button(Control::PickerOpenFolder));
                 }
                 group.push(button(Control::PathCancel));
@@ -2106,6 +2133,7 @@ impl LayoutSnapshot {
             !matches!(
                 control,
                 Control::PickerRow(_)
+                    | Control::ServerRow(_)
                     | Control::TabsRow(_)
                     | Control::SessionRow(_)
                     | Control::GroupRow(_)
@@ -2664,6 +2692,9 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Paragraph::new("Preparing tab view"),
             Rect::new(content.x, content.y, content.width, 1),
         );
+    } else if let Some(lines) = &app.screen.unconnected {
+        let lines: Vec<_> = lines.iter().map(|line| Line::raw(safe(line))).collect();
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), content);
     } else if let Some(preview) = &app.screen.preview {
         let lines = preview.lines().take(usize::from(content.height));
         // The preview starts at the file's first line: number its rows too,
@@ -2928,6 +2959,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Some(Modal::Language { .. }) => &language_title,
             Some(Modal::SyntaxTheme { .. }) => &theme_title,
             Some(Modal::Open(dialog)) => match dialog.mode {
+                Mode::Open if dialog.remote().is_some() => " Open Remote ",
                 Mode::Open => " Open file ",
                 Mode::Follow => " Follow file ",
                 Mode::Save => " Save As (new path) ",
@@ -2936,6 +2968,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                     " Save partial download as (new path) "
                 }
                 Mode::SaveRemote => " Save As (new path) ",
+                Mode::Copy => " Save Copy to This Computer ",
             },
             Some(Modal::Sessions(d)) if d.moving.is_some() => &move_title,
             Some(Modal::Sessions(d)) if d.closing.is_some() => " Move scratches to ",
@@ -2961,7 +2994,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             ) => {
                 unreachable!("draws its own box")
             }
-            Some(Modal::OpenUrl(_)) => " Open Remote File ",
+            Some(Modal::OpenRemote(_)) => " Open Remote ",
             Some(Modal::Confirm(_, Some(_))) => " Destination may have changed ",
             Some(Modal::Confirm(..)) if app.stream_confirmation.is_some() => {
                 " Discard stream history "
@@ -3031,7 +3064,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 | Modal::GoTo(_)
                 | Modal::GroupChooser(_)
                 | Modal::RenameGroup(_)
-                | Modal::OpenUrl(_)
+                | Modal::OpenRemote(_)
                 | Modal::SessionName { .. }
                 | Modal::Open(_)
                 | Modal::Tabs(_)
@@ -3093,7 +3126,15 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                     let id = after.target().or(app.screen.tab);
                     let label = app.tab_path_hint(id).map_or_else(
                         || app.tab_label(id).to_owned(),
-                        |path| tail_cells(path, inner.width.saturating_sub(verb.len() as u16 + 3)),
+                        |path| {
+                            let server = app.tab_server(id);
+                            let server = server.map_or_else(String::new, |server| {
+                                format!(" on {}", safe(&server.name))
+                            });
+                            let room = usize::from(inner.width)
+                                .saturating_sub(verb.len() + 3 + server.width());
+                            tail_cells(path, room as u16) + &server
+                        },
                     );
                     let guidance = if uncertain.is_some() {
                         "A save may have changed the destination. Discard acknowledges this."
@@ -3213,8 +3254,8 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                     Rect::new(inner.x, inner.y + 2, inner.width, 1),
                 );
             }
-        } else if let Some(Modal::OpenUrl(field)) = app.surface() {
-            render_open_url(frame, app, field, inner);
+        } else if let Some(Modal::OpenRemote(dialog)) = app.surface() {
+            open_remote::render(frame, app, layout, dialog, overlay);
         } else {
             let paragraph = if let Some(Modal::SearchDetails(report)) = app.surface() {
                 search::details(report, inner.width)
@@ -3304,8 +3345,17 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                     } else {
                         " "
                     };
+                    let has_changed_key = row.server.as_ref().is_some_and(|server| {
+                        let connections = app.connections.as_ref();
+                        connections.is_some_and(|all| all.has_changed_key(server))
+                    });
+                    let note = if has_changed_key {
+                        " (key changed)"
+                    } else {
+                        ""
+                    };
                     (
-                        format!("{marker} {}", safe(&row.label)),
+                        format!("{marker} {}{note}", safe(&row.label)),
                         index == dialog.highlight,
                     )
                 }),
@@ -3336,13 +3386,22 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 Some((text, focused))
             }
             (Control::PickerRow(index), Some(Modal::Open(dialog))) => {
-                dialog.row(index).map(|row| {
+                dialog.row(index).and_then(|row| {
                     let selected = index == dialog.highlight;
-                    (
-                        format!("{} {}", if selected { ">" } else { " " }, row.label()),
+                    Some((
+                        format!(
+                            "{}{} {}",
+                            " ".repeat(usize::from(picker_padding(dialog, layout.overlay?))),
+                            if selected { ">" } else { " " },
+                            row.label()
+                        ),
                         selected,
-                    )
+                    ))
                 })
+            }
+            (Control::ServerRow(index), Some(Modal::OpenRemote(dialog))) => {
+                open_remote::row_text(dialog, index, target.area)
+                    .map(|text| (text, index == dialog.highlight))
             }
             (Control::LanguageRow(index), Some(Modal::Language { tab, selected, row })) => {
                 Choice::options().nth(index).map(|choice| {
@@ -3416,6 +3475,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Control::Content
                 | Control::PathField
                 | Control::PickerList
+                | Control::ServerList
                 | Control::TabsFilter
                 | Control::TabList
                 | Control::SessionList
@@ -3683,6 +3743,9 @@ fn render_actions(
         Command::ReloadHighlighting | Command::ReloadSettings
             if app.config_location.user_directory().is_none() =>
         {
+            format!("{} (disabled)", command.label())
+        }
+        Command::SaveCopy if app.session_server().is_none() => {
             format!("{} (disabled)", command.label())
         }
         _ => {
@@ -4137,18 +4200,37 @@ fn render_picker_body(
     dialog: &picker::Dialog,
     inner: Rect,
 ) {
+    let overlay = layout.overlay.unwrap_or(inner);
+    let pad = picker_padding(dialog, overlay);
+    let edge = " ".repeat(usize::from(pad));
     let width = inner.width;
+    let cells = width.saturating_sub(2 * pad);
     let message = Rect::new(inner.x, inner.y, width, 1);
     if let Some(error) = &app.field_error {
+        // Without a list there is room for all that `ssh` had to say.
+        let is_empty = dialog.remote().is_some() && dialog.count() == 0;
+        let area = Rect {
+            height: if is_empty { 1 + layout.list_rows } else { 1 },
+            ..message
+        };
+        open_remote::render_message(frame, &safe(error), PICKER_ERROR_STYLE, area, pad);
+    } else if let Some(note) = picker_note(app, dialog, cells) {
         frame.render_widget(
-            Paragraph::new(fit_cells(&safe(error), width)).style(PICKER_ERROR_STYLE),
+            Paragraph::new(format!("{edge}{note}")).style(groups::DIM),
             message,
         );
-    } else if let Some(note) = picker_note(app, dialog, width) {
-        frame.render_widget(
-            Paragraph::new(note).style(Style::default().add_modifier(Modifier::DIM)),
-            message,
-        );
+    }
+    if let Some(remote) = dialog.remote() {
+        let x = inner.x + pad;
+        if dialog.reading && !remote.is_connecting() {
+            let row = Rect::new(x, inner.y + 1, cells, u16::from(layout.list_rows > 0));
+            frame.render_widget(Paragraph::new("Reading…").style(groups::DIM), row);
+        }
+        if let Some(y) = layout.picker_server {
+            let change = layout.target_area(Control::PickerChange);
+            let end = change.map_or(x + cells, |button| button.x - 1);
+            render_server(frame, remote, Rect::new(x, y, end - x, 1));
+        }
     }
     if let Some(rule) = layout.picker_rule {
         frame.render_widget(
@@ -4159,19 +4241,67 @@ fn render_picker_body(
     if let Some(area) = layout.target_area(Control::PathField) {
         frame.render_widget(
             Paragraph::new(PICKER_PATH_LABEL.trim_end()),
-            Rect::new(inner.x, area.y, area.x - inner.x, 1),
+            Rect::new(inner.x + pad, area.y, area.x - inner.x - pad, 1),
         );
         render_picker_field(frame, dialog, app.focus == Some(Control::PathField), area);
     }
 }
 
-/// The picker's non-error note, highest priority first: the native-path
-/// note, the Export extent, the guarded Save target, then `Loading…`.
+/// Blank cells inside the edges of the box: Open and Open Remote have them.
+fn picker_padding(dialog: &picker::Dialog, overlay: Rect) -> u16 {
+    if dialog.mode == Mode::Open {
+        open_remote::padding(overlay)
+    } else {
+        0
+    }
+}
+
+/// `Path ` and `Server ` begin their rows. Both have the same width.
+fn picker_label_width(dialog: &picker::Dialog) -> u16 {
+    if dialog.remote().is_some() {
+        PICKER_SERVER_LABEL.width() as u16
+    } else {
+        PICKER_PATH_LABEL.width() as u16
+    }
+}
+
+/// `Server NAME  USER@HOST[:PORT]`, the address dim.
+fn render_server(frame: &mut Frame<'_>, remote: &picker::Remote, area: Rect) {
+    let name = safe(remote.name());
+    let name = fit_cells(
+        &name,
+        area.width
+            .saturating_sub(PICKER_SERVER_LABEL.width() as u16),
+    );
+    let start = format!("{PICKER_SERVER_LABEL}{name}");
+    let rest = usize::from(area.width).saturating_sub(start.width() + 2);
+    let address = remote.address().map_or_else(String::new, |address| {
+        format!("  {}", fit_cells(&safe(&address), rest as u16))
+    });
+    let line = Line::from(vec![
+        StyledSpan::raw(start),
+        StyledSpan::styled(address, groups::DIM),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+/// The picker's non-error note, highest priority first: the login, the
+/// native-path note, what is missing in the list, the Export extent, the
+/// guarded Save target, what the dialog is for, then `Loading…`.
 fn picker_note(app: &AppState, dialog: &picker::Dialog, width: u16) -> Option<String> {
+    let fit = |text: &str| Some(fit_cells(text, width));
+    if let Some(remote) = dialog.remote()
+        && remote.is_connecting()
+    {
+        return fit(&format!("Connecting to {}…", safe(remote.name())));
+    }
     if dialog.field.native_only {
-        return Some(fit_cells(
-            "Native path. Select row or type to replace.",
-            width,
+        return fit("Native path. Select row or type to replace.");
+    }
+    if let Some(count) = dialog.cut() {
+        let count = crate::text::grouped(count as u64);
+        return fit(&format!(
+            "Showing {count} entries. Type a name to open another."
         ));
     }
     if dialog.mode == Mode::Export {
@@ -4195,12 +4325,28 @@ fn picker_note(app: &AppState, dialog: &picker::Dialog, width: u16) -> Option<St
             || "Save ".to_owned(),
             |progress| format!("{progress}: Save "),
         );
-        return Some(format!(
-            "{prefix}{}",
-            tail_cells(label, width.saturating_sub(prefix.width() as u16))
-        ));
+        // The session on screen can be on another computer than the tab.
+        let suffix = if dialog.remote().is_none() && app.session_server().is_some() {
+            " on this computer"
+        } else {
+            ""
+        };
+        let room = width.saturating_sub((prefix.width() + suffix.width()) as u16);
+        return Some(format!("{prefix}{}{suffix}", tail_cells(label, room)));
     }
-    dialog.loading.then(|| "Loading…".to_owned())
+    if dialog.mode == Mode::Copy {
+        return fit("On this computer. The Tab stays where it is.");
+    }
+    if dialog.remote().is_none() && app.session_server().is_some() {
+        match dialog.mode {
+            Mode::Open => return fit("On this computer. A file opens in a new local Session."),
+            Mode::Follow => {
+                return fit("On this computer. The file is followed in a new local Session.");
+            }
+            _ => {}
+        }
+    }
+    (dialog.loading && !dialog.reading).then(|| "Loading…".to_owned())
 }
 
 /// Render escaped path text with its component colors, selection, and caret,
@@ -4254,9 +4400,6 @@ fn render_text_field(
         frame.set_cursor_position((area.x + caret as u16, area.y));
     }
 }
-
-/// Label in front of the Open Remote File field.
-const OPEN_URL_LABEL: &str = "URL: ";
 
 /// Go To's submit button, at the right of its field row.
 const GO_TO_SUBMIT: &str = "[Go]";
@@ -4321,37 +4464,6 @@ fn render_go_to(
     }
     if let Some(area) = layout.target_area(Control::PathField) {
         render_field(frame, app, field, area);
-    }
-}
-
-/// Draw Open Remote File: the `URL:` row, then two notes, or the validation
-/// error in red where the notes would be.
-fn render_open_url(frame: &mut Frame<'_>, app: &AppState, field: &str, inner: Rect) {
-    let label = OPEN_URL_LABEL.width() as u16;
-    frame.render_widget(
-        Paragraph::new(OPEN_URL_LABEL),
-        Rect::new(inner.x, inner.y, label.min(inner.width), 1),
-    );
-    render_field(
-        frame,
-        app,
-        field,
-        Rect::new(
-            inner.x + label,
-            inner.y,
-            inner.width.saturating_sub(label),
-            1,
-        ),
-    );
-    let row = |offset: u16| Rect::new(inner.x, inner.y + offset, inner.width, 1);
-    if let Some(error) = &app.field_error {
-        frame.render_widget(
-            Paragraph::new(safe(error)).style(Style::default().fg(Color::Red)),
-            row(1),
-        );
-    } else {
-        frame.render_widget(Paragraph::new("Must be http:// or https://."), row(1));
-        frame.render_widget(Paragraph::new("Opens read-only."), row(2));
     }
 }
 
@@ -4795,6 +4907,7 @@ mod tests {
             default: false,
             folder: None,
             folder_error: None,
+            server: None,
             panel: None,
         }
     }
@@ -6339,12 +6452,12 @@ mod tests {
         let rule = overlay_row(&buffer, overlay, overlay.bottom() - 4);
         assert!(rule.chars().all(|c| c == '─'), "{rule:?}");
         let path = overlay_row(&buffer, overlay, overlay.bottom() - 3);
-        assert!(path.starts_with("Path /tmp/project/"), "{path:?}");
+        assert!(path.starts_with(" Path /tmp/project/"), "{path:?}");
         assert!(!path.contains("[Tab]"), "{path:?}");
         let buttons = overlay_row(&buffer, overlay, overlay.bottom() - 2);
-        assert!(buttons.starts_with("[Up] "), "{buttons:?}");
+        assert!(buttons.starts_with(" [Up] "), "{buttons:?}");
         assert!(
-            buttons.ends_with(" [Open] [Open Folder] [Cancel]"),
+            buttons.ends_with(" [Open] [Open Folder] [Cancel] "),
             "{buttons:?}"
         );
         assert_eq!(
@@ -6353,7 +6466,7 @@ mod tests {
         );
         assert_eq!(
             layout.target_area(Control::PathCancel).unwrap().right(),
-            overlay.right() - 1
+            overlay.right() - 2
         );
         assert_eq!(layout.list_rows(), overlay.height - 6);
         assert_eq!(
@@ -6373,7 +6486,7 @@ mod tests {
         let (layout, buffer) = draw(&mut app, WIDE);
         let overlay = layout.overlay.unwrap();
         let y = overlay.y + 1;
-        assert!(overlay_row(&buffer, overlay, y).starts_with("Entry does not exist"));
+        assert!(overlay_row(&buffer, overlay, y).starts_with(" Entry does not exist"));
         for x in [overlay.x + 1, overlay.right() - 2] {
             let cell = &buffer[(x, y)];
             assert_eq!(cell.bg, Color::Red, "{x}");
@@ -6594,48 +6707,6 @@ mod tests {
             let top = line(&buffer, layout.overlay.unwrap().y);
             assert!(top.contains(title), "{top}");
         }
-    }
-
-    /// Open Remote File puts the field on a `URL:` row with two notes under
-    /// it, at the widest and the smallest window; an error takes the notes'
-    /// place in red.
-    #[test]
-    fn open_remote_file_dialog_shows_url_row_and_notes() {
-        for area in [WIDE, Rect::new(0, 0, 40, 8)] {
-            let mut app = AppState::new();
-            app.input(
-                crate::input::Input::Command(crate::command::Command::OpenUrl),
-                &LayoutSnapshot::for_app(area, &app, 1),
-            );
-            assert!(matches!(app.modal, Some(Modal::OpenUrl(_))));
-            let (layout, buffer) = draw(&mut app, area);
-            let overlay = layout.overlay.unwrap();
-            let text = |row: u16| line(&buffer, overlay.y + row);
-            assert!(text(0).contains(" Open Remote File "), "{}", text(0));
-            assert!(text(1).contains("│URL: "), "{}", text(1));
-            let field = layout.target_area(Control::PathField).unwrap();
-            assert_eq!((field.x, field.y), (overlay.x + 6, overlay.y + 1));
-            assert_eq!(field.right(), overlay.right() - 1);
-            assert!(
-                text(2).contains("Must be http:// or https://."),
-                "{}",
-                text(2)
-            );
-            assert!(text(3).contains("Opens read-only."), "{}", text(3));
-            let submit = layout.target_area(Control::PathSubmit).unwrap();
-            assert!(submit.y > overlay.y + 3, "buttons sit below the notes");
-
-            app.field_error = Some("Only http:// and https:// URLs open".into());
-            let (_, buffer) = draw(&mut app, area);
-            let text = |row: u16| line(&buffer, overlay.y + row);
-            assert!(text(2).contains("Only http://"), "{}", text(2));
-            assert_eq!(buffer[(overlay.x + 1, overlay.y + 2)].fg, Color::Red);
-            assert!(!text(3).contains("Opens read-only."), "{}", text(3));
-        }
-        assert_eq!(
-            crate::command::Command::OpenUrl.label(),
-            "Open Remote File…"
-        );
     }
 
     /// A label that changes width rebuilds the layout, so a reused layout

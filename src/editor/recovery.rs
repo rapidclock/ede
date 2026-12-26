@@ -218,7 +218,7 @@ impl Coordinator {
                     .service
                     .reserve_interaction(1 << 20)
                     .map_err(std::io::Error::other)
-                    .and_then(Monitor::new)
+                    .and_then(|permit| Monitor::new(permit, false))
                 {
                     Ok(monitor) => self.monitor = Some(monitor),
                     Err(error) => {

@@ -366,6 +366,7 @@ fn overlapping_allocations_use_distinct_ids_and_current_maximum() {
                             Change::Create {
                                 name: String::new(),
                                 folder: None,
+                                server: None,
                             },
                         )
                         .unwrap()
@@ -396,6 +397,7 @@ fn names_are_trimmed_reserved_and_unique_and_renames_keep_ordinals() {
     let make = |name: &str| Change::Create {
         name: name.into(),
         folder: None,
+        server: None,
     };
     registry
         .change(Id::fresh().unwrap(), make("  Straße  "))
@@ -466,6 +468,7 @@ fn uncertain_receipt_survives_a_peer_commit_and_completes_once() {
     let make = || Change::Create {
         name: String::new(),
         folder: None,
+        server: None,
     };
     for _ in 0..2 {
         let result = owner.change(request, make()).unwrap();
@@ -625,6 +628,7 @@ fn ordinal_overflow_preserves_the_catalog() {
         membership: 2,
         focus: None,
         folder: None,
+        server: None,
     };
     publish(
         &options,
@@ -642,6 +646,7 @@ fn ordinal_overflow_preserves_the_catalog() {
         Change::Create {
             name: String::new(),
             folder: None,
+            server: None,
         },
     );
     assert!(result.unwrap_err().to_string().contains("ordinal overflow"));
@@ -663,6 +668,7 @@ fn move_batch_rechecks_peer_and_checkpoint_before_publication() {
         Change::Create {
             name: String::new(),
             folder: None,
+            server: None,
         },
     )
     .unwrap();
@@ -813,6 +819,7 @@ fn create_folder(registry: &mut Registry, root: &Path) -> Session {
                 Change::Create {
                     name: String::new(),
                     folder: Some(root.into()),
+                    server: None,
                 },
             )
             .unwrap(),
@@ -855,6 +862,7 @@ fn folder_sessions_take_unique_folder_names_and_persist() {
                 Change::Create {
                     name: String::new(),
                     folder: Some("relative".into()),
+                    server: None,
                 },
             )
             .is_err()
@@ -970,6 +978,7 @@ fn in_place_save_claim_blocks_retarget_until_released() {
         Change::Create {
             name: String::new(),
             folder: None,
+            server: None,
         },
     )
     .unwrap();
@@ -1169,6 +1178,7 @@ fn every_kind(options: &Options) -> Vec<u8> {
         panic!("missing default session");
     };
     let folder = Session {
+        server: None,
         id: Id(0x51),
         ordinal: 1,
         created: 2,
@@ -1932,7 +1942,7 @@ fn removing_a_dead_work_folder_holds_nobody_up() {
         .expect("the dead Instance's folder is removed in the background");
     assert!(dead.join("work").exists());
     let created = |registry: &mut Registry, name: &str| {
-        crate::recovery::profile::create_session(registry, name.into(), None).unwrap()
+        crate::recovery::profile::create_session(registry, name.into(), None, None).unwrap()
     };
     in_time("the started Instance", move || {
         created(&mut starting, "from the start");
@@ -1971,7 +1981,7 @@ fn an_ending_instance_removes_its_work_without_the_registry() {
         in_time("a start", move || Registry::open(options).unwrap())
     };
     in_time("another Instance", move || {
-        crate::recovery::profile::create_session(&mut running, "from another".into(), None)
+        crate::recovery::profile::create_session(&mut running, "from another".into(), None, None)
             .unwrap();
     });
     assert_eq!(fs::read(folder.join("work/text")).unwrap(), b"large");

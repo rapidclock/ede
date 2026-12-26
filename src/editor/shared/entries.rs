@@ -401,6 +401,11 @@ impl Coordinator {
         }
     }
 
+    /// [`Self::tab_path`] of a tab whose file is on this computer.
+    pub(super) fn local_path(&self, tab: &super::super::session::Tab) -> Option<PathBuf> {
+        self.tab_path(tab.id).filter(|_| tab.server.is_none())
+    }
+
     pub(super) fn rename_entry(&mut self, from: &Path, name: &OsStr) -> Result<PathBuf, String> {
         if !single_component(name) {
             return Err("Invalid name.".into());
@@ -432,7 +437,7 @@ impl Coordinator {
         let affected: Vec<(TabId, (PathBuf, PathBuf))> = self
             .tabs
             .iter()
-            .filter_map(|tab| Some((tab.id, renamed.spelling(&self.tab_path(tab.id)?, &to)?)))
+            .filter_map(|tab| Some((tab.id, renamed.spelling(&self.local_path(tab)?, &to)?)))
             .collect();
         for &(id, _) in &affected {
             let label = self
@@ -1969,7 +1974,10 @@ pub(in crate::editor::shared) mod tests {
         let lock = crate::recovery::open_file_save_lock(&options.root).unwrap();
         let guard = crate::recovery::lock_file(&lock, &Cancellation::default()).unwrap();
         local.queue_save(tab, Some(target.clone())).unwrap();
-        assert!(local.reserved(&target), "the Save As waits for the lock");
+        assert!(
+            local.reserved(None, &target),
+            "the Save As waits for the lock"
+        );
         let result = local.create_entry(root.path(), OsStr::new("new.txt"), false);
         assert!(
             result

@@ -28,6 +28,8 @@ use std::{
 const AT_ONCE: usize = 4;
 /// How long a command can take to start.
 const START: Duration = Duration::from_secs(10);
+/// How long a command gets that has little to do.
+pub(super) const SHORTLY: Duration = Duration::from_secs(30);
 /// How long the script can take to go into the pipe.
 const SEND: Duration = Duration::from_secs(10);
 /// How often a waiting thread looks at whether to stop.
@@ -37,7 +39,21 @@ const OUTPUT: usize = 1024 * 1024;
 
 /// `text` as one word for `sh`, whatever it holds.
 pub(crate) fn quoted(text: &str) -> String {
-    format!("'{}'", text.replace('\'', r"'\''"))
+    String::from_utf8(quoted_bytes(text.as_bytes())).expect("only quotes were added")
+}
+
+/// The same for a text that can be anything, such as a path.
+pub(crate) fn quoted_bytes(text: &[u8]) -> Vec<u8> {
+    let mut quoted = vec![b'\''];
+    for byte in text {
+        match byte {
+            // Nothing else ends the quotes.
+            b'\'' => quoted.extend(br"'\''"),
+            byte => quoted.push(*byte),
+        }
+    }
+    quoted.push(b'\'');
+    quoted
 }
 
 /// The script that runs `command` and ends it when the input closes. It prints
@@ -45,31 +61,29 @@ pub(crate) fn quoted(text: &str) -> String {
 ///
 /// A command of several steps has the form `( STEPS; exec LAST )`, so that the
 /// process that is ended is the last program and no shell around it.
-fn script(mark: &str, command: &str) -> String {
+fn script(mark: &str, command: &[u8]) -> Vec<u8> {
     // The braces make `sh` read all of it before it runs any of it. `cat`
     // waits until the input closes. `ps` names the programs that the command
     // started itself, which is stopped so that it starts no other one
     // meanwhile. The command starts before there is a copy of the input:
     // the `sh` of macOS, bash 3.2, crashes when it has to close such a copy.
-    format!(
-        r#"{{
-printf '%s\n' {mark}
-{command} </dev/null &
+    let start = format!("{{\nprintf '%s\\n' {mark}\n");
+    let end = r#" </dev/null &
 p=$!
 exec 3<&0
 ( cat <&3 >/dev/null 2>&1
   kill -s STOP "$p" 2>/dev/null
   c=$(ps -A -o pid= -o ppid= 2>/dev/null |
-      awk -v p="$p" '$2 == p {{ print $1 }}')
+      awk -v p="$p" '$2 == p { print $1 }')
   kill "$p" $c 2>/dev/null
   kill -s CONT "$p" 2>/dev/null ) &
 w=$!
 wait "$p"; s=$?
 kill "$w" 2>/dev/null
 exit "$s"
-}}
-"#
-    )
+}
+"#;
+    [start.as_bytes(), command, end.as_bytes()].concat()
 }
 
 /// How a command ended.
@@ -115,7 +129,7 @@ impl Commands {
     pub(crate) fn are_allowed(&self) -> Option<Allowed> {
         let known = &self.0.allowed;
         if known.get().is_none() {
-            let allowed = match self.run("echo", &|| false) {
+            let allowed = match self.run_shortly("echo", SHORTLY, &|| false) {
                 Ok(Ran::Done { status: 0, .. }) => Allowed::Yes,
                 // A shell that can not even do this is of no use.
                 Ok(Ran::Done { .. }) => Allowed::NoAnswer,
@@ -132,7 +146,11 @@ impl Commands {
     /// Run `command` in `sh` on the server and wait for its end, until `stop`
     /// says that nobody waits for it. An exit status never ends the
     /// connection.
-    pub(crate) fn run(&self, command: &str, stop: &dyn Fn() -> bool) -> io::Result<Ran> {
+    pub(crate) fn run(
+        &self,
+        command: impl AsRef<[u8]>,
+        stop: &dyn Fn() -> bool,
+    ) -> io::Result<Ran> {
         let shared = &*self.0;
         let stop = || shared.is_ending() || stop();
         let Some(_slot) = self.slot(&stop) else {
@@ -153,7 +171,7 @@ impl Commands {
         never_wait(&input)?;
         never_wait(&output)?;
         // An `ssh` that has ended can not take it. Its status says so below.
-        let _ = send(&input, script(&mark, command).as_bytes(), SEND);
+        let _ = send(&input, &script(&mark, command.as_ref()), SEND);
 
         let late = Instant::now() + START;
         let mark = format!("{mark}\n");
@@ -199,6 +217,22 @@ impl Commands {
         }
     }
 
+    /// The same for a command that ends soon. When it is not over after
+    /// `limit`, it gave no answer.
+    pub(super) fn run_shortly(
+        &self,
+        command: impl AsRef<[u8]>,
+        limit: Duration,
+        stop: &dyn Fn() -> bool,
+    ) -> io::Result<Ran> {
+        let late = Instant::now() + limit;
+        let is_late = || Instant::now() >= late;
+        Ok(match self.run(command, &|| stop() || is_late())? {
+            Ran::Stopped if is_late() && !stop() && !self.0.is_ending() => Ran::NoAnswer(None),
+            ran => ran,
+        })
+    }
+
     /// Wait until fewer than [`AT_ONCE`] commands run.
     fn slot(&self, stop: &dyn Fn() -> bool) -> Option<Slot<'_>> {
         loop {
@@ -234,7 +268,7 @@ fn read(output: &mut impl Read, received: &mut Vec<u8>) -> io::Result<bool> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     //! Commands on a real server, which is this computer.
 
     use super::super::{
@@ -386,7 +420,7 @@ mod tests {
         }
     }
 
-    fn sftp_server() -> &'static str {
+    pub(in crate::ssh) fn sftp_server() -> &'static str {
         let places = [
             "/usr/lib/openssh/sftp-server",
             "/usr/libexec/sftp-server",
@@ -519,7 +553,7 @@ mod tests {
     /// of it is taken for input.
     #[test]
     fn a_script_in_two_pieces_runs_once_and_whole() {
-        let script = script("MARK", "echo hi");
+        let script = script("MARK", b"echo hi");
         for cut in [20, script.len() / 2, script.len() - 5] {
             let mut sh = std::process::Command::new("sh")
                 .stdin(Stdio::piped())
@@ -527,9 +561,9 @@ mod tests {
                 .spawn()
                 .unwrap();
             let input = sh.stdin.take().unwrap();
-            send(&input, &script.as_bytes()[..cut], SEND).unwrap();
+            send(&input, &script[..cut], SEND).unwrap();
             thread::sleep(Duration::from_millis(100));
-            send(&input, &script.as_bytes()[cut..], SEND).unwrap();
+            send(&input, &script[cut..], SEND).unwrap();
             let mut output = String::new();
             let mut pipe = sh.stdout.take().unwrap();
             pipe.read_to_string(&mut output).unwrap();
@@ -678,6 +712,24 @@ mod tests {
     }
 
     /// Text that a start-up file prints is not taken for output.
+    /// A command that ought to be over soon, on a server that has other ideas.
+    #[test]
+    fn a_short_command_without_an_end_gives_no_answer() {
+        let Some(shell) = Shell::new("", "") else {
+            return;
+        };
+        let commands = shell.connection.commands();
+        let limit = Duration::from_millis(500);
+        let run = |command: &str, limit, stop: bool| {
+            let ran = commands.run_shortly(command, limit, &|| stop);
+            ran.unwrap()
+        };
+        assert_eq!(run("yes", limit, false), Ran::NoAnswer(None));
+        assert_eq!(run("yes", limit, true), Ran::Stopped);
+        let done = run("echo", Duration::from_secs(60), false);
+        assert!(matches!(done, Ran::Done { status: 0, .. }));
+    }
+
     #[test]
     fn output_starts_after_the_line_with_the_mark() {
         assert_eq!(after_mark(b"MARK\nx", b"MARK\n"), Some(5));

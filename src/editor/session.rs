@@ -2,7 +2,10 @@
 
 use super::shared::{PendingSave, SaveReservation, SaveSettlement};
 use super::*;
-use crate::recovery::catalog::{Placement, registry::TabAuthority};
+use crate::{
+    recovery::catalog::{Placement, registry::TabAuthority},
+    ssh::address::Server,
+};
 use std::{collections::HashMap, ffi::OsString, io};
 mod conflicts;
 mod rest;
@@ -10,7 +13,7 @@ mod tabs;
 mod undo_views;
 mod view_file;
 use conflicts::Reopen;
-pub(super) use rest::{Borrowed, LOAD_WAIT, Rest};
+pub(super) use rest::{Borrowed, LOAD_WAIT, Rest, WAITING};
 pub(super) use tabs::Tabs;
 use undo_views::UndoViews;
 
@@ -86,6 +89,18 @@ pub(crate) struct TabSummary {
     /// Other windows of the session show the tab too, so it can be pinned and
     /// grouped. A saved-version comparison stays in this window.
     pub shared: bool,
+}
+
+/// A tab of the window in another session than the one on screen. Quit and
+/// messages can still be about it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct HiddenTab {
+    pub id: TabId,
+    pub label: Arc<str>,
+    pub path_hint: Option<Arc<str>>,
+    pub path: Option<PathBuf>,
+    /// The server that its session is on.
+    pub server: Option<Arc<Server>>,
 }
 
 /// A group of the session as the terminal shows it.
@@ -177,7 +192,7 @@ pub(super) struct TabState {
     pub(super) gutter: u16,
     /// Whether the caret was inside the text columns of that layout.
     pub(super) caret_visible: bool,
-    reopen: Option<Reopen>,
+    pub(super) reopen: Option<Reopen>,
     pub(super) pending_shared_save: Option<PendingSave>,
     /// The tab's document failed to load: it will not get document info,
     /// so work waiting for it to load (a Replace All opening its files)
@@ -234,6 +249,9 @@ pub(super) struct Tab {
     opened_here: bool,
     pub(super) comparison_of: Option<TabId>,
     pub(super) scope: Option<crate::recovery::Id>,
+    /// The server that its session is on: files that the tab opens or saves
+    /// are there. A tab with a file never comes to another computer.
+    pub(super) server: Option<Arc<Server>>,
     pub(super) shared: Option<super::shared::AttachedTab>,
     /// What the tab on screen has is in [`Coordinator::tab`] instead.
     pub(super) state: Option<Box<TabState>>,
@@ -270,6 +288,8 @@ const SAVE_RETRY: Duration = Duration::from_millis(20);
 /// The destination and its charge are retained until the save outcome is reconciled.
 pub(super) struct SaveIntent {
     pub(super) tab: TabId,
+    /// The server to write to, or `None` for this computer.
+    pub(super) server: Option<Arc<Server>>,
     destination: Option<(Arc<Path>, document::Permit)>,
     copy: Option<NamedConflict>,
     close_membership: Option<(u64, TabAuthority)>,
@@ -288,6 +308,62 @@ pub(super) struct RunningSave {
     reservation: Option<SaveReservation>,
     /// The tab's authority while peers see this save in place.
     in_place: Option<TabAuthority>,
+}
+
+impl RunningSave {
+    fn is_of(&self, completion: &document::Completion) -> bool {
+        self.job.id == completion.job
+            && self.job.document == completion.document
+            && self.request == completion.request
+    }
+}
+
+/// The saves that run. Those to one computer run one after another, and none of
+/// them waits for another computer.
+#[derive(Default)]
+pub(super) struct Saving(Vec<RunningSave>);
+
+impl Saving {
+    pub(super) fn is_none(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn is_some(&self) -> bool {
+        !self.is_none()
+    }
+
+    pub(super) fn iter(&self) -> std::slice::Iter<'_, RunningSave> {
+        self.0.iter()
+    }
+
+    pub(super) fn for_tab(&self, id: TabId) -> Option<&RunningSave> {
+        self.iter().find(|save| save.intent.tab == id)
+    }
+
+    /// Whether a save writes to `server`, or to this computer.
+    fn writes_to(&self, server: Option<&Server>) -> bool {
+        self.iter().any(|save| save.intent.goes_to(server))
+    }
+
+    #[cfg(test)]
+    pub(super) fn as_ref(&self) -> Option<&RunningSave> {
+        self.0.first()
+    }
+}
+
+impl SaveIntent {
+    /// Whether it writes to `server`, or to this computer.
+    fn goes_to(&self, server: Option<&Server>) -> bool {
+        is_same_computer(self.server.as_deref(), server)
+    }
+}
+
+/// Whether both are the same server, or both are this computer.
+pub(super) fn is_same_computer(one: Option<&Server>, other: Option<&Server>) -> bool {
+    match (one, other) {
+        (Some(one), Some(other)) => one.is_same(other),
+        (one, other) => one.is_none() && other.is_none(),
+    }
 }
 
 pub(super) struct WaitingGuard {
@@ -322,7 +398,7 @@ pub(crate) fn absolute(base: &Path, path: &Path) -> PathBuf {
 }
 
 /// Compare the supplied spellings without Path's component normalization.
-fn same_path(a: &Path, b: &Path) -> bool {
+pub(super) fn same_path(a: &Path, b: &Path) -> bool {
     a.as_os_str() == b.as_os_str()
 }
 
@@ -553,10 +629,7 @@ impl Coordinator {
                     modified: state.screen.modified,
                     waiting: state.screen.loading && !opening,
                     loading: state.screen.loading && opening,
-                    saving: self
-                        .saving
-                        .as_ref()
-                        .is_some_and(|save| save.intent.tab == tab.id),
+                    saving: self.saving.for_tab(tab.id).is_some(),
                     queued_save: self.saves.iter().any(|save| save.tab == tab.id),
                     attention: state.attention
                         || state.uncertain.is_some()
@@ -606,18 +679,33 @@ impl Coordinator {
             self.summaries = summaries.collect();
         }
         self.tab.screen.tabs = self.summaries.clone();
+        let hidden = self.tabs.iter().filter(|tab| tab.scope != scope);
+        let hidden = hidden.map(|tab| HiddenTab {
+            id: tab.id,
+            label: tab.label.clone(),
+            path_hint: tab.path_hint.clone(),
+            path: self.state_of(tab).and_then(|tab| tab.screen.path.clone()),
+            server: tab.server.clone(),
+        });
+        if !hidden.clone().eq(self.hidden.iter().cloned()) {
+            self.hidden = hidden.collect();
+        }
+        self.tab.screen.hidden = self.hidden.clone();
         let groups = self.summarize_groups();
         if *groups != *self.tab.screen.groups {
             self.tab.screen.groups = groups.into();
         }
+        let here = self.shared.as_ref().and_then(|shared| shared.server());
         let reserved = self
             .saves
             .iter()
             .chain(self.saving.iter().map(|save| &save.intent))
+            .filter(|intent| intent.goes_to(here))
             .filter_map(|intent| intent.destination.as_ref().map(|(path, _)| path.clone()))
             .chain(
                 self.export
                     .as_ref()
+                    .filter(|export| is_same_computer(export.server.as_deref(), here))
                     .and_then(|export| export.destination())
                     .cloned(),
             );
@@ -635,7 +723,7 @@ impl Coordinator {
     /// Add a tab that is used at once: what it needs for that is reserved up
     /// front.
     pub(super) fn admit_tab(&mut self, path: Option<PathBuf>) -> Result<TabId, Error> {
-        let id = self.admit_tab_in_scope(path, self.session_scope())?;
+        let id = self.admit_tab_in_scope(path, self.session_scope(), self.session_server())?;
         if let Err(error) = self.charge_in_use(id) {
             self.remove_tab(id)?;
             return Err(error);
@@ -654,6 +742,7 @@ impl Coordinator {
         &mut self,
         path: Option<PathBuf>,
         scope: Option<crate::recovery::Id>,
+        server: Option<Arc<Server>>,
     ) -> Result<TabId, Error> {
         // A window still switching to `default` after its session closed has no
         // session to protect new work; refuse it until the attach succeeds.
@@ -677,7 +766,7 @@ impl Coordinator {
                 tab: Some(id),
                 path,
                 loading: false,
-                message: "Waiting to load".into(),
+                message: WAITING.into(),
                 ..Screen::default()
             },
             ..TabState::default()
@@ -697,6 +786,7 @@ impl Coordinator {
             opened_here: false,
             comparison_of: None,
             scope,
+            server,
             shared: None,
             state: Some(Box::new(state)),
             path_charge: None,
@@ -737,7 +827,7 @@ impl Coordinator {
             screen: Screen {
                 tab: Some(id),
                 path: Some(path),
-                message: "Waiting to load".into(),
+                message: WAITING.into(),
                 ..Screen::default()
             },
             ..TabState::default()
@@ -817,7 +907,7 @@ impl Coordinator {
 
     /// Focus an exact duplicate or append a new named tab in admission order.
     pub(super) fn add_named(&mut self, path: &Path, focus: bool) -> Result<(), Error> {
-        self.add_named_in_scope(path, focus, self.session_scope())
+        self.add_named_in_scope(path, focus, self.session_scope(), self.session_server())
     }
 
     /// Open `path` for the user and show it. Escape right after it takes the new
@@ -834,7 +924,7 @@ impl Coordinator {
     }
 
     /// The path of the file that `tab` stands for: opening that file shows it.
-    fn file_of<'a>(&'a self, tab: &'a Tab) -> Option<&'a Path> {
+    pub(super) fn file_of<'a>(&'a self, tab: &'a Tab) -> Option<&'a Path> {
         let state = self.state_of(tab)?;
         let opens = tab.comparison_of.is_none() && state.live.is_none();
         state.screen.path.as_deref().filter(|_| opens)
@@ -851,7 +941,7 @@ impl Coordinator {
     /// Open `paths` without showing or loading them. Their rows are published
     /// together, however many there are.
     pub(super) fn add_files(&mut self, paths: Vec<PathBuf>) {
-        let scope = self.session_scope();
+        let (scope, server) = (self.session_scope(), self.session_server());
         let open = self.session_files().into_iter();
         let mut open: HashMap<OsString, TabId> = open
             .map(|(path, id)| (path.as_os_str().to_owned(), id))
@@ -863,7 +953,7 @@ impl Coordinator {
                 self.retry_shared_open(*id);
                 continue;
             }
-            match self.admit_file(path.clone(), scope) {
+            match self.admit_file(path.clone(), scope, server.clone()) {
                 Ok(id) => {
                     open.insert(path.clone().into_os_string(), id);
                     added.push((id, path));
@@ -890,23 +980,25 @@ impl Coordinator {
         &mut self,
         path: PathBuf,
         scope: Option<crate::recovery::Id>,
+        server: Option<Arc<Server>>,
     ) -> Result<TabId, Error> {
-        if self.reserved(&path) {
+        if self.reserved(server.as_deref(), &path) {
             return Err(Error::ResourceLimit("path busy with Save As"));
         }
-        let id = self.admit_tab_in_scope(Some(path), scope)?;
+        let id = self.admit_tab_in_scope(Some(path), scope, server)?;
         self.tabs.last_mut().expect("admitted tab").opened_here = true;
         Ok(id)
     }
 
-    fn add_named_in_scope(
+    pub(super) fn add_named_in_scope(
         &mut self,
         path: &Path,
         focus: bool,
         scope: Option<crate::recovery::Id>,
+        server: Option<Arc<Server>>,
     ) -> Result<(), Error> {
         let path = absolute(&self.launch_directory, path);
-        if self.reserved(&path) {
+        if self.reserved(server.as_deref(), &path) {
             return Err(Error::ResourceLimit("path busy with Save As"));
         }
         let mut tabs = self.tabs.iter().filter(|tab| tab.scope == scope);
@@ -918,7 +1010,7 @@ impl Coordinator {
                 id
             }
             None => {
-                let id = self.admit_file(path.clone(), scope)?;
+                let id = self.admit_file(path.clone(), scope, server)?;
                 if let Err(error) =
                     self.publish_shared_tab(id, super::shared::NewMembership::Named(path))
                 {
@@ -994,6 +1086,7 @@ impl Coordinator {
         old.screen.syntax_config = Arc::default();
         old.screen.syntax_notice = None;
         old.screen.tabs = Arc::default();
+        old.screen.hidden = Arc::default();
         old.screen.groups = Arc::default();
         old.screen.reserved_paths = Arc::default();
         old.screen.pointer_press = None;
@@ -1105,6 +1198,9 @@ impl Coordinator {
         if self.saving_for(id) || self.queued_for(id) {
             return Ok(());
         }
+        if self.loads_file(id) && self.give_up_new(id, &Error::Cancelled)? {
+            return Ok(());
+        }
         // A tab that the session had before is not dropped: it waits until it
         // is needed again.
         if self
@@ -1156,9 +1252,24 @@ impl Coordinator {
         })
     }
 
+    /// The tabs that wait for their file to come from a server, the one on
+    /// screen first.
+    pub(super) fn wanted_files(&self) -> Vec<TabId> {
+        let opening = self.opening.as_ref().filter(|job| !job.abandoned);
+        let opening = opening.map(|job| job.tab);
+        let wanted = self.wanted().filter(|tab| {
+            let state = tab.state.as_deref().unwrap_or(&self.tab);
+            let waits = state.screen.loading && state.live.is_none();
+            Some(tab.id) != opening
+                && (waits || state.reopen.is_some() || self.pending_shared_load(tab).is_some())
+                && self.file_on_server(tab).is_some()
+        });
+        wanted.map(|tab| tab.id).collect()
+    }
+
     /// The next tab whose content is needed and not being opened yet.
     fn next_open(&self) -> Option<NextOpen> {
-        self.wanted().find_map(|t| {
+        self.wanted().filter(|tab| self.is_here(tab)).find_map(|t| {
             let state = t.state.as_deref().unwrap_or(&self.tab);
             if let Some(reopen) = state.reopen.clone() {
                 return state
@@ -1240,6 +1351,10 @@ impl Coordinator {
                     },
                 )
             };
+            // Its path is one of the server, where the file came from.
+            let request = self
+                .take_download(tab)
+                .map_or(request, Request::OpenFetched);
             match self.service.submit(self.counter, request) {
                 Ok(job) => {
                     self.opening = Some(OpenJob {
@@ -1386,12 +1501,8 @@ impl Coordinator {
                 && job.request == completion.request
         }) {
             self.completed_open = Some(completion);
-        } else if self.saving.as_ref().is_some_and(|job| {
-            job.job.id == completion.job
-                && job.job.document == completion.document
-                && job.request == completion.request
-        }) {
-            self.completed_save = Some(completion);
+        } else if self.saving.iter().any(|save| save.is_of(&completion)) {
+            self.completed_saves.push_back(completion);
         } else {
             self.syntax.receive(completion);
         }
@@ -1400,11 +1511,11 @@ impl Coordinator {
     pub(super) fn settle_completions(&mut self) -> Result<bool, Error> {
         let mut changed = false;
         // Reconciliation may receive another completion through a foreground Info call.
-        while self.completed_open.is_some() || self.completed_save.is_some() {
+        while self.completed_open.is_some() || !self.completed_saves.is_empty() {
             if let Some(completion) = self.completed_open.take() {
                 self.open_completed(completion)?;
             }
-            if let Some(completion) = self.completed_save.take() {
+            if let Some(completion) = self.completed_saves.pop_front() {
                 self.save_completed(completion)?;
             }
             changed = true;
@@ -1412,10 +1523,13 @@ impl Coordinator {
         Ok(changed)
     }
 
-    pub(super) fn reserved(&self, path: &Path) -> bool {
+    /// Whether a save or a copy that is under way creates `path` on `server`, or
+    /// on this computer.
+    pub(super) fn reserved(&self, server: Option<&Server>, path: &Path) -> bool {
         self.saves
             .iter()
             .chain(self.saving.iter().map(|save| &save.intent))
+            .filter(|intent| intent.goes_to(server))
             .any(|intent| {
                 intent
                     .destination
@@ -1425,6 +1539,7 @@ impl Coordinator {
             || self
                 .export
                 .as_ref()
+                .filter(|export| is_same_computer(export.server.as_deref(), server))
                 .and_then(|export| export.destination())
                 .is_some_and(|reserved| same_path(path, reserved))
     }
@@ -1435,9 +1550,7 @@ impl Coordinator {
     }
 
     pub(super) fn saving_for(&self, id: TabId) -> bool {
-        self.saving
-            .as_ref()
-            .is_some_and(|save| save.intent.tab == id)
+        self.saving.for_tab(id).is_some()
     }
 
     pub(super) fn queued_for(&self, id: TabId) -> bool {
@@ -1461,6 +1574,7 @@ impl Coordinator {
             self.need(id)?;
         }
         let loads = self.settling(id);
+        let server = self.tabs.with_id(id).and_then(|tab| tab.server.clone());
         let state = self.state(id).ok_or(Error::Closed)?;
         let pending = self.saves.iter().any(|save| save.tab == id);
         let running_as = self.running_save_as(id);
@@ -1471,9 +1585,10 @@ impl Coordinator {
                 ));
             }
             let path = absolute(&self.launch_directory, &path);
-            if self.reserved(&path)
+            if self.reserved(server.as_deref(), &path)
                 || self.tabs.iter().any(|tab| {
                     tab.id != id
+                        && is_same_computer(tab.server.as_deref(), server.as_deref())
                         && self
                             .state_of(tab)
                             .and_then(|s| s.screen.path.as_deref())
@@ -1509,11 +1624,15 @@ impl Coordinator {
             .as_ref()
             .map(|(path, _): &(Arc<Path>, document::Permit)| path.to_path_buf())
             .or_else(|| self.state(id).and_then(|state| state.screen.path.clone()));
-        if written.is_some_and(|path| self.deleting(&path)) {
+        if server.is_none() && written.is_some_and(|path| self.deleting(&path)) {
             return Err(super::shared::wait_for_delete());
+        }
+        if let Some(server) = &server {
+            self.log_in(server)?;
         }
         self.saves.push_back(SaveIntent {
             tab: id,
+            server,
             destination,
             copy,
             close_membership,
@@ -1524,17 +1643,19 @@ impl Coordinator {
     }
 
     /// Where this window's running and queued saves, and a running export
-    /// or remote-tab copy, write to: a Save As destination, or the tab's own
-    /// path.
+    /// or remote-tab copy, write to on this computer: a Save As destination, or
+    /// the tab's own path.
     pub(super) fn save_destinations(&self) -> Vec<PathBuf> {
         let export = self
             .export
             .as_ref()
+            .filter(|export| export.server.is_none())
             .map(|export| export.written().to_path_buf());
         self.saving
             .iter()
             .map(|save| &save.intent)
             .chain(self.saves.iter())
+            .filter(|intent| intent.server.is_none())
             .filter_map(|intent| match &intent.destination {
                 Some((path, _)) => Some(path.to_path_buf()),
                 None => self
@@ -1546,9 +1667,8 @@ impl Coordinator {
     }
 
     fn running_save_as(&self, id: TabId) -> bool {
-        self.saving
-            .as_ref()
-            .is_some_and(|save| save.intent.tab == id && save.intent.destination.is_some())
+        let save = self.saving.for_tab(id);
+        save.is_some_and(|save| save.intent.destination.is_some())
     }
 
     /// Continue the specific close/quit decision through the save queue.
@@ -1622,12 +1742,23 @@ impl Coordinator {
         result
     }
 
-    /// Capture the latest acknowledged state when the single save worker becomes available.
+    /// The first save in the queue that nothing holds up: no other save to the
+    /// same computer runs, and none before it has to wait.
+    fn next_save(&self, waiting: &[Option<Arc<Server>>]) -> Option<usize> {
+        self.saves.iter().position(|intent| {
+            !self.saving.writes_to(intent.server.as_deref())
+                && !waiting
+                    .iter()
+                    .any(|server| intent.goes_to(server.as_deref()))
+        })
+    }
+
+    /// Capture the latest acknowledged state when the save worker of its computer
+    /// becomes available.
     pub(super) fn start_next_save(&mut self) -> Result<(), Error> {
-        while self.saving.is_none() {
-            let Some(mut intent) = self.saves.pop_front() else {
-                break;
-            };
+        let mut held_up = Vec::new();
+        while let Some(place) = self.next_save(&held_up) {
+            let mut intent = self.saves.remove(place).expect("a place in the queue");
             if let Some((after, sequence)) = self
                 .waiting_guard
                 .as_ref()
@@ -1656,10 +1787,34 @@ impl Coordinator {
                 continue;
             }
             if intent.loads && self.settling(intent.tab) {
-                self.saves.push_front(intent);
+                held_up.push(intent.server.clone());
+                self.saves.insert(place, intent);
                 self.save_retry = Some(Instant::now() + SAVE_RETRY);
-                break;
+                continue;
             }
+            let files = match intent.server.as_deref().map(|server| self.files_of(server)) {
+                None => None,
+                Some(Ok(Some(files))) => Some(files),
+                // The login has yet to end.
+                Some(Ok(None)) => {
+                    if let Some(server) = &intent.server
+                        && let Some(state) = self.state_mut(intent.tab)
+                    {
+                        let name = &server.name;
+                        state
+                            .screen
+                            .report_routine(format!("Connecting to {name}…"));
+                    }
+                    held_up.push(intent.server.clone());
+                    self.saves.insert(place, intent);
+                    self.save_retry = Some(Instant::now() + SAVE_RETRY);
+                    continue;
+                }
+                Some(Err(reason)) => {
+                    self.refuse_save(intent.tab, format!("Save failed: {reason}"));
+                    continue;
+                }
+            };
             let Some(document) = self
                 .state(intent.tab)
                 .and_then(|state| state.screen.document)
@@ -1709,6 +1864,15 @@ impl Coordinator {
                             self.counter,
                             snapshot,
                             path.to_path_buf(),
+                            files,
+                        );
+                    }
+                    if let Some(files) = files {
+                        return self.service.submit_save_on_server(
+                            self.counter,
+                            snapshot,
+                            target,
+                            files,
                         );
                     }
                     self.service
@@ -1721,16 +1885,17 @@ impl Coordinator {
                 if !retry && let Some(state) = self.state_mut(intent.tab) {
                     state.screen.message = "Waiting for another save to finish".into();
                 }
-                self.saves.push_front(intent);
+                held_up.push(intent.server.clone());
+                self.saves.insert(place, intent);
                 self.save_retry = Some(Instant::now() + SAVE_RETRY);
-                break;
+                continue;
             }
             match result {
                 Ok(job) => {
                     if let Some(state) = self.state_mut(intent.tab) {
                         state.screen.report_routine("Saving");
                     }
-                    self.saving = Some(RunningSave {
+                    self.saving.0.push(RunningSave {
                         job,
                         intent,
                         request: self.counter,
@@ -1744,8 +1909,6 @@ impl Coordinator {
                     let release = reservation.and_then(|reservation| {
                         self.release_finished_save(intent.tab, reservation).err()
                     });
-                    self.saves.retain(|next| next.tab != intent.tab);
-                    self.waiting_guard.take_if(|guard| guard.tab == intent.tab);
                     let mut message = match release {
                         // Another window is moving the file or working on
                         // the tab: saving again later works, Save As is not
@@ -1760,17 +1923,25 @@ impl Coordinator {
                         ),
                     };
                     message.push_str(&pending);
-                    self.report_save(intent.tab, SaveResult::Failed, message);
+                    self.refuse_save(intent.tab, message);
                 }
             }
         }
         Ok(())
     }
 
+    /// Report that no save of tab `id` begins. Those that wait in the queue
+    /// for it go with it.
+    fn refuse_save(&mut self, id: TabId, message: String) {
+        self.saves.retain(|next| next.tab != id);
+        self.waiting_guard.take_if(|guard| guard.tab == id);
+        self.report_save(id, SaveResult::Failed, message);
+    }
+
     /// Admit a save that waited for the file-save lock, once it is due.
     /// Returns whether anything changed.
     pub(super) fn poll_save_retry(&mut self) -> Result<bool, Error> {
-        if self.saving.is_some() || self.save_retry.is_none_or(|due| Instant::now() < due) {
+        if self.save_retry.is_none_or(|due| Instant::now() < due) {
             return Ok(false);
         }
         self.save_retry = None;
@@ -1869,14 +2040,28 @@ impl Coordinator {
 
     /// Apply the exact saved point and pathname only to the originating document.
     fn save_completed(&mut self, completion: document::Completion) -> Result<(), Error> {
-        let saving = self.saving.take().expect("matching save job");
+        let mut running = self.saving.0.iter();
+        let place = running.position(|save| save.is_of(&completion));
+        let saving = self.saving.0.remove(place.expect("matching save job"));
         let id = saving.intent.tab;
+        let server = saving.intent.server.as_deref().map(|on| on.name.clone());
+        let name = match (&saving.intent.destination, self.tabs.with_id(id)) {
+            (Some((path, _)), _) => path_label(path),
+            (None, Some(tab)) => tab.label.clone(),
+            (None, None) => "File".into(),
+        };
         // Published or not, the file no longer needs peers to wait.
         let pending = self.end_save_in_place(saving.in_place);
         let current = self.state(id).and_then(|state| state.info.as_ref());
         let (mut result, mut message) = match completion.result {
             Ok(Response::Saved(report)) => match report.outcome {
-                SaveOutcome::Saved => (SaveResult::Saved, "Saved".into()),
+                SaveOutcome::Saved => {
+                    let message = match &server {
+                        None => "Saved".into(),
+                        Some(server) => format!("Saved {name} to {server}"),
+                    };
+                    (SaveResult::Saved, message)
+                }
                 SaveOutcome::NotCommitted if matches!(report.error, Some(Error::Cancelled)) => {
                     (SaveResult::Cancelled, "Save cancelled".into())
                 }
@@ -1884,24 +2069,27 @@ impl Coordinator {
                     if saving.intent.destination.is_none()
                         && matches!(report.error, Some(Error::SaveConflict)) =>
                 {
-                    let label = self.tabs.with_id(id).map_or("File", |tab| &tab.label);
                     (
                         SaveResult::Conflict(NamedConflict {
                             tab: id,
                             document: report.document,
                             revision: current.map_or(report.revision, |info| info.revision),
                         }),
-                        format!("{label} changed on disk. Your edits are still in this tab."),
+                        format!(
+                            "{name} changed on {}. Your edits are still in this tab.",
+                            server.as_deref().unwrap_or("disk")
+                        ),
                     )
                 }
                 SaveOutcome::NotCommitted => (
                     SaveResult::Failed,
-                    format!(
-                        "Save failed: {}. Use Save As (F4).",
-                        report
-                            .error
-                            .map_or_else(|| "Unknown error".into(), |e| e.to_string())
-                    ),
+                    match (report.error, &server) {
+                        (Some(Error::Disconnected), Some(server)) => format!(
+                            "Save failed: the connection to {server} ended. Save again to connect."
+                        ),
+                        (Some(error), _) => format!("Save failed: {error}. Use Save As (F4)."),
+                        (None, _) => "Save failed: Unknown error. Use Save As (F4).".into(),
+                    },
                 ),
                 SaveOutcome::CommittedDurabilityUncertain => (
                     SaveResult::Uncertain,
@@ -2106,9 +2294,7 @@ impl Coordinator {
 
     /// Whether a save of tab `id` is running or waits for its turn.
     fn save_in_progress(&self, id: TabId) -> bool {
-        let running = self.saving.as_ref();
-        running.is_some_and(|save| save.intent.tab == id)
-            || self.saves.iter().any(|save| save.tab == id)
+        self.saving_for(id) || self.queued_for(id)
     }
 
     /// Whether Quit has to check `tab`. A tab at rest without unsaved changes
@@ -2199,7 +2385,7 @@ impl Coordinator {
             return;
         };
         self.saves.retain(|save| save.tab != id);
-        if let Some(save) = self.saving.as_ref().filter(|save| save.intent.tab == id) {
+        if let Some(save) = self.saving.for_tab(id) {
             save.job.cancel();
             self.waiting_guard = Some(WaitingGuard {
                 after,

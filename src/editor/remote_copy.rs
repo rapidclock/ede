@@ -27,7 +27,7 @@
 //! tab stays as it was and the status names the copy and the reason. Every
 //! outcome, refusals included, is reported with [`Event::Exported`].
 
-use super::*;
+use super::{session::is_same_computer, *};
 
 /// Shown when Save or Save As is asked for before a remote tab can be copied.
 pub(crate) const WAIT_FOR_DOWNLOAD: &str = "Wait for the download to finish, then save";
@@ -87,11 +87,15 @@ impl Coordinator {
             return Ok(());
         }
         let path = absolute(&self.launch_directory, &path);
-        let taken = self.reserved(&path)
+        let entry = self.tabs.with_id(tab).ok_or(Error::Closed)?;
+        let server = entry.server.clone();
+        let taken = self.reserved(server.as_deref(), &path)
             || self.tabs.iter().any(|entry| {
-                self.state_of(entry)
-                    .and_then(|state| state.screen.path.as_deref())
-                    .is_some_and(|open| open.as_os_str() == path.as_os_str())
+                is_same_computer(entry.server.as_deref(), server.as_deref())
+                    && self
+                        .state_of(entry)
+                        .and_then(|state| state.screen.path.as_deref())
+                        .is_some_and(|open| open.as_os_str() == path.as_os_str())
             });
         if taken {
             self.event(Event::Exported(DESTINATION_BUSY.into()));
@@ -111,7 +115,7 @@ impl Coordinator {
             reservation,
         };
         // On failure `start_export` releases the copy's reservations.
-        self.start_export(tab, path, Some(copy))
+        self.start_export(tab, path, Some(copy), None)
     }
 
     /// Whether tab `tab` is being saved as a local copy, which holds off its
@@ -145,11 +149,19 @@ impl Coordinator {
                 ),
                 outcome => {
                     let shown = crate::text::safe(&path.to_string_lossy());
-                    let mut text = match self.replace_with_local(tab, path.to_path_buf(), charge) {
-                        Ok(name) => format!("Saved local copy as {name}"),
-                        Err(error) => {
-                            format!("Saved local copy to {shown}; kept the remote tab: {error}")
-                        }
+                    let server = self.tabs.with_id(tab).and_then(|tab| tab.server.clone());
+                    let server = server.as_ref().map(|server| &server.name);
+                    let mut text = match self.replace_with_file(tab, path.to_path_buf(), charge) {
+                        Ok(name) => server.map_or_else(
+                            || format!("Saved local copy as {name}"),
+                            |server| format!("Saved {name} to {server}"),
+                        ),
+                        Err(error) => server.map_or_else(
+                            || format!("Saved local copy to {shown}; kept the remote tab: {error}"),
+                            |server| {
+                                format!("Saved {shown} to {server}; kept the remote tab: {error}")
+                            },
+                        ),
                     };
                     if outcome == SaveOutcome::CommittedDurabilityUncertain {
                         text.push_str(&format!(
@@ -187,12 +199,13 @@ impl Coordinator {
         }
     }
 
-    /// Turn remote tab `tab` into the local file at `path`, in place.
+    /// Turn remote tab `tab` into the file at `path`, in place: a file of the
+    /// server that its session is on, or of this computer.
     ///
     /// Returns the tab's new label. Fails, changing nothing, when the tab is
     /// gone or no longer remote, or the catalog refuses the conversion. After
     /// the conversion nothing can fail: the path charge is already held.
-    fn replace_with_local(
+    fn replace_with_file(
         &mut self,
         tab: TabId,
         path: PathBuf,
@@ -218,7 +231,7 @@ impl Coordinator {
         self.reload_tab_as(tab, path, charge)?;
         // Results and highlights for the downloaded text no longer apply.
         self.search.stream_promoted(tab);
-        if self.tab.screen.tab == Some(tab) {
+        if self.tab.screen.tab == Some(tab) && self.file_server(tab).is_none() {
             self.tab.screen.message = "Loading local copy".into();
         }
         Ok(self
@@ -631,7 +644,7 @@ mod tests {
         assert_eq!(exported(&inbox), ["Saved local copy as copy.txt"]);
         assert_eq!(server.requests().len(), requests, "no check ran on the tab");
         assert!(
-            !owner.reserved(&target),
+            !owner.reserved(None, &target),
             "the reservation ends with the copy"
         );
         assert_eq!(std::fs::read(&target).unwrap(), BODY);
@@ -702,7 +715,7 @@ mod tests {
         assert_eq!(refused.to_string(), "Wait for the delete to finish.");
         assert!(owner.export.is_none());
         assert!(!target.exists());
-        assert!(!owner.reserved(&target));
+        assert!(!owner.reserved(None, &target));
         assert!(
             !inbox
                 .try_iter()
@@ -774,7 +787,7 @@ mod tests {
         assert!(owner.export.is_none());
         assert!(!target.exists(), "nothing was written");
         assert!(owner.state(tab).unwrap().live.is_some(), "still remote");
-        assert!(!owner.reserved(&target));
+        assert!(!owner.reserved(None, &target));
 
         peer.release_shared_copy(held).unwrap();
         owner

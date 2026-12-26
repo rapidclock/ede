@@ -4,11 +4,14 @@ use super::{
     NewTab, Placement, Records, Registry, ScratchCheckpoint, TabAuthority, TabUpdate, Update,
     invalid, placement, tabs,
 };
-use crate::recovery::{
-    Id, View,
-    catalog::{TabKind, groups::DisplayOrder},
+use crate::{
+    recovery::{
+        Id, View,
+        catalog::{TabKind, groups::DisplayOrder},
+    },
+    ssh::address::Server,
 };
-use std::{collections::HashSet, io};
+use std::{collections::HashSet, io, path::Path};
 
 /// The two membership revisions shown when the user chose a destination.
 pub(crate) struct MoveBatch {
@@ -43,6 +46,27 @@ pub(crate) struct MovedGroup {
 pub(crate) fn blocked_move(placed: usize) -> String {
     let tabs = if placed == 1 { "tab" } else { "tabs" };
     format!("Unpin or ungroup {placed} {tabs} to move")
+}
+
+/// Why the tab of the file `path` cannot move from a session on one of these
+/// computers to a session on the other, if it cannot.
+pub(crate) fn wrong_computer(
+    path: &Path,
+    from: Option<&Server>,
+    to: Option<&Server>,
+) -> Option<String> {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    let name = name.to_string_lossy();
+    match (from, to) {
+        (None, None) => None,
+        (Some(from), Some(to)) if from.is_same(to) => None,
+        (Some(from), _) => Some(format!(
+            "{name} is on {from} and can only move to a Session on {from}"
+        )),
+        (None, Some(to)) => Some(format!(
+            "{name} is on this computer and cannot move to a Session on {to}"
+        )),
+    }
 }
 
 impl Registry {
@@ -116,7 +140,7 @@ impl Registry {
             .focus
             .or_else(|| first(&present))
             .or(Some(batch.items[0].at.id));
-        let peers = self.peers()?;
+        let peers = self.peers(rows)?;
         let mut previous = None;
         let mut accepted = Vec::with_capacity(batch.items.len());
         for item in batch.items {
@@ -128,7 +152,11 @@ impl Registry {
             self.check_move_claims(&peers, item.at)?;
             match &tab.kind {
                 TabKind::Named { path, .. } if item.base.is_none() && item.checkpoint.is_none() => {
-                    peers.check_path(path)?;
+                    let to = destination.server.as_ref();
+                    if let Some(reason) = wrong_computer(path, source.server.as_ref(), to) {
+                        return Err(io::Error::other(reason));
+                    }
+                    peers.check_path(to, path)?;
                     if !paths.insert(path.as_os_str()) {
                         return Err(io::Error::other("Path already open in destination"));
                     }
@@ -141,6 +169,12 @@ impl Registry {
                 TabKind::Scratch { .. } => {
                     return Err(io::Error::other("Scratch changed. Retry Move."));
                 }
+                // An address over HTTP(S) can be in any session.
+                TabKind::Stream {
+                    owner,
+                    remote: Some(_),
+                    ..
+                } if *owner == self.instance => {}
                 _ => return Err(invalid("Cannot move a live stream")),
             }
             accepted.push((tab.clone(), item.checkpoint));

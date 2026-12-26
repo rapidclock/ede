@@ -141,7 +141,7 @@ impl Registry {
         for row in rows.iter() {
             let current = match row {
                 Record::Tab(tab) => match &tab.kind {
-                    TabKind::Named { path, .. } => path,
+                    TabKind::Named { path, .. } if rows.server(tab.session).is_none() => path,
                     _ => continue,
                 },
                 // A folder session opened at or inside the renamed folder.
@@ -158,7 +158,7 @@ impl Registry {
             }
         }
         self.retargeted_rows(rows, &spellings)?;
-        self.check_peer_destinations(renamed)?;
+        self.check_peer_destinations(rows, renamed)?;
         Ok(spellings)
     }
 
@@ -275,6 +275,10 @@ impl Registry {
             else {
                 continue;
             };
+            // A path of a server is not one of this computer.
+            if rows.server(tab.session).is_some() {
+                continue;
+            }
             match spellings
                 .iter()
                 .find_map(|(from, to)| rebase(current, from, to))
@@ -323,7 +327,7 @@ impl Registry {
         }
         let ids: Vec<Id> = moved.iter().map(|tab| tab.id).collect();
         let from: Vec<PathBuf> = spellings.iter().map(|(from, _)| from.clone()).collect();
-        self.check_peer_retarget(&ids, &from)?;
+        self.check_peer_retarget(rows, &ids, &from)?;
         Ok(moved)
     }
 }

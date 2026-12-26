@@ -359,6 +359,8 @@ pub(crate) enum Outcome {
     /// then uses no password.
     PasswordsOff,
     NoFileTransfer,
+    /// The server sent something that is no file transfer as ede knows it.
+    NotUnderstood,
     Unreachable {
         way: Way,
         reason: String,
@@ -613,6 +615,7 @@ impl Outcome {
             Self::NoFileTransfer => one(format!(
                 "{name} does not offer file transfer (SFTP), which ede needs."
             )),
+            Self::NotUnderstood => one(format!("{name} sent an answer ede does not understand")),
             Self::Unreachable { way, reason, other } => {
                 let through = match way {
                     Way::Direct => String::new(),

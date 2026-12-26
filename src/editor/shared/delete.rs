@@ -508,7 +508,7 @@ impl Coordinator {
         let mut unsaved = BTreeSet::new();
         // This window's tabs.
         for entry in self.tabs.iter() {
-            let Some(tab) = self.tab_path(entry.id).filter(|tab| inside(tab)) else {
+            let Some(tab) = self.local_path(entry).filter(|tab| inside(tab)) else {
                 continue;
             };
             let state = self.state_of(entry);
@@ -1247,7 +1247,7 @@ mod tests {
         // So does an export or a remote tab's local copy into it.
         let tab = local.tab.screen.tab.unwrap();
         let refused = local
-            .start_export(tab, folder.join("copy.txt"), None)
+            .start_export(tab, folder.join("copy.txt"), None, None)
             .unwrap_err();
         assert_eq!(refused.to_string(), "Wait for the delete to finish.");
         assert!(local.export.is_none());

@@ -38,7 +38,7 @@ const AREA: NonZeroUsize = NonZeroUsize::new(SLOTS * BYTES).expect("a size");
 
 /// A target as ede knows it. An ede target and a host of the ssh config can
 /// have the same name and are not the same.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Owner {
     /// The name that `ssh` is given.
     pub name: String,

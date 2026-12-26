@@ -4,7 +4,7 @@ use super::*;
 
 /// Why a newly prepared named document should replace an existing view.
 #[derive(Clone)]
-pub(super) enum Reopen {
+pub(in crate::editor) enum Reopen {
     Comparison,
     ResolvedConflict(NamedConflict, Arc<Path>),
 }
@@ -74,6 +74,9 @@ impl Coordinator {
             id
         };
         self.search.cancel(true);
+        if let Some(server) = self.file_server(id) {
+            self.log_in(&server)?;
+        }
         self.switch_tab(id)
     }
 
@@ -107,11 +110,27 @@ impl Coordinator {
         {
             state.reopen = Some(Reopen::ResolvedConflict(conflict, Arc::from(path)));
         }
-        let scope = self.tabs.with_id(conflict.tab).and_then(|tab| tab.scope);
-        if let Err(error) = self.add_named_in_scope(path, false, scope) {
+        let tab = self.tabs.with_id(conflict.tab);
+        let (scope, server) = tab.map_or((None, None), |tab| (tab.scope, tab.server.clone()));
+        if let Err(error) = self.add_named_in_scope(path, false, scope, server) {
             message.push_str(&format!(". Could not open copy: {error}"));
         }
         message
+    }
+
+    /// The saved text of tab `id` did not come.
+    pub(in crate::editor) fn reopen_failed(&mut self, id: TabId, reopen: &Reopen, error: &Error) {
+        if let Some(state) = self.state_mut(id) {
+            state.screen.loading = false;
+        }
+        let message = match reopen {
+            Reopen::Comparison => format!("Could not refresh saved version: {error}"),
+            Reopen::ResolvedConflict(_, path) => format!(
+                "Saved copy to {}. Could not reload original: {error}",
+                crate::text::safe(&path.to_string_lossy())
+            ),
+        };
+        self.event(Event::OpenFailed(message));
     }
 
     pub(super) fn finish_reopen(
@@ -139,16 +158,7 @@ impl Coordinator {
             Ok(info) => info,
             Err(error) => {
                 self.service.close(document);
-                let message = match reopen {
-                    Reopen::Comparison => format!("Could not refresh saved version: {error}"),
-                    Reopen::ResolvedConflict(_, path) => {
-                        format!(
-                            "Saved copy to {}. Could not reload original: {error}",
-                            crate::text::safe(&path.to_string_lossy())
-                        )
-                    }
-                };
-                self.event(Event::OpenFailed(message));
+                self.reopen_failed(id, &reopen, &error);
                 return Ok(());
             }
         };

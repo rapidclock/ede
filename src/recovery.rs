@@ -793,6 +793,12 @@ pub(crate) fn open_file_save_lock(profile: &Path) -> io::Result<File> {
     private_open(&profile.join("file-save.lock"), true)
 }
 
+/// The same for saves on servers. Their steps wait for the network, which must
+/// hold up nothing on this computer.
+pub(crate) fn open_server_save_lock(profile: &Path) -> io::Result<File> {
+    private_open(&profile.join("server-save.lock"), true)
+}
+
 /// File-descriptor-scoped exclusive lock. The lock inode remains on disk.
 pub(crate) struct Lock<'a>(&'a File);
 

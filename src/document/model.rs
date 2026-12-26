@@ -6,7 +6,8 @@ use super::{
     index::Validator,
     platform::{self, Version},
     resources::Resources,
-    source::{HISTORY, Store, private_file, replacement_file},
+    server::Fetched,
+    source::{HISTORY, Original, Store, private_file, replacement_file},
     transaction::OpenTransaction,
     tree::{Entry, Root},
     types::identity,
@@ -21,6 +22,14 @@ use std::{
     },
 };
 
+/// Where the file of a document is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Place {
+    Here,
+    /// On a server. Which one is for the caller to know.
+    Server,
+}
+
 /// Immutable expected destination content plus observed path/target identity.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Baseline {
@@ -28,6 +37,7 @@ pub(super) struct Baseline {
     pub supplied: PathBuf,
     pub resolved: PathBuf,
     pub version: Version,
+    pub place: Place,
 }
 impl Baseline {
     /// Follow a rename of the save destination, or of a folder containing
@@ -44,6 +54,15 @@ impl Baseline {
         else {
             return;
         };
+        if self.place == Place::Server {
+            if let Some(resolved) =
+                crate::recovery::catalog::registry::rebase(&self.resolved, from, to)
+            {
+                self.resolved = resolved;
+            }
+            self.supplied = supplied;
+            return;
+        }
         let observed = fs::canonicalize(&supplied).and_then(|resolved| {
             let version = super::platform::Version::of(&fs::metadata(&resolved)?);
             Ok((resolved, version))
@@ -113,7 +132,7 @@ impl Document {
         cancel.check()?;
         let (original, resolved, version) = platform::open(path)?;
         Self::read_open(
-            original,
+            Original::Copy(original),
             version,
             Some((path, resolved)),
             options,
@@ -133,12 +152,52 @@ impl Document {
     ) -> Result<Self, Error> {
         let version = Version::of(&original.metadata()?);
         Self::read_open(
-            original, version, None, options, resources, cancel, progress,
+            Original::Copy(original),
+            version,
+            None,
+            options,
+            resources,
+            cancel,
+            progress,
         )
     }
 
+    /// Open a file of a server that was read into the working folder.
+    pub(super) fn open_fetched(
+        fetched: Fetched,
+        options: OpenOptions,
+        resources: Arc<Resources>,
+        cancel: &Cancellation,
+        progress: impl FnMut(OpenProgress),
+    ) -> Result<Self, Error> {
+        let Fetched {
+            file,
+            supplied,
+            resolved,
+            version,
+        } = fetched;
+        let private = Version::of(&file.as_file().metadata()?);
+        let mut document = Self::read_open(
+            Original::Take(file),
+            private,
+            None,
+            options,
+            resources,
+            cancel,
+            progress,
+        )?;
+        document.baseline = Some(Baseline {
+            state: document.current,
+            supplied,
+            resolved,
+            version,
+            place: Place::Server,
+        });
+        Ok(document)
+    }
+
     fn read_open(
-        original: File,
+        original: Original,
         version: Version,
         named: Option<(&Path, PathBuf)>,
         options: OpenOptions,
@@ -151,7 +210,8 @@ impl Document {
             .buffers
             .acquire(options.limits.text_page_bytes * 6 + 512)?;
         let mut preview = vec![0; version.len.min(options.limits.text_page_bytes as u64) as usize];
-        original.read_exact_at(&mut preview, 0)?;
+        let file = original.file().try_clone()?;
+        file.read_exact_at(&mut preview, 0)?;
         let mut validator = Validator::new();
         validator.feed(&preview, preview.len() as u64 == version.len)?;
         let skip = if validator.format.bom { 3 } else { 0 };
@@ -166,7 +226,8 @@ impl Document {
             raw_bytes: version.len,
         });
         cancel.check()?;
-        let (mut store, cloned) = Store::empty(&options, resources, Some(&original))?;
+        let (mut store, cloned) = Store::empty(&options, resources, Some(original))?;
+        let original = file;
         store.source.reserve(
             (if cloned { 0 } else { version.len })
                 .saturating_add(version.len / options.limits.text_page_bytes as u64 * 8),
@@ -229,6 +290,7 @@ impl Document {
                 supplied: absolute(path)?,
                 resolved,
                 version,
+                place: Place::Here,
             }),
             None => None,
         };

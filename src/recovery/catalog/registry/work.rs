@@ -1,9 +1,13 @@
 //! Process-backed presence and work guards for profile catalog transactions.
 
 use super::{
-    KeptElsewhere, Registry, TabAuthority, instance_directory, instance_is_live, invalid, tabs,
+    KeptElsewhere, Records, Registry, TabAuthority, instance_directory, instance_is_live, invalid,
+    tabs,
 };
-use crate::recovery::{Id, catalog::TabKind, private_open};
+use crate::{
+    recovery::{Id, catalog::TabKind, private_open},
+    ssh::address::Server,
+};
 use std::{
     collections::{BTreeMap, HashSet},
     ffi::OsString,
@@ -56,12 +60,14 @@ pub(super) struct Peers {
     dirty: HashSet<Id>,
     /// Tabs that are being saved.
     saving: HashSet<Id>,
-    /// The paths that these saves have reserved for themselves.
-    reserved: HashSet<OsString>,
+    /// The paths that these saves have reserved for themselves, each with the
+    /// server that it is on.
+    reserved: HashSet<(Option<String>, OsString)>,
 }
 
 impl Peers {
-    /// See [`Registry::check_peer_work`].
+    /// A live process with unfinished work keeps its authority even if
+    /// suspended.
     pub(super) fn check_work(&self, id: Id, exclusive: bool) -> io::Result<()> {
         if self.saving.contains(&id) || (exclusive && self.dirty.contains(&id)) {
             return Err(KeptElsewhere::error("Another window has work in this tab"));
@@ -69,9 +75,15 @@ impl Peers {
         Ok(())
     }
 
-    /// See [`Registry::check_peer_path`].
-    pub(super) fn check_path(&self, destination: &Path) -> io::Result<()> {
-        if self.reserved.contains(destination.as_os_str()) {
+    /// Refuse a new tab or a Save As at `destination` while a peer's Save As
+    /// reserved it. A peer's save in place does not reserve its own path
+    /// against opening the file elsewhere.
+    pub(super) fn check_path(&self, on: Option<&Server>, destination: &Path) -> io::Result<()> {
+        let destination = destination.as_os_str().to_owned();
+        if self
+            .reserved
+            .contains(&(on.map(Server::to_string), destination))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "Another window reserved this Save As path",
@@ -240,15 +252,17 @@ impl Registry {
                 "Scratch changed in another window; retry after refresh",
             ));
         }
-        self.check_peer_work(at.id, matches!(work, Work::Transition(_)))?;
+        let rows = catalog.records();
+        let peers = self.peers(rows)?;
+        peers.check_work(at.id, matches!(work, Work::Transition(_)))?;
         if let Some(destination) = destination.as_ref() {
             if !destination.is_absolute() || destination.as_os_str().len() > MAX_PATH_BYTES {
                 return Err(invalid(
                     "Save As path exceeds the profile reservation limit",
                 ));
             }
-            self.check_peer_path(destination)?;
-            tabs::check_path_duplicate(catalog.records(), at.session, at.id, destination)?;
+            peers.check_path(rows.server(at.session), destination)?;
+            tabs::check_path_duplicate(rows, at.session, at.id, destination)?;
         }
         let mut state = self.state.clone();
         if !state.claims.contains_key(&at.id) && state.claims.len() == MAX_CLAIMS {
@@ -372,16 +386,16 @@ impl Registry {
         Ok(())
     }
 
-    /// A live process with unfinished work keeps its authority even if suspended.
-    pub(super) fn check_peer_work(&self, id: Id, exclusive: bool) -> io::Result<()> {
-        self.peers()?.check_work(id, exclusive)
-    }
-
     /// Refuse a rename while another window is saving one of the `tabs`
     /// being retargeted, or has reserved a Save As or in-place save path at
     /// or under `from`.
-    pub(super) fn check_peer_retarget(&self, tabs: &[Id], from: &[PathBuf]) -> io::Result<()> {
-        self.check_peer_claims(|claim| {
+    pub(super) fn check_peer_retarget(
+        &self,
+        rows: &Records,
+        tabs: &[Id],
+        from: &[PathBuf],
+    ) -> io::Result<()> {
+        self.check_peer_claims(rows, |claim| {
             let saving = claim.transition.is_some() && tabs.contains(&claim.at.id);
             let reserved = claim
                 .destination
@@ -401,8 +415,12 @@ impl Registry {
     /// Refuse a rename while another window has reserved a Save As or
     /// in-place save path inside the renamed entry under any spelling: a
     /// path through a link to it that no tab or session record uses.
-    pub(super) fn check_peer_destinations(&self, renamed: &super::Renamed) -> io::Result<()> {
-        self.check_peer_claims(|claim| {
+    pub(super) fn check_peer_destinations(
+        &self,
+        rows: &Records,
+        renamed: &super::Renamed,
+    ) -> io::Result<()> {
+        self.check_peer_claims(rows, |claim| {
             if claim
                 .destination
                 .as_ref()
@@ -418,22 +436,16 @@ impl Registry {
         })
     }
 
-    /// Refuse a new tab or a Save As at `destination` while a peer's Save
-    /// As reserved it. A peer's save in place does not reserve its own path
-    /// against opening the file elsewhere.
-    pub(super) fn check_peer_path(&self, destination: &Path) -> io::Result<()> {
-        self.peers()?.check_path(destination)
-    }
-
     /// What the live peers have under way.
-    pub(super) fn peers(&self) -> io::Result<Peers> {
+    pub(super) fn peers(&self, rows: &Records) -> io::Result<Peers> {
         let mut peers = Peers::default();
         self.scan_peers(
             |_| Ok(()),
             |_, claim| {
                 if claim.transition.is_some() {
                     peers.saving.insert(claim.at.id);
-                    let destination = claim.destination.map(PathBuf::into_os_string);
+                    let on = rows.server(claim.at.session).map(Server::to_string);
+                    let destination = claim.destination.map(|path| (on, path.into()));
                     peers.reserved.extend(destination);
                 }
                 if claim.dirty {
@@ -445,8 +457,19 @@ impl Registry {
         Ok(peers)
     }
 
-    fn check_peer_claims(&self, check: impl Fn(Claim) -> io::Result<()>) -> io::Result<()> {
-        self.scan_peers(|_| Ok(()), |_, claim| check(claim))
+    /// Check the claims on this computer's files, and on tabs without one.
+    fn check_peer_claims(
+        &self,
+        rows: &Records,
+        check: impl Fn(Claim) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.scan_peers(
+            |_| Ok(()),
+            |_, claim| match rows.server(claim.at.session) {
+                Some(_) => Ok(()),
+                None => check(claim),
+            },
+        )
     }
 
     /// Visit each live peer's advertised presence and its protected claims.

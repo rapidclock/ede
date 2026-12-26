@@ -3,7 +3,10 @@
 mod decoder;
 mod follow;
 
-use crate::document::{Cancellation, Capture, CaptureAdoption, CaptureFactory, Error, Snapshot};
+use crate::{
+    document::{Cancellation, Capture, CaptureAdoption, CaptureFactory, Error, Snapshot},
+    ssh::{address::Address, connections::Connections},
+};
 use decoder::{BLOCK, Decoder, PREFIX, within};
 use nix::{
     errno::Errno,
@@ -43,15 +46,27 @@ pub(crate) enum Source {
     Cached(PathBuf),
 }
 
+/// `ssh://` arguments: files of one server, in the order in which they came.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct OnServer {
+    pub address: Address,
+    pub paths: Vec<PathBuf>,
+}
+
 #[derive(Default)]
 pub(crate) struct Startup {
     pub paths: Vec<PathBuf>,
     /// `http(s)://` arguments; the App opens them once settings have loaded.
     pub urls: Vec<String>,
+    /// It excludes paths, as one session holds the files of one computer.
+    pub on_server: Option<OnServer>,
     pub source: Option<Source>,
     /// `ede DIR`: open this folder as a new folder session. It excludes paths,
     /// URLs and a source, which the command line rejects alongside it.
     pub folder: Option<PathBuf>,
+    /// The connections to servers that the window shares. Without them it can
+    /// not use servers.
+    pub connections: Option<Connections>,
 }
 
 /// An observation that can supersede earlier progress without losing terminal status.
@@ -660,13 +675,13 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let destination = directory.path().join("retained.txt");
         let cancel = Cancellation::default();
-        let report = snapshot.export_retained(destination.clone(), [None, None], &cancel);
+        let report = snapshot.export_retained(destination.clone(), [None, None], Ok(None), &cancel);
         assert_eq!(report.outcome, SaveOutcome::Saved);
         assert_eq!(
             std::fs::read(&destination).unwrap(),
             b"\xef\xbb\xbflead\r\n"
         );
-        let report = snapshot.export_retained(destination.clone(), [None, None], &cancel);
+        let report = snapshot.export_retained(destination.clone(), [None, None], Ok(None), &cancel);
         assert_eq!(report.outcome, SaveOutcome::NotCommitted);
         assert_eq!(std::fs::read(destination).unwrap(), b"\xef\xbb\xbflead\r\n");
     }

@@ -12,6 +12,7 @@ use crate::{
     },
     recovery::catalog::registry::KeptElsewhere,
     spool::Spool,
+    ssh::connections::Hold,
     syntax,
     text::{
         self, Checkpoints, MAX_SELECTIONS, Position, Reveal, Selections, Text, View, ViewRequest,
@@ -37,6 +38,7 @@ mod refresh;
 pub(crate) mod remote_copy;
 use refresh::{Monitor, Watch};
 pub(crate) mod search;
+mod servers;
 mod session;
 pub(crate) mod shared;
 mod streams;
@@ -50,8 +52,8 @@ use recovery::{RetainedScratch, Retention};
 #[cfg(test)]
 pub(crate) use session::DocumentCounts;
 pub(crate) use session::absolute;
-pub(crate) use session::{GroupSummary, LineEndingStatus, TabId, TabSummary};
-use session::{OpenJob, RunningSave, SaveIntent, TabState, Tabs, WaitingGuard};
+pub(crate) use session::{GroupSummary, HiddenTab, LineEndingStatus, TabId, TabSummary};
+use session::{OpenJob, SaveIntent, Saving, TabState, Tabs, WaitingGuard};
 /// Tab-local input revokes prepared refreshes while queued intentions retain their charge.
 #[derive(Default)]
 struct InputEpoch {
@@ -303,6 +305,12 @@ pub(crate) enum Action {
     Paste(Arc<Spool>),
     FieldPaste(Arc<Spool>, u64),
     Open(PathBuf),
+    /// Open a file of a server, whose path leads to the second one there. It
+    /// comes into the session on screen when that is on the same server, and
+    /// otherwise into a new one.
+    OpenOnServer(Hold, PathBuf, PathBuf),
+    /// Log in to the server of a tab that is not connected, and load the tab.
+    Connect(TabId),
     Follow(PathBuf),
     /// Open a read-only remote tab; the request carries the policy in force.
     OpenUrl(Box<crate::remote::Request>),
@@ -316,6 +324,9 @@ pub(crate) enum Action {
     /// Save or Save As on a remote tab: write its text to a new file, then
     /// turn the tab into that file.
     SaveRemoteCopy(TabId, PathBuf),
+    /// Write the text of a tab of a server's session to a new file on this
+    /// computer.
+    SaveCopy(TabId, PathBuf),
     New,
     Switch(TabId),
     CycleTab(bool),
@@ -522,6 +533,7 @@ impl Action {
             | Self::Save(Some(path))
             | Self::SaveConflictCopy(_, path)
             | Self::SaveGuard(_, Some(path)) => path.capacity(),
+            Self::OpenOnServer(_, path, leads_to) => path.capacity() + leads_to.capacity(),
             Self::ForTab(_, action) => action.bytes(),
             _ => 0,
         }) + 128
@@ -703,6 +715,8 @@ pub(crate) struct Screen {
     pub tab: Option<TabId>,
     /// The session's tabs in display order.
     pub tabs: Arc<[TabSummary]>,
+    /// The window's tabs in other sessions.
+    pub hidden: Arc<[HiddenTab]>,
     /// Its groups in display order.
     pub groups: Arc<[GroupSummary]>,
     pub reserved_paths: Arc<[Arc<Path>]>,
@@ -720,6 +734,9 @@ pub(crate) struct Screen {
     /// The hinted occurrence the next Select Next Occurrence would take.
     pub hint_next: Option<std::ops::Range<u64>>,
     pub path: Option<PathBuf>,
+    /// What the tab shows in place of its text while its server is not
+    /// connected.
+    pub(crate) unconnected: Option<Vec<String>>,
     pub modified: bool,
     pub loading: bool,
     /// What the status row says for this tab.
@@ -800,6 +817,7 @@ impl Default for Screen {
             search: Arc::default(),
             tab: None,
             tabs: Arc::default(),
+            hidden: Arc::default(),
             groups: Arc::default(),
             reserved_paths: Arc::default(),
             document: None,
@@ -810,6 +828,7 @@ impl Default for Screen {
             hints: Arc::default(),
             hint_next: None,
             path: None,
+            unconnected: None,
             modified: false,
             loading: true,
             message: "Preparing document".into(),
@@ -1005,6 +1024,7 @@ impl Editor {
                             coordinator = coordinator.with_retention(store);
                         }
                         coordinator.shared = shared;
+                        coordinator.servers = servers::Servers::new(startup.connections.clone());
                         if coordinator.shared.is_some()
                             && let Err(error) = coordinator.start_file_monitor()
                         {
@@ -1329,21 +1349,25 @@ struct Coordinator {
     next_untitled: u64,
     launch_directory: PathBuf,
     opening: Option<OpenJob>,
-    saving: Option<RunningSave>,
+    saving: Saving,
     saves: VecDeque<SaveIntent>,
     /// The next save waits for the profile's file-save lock: when to try
     /// admitting it again (see [`Coordinator::poll_save_retry`]).
     save_retry: Option<Instant>,
     completed_open: Option<document::Completion>,
-    completed_save: Option<document::Completion>,
+    completed_saves: VecDeque<document::Completion>,
+    servers: servers::Servers,
     waiting_guard: Option<WaitingGuard>,
     acknowledged: u64,
     active_open_admission: Option<(TabId, u64)>,
     summaries: Arc<[TabSummary]>,
+    hidden: Arc<[HiddenTab]>,
     parked_action: bool,
     retention: Option<Retention>,
     shared: Option<shared::Shared>,
     monitor: Option<Monitor>,
+    /// The same for the file of a server that is on screen.
+    server_monitor: Option<Monitor>,
     /// Folder-panel deletions running on their own threads.
     deletions: Vec<shared::Deletion>,
     clipboard: Option<Arc<Spool>>,
@@ -1397,14 +1421,19 @@ enum Replacement<'a> {
 
 impl Coordinator {
     fn start_file_monitor(&mut self) -> Result<(), Error> {
-        let monitor = self
-            .service
-            .reserve_interaction(1 << 20)
-            .and_then(|permit| Ok(Monitor::new(permit)?))
-            .map_err(|error| {
-                std::io::Error::other(format!("Cannot start the file monitor: {error}"))
-            })?;
+        let start = |on_server| {
+            let permit = self.service.reserve_interaction(1 << 20)?;
+            Ok::<_, Error>(Monitor::new(permit, on_server)?)
+        };
+        let started = start(false).and_then(|monitor| {
+            let on_server = self.servers.are_there().then(|| start(true)).transpose()?;
+            Ok((monitor, on_server))
+        });
+        let (monitor, on_server) = started.map_err(|error| {
+            std::io::Error::other(format!("Cannot start the file monitor: {error}"))
+        })?;
         self.monitor = Some(monitor);
+        self.server_monitor = on_server;
         Ok(())
     }
 
@@ -1442,19 +1471,22 @@ impl Coordinator {
             next_untitled: 0,
             launch_directory: PathBuf::new(),
             opening: None,
-            saving: None,
+            saving: Saving::default(),
             saves: VecDeque::new(),
             save_retry: None,
             completed_open: None,
-            completed_save: None,
+            completed_saves: VecDeque::new(),
+            servers: servers::Servers::default(),
             waiting_guard: None,
             acknowledged: 0,
             active_open_admission: None,
             summaries: Arc::default(),
+            hidden: Arc::default(),
             parked_action: false,
             retention: None,
             shared: None,
             monitor: None,
+            server_monitor: None,
             deletions: Vec::new(),
             clipboard: None,
             cut_clipboard: None,
@@ -1488,10 +1520,14 @@ impl Coordinator {
     /// Process lifecycle commands and asynchronous results in admission order.
     fn run(mut self, launch_directory: PathBuf, startup: crate::stream::Startup) {
         self.launch_directory = launch_directory.clone();
-        if let Err(error) = self.attach_startup(
-            startup.source.is_some() || !startup.paths.is_empty() || !startup.urls.is_empty(),
-            startup.folder.clone(),
-        ) {
+        let attached = match startup.on_server {
+            Some(files) => self.start_on_server(files),
+            None => self.attach_startup(
+                startup.source.is_some() || !startup.paths.is_empty() || !startup.urls.is_empty(),
+                startup.folder,
+            ),
+        };
+        if let Err(error) = attached {
             self.event(Event::ProfileUnavailable(error.to_string()));
             self.stop.store(true, Ordering::Release);
             self.close();
@@ -1568,10 +1604,12 @@ impl Coordinator {
         // the bound abandons.
         self.capture_threads
             .wait(std::time::Instant::now() + CAPTURE_EXIT_WAIT);
+        std::mem::take(&mut self.servers).shutdown();
         let shutdown = self.service.shutdown();
         self.syntax.shutdown(&self.view_cancel.syntax);
         self.search.shutdown();
-        if let Some(monitor) = self.monitor.take() {
+        let monitors = [self.monitor.take(), self.server_monitor.take()];
+        for monitor in monitors.into_iter().flatten() {
             monitor.shutdown();
         }
         if let Some(retention) = self.retention.take()
@@ -1615,6 +1653,8 @@ impl Coordinator {
         self.tab.screen.settings_generation = self.settings_generation;
         self.tab.screen.can_replace = self.tab.capability == crate::search::Capability::Editable;
         self.tab.screen.exporting = self.export.is_some();
+        let shown = self.tab.screen.tab;
+        self.tab.screen.unconnected = shown.and_then(|tab| self.unconnected_text(tab));
         self.tab.screen.search = Arc::new(self.search.status.clone());
         self.summarize();
         if let Ok(mut slot) = self.output.lock() {
@@ -1686,7 +1726,7 @@ impl Coordinator {
     ) -> Result<Response, Error> {
         let opening = matches!(
             request,
-            Request::Open(_) | Request::Restore { .. } | Request::New
+            Request::Open(_) | Request::OpenFetched(_) | Request::Restore { .. } | Request::New
         );
         let cancellable = !matches!(request, Request::Info(_) | Request::Snapshot(_));
         self.counter += 1;
@@ -2043,6 +2083,7 @@ impl Coordinator {
                 | self.poll_streams()?
                 | self.poll_remote()?
                 | self.poll_export()?
+                | self.poll_servers()?
                 | self.poll_opens()?
                 | self.poll_retention()?
                 | self.poll_refreshes()?
@@ -2717,7 +2758,14 @@ impl Coordinator {
                 return Err(Error::Cancelled);
             }
             Action::New => self.add_new()?,
+            Action::Open(path) if self.session_server().is_some() => {
+                self.open_in_local_session(&path)?;
+            }
             Action::Open(path) => self.open_and_show(&path)?,
+            Action::OpenOnServer(hold, path, leads_to) => {
+                self.open_there(hold, path, leads_to)?;
+            }
+            Action::Connect(tab) => self.connect(tab)?,
             Action::OpenSavedVersion(conflict) => self.open_saved_version(conflict)?,
             Action::SaveConflictCopy(conflict, path) => self.save_conflict_copy(conflict, path)?,
             Action::KeepSeparateScratch(conflict) => self.keep_separate_scratch(conflict)?,
@@ -2727,7 +2775,7 @@ impl Coordinator {
                 self.resolve_scratch_copy(conflict.tab, authority)?;
             }
             Action::FocusConflictTab(tab) => self.focus_conflict_tab(tab)?,
-            Action::Follow(path) => self.add_stream(crate::stream::Source::Follow(path), true)?,
+            Action::Follow(path) => self.follow(&path)?,
             Action::OpenUrl(request) => {
                 self.add_stream(crate::stream::Source::Remote(request), true)?
             }
@@ -2736,6 +2784,7 @@ impl Coordinator {
             Action::RefreshRemote(tab) => self.refresh_remote(tab),
             Action::ExportRetained(tab, path) => self.export_retained(tab, path)?,
             Action::SaveRemoteCopy(tab, path) => self.save_remote_copy(tab, path)?,
+            Action::SaveCopy(tab, path) => self.save_copy(tab, path)?,
             Action::ToggleFollow(tab) => {
                 let active = self.tab.screen.tab == Some(tab);
                 if let Some(state) = self.state_mut(tab)
@@ -3410,7 +3459,7 @@ mod tests {
     /// Pump an independent save to its acknowledged completion, with a finite deadline.
     pub(super) fn saved(worker: &mut Coordinator) {
         let deadline = crate::test_support::deadline();
-        while worker.saving.is_some() || worker.completed_save.is_some() {
+        while worker.saving.is_some() || !worker.completed_saves.is_empty() {
             worker.receive().unwrap();
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(1));
@@ -4312,10 +4361,8 @@ mod tests {
             Editor::with_options(
                 directory.path().to_path_buf(),
                 crate::stream::Startup {
-                    folder: None,
-                    urls: Vec::new(),
                     paths: vec![path.clone()],
-                    source: None,
+                    ..Default::default()
                 },
                 crate::recovery::Store::open(crate::recovery::Options {
                     root: profile.clone(),
