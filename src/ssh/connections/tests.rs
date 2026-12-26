@@ -405,6 +405,7 @@ impl Line {
             assert!(!self.is_trying(), "too early");
             self.connections.pass(Duration::from_millis(1));
             times.push((self.connections.now() - start).as_secs());
+            assert!(times.len() < 100, "it has no end: {times:?}");
             then(self);
         }
         times
