@@ -1518,7 +1518,7 @@ ports.
 | C14 | terminal: the syntax helper at the end of `ssh_password_is_in_memory_only`. `the_clipboard_is_found_from_a_protected_ede` (`src/clipboard/linux.rs`). **Not run:** the X11 clipboard of the whole program (below). |
 | C15 | dialogs: `a_password_is_asked_for`, `lines_before_a_question_are_above_it`, `the_keys_of_a_password_dialog`, `an_answer_has_a_limit`, `a_password_that_can_not_be_remembered_says_why`, `a_passphrase_is_never_remembered`, `a_code_can_be_shown_while_it_is_typed`, `a_new_server_is_shown_with_its_fingerprint`, `a_question_with_two_answers_and_a_notice`, `a_small_window_scrolls_the_text`, `a_window_that_is_too_small_only_cancels`, `a_key_that_is_held_answers_nothing`, `control_characters_do_nothing`, `what_is_below_a_question_takes_no_input`, `questions_wait_for_each_other`, `the_mouse_answers`, `a_paste_goes_to_the_answer`, `the_document_stays_where_it_is`. connect: `yes_and_no_are_answers_and_a_notice_goes_away`. |
 | C16 | terminal: `ssh_test_logs_in`. |
-| C17 | command: `a_command_gives_its_output_and_status` (with `dash` and `bash`, the cancels, also of `yes`, the stand-in `ps`), `a_script_in_two_pieces_runs_once_and_whole`, `four_commands_run_at_a_time`, `a_command_never_logs_in_by_itself`, `a_killed_connection_logs_in_no_more`, `one_channel_is_for_file_transfer`, `a_command_that_is_ended_on_the_server_ends_nothing_else`, `a_cancelled_command_starts_nothing_more`, `a_missing_socket_ends_the_connection`, `output_starts_after_the_line_with_the_mark`, `a_server_that_answers_no_command`, `a_shell_that_fails_is_of_no_use`, `a_word_is_quoted_for_the_shell`. **Without a test:** a first command that gives no mark in 10 seconds or can not be started, and the line `NAME: commands give no usable answer`. |
+| C17 | command: `a_command_gives_its_output_and_status` (with `dash` and `bash`, the cancels, also of `cat /dev/zero`, the stand-in `ps`), `a_script_in_two_pieces_runs_once_and_whole`, `four_commands_run_at_a_time`, `a_command_never_logs_in_by_itself`, `a_killed_connection_logs_in_no_more`, `one_channel_is_for_file_transfer`, `a_command_that_is_ended_on_the_server_ends_nothing_else`, `a_cancelled_command_starts_nothing_more`, `a_missing_socket_ends_the_connection`, `output_starts_after_the_line_with_the_mark`, `a_server_that_answers_no_command`, `a_shell_that_fails_is_of_no_use`, `a_word_is_quoted_for_the_shell`. **Without a test:** a first command that gives no mark in 10 seconds or can not be started, and the line `NAME: commands give no usable answer`. |
 | Test | Beside the checks: `a_test_ends_with_what_it_is_about` (Stop, leaving the page, a change of the settings, the double click, a key that is held, the line `Testing NAME…`), `a_result_survives_a_save`. |
 | Regression | connect: `the_ssh_config_does_not_change_a_connection`. Stage 05's checks run in the same suite. |
 
@@ -1592,6 +1592,27 @@ Run by the implementer on this Linux machine, as root.
 - **bash 3.2.57** as the server's `sh`, built from the signed source.
   It is the `sh` of macOS. All 14 tests of `ssh::command` pass.
 
+### A Mac
+
+- **RT's MacBook Pro** (macOS 27.2.1, 10 cores, OpenSSH 10.5p1, `sh` is
+  bash 3.2.57), at commit `345eac0`, with `ulimit -Sn 256` and a home
+  folder made for the run. All 1,990 tests that a plain run starts there:
+  1,989 pass. The ssh unit tests also ran 10 times alone, and
+  `a_command_gives_its_output_and_status` 20 times.
+- One test failed: `retained_closed_snapshots_keep_aggregate_metadata_reservations`
+  (`tests/document.rs`), which this stage does not touch. It opens files
+  until a limit on memory is reached. With 10 tests at a time and 256
+  open files in all, there are no files left before that. It fails in
+  the same way on Linux with these two numbers, and passes there with 3
+  tests at a time. **Left as it is.**
+- **GitHub's Mac** (macOS 26, 3 cores) runs all of it for each push.
+  There `a_command_gives_its_output_and_status` never ended, and the job
+  reached its 20 minutes without a word. The `yes` of that macOS writes
+  over its own arguments, so the test did not find it in the list of
+  processes, and never cancelled it. ede was not at fault. The test uses
+  `cat /dev/zero` now. A command that does not end now fails its test
+  after the usual limit, with a list of what runs.
+
 ### Regression
 
 On Linux all 2,010 tests pass, in a run as root and, for the ssh unit
@@ -1604,14 +1625,13 @@ tests 6 times beside six busy loops, without a failure.
 
 ### Not run
 
-- macOS. GitHub's jobs run it; nothing of this stage was run on a Mac
-  for this record. `ssh_password_login` on macOS is for
+- `ssh_password_login` on macOS. It is for
   [stage 12](12_final_checks.md).
 - The X11 clipboard of the whole program on a real Linux desktop after
   a password was remembered. It is the live check L9 of
   [stage 12](12_final_checks.md#live-scenarios).
-- A real OpenSSH other than 8.5p1, 9.6p1 and 10.2p1: the versions
-  between these. And macOS's own build of `ssh` outside GitHub's jobs.
+- A real OpenSSH other than 8.5p1, 9.6p1, 10.2p1 and 10.5p1: the
+  versions between these.
 - The parts marked "Without a test" in the table above.
 - The live checks L8 to L10 of stage 12 in real terminals against real
   servers.

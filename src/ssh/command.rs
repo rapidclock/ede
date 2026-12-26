@@ -326,7 +326,6 @@ mod tests {
                 });
                 // Also when the wait fails: the scope ends after the command.
                 let stops = Stops(&stop);
-                eprintln!("{:?} wait for: {command}", Instant::now());
                 wait_until(&is_running);
                 drop(stops);
                 let stopped = Instant::now();
@@ -361,8 +360,6 @@ mod tests {
             .output()
             .unwrap();
         let list = String::from_utf8_lossy(&list.stdout).into_owned();
-        // For the search on GitHub's Mac only.
-        eprintln!("ALL {:?}\n{list}\nEND", Instant::now());
         let mut known = vec![std::process::id().to_string()];
         let mut shown = String::new();
         for line in list.lines() {
@@ -404,7 +401,7 @@ mod tests {
     fn wait_until(is_so: impl Fn() -> bool) {
         let until = deadline();
         while !is_so() {
-            assert!(Instant::now() < until, "it runs:\n{}", what_runs());
+            assert!(Instant::now() < until, "what runs:\n{}", what_runs());
             thread::sleep(Duration::from_millis(5));
         }
     }
@@ -467,7 +464,8 @@ mod tests {
 
             let sleep = format!("sleep {}", seconds());
             on.cancel(&sleep, CLOSING, || runs(&sleep));
-            let endless = format!("yes {}", seconds());
+            // Not `yes`: on a Mac it writes over its arguments, which `ps` shows.
+            let endless = format!("cat /dev/zero /{}", seconds());
             on.cancel(&endless, CLOSING, || runs(&endless));
             // With the programs that the command has started itself.
             let sleep = format!("sleep {}", seconds());
