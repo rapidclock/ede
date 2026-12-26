@@ -326,7 +326,8 @@ the server. The old file stays whole until the new one is complete.
    - The check for an ACL of [Files ede does not
      replace](#files-ede-does-not-replace), on the new file: a folder can
      give one to every new file in it. `Save As required: the folder on web1
-     gives a new file an access list`.
+     gives a new file an access list`. No usable answer refuses the save with
+     the text of that table.
 
    Then the text, with up to 64 requests in flight, each of 32 KiB.
 5. **Give it the old file's permissions** (`FSETSTAT`), and its owner and
@@ -377,6 +378,8 @@ the server. The old file stays whole until the new one is complete.
 - A server without `posix-rename@openssh.com` can not swap in one step.
   ede does not save over files there: `Save As required: web1 cannot
   replace a file in one step`. Save As to a new name works.
+- The new file is closed before it is removed. Some servers do not remove an
+  open file.
 - A `.ede-save-` file that a cut connection left behind is removed at
   the next login to that server, before anything else is done: the
   Instance keeps, in memory and for each server, the paths of the files
@@ -862,9 +865,9 @@ Two other rules are built as approved:
 
 ### After the reviews
 
-Two reviews of `0708fe0` by models that had not written the code (Claude
-Opus 5.6; the review by Claude Fable 5.2 follows after the merge). What
-they found, and what changed in the rules:
+Two reviews of `0708fe0` by readers who had not written the code, and a
+third of what was changed after them. Another review follows after the
+merge. What they found, and what changed in the rules:
 
 - **A file is closed behind its requests.** Closing a file that was given up
   could overtake a `WRITE` about it that still waited. The server then gave
@@ -900,13 +903,18 @@ they found, and what changed in the rules:
 - **Files of a launch** come into the Session that was made for them, also
   when another one is on screen, and do not take the focus from unsaved
   changes. One that was open once stays when a later login fails.
-- **A login that nothing needs ends** also when no file was opened, and a
-  Connection that the dialog made is told when it is lost.
+- **A login that nothing needs ends** also when no file was opened, and when
+  another window closes the last Session on that server. A Connection that
+  the dialog made is told when it is lost.
 - **Limits** for `ls`, `uname`, the test for commands, and for a listing of
   names that can not be.
 
 Known, and left:
 
+- On a server that ignores the mode of `OPEN`, somebody who opens the new
+  file before ede sets 0600 can read the text that is written into it. That
+  takes the name of 8 random digits and the time of one answer. OpenSSH does
+  not ignore the mode.
 - Some servers let the plain `RENAME` take the place of a file that is there
   (OpenSSH does not). ede asks with `LSTAT` just before, so only a name that
   appears in that moment is lost.
@@ -983,10 +991,13 @@ Known, and left:
 
 Status: implemented on `stage/server_files` at `0.5.0-dev.7`, based on
 `9ec6e2c` of `feat/ssh-and-unlimited-tabs`. This text was compared with
-the code at `f2fa22a`.
+the code at `f2fa22a`; what the reviews changed was added after that.
 
-The checks ran on Linux with OpenSSH_9.6p1. The results and the planted
-faults are the implementer's. For this record the text was compared with
+The checks ran on Linux with OpenSSH_9.6p1, and all tests also on GitHub's
+Linux and Mac, which have newer ones. There a Mac is the server of its own
+tests: `ls -lndeq`, an ACL beside an extended attribute, and a folder that
+ignores capital letters. The results and the planted faults are the
+implementer's. For this record the text was compared with
 the code and the tests were read, not run again.
 
 ### Tests for each check
@@ -1011,15 +1022,15 @@ none. The server of a test is this computer.
 | C3 | address: `an_address_is_taken_as_it_is_typed`, `what_is_wrong_with_an_address_is_said`. dialogs: `open_remote_takes_an_address`, `open_remote_with_http_turned_off`. connect: `the_user_and_the_port_are_arguments_only_when_typed` (`-l` and `-p`). connections: `what_was_typed_tells_servers_apart` logs in with and without them. |
 | C4 | `startup_takes_the_files_of_one_server` ([`src/lib.rs`](../../../src/lib.rs): the three refused mixes, a bad address, an address without a path, `--follow`). dialogs: `a_launch_with_the_files_of_a_server` (two files and an HTTP address, one login). terminal: `ssh_addresses_open_at_launch`. No `ssh` without an address: editor: `a_session_that_comes_back_waits_for_the_user`; dialogs: `a_tab_that_is_not_connected`. editor: `files_that_come_late_do_not_disturb`, `a_file_of_a_launch_stays_without_a_connection`. **Without a test:** piped input together with an address. |
 | C5 | document: `a_file_that_changed_is_a_conflict` (seven changes, among them the same size at the same time), `a_change_that_leaves_no_sign_is_a_conflict` (the same during the save), `the_last_look_tells_what_is_there` (step 9). editor: `a_file_that_changed_on_the_server_is_a_conflict` (the choices). |
-| C6 | document: `a_save_can_be_cut_at_every_step`, `a_file_is_never_missing_during_a_save`, `a_swap_without_an_answer_is_uncertain`, `a_save_that_fails_leaves_nothing`, `an_open_can_be_cut_at_every_step`, `a_save_ends_with_the_service`, `a_fetched_file_that_nobody_wants_goes`. `a_save_that_is_given_up_ends_in_the_swap`. files: `an_unfinished_file_is_removed_at_the_next_login` (without a Tab), `a_login_leaves_a_file_alone_that_is_being_written`, `stopping_and_ending_leave_nobody_waiting`. |
-| C7 | document: `a_file_that_would_lose_something_is_not_replaced` (a second hard link, the set-user-ID bit, the set-group-ID bit and both together, with and without commands; an ACL on Linux), `no_clear_answer_about_a_file_refuses_the_save`, `an_extended_attribute_is_not_looked_at` (Linux), `a_new_file_takes_no_access_list_from_its_folder` (Linux), `a_private_text_stays_private`, `a_file_keeps_its_owner_and_group` (as root). loss: `the_start_of_a_line_is_read` (lines of GNU, BusyBox, macOS and FreeBSD, and of OpenSSH's listing), `an_access_list_is_seen`, `a_second_name_is_seen_with_and_without_commands`, `an_access_list_of_a_real_file_is_seen_by_commands_only` (on macOS with two extended attributes), `an_answer_of_another_form_is_no_answer`, `a_path_is_only_a_path`. command: `a_word_is_quoted_for_the_shell`. **Without a test:** a folder of 50,001 entries on a file-transfer-only login; a server whose listing lines have another form (only the parser sees such lines); the sticky bit; a real BusyBox. The macOS cases run only on a Mac. |
+| C6 | document: `a_save_can_be_cut_at_every_step`, `a_file_is_never_missing_during_a_save`, `a_swap_without_an_answer_is_uncertain`, `a_save_that_fails_leaves_nothing`, `an_open_can_be_cut_at_every_step`, `a_save_ends_with_the_service`, `a_fetched_file_that_nobody_wants_goes`. `a_save_that_is_given_up_ends_in_the_swap`. files: `an_unfinished_file_is_removed_at_the_next_login` (without a Tab), `a_login_leaves_a_file_alone_that_is_being_written`, `an_unfinished_file_is_closed_before_it_is_removed`, `stopping_and_ending_leave_nobody_waiting`. |
+| C7 | document: `a_file_that_would_lose_something_is_not_replaced` (a second hard link, the set-user-ID bit, the set-group-ID bit and both together, with and without commands; an ACL on Linux), `no_clear_answer_about_a_file_refuses_the_save`, `an_extended_attribute_is_not_looked_at` (Linux), `a_new_file_takes_no_access_list_from_its_folder` (Linux), `a_private_text_stays_private`, `a_file_keeps_its_owner_and_group` (as root). loss: `the_start_of_a_line_is_read` (lines of GNU, BusyBox, macOS and FreeBSD, and of OpenSSH's listing), `an_access_list_is_seen`, `a_second_name_is_seen_with_and_without_commands`, `an_access_list_of_a_real_file_is_seen_by_commands_only` (on macOS with two extended attributes), `an_answer_of_another_form_is_no_answer`, `a_path_is_only_a_path`. command: `a_word_is_quoted_for_the_shell`. **Without a test:** a folder of 50,001 entries on a file-transfer-only login; a server whose listing lines have another form (only the parser sees such lines); the sticky bit; a real BusyBox. The macOS cases run only on a Mac (GitHub's). |
 | C8 | document: `a_link_stays_and_a_link_that_moved_is_a_conflict`. |
 | C9 | document: `a_file_keeps_its_name` (a leading `-`, blanks, a quote, a line break, `%20?#`, and on Linux bytes that are not UTF-8), `a_save_to_a_new_name_takes_no_other_file` (capital letters, or skipped). files: `a_folder_lists_its_names_and_nothing_else`. dialogs: `a_folder_of_a_server_in_pages` (a name that is no text, from the list). **Without a test on Linux:** the case of capital letters. |
 | C10 | document: `a_save_to_a_new_name_takes_no_other_file` (also a name that appears during the save). files: `a_new_file_takes_no_name_that_is_there`. editor: `save_as_makes_a_file_on_the_server` (a server Tab and an untitled Tab), `save_copy_writes_a_file_here`. dialogs: `save_as_on_a_server`, `a_file_of_another_session_is_saved_on_its_computer`, `a_copy_on_this_computer`, `a_page_in_a_session_on_a_server` (Save As of an HTTP(S) Tab, `Saved saved.txt to web1`, and a Save after it). |
 | C11 | document: `a_server_without_a_swap_in_one_step_keeps_its_file`. files: `a_server_that_can_do_less_says_so`. sftp: `the_greeting_tells_what_a_server_can_do`. |
 | C12 | editor: `a_change_on_the_server_reaches_the_tab_on_screen` (within 7 seconds; only the Tab on screen is among the watched files; a Tab with edits keeps them). document: `a_changed_file_is_read_again`. |
 | C13 | editor: `tabs_move_between_sessions_of_one_server` (one Tab, several, a group). catalog: `a_file_moves_only_within_its_computer`, `a_group_with_a_file_stays_with_its_computer`. address: `servers_are_the_same_by_what_was_typed`. `an_address_moves_to_another_session` ([`src/editor/polling.rs`](../../../src/editor/polling.rs): an HTTP(S) Tab is refused as busy before its first text, then moves and comes back with its text, its checks and its cached copy, also after a restart). editor: `an_address_moves_to_a_session_on_a_server` (to a server's Session and back, with its group and by itself, and the refusal in a window that does not have the connection). |
-| C14 | connections: `a_server_has_one_connection_until_nobody_needs_it`, `what_was_typed_tells_servers_apart`, `a_target_that_is_gone_takes_no_connection_of_another`. A lost one is told: editor: `the_end_of_a_login_of_the_dialog_is_told`; dialogs: `a_connection_of_the_dialog_that_is_lost`. editor: `the_last_session_ends_the_connection` (one login for two Sessions; the server has one connection less within 5 seconds after the last one closed), `another_instance_has_its_own_connection` (two logins; the second Instance saves after the first one quit, without a new login). **Without a test:** that a Connection stays for a Session that only another Instance shows. |
+| C14 | connections: `a_server_has_one_connection_until_nobody_needs_it`, `what_was_typed_tells_servers_apart`, `a_target_that_is_gone_takes_no_connection_of_another`. A lost one is told: editor: `the_end_of_a_login_of_the_dialog_is_told`; dialogs: `a_connection_of_the_dialog_that_is_lost`. editor: `a_session_that_another_window_closes_ends_the_connection`, `the_last_session_ends_the_connection` (one login for two Sessions; the server has one connection less within 5 seconds after the last one closed), `another_instance_has_its_own_connection` (two logins; the second Instance saves after the first one quit, without a new login). **Without a test:** that a Connection stays for a Session that only another Instance shows. |
 | C15 | files: `a_server_that_answers_nonsense_is_left` (300 KiB, an unknown number, a wrong type), `a_server_that_answers_nothing_is_left` (0.3 seconds for the 60), `the_words_of_a_server_are_made_safe`, `files_of_every_size_arrive_whole` (a size that is not the size that is there). sftp: `an_answer_that_does_not_fit_is_not_understood`, `the_answer_is_told_from_text`, `answers_come_back_in_any_order_and_in_pieces`, `a_limited_number_waits_at_a_time`, `a_file_is_closed_behind_what_was_asked_about_it`, `only_the_oldest_request_tells_that_a_server_is_silent`. document: `a_file_that_changes_while_it_is_read_is_read_again`, `a_big_file_that_is_no_text_is_refused_soon`, `only_a_text_that_can_be_read_opens`. files: `a_name_stays_in_its_folder` (an empty name, `.`, `..`, `../x`, a name with `/` or a NUL), `a_listing_stays_in_its_folder_and_has_an_end` (a stand-in server that sends such names, without an end). command: `a_short_command_without_an_end_gives_no_answer`. **Without a test:** that nothing is written outside the `work` folder. |
 | C16 | `a_sleep_changes_nothing_in_a_file_of_a_server` ([`src/editor/session/rest/tests.rs`](../../../src/editor/session/rest/tests.rs): a sleep after every step, with carets, Replace All, undo, a change on the server and a save). editor: `replace_all_changes_the_files_of_a_server`, a group in `tabs_move_between_sessions_of_one_server`. dialogs: `text_is_copied_between_computers` (both ways, and a pin). terminal: `ssh_addresses_open_at_launch` (highlighting). **Without a test of a server Tab:** Go To, Find across the Session without Replace. |
 | C17 | `server_sessions_round_trip`, `a_server_session_without_a_usable_server_is_refused` ([`src/recovery/catalog/codec.rs`](../../../src/recovery/catalog/codec.rs)). catalog: `a_session_shows_its_server_after_its_name`, `ede_0_4_refuses_a_server_session`, `a_relative_path_is_refused`, `a_local_session_is_written_as_before`, `a_change_here_leaves_the_same_path_there_alone`. address: `a_target_that_is_gone_gives_nothing_to_log_in_to`. connections: `a_target_that_is_gone_starts_no_ssh` (also the plain host name). dialogs: `a_session_whose_target_is_gone`. **Without a test of this stage:** the whole catalog at rest in the 0.4.x form; the test looks at the kind of one record, and the form at rest is [stage 02](02_saved_tab_list.md#validation-record)'s. |
@@ -1054,6 +1065,30 @@ Run on 2026-12-26. Each fault was noticed by the tests named.
 | The hosts of the ssh config never taken in | `open_remote_lists_the_servers` |
 | A press on `[Change]` lost when a list arrives | `a_list_that_is_slow`, `change_goes_back_to_the_servers` |
 
+After the reviews, in the code that they changed:
+
+| Fault | Tests that failed |
+| --- | --- |
+| A file closed before the requests about it | `a_file_is_closed_behind_what_was_asked_about_it` |
+| The 60 seconds start again with every answer | `only_the_oldest_request_tells_that_a_server_is_silent` |
+| The folder's ACL not looked for | `a_new_file_takes_no_access_list_from_its_folder` |
+| The mode not looked at after `OPEN` | `a_private_text_stays_private` |
+| The text not compared at step 7 | `a_change_that_leaves_no_sign_is_a_conflict` |
+| The text not compared at step 9 | `the_last_look_tells_what_is_there` |
+| The size of the new file not compared | `a_new_file_that_lost_a_part_does_not_replace_anything` |
+| The Connection not ended after a save that was given up | `a_save_that_is_given_up_ends_in_the_swap` |
+| The new file removed while it is open | `an_unfinished_file_is_closed_before_it_is_removed` |
+| A login shared with a target that is gone | `a_target_that_is_gone_takes_no_connection_of_another` |
+| Save As with the computer of the Session on screen | `a_file_of_another_session_is_saved_on_its_computer` |
+| Another choice does not end the login | `a_login_for_the_dialog`, `an_address_whose_file_is_looked_for` |
+| The login goes on when it was given up | `a_login_for_the_dialog` |
+| Files of a launch always take the focus | `files_that_come_late_do_not_disturb` |
+| A launch's file goes away when a later login fails | `a_file_of_a_launch_stays_without_a_connection` |
+| A login that nothing needs stays | `a_file_that_does_not_open_leaves_no_session`, `a_login_that_fails_leaves_no_session`, `the_last_session_ends_the_connection` |
+| The same after another window closed the Session | `a_session_that_another_window_closes_ends_the_connection` |
+| The end of the dialog's login not told | `the_end_of_a_login_of_the_dialog_is_told`, `a_connection_of_the_dialog_that_is_lost` |
+| A rename or delete here also for a server's file | `a_file_here_with_the_same_path_is_another_one` |
+
 ### Speed
 
 Recorded, not gated. Release build, median of 5 runs, OpenSSH 9.6p1 as
@@ -1080,11 +1115,8 @@ four busy loops without a failure. Both also ran as an ordinary user.
 
 ### Not run
 
-- Anything on a Mac, as a server or as this computer: `ls -lndeq`, an
-  ACL beside an extended attribute, a folder that ignores capital
-  letters.
-- A server with BusyBox.
-- A real OpenSSH other than 9.6p1.
+- A server with BusyBox, and a Mac as the server of another computer.
+- The planted faults and the runs side by side on a Mac.
 - The parts marked "Without a test" above.
 - The live checks of [stage 12](12_final_checks.md) in real terminals
   against real servers.
