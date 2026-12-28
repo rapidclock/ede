@@ -549,6 +549,27 @@ fn a_folder_of_a_server_opens_in_a_session_of_its_own() {
     window.close();
 }
 
+/// Whether the folder of a session on a server is there is not looked up on
+/// this computer: one with the same path here says nothing about it.
+#[test]
+fn a_session_of_a_missing_folder_can_be_entered() {
+    let Some(setup) = Setup::new() else { return };
+    let site = setup.remote.path("site");
+    fs::create_dir(&site).unwrap();
+    let mut window = setup.window();
+    let first = window.row();
+    window.open_folder(&web1(), &site);
+    let there = window.row();
+    window.act(Action::SelectSession(first.id));
+    assert_eq!(window.row().id, first.id);
+    fs::remove_dir(&site).unwrap();
+    // Looks at the marks of the rows.
+    assert_eq!(window.rows().len(), 1);
+    window.act(Action::SelectSession(there.id));
+    assert_eq!(window.row().id, there.id);
+    window.close();
+}
+
 /// C1: a folder that is named at launch opens in a session of its own, and
 /// nothing is left of the one that was made before the server was asked.
 #[test]

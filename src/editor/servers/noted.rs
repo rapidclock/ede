@@ -33,6 +33,8 @@ const FOLDERS: usize = 256;
 const BLOCK: usize = 64 << 10;
 /// How much of the list is kept in memory. The rest goes to a file.
 const MEMORY: usize = 1 << 20;
+/// The most bytes of the list. A server can go on for ever.
+const LIST: u64 = 1 << 30;
 
 /// How much there is in a folder, as far as it was looked at.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -90,11 +92,23 @@ pub(crate) enum Open {
 /// All that is in a folder, in blocks. Each has one folder and some of the
 /// entries in it. A folder comes after the one that it is in, so that the list
 /// is read from its end.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct List {
     /// The first blocks, when they are too many for the memory.
     file: Option<(File, u64)>,
     memory: Vec<u8>,
+    /// The most bytes in all.
+    most: u64,
+}
+
+impl Default for List {
+    fn default() -> Self {
+        Self {
+            file: None,
+            memory: Vec::new(),
+            most: LIST,
+        }
+    }
 }
 
 /// A block of the list. The paths are relative to the entry.
@@ -128,6 +142,10 @@ impl List {
         // The size comes last, as the list is read from the end.
         let size = u32::try_from(self.memory.len() - start).expect("blocks are small");
         self.memory.extend_from_slice(&size.to_le_bytes());
+        let in_file = self.file.as_ref().map_or(0, |(_, size)| *size);
+        if in_file + self.memory.len() as u64 > self.most {
+            return Err(io::Error::other("too many entries to delete at once"));
+        }
         if let Some(work) = work
             && self.memory.len() >= MEMORY
         {
@@ -970,6 +988,25 @@ mod tests {
             remote.connect_again();
             let again = note_it(&remote.files(), &top);
             assert_eq!(remove_it(&remote.files(), &again), Ok(27 - 6));
+        }
+    }
+
+    /// The list of a server that never comes to an end does.
+    #[test]
+    fn a_list_has_an_end() {
+        let work = tempfile::tempdir().unwrap();
+        for work in [None, Some(work.path())] {
+            let most = 3 * MEMORY as u64;
+            let mut list = List {
+                most,
+                ..List::default()
+            };
+            let block = vec![0; BLOCK];
+            let pushed = (0..100).find_map(|_| list.push(Path::new("a"), &block, work).err());
+            assert!(pushed.unwrap().to_string().contains("too many entries"));
+            let in_file = list.file.map_or(0, |(_, size)| size);
+            let all = in_file + list.memory.len() as u64;
+            assert!((most..most + 2 * BLOCK as u64).contains(&all), "{all}");
         }
     }
 

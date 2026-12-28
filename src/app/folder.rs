@@ -7552,6 +7552,31 @@ mod tests {
         assert_eq!(panel.last_check, None);
     }
 
+    /// The workers for a server answer in any order. What was asked for
+    /// first does not replace what was asked for later.
+    #[test]
+    fn an_older_listing_does_not_replace_a_newer_one() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = folder_app(root.path(), None);
+        let (answers, results) = std::sync::mpsc::channel();
+        let panel = app.folder.as_mut().unwrap();
+        panel.lister = tree::Lister::answered_by(results);
+        for (request, name) in [(12, "new"), (11, "old"), (13, "newest")] {
+            let entry = tree::Entry {
+                name: name.into(),
+                kind: Kind::File,
+                link: None,
+            };
+            let listed = Ok(vec![entry].into());
+            let reply = tree::Reply::Listed(request, PathBuf::new(), listed);
+            answers.send(reply).unwrap();
+            app.folder_tick(Duration::ZERO);
+            let shown = if name == "old" { "new" } else { name };
+            assert!(has(&app, shown), "{:?}", labels(&app));
+            assert_eq!(labels(&app).len(), 1);
+        }
+    }
+
     /// Save As starts in the folder of a server only for the tabs of its
     /// session. Another tab can be of another computer.
     #[test]

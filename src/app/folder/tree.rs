@@ -1358,6 +1358,12 @@ impl Lister {
         self.results.try_recv().ok()
     }
 
+    /// One whose answers a test gives itself.
+    #[cfg(test)]
+    pub(crate) fn answered_by(results: Receiver<Reply>) -> Self {
+        Self::with(Worker::Here(mpsc::channel().0), results)
+    }
+
     /// Make the worker stop when it reaches this point in its queue, until
     /// the returned barrier is waited on. Tests use it to order listings
     /// against the input thread without sleeping: holding the barrier keeps
@@ -1453,6 +1459,26 @@ mod tests {
             .collect();
         sort(&mut entries);
         assert_eq!(names(&entries), ["A.txt", "a.txt", "b.txt"]);
+    }
+
+    /// A list that was cut short does not say what is gone.
+    #[test]
+    fn a_cut_listing_collapses_nothing() {
+        let mut tree = Tree::new(&["far".into()], true);
+        tree.wanted();
+        let near = || Entry {
+            name: "near".into(),
+            kind: Kind::Folder,
+            link: None,
+        };
+        for (is_cut, expanded) in [(true, vec![PathBuf::from("far")]), (false, vec![])] {
+            let contents = Contents {
+                is_cut,
+                ..vec![near()].into()
+            };
+            tree.install(PathBuf::new(), Ok(contents));
+            assert_eq!(tree.expanded(), expanded);
+        }
     }
 
     #[test]

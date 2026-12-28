@@ -896,8 +896,8 @@ fn a_cut_deletion_is_told_in_another_session() {
     ede.click("[Delete]");
     ede.sees("Deleting logs");
     ede.command(Command::Sessions);
-    ede.sees("[Rename]");
-    ede.press(KeyCode::Home);
+    ede.sees("  default");
+    ede.press(KeyCode::Up);
     ede.press(KeyCode::Enter);
     ede.has_closed();
     ede.until("not gone on", |_| !ede.lines()[0].contains("site @ web1"));
