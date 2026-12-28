@@ -90,6 +90,7 @@ impl Document {
         let keep_text = text_count == blocks && old.source.is_named_in(old.directory.path());
         let text = if keep_text {
             fresh.source = old.source.reader()?;
+            fresh.source.dirty_bytes = old.source.dirty_bytes;
             None
         } else {
             let mapping = tempfile::tempfile_in(fresh.directory.path())?;

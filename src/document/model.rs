@@ -191,13 +191,14 @@ impl Document {
     ) -> Result<Self, Error> {
         let Fetched {
             file,
+            unsynced,
             supplied,
             resolved,
             version,
         } = fetched;
         let private = Version::of(&file.as_file().metadata()?);
         let mut document = Self::read_open(
-            Original::Take(file),
+            Original::Take(file, unsynced),
             private,
             None,
             options,
@@ -298,6 +299,7 @@ impl Document {
             lines: store.source.index.total(),
         };
         let root = store.initial(piece)?;
+        store.leave(cancel)?;
         store.original_longest = validator.longest;
         let state = State {
             root,
@@ -488,6 +490,8 @@ impl Document {
             count: 0,
             last_end: 0,
             length: 0,
+            unsynced: 0,
+            lost: false,
             max_buffer: store.source.limits.text_page_bytes,
             reserve: store.source.limits.disk_reserve_bytes,
             resources: store.source.resources.clone(),
@@ -527,6 +531,11 @@ impl Document {
     ) -> Result<Revision, Error> {
         self.apply_staged_with_compaction(transaction, cancel, false)
     }
+    /// End the work of a worker on this document (see [`Store::leave`]).
+    pub(super) fn leave(&self, cancel: &Cancellation) -> Result<(), Error> {
+        let mut store = self.store.lock().map_err(|_| Error::CorruptStorage)?;
+        store.leave(cancel)
+    }
     /// Shared atomic staging path, optionally reclaiming owner-safe generations.
     fn apply_staged_with_compaction(
         &mut self,
@@ -536,6 +545,9 @@ impl Document {
     ) -> Result<Revision, Error> {
         if transaction.document != self.id || transaction.expected != self.revision {
             return Err(Error::StaleRevision);
+        }
+        if transaction.lost {
+            return Err(Error::CorruptStorage);
         }
         cancel.check()?;
         let next_revision = self.next_revision()?;

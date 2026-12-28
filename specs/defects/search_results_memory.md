@@ -38,8 +38,8 @@ The text of a document waits for the disk after every 8 MiB when it is opened
 Replace All has the same weakness in two other files: the tree of a document
 (`document::tree`) never waits, and the file of staged replacements
 (`document::transaction`) only within one replacement. The review measured
-645 MB waiting after 20,000 replacements. That is a defect of its own and not
-part of this one.
+645 MB waiting after 20,000 replacements. That is
+[a defect of its own](replace_all_memory.md) and not part of this one.
 
 ## Expected behavior and acceptance criteria
 

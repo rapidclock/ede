@@ -927,7 +927,8 @@ fn a_connection_of_the_dialog_that_is_lost() {
     ede.write(&format!("ssh://web1{}", notes.display()));
     ede.press(KeyCode::Enter);
     ede.sees("1 one");
-    desk.remote.server.stop_connections();
+    // It stays away, as the message about the way back takes this one's place.
+    desk.remote.server.go();
     ede.sees("Connection to web1 lost");
 }
 

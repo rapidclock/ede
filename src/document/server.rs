@@ -62,6 +62,8 @@ impl From<files::Error> for Error {
 #[derive(Debug)]
 pub struct Fetched {
     pub(super) file: NamedTempFile,
+    /// How much of it the disk may not have yet.
+    pub(super) unsynced: u64,
     /// The path as the user gave it, and where it leads to.
     pub(super) supplied: PathBuf,
     pub(super) resolved: PathBuf,
@@ -86,6 +88,7 @@ pub(crate) fn fetch(
     let file = tempfile::Builder::new()
         .prefix("ede-")
         .tempfile_in(folder)?;
+    let mut unsynced = platform::Unsynced::default();
     // Once more when the file changed meanwhile.
     for _ in 0..2 {
         platform::reserve(file.as_file(), version.len, headroom)?;
@@ -104,6 +107,7 @@ pub(crate) fn fetch(
                 }
             }
             file.as_file().write_all_at(piece, place)?;
+            unsynced.wrote(piece.len() as u64, file.as_file(), None)?;
             done += piece.len() as u64;
             progress(done, version.len);
             Ok(())
@@ -118,6 +122,7 @@ pub(crate) fn fetch(
         if is_whole && now == version {
             return Ok(Fetched {
                 file,
+                unsynced: unsynced.bytes(),
                 supplied: path.to_owned(),
                 resolved,
                 version,
@@ -788,6 +793,34 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().mode() & 0o7777
+    }
+
+    /// Linux counts what waits for the disk as memory of ede, and kills it when
+    /// a limit is reached before the disk has taken enough.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn little_of_a_fetched_file_waits_for_the_disk() {
+        let Some(there) = There::new() else {
+            return;
+        };
+        let text = b"some text here\n".repeat(2 << 20);
+        let path = there.remote.write("large", &text);
+        let fetched = there.fetch(&path).unwrap();
+        let waiting = crate::test_support::unsynced(fetched.file.as_file()).unwrap_or(0);
+        // The last piece is written before it is counted.
+        assert!(waiting <= 9 << 20, "{waiting} bytes wait");
+        assert_eq!(fs::read(fetched.file.path()).unwrap(), text);
+        // The rest counts for the document.
+        let left = fetched.unsynced;
+        assert!((1..8 << 20).contains(&left), "{left} bytes");
+        let options = OpenOptions {
+            working_directory: Some(there.work.path().to_owned()),
+            ..OpenOptions::default()
+        };
+        let resources = Resources::new(&options.limits).unwrap();
+        let cancel = Cancellation::default();
+        Document::open_fetched(fetched, options, resources.clone(), &cancel, |_| {}).unwrap();
+        assert_eq!(resources.left.lock().unwrap()[0].1, left);
     }
 
     /// The bytes that are in the file and in the document stay what they were,
