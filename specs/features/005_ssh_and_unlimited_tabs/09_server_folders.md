@@ -556,6 +556,11 @@ For what was changed after the reviews:
 | A listing that was cut short says what is gone | `a_cut_listing_collapses_nothing` |
 | A link that leads elsewhere is not noticed | `a_link_that_leads_elsewhere_is_noticed` |
 | News of the connection are lost behind an outcome | `an_outcome_outlasts_news_of_the_connection` |
+| Keys go to the old Tab while a file of a server opens | `letters_after_a_new_file_do_not_go_into_the_one_before` |
+| A late rename selects its row only when that is where the old one was; `Waiting for web1…` stays; nothing is said about a second change | `a_late_rename_keeps_its_row_selected` |
+| `Waiting for web1…` covers that the connection was lost | `the_panel_says_what_a_lost_connection_leaves` |
+| A new panel keeps an answer for the one before to itself | `an_answer_is_told_after_the_user_was_elsewhere` |
+| What a lost answer turned out to be is not told | `a_rename_without_an_answer_is_told_later` |
 
 ### Regression
 

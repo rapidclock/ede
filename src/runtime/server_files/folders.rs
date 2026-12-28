@@ -838,6 +838,40 @@ fn a_late_rename_keeps_its_row_selected() {
     assert_eq!(ede.head().1, "Delete the file z.txt?");
 }
 
+/// The server renames an entry, and the connection ends with its answer. What
+/// became of it is told after the reconnect, longer than the news of that.
+#[test]
+fn a_rename_without_an_answer_is_told_later() {
+    let Some(desk) = Desk::new() else { return };
+    let site = desk.remote.path("site");
+    fs::create_dir(&site).unwrap();
+    desk.remote.write("site/notes.txt", b"");
+    let mut ede = desk.start();
+    ede.open_site(&desk);
+    ede.sees_tree(&["- notes.txt"]);
+    let files = ede.hold().files().unwrap();
+    let cut = files.clone();
+    files.at_each_step(move |step| {
+        if step == Step::Change {
+            fs::rename(site.join("notes.txt"), site.join("other.txt")).unwrap();
+            cut.cut();
+        }
+        Ok(())
+    });
+    ede.connections.pass(Duration::ZERO);
+    ede.click_row("notes.txt", 1);
+    ede.command(Command::RenameFolderEntry);
+    ede.name_it("other.txt");
+    ede.sees("ede checks later whether notes.txt was");
+    ede.sees_after_tries("Renamed notes.txt to other.txt on web1");
+    ede.sees_tree(&["- other.txt"]);
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        ede.screen()
+            .contains("Renamed notes.txt to other.txt on web1")
+    );
+}
+
 /// The user leaves the session before the server answers, and is back by then.
 /// The panel is a new one, so the status line tells what became of it.
 #[test]
