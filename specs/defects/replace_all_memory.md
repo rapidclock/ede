@@ -6,9 +6,10 @@ of its own. The review of
 
 ## Observed behavior
 
-Where Linux limits the memory of a program (a container, a service), a Replace
-All with thousands of matches can end ede, also in a small file. Unsaved edits
-are lost.
+Where Linux limits the memory of a program (a container, a service) and the disk
+is slow, a Replace All with thousands of matches can end ede, also in a small
+file. It ends a moment after the change, when ede compacts the document, or at
+the next change. Unsaved edits are lost.
 
 ## Confirmed cause
 
@@ -49,8 +50,8 @@ Measured with `cachestat` for a file of `one two` lines, and `ONE` for each
    applied.
 4. Typing, also with 1,000 carets, never waits for the disk.
 5. A Replace All of 100 matches is as fast as before.
-6. A Replace All of 20,000 matches no longer ends ede on GitHub's machines with
-   256 MB.
+6. Two Replace All of 20,000 matches after each other no longer end ede on
+   GitHub's machines with 256 MB and a slow disk.
 7. macOS does not wait for the tree and the copies. It has no such limit, and a
    sync is much slower there.
 
@@ -108,5 +109,20 @@ Linux x86_64, 4 cores, ext4, Rust from `rust-toolchain.toml`.
 
   At most 10 MB waited in all files together at the first change, and 15 MB at
   the second.
+- Criterion 6. A comparison on ten of GitHub's machines (kernel 7.0.0-1024-azure,
+  256 MB, no swap): a file with 20,000 lines `one two`, Replace All of `one` by
+  `ONE` and then of `ONE` by `one`, by turns with ede before (a0b83d7) and after
+  the fix (cc6e642). The times are medians.
+
+  | Disk | Out of memory, before | Out of memory, after | Both changes, before | Both changes, after |
+  | --- | --- | --- | --- | --- |
+  | Slowed to 60 MB/s | 15 of 15 | 0 of 15 | 12 s, then ended | 11 s and 22 s |
+  | Full speed | 0 of 15 | 0 of 15 | 7 s and 16 s | 5 s and 10 s |
+
+  ede before the fix always survived the first change, for which the kernel slowed
+  it down. The kernel named `ede-search-maintain` (the compaction after it) 4
+  times and `ede-search-plan` (the second change) 11 times as the thread that ran
+  out. It killed the script that drove ede, which is a little larger.
+- Criterion 7. The wait for the tree and the copies is compiled for Linux only.
 - `cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings`
   and `cargo test --locked` passed.
