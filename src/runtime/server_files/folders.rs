@@ -901,14 +901,19 @@ fn a_cut_deletion_is_told_in_another_session() {
     ede.press(KeyCode::Enter);
     ede.has_closed();
     ede.until("not gone on", |_| !ede.lines()[0].contains("site @ web1"));
-    // Time stands still, so that the server stays away.
+    // Time stands still, so that nobody tries to connect yet.
     ede.connections.pass(Duration::ZERO);
     go.send(()).unwrap();
     let told = "Delete of logs was cut off after 64 entries. The rest is still on web1.";
     ede.sees(told);
-    ede.until("not lost", |_| ede.away().is_some());
+    ede.until("not back", |_| {
+        ede.tries_now();
+        ede.hold().files().is_some_and(|now| !now.is_same(&files))
+    });
     thread::sleep(Duration::from_millis(300));
     assert!(ede.screen().contains(told), "{}", ede.screen());
+    ede.press(KeyCode::Down);
+    ede.sees("Reconnected to web1");
 }
 
 /// Find in the session of a server's folder looks at the open tabs, and says
@@ -933,7 +938,8 @@ fn find_says_that_a_folder_of_a_server_is_not_searched() {
     ede.click("[Current tab]");
     ede.sees(">Current session<");
     ede.click("[Find]");
-    ede.sees("1 match");
+    // The list has the focus now. That would end a click that has begun.
+    ede.sees("1 of 1 match");
     ede.click("[Summary]");
     ede.sees("a.txt · 1 match · Complete");
     ede.press(KeyCode::End);

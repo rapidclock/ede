@@ -2,7 +2,10 @@
 
 use super::*;
 use crate::{
-    editor::shared::{MOVED, ROOT_STAYS},
+    editor::{
+        servers::entries::LISTED,
+        shared::{MOVED, ROOT_STAYS},
+    },
     recovery::ServerSaves,
     ssh::files::Error as Failure,
 };
@@ -1089,6 +1092,33 @@ fn capitals_of_a_name_can_change() {
         assert_eq!(fs::read(&upper).unwrap(), b"new one\n");
         window.close();
     }
+}
+
+/// The saves to all servers wait while a folder is listed for that, so a huge one
+/// is not listed to its end.
+#[test]
+fn capitals_are_not_looked_for_without_end() {
+    let Some(setup) = Setup::new() else { return };
+    let (site, mut window) = setup.site();
+    for at in 0..LISTED {
+        fs::write(site.join(at.to_string()), "").unwrap();
+    }
+    let (old, upper) = (site.join("notes.txt"), site.join("NOTES.txt"));
+    if !upper.exists() {
+        // As on a server that takes both names for the same.
+        fs::write(&upper, "").unwrap();
+        window.files().at_each_step(move |step| {
+            if step == Step::LookAgain {
+                fs::remove_file(&upper).unwrap();
+            }
+            Ok(())
+        });
+    }
+    let refused = window.refused(rename(&old, "NOTES.txt"));
+    let expected = "web1: site has too many entries to look for a name in capitals.";
+    assert_eq!(refused, expected);
+    assert!(old.exists());
+    window.close();
 }
 
 /// To quit takes until the server has answered, so that no tab is left at a name

@@ -265,9 +265,17 @@ something else. No approved rule and no decision of the user is changed.
 - **Four threads list,** and each asks about up to 32 entries at once. What
   was asked when the connection dropped gets no answer and is asked again
   after the reconnect.
-- **`Not connected to web1` with `[Retry]`** is shown in place of the tree
-  when nothing was listed yet and ede does not try by itself. The first
+- **`Not connected to web1`** stands in a folder that was not listed yet when
+  ede does not try by itself (Paused, Needs you, Disconnected, or no login so
+  far). When that is the opened folder, `[Retry]` below it connects. The first
   text had only the row `Waiting for web1…`.
+- **Expanding a folder** without a connection makes ede try at once, like
+  switching to a Session of the server ([stage 08](08_dropped_connections.md)).
+  It stops no waiting for the user: with Needs you and Disconnected nothing
+  happens.
+- **A folder that is reached through a link** is noticed when the link leads
+  elsewhere, although neither folder changed. For that its real path is asked
+  for again at each check.
 - **The heading** of a folder Session on a server is the Session's name with
   its tail when there is room, and the state word behind it.
 
@@ -286,11 +294,23 @@ something else. No approved rule and no decision of the user is changed.
   there, so that Tabs that were opened through a link follow too. When new
   paths come up meanwhile it asks again, at most 3 times, and then says
   `Tabs in NAME are opening. Try again.`
-- **A rename that the Tabs can not follow is taken back,** as locally.
+- **A rename that the Tabs can not follow is taken back,** as locally. One that
+  ede heard of only after a reconnect is not: it can be minutes old, and others
+  can have gone on with the new name. The Tabs then keep the old path, and the
+  status line says so.
+- **A new file opens in its Tab from the panel,** and only when the user is
+  still at the name field. Otherwise the status says `Created NAME on web1`.
+  After half a second without an answer it says `Waiting for web1…`.
 - **When the answer is lost** the status says `Connection to web1 lost. ede
   checks later whether logs was renamed.` The first text named only the
-  result. When the server gives no answer to that question either:
-  `Unable to check whether logs was renamed`.
+  result. ede asks until it has an answer. When both names are there, or
+  neither, others worked there too and ede can not know: `Unable to check
+  whether logs was renamed: both logs and old exist.`
+- **New File and New Folder look first** whether the name is there. The servers
+  do not say why they refuse it, and after a lost answer ede has to know that
+  what is there is its own.
+- **A change of capitals lists the folder** to see how the name is written, at
+  most 100,000 entries, as the lock of the saves is held meanwhile.
 - **A file that was made, but whose answer was lost,** does not open in a Tab
   after the reconnect. The user may be somewhere else by then.
 
@@ -298,7 +318,8 @@ something else. No approved rule and no decision of the user is changed.
 
 - **The list of what was counted** is in memory up to 1 MiB, and in a file
   without a name in the working folder beyond that. There is no limit of
-  100,000 entries as for a folder on this computer.
+  100,000 entries as for a folder on this computer. The list ends at 1 GiB, for
+  a server that sends names for ever: `too many entries to delete at once`.
 - **The checks are made in rounds.** Up to 32 removals are sent together, and
   each folder that they concern is checked right before the round. The first
   text asked for one check for each folder. Why: 100 ms for each request make
@@ -310,11 +331,20 @@ something else. No approved rule and no decision of the user is changed.
   through a link: `The folder root cannot be deleted.`
 - **A save of this ede into the entry** is refused while the deletion runs
   with `Wait for the delete to finish.`, and a deletion waits for no save:
-  `Wait for NAME to finish saving.`
-- **The lock of the saves** is given up as soon as the first entry is
-  removed. A deletion can last long, and the saves to all servers would
-  stand still. The catalog keeps other windows out of the entry until then,
-  as locally.
+  `Wait for NAME to finish saving.` The path of the Tab is looked at first, and
+  the real path of its file again right before the save writes.
+- **The lock of the saves** is given up as soon as the deletion has begun. It
+  can last long, and the saves to all servers would stand still.
+- **Another Instance can save into a folder that this one is deleting.** While
+  the lock is held it can not; after that nothing stops it. Its file is then
+  removed when ede had counted a file of that name, or it stays and stops the
+  deletion there. Its Tab keeps the text and says at the next look that the file
+  is gone. Any other program can do the same, and a lock for the whole length of
+  a deletion would stop every save to every server. **Accepted.**
+- **Delete can be given up** as long as the dialog waits: with `[Cancel]`,
+  Escape or a click beside it. The dialog's last line is `Waiting for web1…`
+  then. What was removed by that moment is told: `Delete of logs was stopped
+  after 3 entries. The rest is still on web1.`
 - **The dialog.** A path that leads outside the opened folder reads `It is
   outside site, at /srv/shared/logs`. A link says `Its target is not
   touched.` A folder that could not be read says `Some folders could not be
@@ -322,14 +352,18 @@ something else. No approved rule and no decision of the user is changed.
   delete NAME. Not connected to web1`.
 - **After a cut** the number is exact when all answers had come. Otherwise it
   reads `after at least 37 entries`: a removal whose answer was lost may have
-  been made.
+  been made. When nothing was removed: `Delete of NAME was cut off. It is still
+  on web1.` When only the answer for the entry itself is missing: `It may be gone
+  from web1.`
+- **A deletion that ended early is told in every Session** of the window, also
+  when its panel is not on screen any more.
 
 ### What the status line keeps
 
 - **What became of a change stays.** `Delete of logs was cut off after 37
   entries…` and `Connection to web1 lost…` come at the same moment, and the
   second took the place of the first. The news of a connection now leaves
-  such a line alone until the user's next key.
+  such a line alone until the user's next key, and then the last news follow.
 
 ### Code
 
@@ -343,7 +377,54 @@ something else. No approved rule and no decision of the user is changed.
   stage was complete: a folder with the same path here would have been
   searched. It gets no folder now.
 - **Save As** starts in the opened folder of the server, for the Tabs of
-  that Session only. A Tab of another Session can be of another computer.
+  that Session only. A Tab of another Session can be of another computer. The
+  folder of a Session on this computer is not used for a Tab of a server either.
+
+### After the reviews
+
+Two reviews of `3b604af` by readers who had not written the code. Neither
+found a case in which ede deletes something that the user did not agree to.
+What they found, and what changed:
+
+- **A Tab did not follow a rename through a link.** When a folder in the *new*
+  path of the file was a link, the next save was refused, as if the file had
+  been replaced. Each Tab now looks once where its file is after a rename.
+- **An old rename was taken back.** After a reconnect ede heard that the
+  rename had been done, could not make the Tabs follow, and renamed back. By
+  then others could have worked with the new name. It stays now.
+- **A save into a deletion through a link.** The check knew the path that the
+  Tab was opened with. A Tab that was opened through a link could save, be
+  told `Saved`, and lose the file to the deletion that went on. The save now
+  looks at the real path too. The case of another Instance is above, under
+  Delete.
+- **Words that said more than ede knew,** after a cut and after a lost answer:
+  a rename counted as not done when both names or neither were there, `after 0
+  entries`, and nothing about the entry itself.
+- **The question about a lost answer was given up** when the lock could not be
+  opened or a thread not started. The Tabs then kept the old path for good.
+- **A delete that waited for the server could not be given up.** The dialog
+  had no button that did anything.
+- **A list without end:** a server could go on sending names while ede counted
+  or looked for a name in capitals.
+- **A folder that was collapsed while it waited** for a lost connection stayed
+  at `Waiting for web1…` when it was expanded later.
+- **A late answer took the keyboard.** A new file opened over the text that the
+  user had gone back to, and the letters went into it.
+- **A link that led elsewhere** was not noticed when both folders were as
+  before.
+- **Save As of a server's Tab** could start in the opened folder of this
+  computer, when it was shown from a local folder's Session.
+- **A deletion that was cut off in another Session** was told nowhere.
+- **`Waiting for web1…` without anything that would end it,** when ede waits
+  for the user.
+- **The tree jumped to the selected row** when the connection dropped.
+- **News of the connection were lost** when they came while the status line
+  told of a change.
+- **The README** showed a wrong heading and did not name the texts above.
+- **Checks of the code without a test:** a save of another Instance, a page
+  that is being saved into the folder, the last look before the entry itself
+  is removed, a Session whose folder is only on the server, an old listing
+  that comes late, a listing that was cut short. Each has one now.
 
 ## Validation record
 

@@ -38,7 +38,7 @@ use std::collections::{HashMap, HashSet};
 /// How often the server is asked about paths that came up since it was asked.
 pub(super) const LOOKS: u8 = 3;
 /// How many entries of a folder are listed to find out how a name is written.
-const LISTED: usize = 100_000;
+pub(super) const LISTED: usize = if cfg!(test) { 200 } else { 100_000 };
 
 /// One of these that goes on.
 pub(super) struct Entry {

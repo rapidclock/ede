@@ -35,14 +35,19 @@ impl Program {
     #[track_caller]
     pub(super) fn sees_after_tries(&self, text: &str) {
         self.until(text, |_| {
-            if let Some(Away::Reconnecting {
-                next: Some(next), ..
-            }) = self.away()
-            {
-                self.connections.pass(next);
-            }
+            self.tries_now();
             self.screen().contains(text)
         });
+    }
+
+    /// The time for the next try comes, if one is due.
+    pub(super) fn tries_now(&self) {
+        if let Some(Away::Reconnecting {
+            next: Some(next), ..
+        }) = self.away()
+        {
+            self.connections.pass(next);
+        }
     }
 
     /// No try is on its way.
