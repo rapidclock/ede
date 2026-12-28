@@ -596,10 +596,7 @@ impl Coordinator {
             },
             Stage::Renaming(plan, lock, mut task) => match task.result() {
                 None => Stage::Renaming(plan, lock, task),
-                Some(Ok(Ended::Done)) => match self.is_renamed(order, plan, Some(lock)) {
-                    Some(stage) => stage,
-                    None => return None,
-                },
+                Some(Ok(Ended::Done)) => self.is_renamed(order, plan, Some(lock))?,
                 Some(Ok(Ended::Refused(reason))) => return self.refuse_entry(order, reason),
                 Some(Ok(Ended::Lost)) => {
                     order.was_lost = true;
@@ -636,10 +633,7 @@ impl Coordinator {
                 (Some(Ok(Found::Lost)), asked) => Stage::Unclear(asked),
                 (Some(Ok(Found::Done)), Asked::New(_)) => return self.is_made(order),
                 (Some(Ok(Found::Done)), Asked::Rename(plan)) => {
-                    match self.is_renamed(order, plan, lock) {
-                        Some(stage) => stage,
-                        None => return None,
-                    }
+                    self.is_renamed(order, plan, lock)?
                 }
                 (Some(Ok(Found::NotDone)), _) => {
                     let text = match &order.what {

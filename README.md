@@ -148,16 +148,18 @@ file transfer is enough. What is different:
 
 | | On a server |
 | --- | --- |
-| Heading | It ends with the state of the connection when ede is not connected, as in `site (reconnecting)`. |
+| Heading | It ends with the state of the connection when ede is not connected, as in `site @ web1 (reconnecting)`. |
 | Links | The server follows them, however long the chain is. For a broken link the status line shows what the server says. |
 | Changes made outside ede | Folders on screen are checked every 5 seconds, at most 64 at a time. |
 | Large folders | ede reads at most 50,000 entries of a folder. When there are more, the last row says `or more not shown`. |
-| No connection | The tree stays as it was. A folder that was not listed yet shows `Waiting for web1…`, and every expanded folder is listed again when ede is connected. |
+| No connection | The tree stays as it was. A folder that was not listed yet shows `Waiting for web1…` while ede tries to connect, and `Not connected to web1` when it does not. Every expanded folder is listed again when ede is connected. When the folder of the session itself was not listed yet, **[Retry]** below that text connects. |
 
 **New File**, **New Folder**, **Rename** and **Delete** need the connection. Without
 one they are refused with `Not connected to web1`, and nothing is done later by
-itself. You can go on working while the server carries them out. A save to the same
-server waits while a rename there is running.
+itself. You can go on working while the server carries them out. The status line
+says `Waiting for web1…` when that takes longer than half a second. A new file opens
+in a tab when you have not gone on to something else in the meantime. A save to the
+same server waits while a rename there is running.
 
 - A **Rename** never replaces another entry. On a server that takes `readme.md` and
   `README.md` for the same name, you can still change only the capitals, if the
@@ -174,8 +176,11 @@ server waits while a rename there is running.
   folder and not a link to another one. Someone who can change that folder on the
   server at the very moment of the deletion could still redirect a removal. That is
   so for every program that deletes over SFTP.
+- After you press **[Delete]** ede looks at the entry on the server once more. Until
+  the deletion starts, **[Cancel]** or Escape gives it up.
 - When the connection drops during a deletion, the rest stays on the server, and the
-  status line says how much was deleted.
+  status line says how much was deleted. A file in the entry can not be saved while
+  the deletion is running.
 
 Start with `--safe-config` to use bundled configuration for that run. The
 option comes before file arguments, `--`, or `--follow`. Safe mode skips local
@@ -1349,7 +1354,7 @@ drop it tries at 20, 30, 40, 50 and 60 minutes, and then it stops. It tries at
 once, and the times start over, when
 
 - the computer wakes up,
-- you switch to a session on that server,
+- you switch to a session on that server, or expand a folder in its panel,
 - you save a file of it, or type in one (for this at most once in 30 seconds),
 - you press **[Reconnect]**.
 
@@ -1368,7 +1373,7 @@ the **Sessions** pane, next to **[Reconnect]**:
 | `(disconnected)` | You have disconnected. |
 
 With `(needs you)` and `(disconnected)` nothing happens until you press
-**[Reconnect]** or pick the server in **Open Remote**. With `(paused)` each of the four causes above makes ede try again.
+**[Reconnect]** or pick the server in **Open Remote**. With `(paused)` each of the causes above makes ede try again.
 In a window that is too narrow for the word, only the **Sessions** pane shows it.
 
 ede asks you nothing while it tries, so no dialog comes between you and your text.
