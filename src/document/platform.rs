@@ -46,6 +46,10 @@ pub(super) fn is_named(path: &Path, file: &File) -> bool {
 /// How much a working file may get before its writer waits for the disk.
 pub(super) const UNSYNCED_BYTES: u64 = 8 << 20;
 
+/// How much less than that may be left in the working files of all documents
+/// together. An ordinary Replace Next stays below it.
+pub(super) const LEFT_BYTES: u64 = 64 << 20;
+
 /// What a worker has written to a working file that the disk may not have yet.
 ///
 /// Linux counts it as memory of ede, and kills ede when a limit (of a container,
@@ -75,6 +79,11 @@ impl Unsynced {
             self.0 = 0;
         }
         Ok(())
+    }
+
+    /// How much that is now.
+    pub(super) fn bytes(&self) -> u64 {
+        self.0
     }
 }
 

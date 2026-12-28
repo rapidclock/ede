@@ -294,6 +294,7 @@ impl RefreshTask {
             if document.requires_compaction()? {
                 document.compact(cancel)?;
             }
+            document.leave(cancel)?;
             let report = RefreshReport {
                 revision: document.revision(),
                 changed: true,

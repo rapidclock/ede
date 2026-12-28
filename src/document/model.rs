@@ -177,13 +177,14 @@ impl Document {
     ) -> Result<Self, Error> {
         let Fetched {
             file,
+            unsynced,
             supplied,
             resolved,
             version,
         } = fetched;
         let private = Version::of(&file.as_file().metadata()?);
         let mut document = Self::read_open(
-            Original::Take(file),
+            Original::Take(file, unsynced),
             private,
             None,
             options,
@@ -283,6 +284,7 @@ impl Document {
             lines: store.source.index.total(),
         };
         let root = store.initial(piece)?;
+        store.leave(cancel)?;
         store.original_longest = validator.longest;
         let state = State {
             root,
@@ -506,6 +508,11 @@ impl Document {
         cancel: &Cancellation,
     ) -> Result<Revision, Error> {
         self.apply_staged_with_compaction(transaction, cancel, false)
+    }
+    /// End the work of a worker on this document (see [`Store::leave`]).
+    pub(super) fn leave(&self, cancel: &Cancellation) -> Result<(), Error> {
+        let store = self.store.lock().map_err(|_| Error::CorruptStorage)?;
+        store.leave(cancel)
     }
     /// Shared atomic staging path, optionally reclaiming owner-safe generations.
     fn apply_staged_with_compaction(

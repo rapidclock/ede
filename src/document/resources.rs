@@ -1,8 +1,11 @@
 //! Shared aggregate reservations and caches across all service documents.
 use super::{Error, StorageLimits, cache::Cache};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 /// Shared reservations for all owned buffers/windows in a storage service.
@@ -90,6 +93,9 @@ pub(super) struct Resources {
     /// Requests that needed the files of a sleeping document (see
     /// [`Error::Asleep`]).
     pub asleep: AtomicUsize,
+    /// The folders of working files that a worker is done with, and how much of
+    /// them the disk may not have yet (see [`super::source::Store::leave`]).
+    pub left: Mutex<Vec<(PathBuf, u64)>>,
 }
 impl Resources {
     /// Validate all limits before exposing a resource pool.
@@ -109,6 +115,7 @@ impl Resources {
             tabs: Budget::new(limits.tab_bytes, "memory for open tabs"),
             cleanup,
             asleep: AtomicUsize::new(0),
+            left: Mutex::new(Vec::new()),
         }))
     }
 }

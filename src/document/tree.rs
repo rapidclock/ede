@@ -72,8 +72,8 @@ pub(super) struct Tree {
     capacity: usize,
     generation: u64,
     cache: Arc<Mutex<Cache>>,
-    /// Only a worker has this tree so far. It leaves the shared cache alone,
-    /// and waits for the disk while it writes.
+    /// A worker's own copy, or a reader beside the owner. It leaves the shared
+    /// cache alone, and waits for the disk while it writes.
     pub(super) uncached: bool,
     /// What was written while it was [`Self::uncached`].
     unsynced: Unsynced,
@@ -111,6 +111,10 @@ impl Tree {
             uncached: self.uncached,
             stream_reader: self.stream_reader,
         }
+    }
+    /// What a worker has written that the disk may not have yet.
+    pub(super) fn unsynced(&self) -> u64 {
+        self.unsynced.bytes()
     }
     /// The file with the pages.
     pub(super) fn file(&self) -> &File {
@@ -292,7 +296,7 @@ impl Tree {
             .checked_add(1)
             .ok_or(Error::ResourceLimit("tree page IDs"))?;
         // Someone who types with many carets writes as much for each letter, and
-        // must not wait for the disk.
+        // must not wait for it.
         if self.uncached {
             let bytes = self.page_size as u64;
             let faults = source.faults.as_deref();

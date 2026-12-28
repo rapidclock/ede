@@ -100,6 +100,7 @@ impl EditTask {
     pub fn compact(self, cancel: &Cancellation) -> Result<PreparedEdit, Error> {
         let mut candidate = self.fork_document(cancel)?;
         candidate.compact(cancel)?;
+        candidate.leave(cancel)?;
         let cleanup = self.before.reader.source.resources.cleanup.clone();
         Ok(PreparedEdit {
             cleanup,
@@ -137,6 +138,7 @@ impl EditTask {
         let count = transaction.count;
         let mut candidate = self.fork_document(cancel)?;
         candidate.apply_private_staged(transaction, cancel)?;
+        candidate.leave(cancel)?;
         let changed = candidate.revision() != self.before.revision();
         let pruned = candidate.take_history_pruned();
         let cleanup = self.before.reader.source.resources.cleanup.clone();
@@ -324,6 +326,8 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use crate::document::resources::Resources;
     use crate::document::{Edit, Revision, SaveOutcome, SaveTarget, TextRange};
     #[cfg(target_os = "linux")]
     use std::sync::atomic::Ordering;
@@ -475,7 +479,7 @@ mod tests {
         use std::{
             fs::{self, File},
             io,
-            path::PathBuf,
+            path::{Path, PathBuf},
             sync::atomic::{AtomicBool, AtomicU64, Ordering},
         };
 
@@ -493,18 +497,19 @@ mod tests {
         impl Watched {
             /// What waits now, in the file with the most of it.
             pub(super) fn look(&self) -> u64 {
-                // A generation that is not needed any more goes meanwhile.
-                let files = |folder: PathBuf| fs::read_dir(folder).into_iter().flatten().flatten();
-                let waiting = files(self.folder.clone())
-                    .flat_map(|generation| files(generation.path()))
-                    .filter_map(|file| {
-                        crate::test_support::unsynced(&File::open(file.path()).ok()?)
-                    })
-                    .max()
-                    .unwrap_or(0);
+                let waiting = waiting(&self.folder).max().unwrap_or(0);
                 self.most.fetch_max(waiting, Ordering::AcqRel);
                 waiting
             }
+        }
+
+        /// What waits now in each working file of the documents in `folder`.
+        pub(super) fn waiting(folder: &Path) -> impl Iterator<Item = u64> {
+            // A generation that is not needed any more goes meanwhile.
+            let files = |folder: PathBuf| fs::read_dir(folder).into_iter().flatten().flatten();
+            files(folder.to_owned())
+                .flat_map(move |generation| files(generation.path()))
+                .filter_map(|file| crate::test_support::unsynced(&File::open(file.path()).ok()?))
         }
         impl FaultInjector for Watched {
             fn check(&self, point: IoPoint) -> io::Result<()> {
@@ -560,7 +565,7 @@ mod tests {
 
     /// Linux counts what waits for the disk as memory of ede, and kills it when
     /// a limit is reached before the disk has taken enough. Each replacement
-    /// writes about 40 KiB of the tree, and the next edit copies the tree.
+    /// writes about 32 KiB of the tree, and the next edit copies the tree.
     #[cfg(target_os = "linux")]
     #[test]
     fn little_of_a_background_edit_waits_for_the_disk() {
@@ -597,12 +602,153 @@ mod tests {
         );
     }
 
+    /// A Replace All in many tabs leaves a little in the files of each. That
+    /// does not add up, and neither does what only opening them leaves.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn little_of_many_documents_waits_for_the_disk() {
+        const LINES: u64 = 150;
+        let folder = tempfile::tempdir().unwrap();
+        let work = folder.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        // The text and the tree of one are too small to wait for.
+        let path = folder.path().join("file");
+        let line = "x".repeat((3 << 20) / LINES as usize) + "\n";
+        std::fs::write(&path, line.repeat(LINES as usize)).unwrap();
+        File::open(&path).unwrap().sync_all().unwrap();
+        let disk = Arc::new(Watched::default());
+        let options = OpenOptions {
+            working_directory: Some(work.clone()),
+            force_copy: true,
+            faults: Some(disk.clone()),
+            ..OpenOptions::default()
+        };
+        let resources = Resources::new(&options.limits).unwrap();
+        let cancel = Cancellation::default();
+        let together = || waiting::waiting(&work).sum::<u64>();
+        let (mut most, mut documents) = (0, Vec::new());
+        for _ in 0..30 {
+            let (options, resources) = (options.clone(), resources.clone());
+            let document = Document::open_shared(&path, options, resources, &cancel, |_| {});
+            documents.push(document.unwrap());
+            most = most.max(together());
+        }
+        for document in &mut documents {
+            let task = document.prepare_edit().unwrap();
+            let transaction = stage(document, LINES, line.len() as u64 - 1);
+            let prepared = task.run(transaction, &cancel).unwrap();
+            document.finish_edit(prepared, &cancel).unwrap();
+            most = most.max(together());
+        }
+        let bytes = documents[0].store.lock().unwrap().tree.disk_bytes();
+        assert!((2 << 20..8 << 20).contains(&bytes), "{bytes} bytes");
+        // What the last one brought was not counted before.
+        let bound = (64 << 20) + (16 << 20);
+        assert!(most <= bound, "{most} bytes wait");
+        // It does not wait more often than it has to: 90 MiB were read, and then
+        // as much and the trees written.
+        let syncs = disk.syncs.load(Ordering::Acquire);
+        assert!((3..=6).contains(&syncs), "{syncs} syncs");
+    }
+
+    /// Whatever a worker does with a document, what it leaves is counted.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_a_worker_leaves_is_counted() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("file");
+        let write = |lines| std::fs::write(&path, "x\n".repeat(lines)).unwrap();
+        write(1000);
+        let options = OpenOptions {
+            working_directory: Some(folder.path().to_owned()),
+            force_copy: true,
+            ..OpenOptions::default()
+        };
+        let cancel = Cancellation::default();
+        let mut document = Document::open(&path, options, &cancel, |_| {}).unwrap();
+        // The bytes of the text and of the tree that were left.
+        let left = |document: &Document| {
+            let store = document.store.lock().unwrap();
+            let left = store.source.resources.left.lock().unwrap();
+            let folder = store.directory.path();
+            let bytes = left.iter().find(|left| left.0 == folder).map(|left| left.1);
+            (
+                bytes.unwrap_or(0),
+                store.source.length,
+                store.tree.disk_bytes(),
+            )
+        };
+        assert_eq!(left(&document), (2000, 2000, 16 << 10));
+        for compact in [false, true] {
+            let task = document.prepare_edit().unwrap();
+            let prepared = if compact {
+                task.compact(&cancel)
+            } else {
+                task.run(stage(&document, 1, 1), &cancel)
+            };
+            document.finish_edit(prepared.unwrap(), &cancel).unwrap();
+            let (bytes, text, tree) = left(&document);
+            assert_eq!((bytes, text), (text + tree, 2001), "{compact}");
+        }
+        // Only a document without unsaved edits can be read again.
+        document.undo(document.revision()).unwrap();
+        write(1001);
+        let prepared = document.prepare_refresh().unwrap().run(&cancel).unwrap();
+        assert!(document.finish_refresh(prepared, &cancel).unwrap().changed);
+        let (bytes, text, tree) = left(&document);
+        assert_eq!((bytes, text), (text + tree, 2001 + 2002));
+    }
+
+    /// An error in what is left fails the change that it belongs to. Files of
+    /// another document that can't be opened do not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_disk_error_at_the_end_leaves_the_document_as_it_was() {
+        let (_folder, disk, mut document) = watched(10, false);
+        let resources = document.store.lock().unwrap().source.resources.clone();
+        let cancel = Cancellation::default();
+        let other = tempfile::tempdir().unwrap();
+        let much = (other.path().to_owned(), 64 << 20);
+        resources.left.lock().unwrap().push(much);
+        disk.sync_fails.store(true, Ordering::Release);
+        let revision = document.revision();
+        let task = document.prepare_edit().unwrap();
+        let failed = task.run(stage(&document, 1, 0), &cancel);
+        assert!(matches!(failed, Err(Error::Io(_))));
+        assert_eq!(document.revision(), revision);
+        let task = document.prepare_edit().unwrap();
+        let prepared = task.run(stage(&document, 1, 0), &cancel).unwrap();
+        document.finish_edit(prepared, &cancel).unwrap();
+        assert!(document.revision() != revision);
+        assert_eq!(disk.syncs.load(Ordering::Acquire), 2);
+        assert!(resources.left.lock().unwrap().is_empty());
+    }
+
+    /// Each Replace Next copies the text and leaves that, but what was left
+    /// before is gone by then.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replace_next_does_not_wait_for_what_is_gone() {
+        let (folder, disk, mut document) = watched(5 << 20, false);
+        let before = disk.syncs.load(Ordering::Acquire);
+        for _ in 0..20 {
+            replace_first(&mut document, "y");
+            let deadline = crate::test_support::deadline();
+            while std::fs::read_dir(folder.path()).unwrap().count() > 1 {
+                assert!(std::time::Instant::now() < deadline, "the old files stay");
+                std::thread::yield_now();
+            }
+            replace_first(&mut document, "z");
+        }
+        assert_eq!(disk.syncs.load(Ordering::Acquire), before);
+    }
+
     /// Typing with many carets writes as much, but there the user waits.
     #[cfg(target_os = "linux")]
     #[test]
     fn typing_does_not_wait_for_the_disk() {
         const CARETS: u64 = 1000;
-        let (_folder, disk, mut document) = watched(CARETS, false);
+        let (folder, disk, mut document) = watched(CARETS, false);
         let cancel = Cancellation::default();
         // The last ones have to compact first.
         for width in 0..4 {
@@ -617,6 +763,22 @@ mod tests {
         let before = disk.syncs.load(Ordering::Acquire);
         assert!(before > 0);
         let transaction = stage(&document, CARETS, 5);
+        document.apply_staged(transaction, &cancel).unwrap();
+        assert_eq!(disk.syncs.load(Ordering::Acquire), before);
+        // Nor after a reload.
+        let path = folder.path().join("file");
+        let write = |lines| std::fs::write(&path, "\n".repeat(lines as usize)).unwrap();
+        write(CARETS);
+        let options = OpenOptions {
+            working_directory: Some(folder.path().to_owned()),
+            faults: Some(disk.clone()),
+            ..OpenOptions::default()
+        };
+        let mut document = Document::open(&path, options, &cancel, |_| {}).unwrap();
+        write(CARETS + 1);
+        let prepared = document.prepare_refresh().unwrap().run(&cancel).unwrap();
+        assert!(document.finish_refresh(prepared, &cancel).unwrap().changed);
+        let transaction = stage(&document, CARETS, 0);
         document.apply_staged(transaction, &cancel).unwrap();
         assert_eq!(disk.syncs.load(Ordering::Acquire), before);
     }
@@ -655,17 +817,38 @@ mod tests {
     #[test]
     fn a_disk_error_leaves_the_document_as_it_was() {
         const LINES: u64 = 1000;
-        let (_folder, disk, mut document) = watched(LINES, false);
+        let (folder, disk, mut document) = watched(LINES, false);
         let cancel = Cancellation::default();
+        let resources = document.store.lock().unwrap().source.resources.clone();
+        // How many generations have files, and what can still be reserved. What
+        // is not needed any more goes in the background.
+        let settles_at = |wanted: Option<(usize, usize)>| {
+            let deadline = crate::test_support::deadline();
+            loop {
+                let generations = std::fs::read_dir(folder.path()).unwrap().count();
+                let now = (generations, resources.buffers.available());
+                if wanted.is_none_or(|wanted| wanted == now) && generations == 1 {
+                    return now;
+                }
+                let is_late = std::time::Instant::now() > deadline;
+                assert!(!is_late, "{now:?} and not {wanted:?}");
+                std::thread::yield_now();
+            }
+        };
         for width in 0..2 {
+            let before = settles_at(None);
             let revision = document.revision();
             disk.sync_fails.store(true, Ordering::Release);
-            let before = disk.syncs.load(Ordering::Acquire);
+            let syncs = disk.syncs.load(Ordering::Acquire);
             let task = document.prepare_edit().unwrap();
             let failed = task.run(stage(&document, LINES, width), &cancel);
             assert!(matches!(failed, Err(Error::Io(_))));
-            assert_eq!(disk.syncs.load(Ordering::Acquire), before + 1);
+            drop(failed);
+            assert_eq!(disk.syncs.load(Ordering::Acquire), syncs + 1);
+            settles_at(Some(before));
             assert_eq!(document.revision(), revision);
+            let undone = document.undo(revision).unwrap();
+            document.redo(undone).unwrap();
             assert_eq!(document.info().unwrap().len, LINES * (width + 1));
             // The next try is a new one.
             let task = document.prepare_edit().unwrap();
