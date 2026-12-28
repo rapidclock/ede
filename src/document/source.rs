@@ -12,7 +12,7 @@ use super::{
 use std::{
     fs::{File, OpenOptions as FsOpenOptions},
     os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 use tempfile::TempDir;
@@ -36,7 +36,8 @@ pub(super) struct Source {
     pub file: File,
     pub(super) index: LineIndex,
     pub(super) length: u64,
-    dirty_bytes: u64,
+    /// How much of `file` the disk may not have yet.
+    pub(super) dirty_bytes: u64,
     pub generation: SourceId,
     pub limits: StorageLimits,
     pub resources: Arc<Resources>,
@@ -131,12 +132,17 @@ impl Source {
             .ok_or(Error::ResourceLimit("source offset overflow"))?;
         if !cloned {
             self.dirty_bytes += bytes.len() as u64;
-            if self.dirty_bytes >= 8 << 20 {
-                self.check(IoPoint::Sync)?;
-                self.file.sync_data()?;
-                self.dirty_bytes = 0;
+            if self.dirty_bytes >= platform::UNSYNCED_BYTES {
+                self.sync()?;
             }
         }
+        Ok(())
+    }
+    /// Wait for the disk.
+    fn sync(&mut self) -> Result<(), Error> {
+        self.check(IoPoint::Sync)?;
+        self.file.sync_data()?;
+        self.dirty_bytes = 0;
         Ok(())
     }
     /// Forget the pages of this source that are in the shared cache.
@@ -318,14 +324,15 @@ pub(super) struct StoreData {
 pub(super) enum Original {
     /// A file that stays as it is. It is cloned when the file system can.
     Copy(File),
-    /// A file in the same folder for working files, which becomes the text.
-    Take(tempfile::NamedTempFile),
+    /// A file in the same folder for working files, which becomes the text, and
+    /// how much of it the disk may not have yet.
+    Take(tempfile::NamedTempFile, u64),
 }
 impl Original {
     pub(super) fn file(&self) -> &File {
         match self {
             Self::Copy(file) => file,
-            Self::Take(file) => file.as_file(),
+            Self::Take(file, _) => file.as_file(),
         }
     }
 }
@@ -422,6 +429,63 @@ impl Store {
         )?;
         Ok(fresh)
     }
+    /// End the work of a worker on these files.
+    ///
+    /// It has waited for the disk each time that a file had
+    /// [`platform::UNSYNCED_BYTES`], so that a little is left. A Replace All in
+    /// many tabs leaves that in the files of each. The one with which all of it
+    /// comes to [`platform::LEFT_BYTES`] waits here until the disk has it.
+    ///
+    /// After an error nothing of these files can be used. One of the files of
+    /// another document changes nothing here, and is not noticed.
+    pub(super) fn leave(&mut self, cancel: &Cancellation) -> Result<(), Error> {
+        let bytes = self.source.dirty_bytes + self.tree.unsynced();
+        if !cfg!(target_os = "linux") || bytes == 0 {
+            return Ok(());
+        }
+        let resources = self.source.resources.clone();
+        let lock = || resources.left.lock().map_err(|_| Error::CorruptStorage);
+        let mut others = {
+            let mut left = lock()?;
+            let is_much = |left: &[(PathBuf, u64)]| {
+                bytes + left.iter().map(|(_, bytes)| bytes).sum::<u64>() >= platform::LEFT_BYTES
+            };
+            if is_much(&left) {
+                // Files that are gone need no disk any more.
+                left.retain(|(folder, _)| folder.exists());
+            }
+            if !is_much(&left) {
+                left.push((self.directory.path().to_owned(), bytes));
+                return Ok(());
+            }
+            // Whoever else ends now does not wait for this one.
+            std::mem::take(&mut *left)
+        };
+        let done = self.sync_with(&mut others, cancel);
+        if done.is_err() {
+            lock()?.append(&mut others);
+        }
+        done
+    }
+    /// Wait until the disk has these files and those in the folders `others`,
+    /// which loses the ones that are done.
+    fn sync_with(
+        &mut self,
+        others: &mut Vec<(PathBuf, u64)>,
+        cancel: &Cancellation,
+    ) -> Result<(), Error> {
+        let data = self.data.as_mut().expect("live generation");
+        data.source.sync()?;
+        data.tree.sync(&data.source)?;
+        while let Some((folder, _)) = others.last() {
+            for name in [TEXT, TREE] {
+                cancel.check()?;
+                let _ = File::open(folder.join(name)).and_then(|file| file.sync_data());
+            }
+            others.pop();
+        }
+        Ok(())
+    }
     /// Create owner-scoped working files (directory 0700, files 0600).
     ///
     /// Also tells whether the text is there already.
@@ -442,8 +506,10 @@ impl Store {
         };
         platform::secure_directory(directory.path())?;
         let path = directory.path().join(TEXT);
+        let mut unsynced = 0;
         let cloned = match original {
-            Some(Original::Take(file)) => {
+            Some(Original::Take(file, left)) => {
+                unsynced = left;
                 Some(file.persist_noclobber(&path).map_err(|error| error.error)?)
             }
             Some(Original::Copy(file)) if !options.force_copy => {
@@ -456,12 +522,13 @@ impl Store {
             Some(file) => file,
             None => private_file(&path)?,
         };
-        let source = Source::new(
+        let mut source = Source::new(
             file,
             private_file(&directory.path().join(LINES))?,
             options,
             resources.clone(),
         )?;
+        source.dirty_bytes = unsynced;
         let tree = Tree::new(
             private_file(&directory.path().join(TREE))?,
             options.limits.node_page_bytes,
