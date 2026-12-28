@@ -91,6 +91,8 @@ impl Program {
             self.click("[Change]");
             self.sees("Address");
         }
+        // The list would end a click that has begun.
+        self.sees("ede target");
         self.write(text);
         assert_eq!(self.row("Address"), self.words(text));
     }
@@ -676,7 +678,7 @@ fn a_folder_of_this_computer_is_not_for_files_of_a_server() {
     open(&mut ede, &desk, "notes.txt");
     ede.write("more ");
     ede.command(Command::Open);
-    ede.sees("[Open Folder]");
+    ede.sees("project/");
     ede.replace(&project.display().to_string());
     ede.click("[Open Folder]");
     ede.has_closed();

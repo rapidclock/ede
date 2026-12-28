@@ -33,6 +33,8 @@ const SMALL: (u16, u16) = (40, 8);
 struct Shown {
     buffer: Buffer,
     overlay: Option<Rect>,
+    /// Whether the document can not take keys yet.
+    is_loading: bool,
     /// How many inputs were taken.
     taken: usize,
     /// How many of them are done and on screen.
@@ -85,6 +87,7 @@ impl Host for Window {
         let mut shown = lock(&self.shown);
         shown.buffer = terminal.backend().buffer().clone();
         shown.overlay = layout.overlay;
+        shown.is_loading = app.screen.loading;
         Ok(())
     }
 
@@ -468,6 +471,12 @@ impl Program {
     #[track_caller]
     fn has_closed(&self) {
         self.until("the dialog stayed", |_| !self.has_dialog());
+    }
+
+    /// Wait until the document takes keys. Its text is there a moment before.
+    #[track_caller]
+    fn has_loaded(&self) {
+        self.until("still loading", |_| !lock(&self.shown).is_loading);
     }
 }
 
@@ -1018,6 +1027,7 @@ fn open(ede: &mut Program, desk: &Desk, name: &str) {
     ede.press(KeyCode::Enter);
     ede.has_closed();
     ede.sees(&format!("Opened {name} in a new Session on web1"));
+    ede.has_loaded();
 }
 
 /// C18: Save As in a server's session writes on that server.
@@ -1349,6 +1359,7 @@ fn a_folder_of_a_server_in_pages() {
     ede.press(KeyCode::Enter);
     ede.has_closed();
     ede.sees("1 strange");
+    ede.has_loaded();
     ede.write("very ");
     ede.command(Command::Save);
     ede.sees("Saved ");

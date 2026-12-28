@@ -909,6 +909,8 @@ fn a_rename_is_not_taken_back_later() {
     let (from, to) = (old.clone(), renamed.clone());
     window.cut_at_change(move || fs::rename(&from, &to).unwrap());
     window.request(rename(&old, "b.txt"));
+    // It keeps the lock for the saves until then.
+    window.lost();
     window.until("not away", |window| window.away().is_some());
     other.open(&[&renamed]);
     other.insert("other ");

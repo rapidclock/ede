@@ -458,7 +458,7 @@ which runs the whole program with a screen, and "terminal" is
 | C6 | editor: `tabs_follow_a_rename_on_their_server`, `a_tab_that_opens_meanwhile_follows`, `a_rename_replaces_nothing`, `a_folder_that_moved_is_not_changed`, `a_rename_waits_for_nothing_that_goes_on`, `a_save_during_a_rename_goes_to_the_new_name`, `a_rename_that_tabs_can_not_follow_is_taken_back`, `an_answer_finds_the_user_elsewhere`, `quitting_waits_for_a_rename`. catalog: `a_rename_on_a_server_is_followed_on_that_server_only`, `a_save_on_the_server_holds_up_a_rename_there`. `src/document/server.rs`: `a_file_is_saved_after_a_rename_in_its_path`. |
 | C7 | noted: all of its tests, the swaps in `a_folder_that_is_swapped_for_a_link_ends_the_removal`. editor: `an_entry_of_a_server_is_deleted`, `what_changed_since_the_question_stays`, `a_swapped_folder_stops_the_deletion`, `the_opened_folder_stays`, `unsaved_edits_in_it_ask_again`, `a_save_and_a_deletion_do_not_meet`, `a_deletion_is_finished_before_the_end`. |
 | C8 | editor: `nothing_is_changed_without_a_connection`, `a_deletion_needs_the_connection`. panel: `a_listing_that_was_cut_off_changes_nothing`. window: `the_panel_waits_for_the_connection`, `the_panel_says_what_a_lost_connection_leaves`. |
-| C9 | editor: `a_change_without_an_answer_is_looked_at_later`, `a_deletion_needs_the_connection`. window: `the_panel_says_what_a_lost_connection_leaves` (300 files). `src/app/notice.rs`: `an_outcome_outlasts_news_of_the_connection`. |
+| C9 | editor: `a_change_without_an_answer_is_looked_at_later`, `names_that_others_took_leave_it_open`, `a_lost_answer_is_asked_for_until_it_is_there`, `a_rename_is_not_taken_back_later`, `a_deletion_needs_the_connection`, `a_cut_after_the_last_request_leaves_it_open`. window: `the_panel_says_what_a_lost_connection_leaves` (300 files), `a_cut_deletion_is_told_in_another_session`. `src/app/notice.rs`: `an_outcome_outlasts_news_of_the_connection`. |
 | C10 | panel: `a_check_finds_what_others_changed_on_a_server`, `a_folder_that_just_changed_is_listed_once_more`. window: `the_panel_shows_a_folder_of_a_server`. `src/app/folder.rs`: `only_folders_on_screen_are_checked_on_a_server`. |
 | C11 | editor: `names_keep_their_bytes`, `capitals_of_a_name_can_change`. noted: `every_name_is_removed_by_its_bytes`. |
 | C12 | window: `file_transfer_is_enough_for_the_panel`. |
@@ -512,6 +512,35 @@ Added to these:
 | A folder that has just changed is not listed again | `a_folder_that_just_changed_is_listed_once_more` |
 | Find searches this computer for the folder's path | `find_says_that_a_folder_of_a_server_is_not_searched` |
 | Save As of a Tab of another Session starts in the folder | `a_folder_of_a_server_is_for_the_tabs_of_its_session` |
+
+For what was changed after the reviews:
+
+| Fault | Tests that failed |
+| --- | --- |
+| A Tab looks where its file is only when its old path had a link | `a_tab_follows_a_rename_through_a_link`, `a_file_is_saved_after_a_rename_in_its_path` |
+| A rename that is known only after a reconnect is taken back | `a_rename_is_not_taken_back_later` |
+| A save, or a new file, does not look whether its real path is being deleted; a deletion does not mark it | `a_save_through_a_link_does_not_meet_a_deletion` |
+| New does not look first whether the name is there | `names_that_others_took_leave_it_open` |
+| Both names, or neither, count as not renamed | `names_that_others_took_leave_it_open` |
+| The question about a lost answer goes on without the lock | `a_lost_answer_is_asked_for_until_it_is_there` |
+| Nothing is said when the connection ends while a rename is taken back | `a_rename_can_be_cut_off_while_it_is_taken_back` |
+| A name in capitals is looked for without end | `capitals_are_not_looked_for_without_end` |
+| The list of what was counted has no end | `a_list_has_an_end` |
+| The number after a cut is always called exact | `a_removal_without_a_connection_ends`, `a_cut_after_the_last_request_leaves_it_open`, `a_deletion_can_be_given_up` |
+| The entry itself counts as what is in it | `a_cut_after_the_last_request_leaves_it_open` |
+| The editor does not hear that a delete was given up, or its thread goes on | `a_deletion_can_be_given_up` |
+| Cancel only closes the dialog | `a_delete_that_waits_can_be_cancelled` |
+| A deletion that ended early is told as an ordinary message | `a_cut_deletion_is_told_in_another_session` |
+| The folder of a Session on a server is looked up on this computer, in the list or when it is entered | `a_session_of_a_missing_folder_can_be_entered` |
+| The panel says `Waiting for web1…` when ede waits for the user | `a_folder_of_a_disconnected_server_offers_a_retry` |
+| The tree goes to the selected row when the connection drops | `the_tree_does_not_jump_when_the_connection_drops` |
+| What was asked over the lost connection is still waited for | `a_folder_that_was_collapsed_while_it_waited_is_listed` |
+| A late answer opens the new file, or nothing says that ede waits | `a_late_answer_does_not_take_the_keyboard` |
+| Save As of a server's Tab starts in a folder of this computer | `a_folder_of_this_computer_is_not_for_files_of_a_server` |
+| An older listing replaces a newer one | `an_older_listing_does_not_replace_a_newer_one` |
+| A listing that was cut short says what is gone | `a_cut_listing_collapses_nothing` |
+| A link that leads elsewhere is not noticed | `a_link_that_leads_elsewhere_is_noticed` |
+| News of the connection are lost behind an outcome | `an_outcome_outlasts_news_of_the_connection` |
 
 ### Regression
 
