@@ -116,6 +116,13 @@ impl Tree {
     pub(super) fn unsynced(&self) -> u64 {
         self.unsynced.bytes()
     }
+    /// Wait for the disk.
+    pub(super) fn sync(&mut self, source: &Source) -> Result<(), Error> {
+        source.check(IoPoint::Sync)?;
+        self.file.sync_data()?;
+        self.unsynced = Unsynced::default();
+        Ok(())
+    }
     /// The file with the pages.
     pub(super) fn file(&self) -> &File {
         &self.file

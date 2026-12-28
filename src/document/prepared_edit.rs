@@ -491,8 +491,10 @@ mod tests {
             /// The most that waited in one file.
             pub(super) most: AtomicU64,
             pub(super) syncs: AtomicU64,
-            /// The next sync fails.
-            pub(super) sync_fails: AtomicBool,
+            /// Which of the next syncs fails, from 1.
+            pub(super) sync_fails: AtomicU64,
+            /// The names of files that a compaction keeps can't be moved.
+            pub(super) names_stay: AtomicBool,
         }
         impl Watched {
             /// What waits now, in the file with the most of it.
@@ -518,9 +520,15 @@ mod tests {
                 }
                 if point == IoPoint::Sync {
                     self.syncs.fetch_add(1, Ordering::AcqRel);
-                    if self.sync_fails.swap(false, Ordering::AcqRel) {
+                    let fails = self.sync_fails.load(Ordering::Acquire);
+                    self.sync_fails
+                        .store(fails.saturating_sub(1), Ordering::Release);
+                    if fails == 1 {
                         return Err(io::Error::from_raw_os_error(nix::libc::EIO));
                     }
+                }
+                if point == IoPoint::KeepName && self.names_stay.load(Ordering::Acquire) {
+                    return Err(io::Error::from_raw_os_error(nix::libc::EIO));
                 }
                 Ok(())
             }
@@ -646,9 +654,10 @@ mod tests {
         let bound = (64 << 20) + (16 << 20);
         assert!(most <= bound, "{most} bytes wait");
         // It does not wait more often than it has to: 90 MiB were read, and then
-        // as much and the trees written.
-        let syncs = disk.syncs.load(Ordering::Acquire);
-        assert!((3..=6).contains(&syncs), "{syncs} syncs");
+        // the trees written, and as much text where the file system can't share
+        // it. Each time are two files of the one that waits.
+        let times = disk.syncs.load(Ordering::Acquire) / 2;
+        assert!((2..=6).contains(&times), "{times} times");
     }
 
     /// Whatever a worker does with a document, what it leaves is counted.
@@ -666,62 +675,93 @@ mod tests {
         };
         let cancel = Cancellation::default();
         let mut document = Document::open(&path, options, &cancel, |_| {}).unwrap();
-        // The bytes of the text and of the tree that were left.
-        let left = |document: &Document| {
+        // The text has `length` bytes, of which the last work brought `new`.
+        #[track_caller]
+        fn check(document: &Document, length: u64, new: u64) {
             let store = document.store.lock().unwrap();
+            let is_opened = length == new;
+            assert_eq!(store.source.length, length);
+            // Where the file system can share the rest, that is not written.
+            let text = if store.cloned { new } else { length };
             let left = store.source.resources.left.lock().unwrap();
-            let folder = store.directory.path();
-            let bytes = left.iter().find(|left| left.0 == folder).map(|left| left.1);
-            (
-                bytes.unwrap_or(0),
-                store.source.length,
-                store.tree.disk_bytes(),
-            )
-        };
-        assert_eq!(left(&document), (2000, 2000, 16 << 10));
-        for compact in [false, true] {
-            let task = document.prepare_edit().unwrap();
-            let prepared = if compact {
-                task.compact(&cancel)
+            let own = left.iter().find(|left| left.0 == store.directory.path());
+            // The only page of the tree of an opened document does not count.
+            let tree = if is_opened {
+                0
             } else {
-                task.run(stage(&document, 1, 1), &cancel)
+                store.tree.disk_bytes()
             };
-            document.finish_edit(prepared.unwrap(), &cancel).unwrap();
-            let (bytes, text, tree) = left(&document);
-            assert_eq!((bytes, text), (text + tree, 2001), "{compact}");
+            assert_eq!(own.map(|own| own.1), Some(text + tree));
         }
+        check(&document, 2000, 2000);
+        let task = document.prepare_edit().unwrap();
+        let prepared = task.run(stage(&document, 1, 1), &cancel).unwrap();
+        document.finish_edit(prepared, &cancel).unwrap();
+        check(&document, 2001, 1);
+        let prepared = document.prepare_edit().unwrap().compact(&cancel).unwrap();
+        document.finish_edit(prepared, &cancel).unwrap();
+        check(&document, 2001, 0);
         // Only a document without unsaved edits can be read again.
         document.undo(document.revision()).unwrap();
         write(1001);
         let prepared = document.prepare_refresh().unwrap().run(&cancel).unwrap();
         assert!(document.finish_refresh(prepared, &cancel).unwrap().changed);
-        let (bytes, text, tree) = left(&document);
-        assert_eq!((bytes, text), (text + tree, 2001 + 2002));
+        check(&document, 2001 + 2002, 2002);
     }
 
-    /// An error in what is left fails the change that it belongs to. Files of
-    /// another document that can't be opened do not.
+    /// So much of other documents is left that the next one has to wait. Their
+    /// folder is there as long as the result.
+    #[cfg(target_os = "linux")]
+    fn much_is_left(document: &Document) -> tempfile::TempDir {
+        let other = tempfile::tempdir().unwrap();
+        let store = document.store.lock().unwrap();
+        let mut left = store.source.resources.left.lock().unwrap();
+        left.push((other.path().to_owned(), 64 << 20));
+        other
+    }
+
+    /// An error in what is left, of the text or of the tree, fails the change
+    /// that it belongs to. Files of another document that can't be opened do not.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_disk_error_at_the_end_leaves_the_document_as_it_was() {
         let (_folder, disk, mut document) = watched(10, false);
-        let resources = document.store.lock().unwrap().source.resources.clone();
         let cancel = Cancellation::default();
-        let other = tempfile::tempdir().unwrap();
-        let much = (other.path().to_owned(), 64 << 20);
-        resources.left.lock().unwrap().push(much);
-        disk.sync_fails.store(true, Ordering::Release);
+        let _other = much_is_left(&document);
+        let resources = document.store.lock().unwrap().source.resources.clone();
         let revision = document.revision();
-        let task = document.prepare_edit().unwrap();
-        let failed = task.run(stage(&document, 1, 0), &cancel);
-        assert!(matches!(failed, Err(Error::Io(_))));
-        assert_eq!(document.revision(), revision);
+        for file in 1..=2 {
+            disk.sync_fails.store(file, Ordering::Release);
+            let task = document.prepare_edit().unwrap();
+            let failed = task.run(stage(&document, 1, 0), &cancel);
+            assert!(matches!(failed, Err(Error::Io(_))), "{file}");
+            assert_eq!(document.revision(), revision);
+            // What others have left stays to be waited for.
+            assert_eq!(resources.left.lock().unwrap().len(), 1);
+        }
         let task = document.prepare_edit().unwrap();
         let prepared = task.run(stage(&document, 1, 0), &cancel).unwrap();
         document.finish_edit(prepared, &cancel).unwrap();
         assert!(document.revision() != revision);
-        assert_eq!(disk.syncs.load(Ordering::Acquire), 2);
         assert!(resources.left.lock().unwrap().is_empty());
+        let store = document.store.lock().unwrap();
+        assert_eq!((store.source.dirty_bytes, store.tree.unsynced()), (0, 0));
+    }
+
+    /// The text that a compaction keeps can be without a name in its folder.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_text_without_a_name_gets_to_the_disk() {
+        let (_folder, disk, mut document) = watched(5 << 20, false);
+        let cancel = Cancellation::default();
+        let _other = much_is_left(&document);
+        disk.names_stay.store(true, Ordering::Release);
+        let prepared = document.prepare_edit().unwrap().compact(&cancel).unwrap();
+        document.finish_edit(prepared, &cancel).unwrap();
+        let store = document.store.lock().unwrap();
+        assert!(!store.source.is_named_in(store.directory.path()));
+        let waiting = crate::test_support::unsynced(&store.source.file).unwrap_or(0);
+        assert_eq!(waiting, 0);
     }
 
     /// Each Replace Next copies the text and leaves that, but what was left
@@ -838,7 +878,7 @@ mod tests {
         for width in 0..2 {
             let before = settles_at(None);
             let revision = document.revision();
-            disk.sync_fails.store(true, Ordering::Release);
+            disk.sync_fails.store(1, Ordering::Release);
             let syncs = disk.syncs.load(Ordering::Acquire);
             let task = document.prepare_edit().unwrap();
             let failed = task.run(stage(&document, LINES, width), &cancel);

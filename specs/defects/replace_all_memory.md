@@ -46,8 +46,8 @@ Measured with `cachestat` for a file of `one two` lines, and `ONE` for each
 1. While the background changes a document (Replace All, Replace Next, a reload,
    a compaction) or reads it from a server, no more than 8 MiB of each of its
    working files, and the piece that is being written, wait in memory for the
-   disk on Linux. What finished work has left in the files of all documents
-   together stays below 64 MiB, besides what the last one brought.
+   disk on Linux. What such work has left in the texts and trees of all documents
+   is added up. The work with which that comes to 64 MiB waits for all of it.
 2. The same holds for the file of staged replacements, for whichever number of
    replacements. That is so on macOS too, where one large insertion already did.
 3. When the disk reports an error while ede waits for it, the change fails, says
@@ -55,7 +55,8 @@ Measured with `cachestat` for a file of `one two` lines, and `ONE` for each
    reports such an error once, for all that was written before, and what is lost
    reads as zeros without an error. So nothing of the change is used, and a
    transaction with a failed sync takes no more replacements and cannot be
-   applied.
+   applied. An error in what another document has left does not fail the change,
+   and nobody hears of it, as before: that document can be shown already.
 4. Typing, also with 1,000 carets, does not wait for the tree. It waits for the
    text as before: after every 8 MiB of it, and when a compaction packs it.
 5. A Replace All of 100 matches in a document with a small tree is as fast as
@@ -80,6 +81,11 @@ can have 64 MB before it is compacted, and now waits for that copy. With a tree 
 0.6 s instead of 0.03 s on one that writes 100 MB/s. Typing goes on meanwhile.
 With a small tree nothing changes. It would take a Replace Next that does not
 copy the tree.
+
+Opening a file pays too when it is the one with which all that was left comes to
+64 MiB. On a disk that writes 60 MB/s a small file took 1.2 s then instead of
+0.09 s. Before that, about 64 MB must have been opened or changed whose files are
+still there.
 
 What then waits while someone types stays small in all but one case, because a
 tree of more than 64 MB is compacted at the next letter: 67 MB at most in 150
@@ -115,13 +121,15 @@ Linux x86_64, 4 cores, ext4, Rust from `rust-toolchain.toml`.
   still be applied. Nothing in ede did that.
 - Criterion 4: `typing_does_not_wait_for_the_disk`, also with the compaction that
   typing brings, and after a change and a reload in the background.
-- 34 faults planted one at a time were each noticed by one of these tests: no
+- 41 faults planted one at a time were each noticed by one of these tests: no
   wait (in pages, in copies, in a compaction, for text, for the 32 bytes), a
   count that is not set back, that starts anew with each replacement or that
   forgets the end of a copy, an error that is ignored, not noted, or noted and
   not looked at (when staging and when applying), a wait while typing or in the
-  compaction of typing, and work that does not count what it leaves, or counts
-  what is gone.
+  compaction of typing, and work that does not count what it leaves, counts what
+  is gone, or forgets what others left.
+- The new tests pass on ext4, tmpfs, xfs and btrfs. The last two can share a text
+  between files, and then less is written.
 - Criterion 5. Without a memory limit, on a disk that writes 1.5 GB/s, median of
   5 runs (3 for 20,000), the first and the second change as above:
 
@@ -155,8 +163,11 @@ Linux x86_64, 4 cores, ext4, Rust from `rust-toolchain.toml`.
 - Criterion 7. These waits are compiled for Linux only.
 - `cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings`
   and `cargo test --locked` passed.
-- A separate review found the many tabs, the files of a server, the cost of
-  Replace Next, and tests that checked less than this text said. All of it is
-  fixed or written down here. It also named one writer that is older and not part
-  of this: the copy of an unnamed tab for the next start
+- Two separate reviews. The first found the many tabs, the files of a server, the
+  cost of Replace Next, and tests that checked less than this text said. The
+  second found that a large file of a server would have waited at the first letter
+  typed on macOS, that an error in a document's own files was not tested at the
+  end of a change, and that a text without a name was missed there. All of it is
+  fixed or written down here. The first also named a writer that is older and not
+  part of this: the copy of an unnamed tab for the next start
   (`recovery::catalog::registry::tabs`) waits only once it is complete.

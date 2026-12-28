@@ -70,8 +70,11 @@ impl Unsynced {
         file: &File,
         faults: Option<&dyn super::FaultInjector>,
     ) -> io::Result<()> {
+        if !cfg!(target_os = "linux") {
+            return Ok(());
+        }
         self.0 += bytes;
-        if cfg!(target_os = "linux") && self.0 >= UNSYNCED_BYTES {
+        if self.0 >= UNSYNCED_BYTES {
             if let Some(faults) = faults {
                 faults.check(super::IoPoint::Sync)?;
             }
@@ -81,7 +84,8 @@ impl Unsynced {
         Ok(())
     }
 
-    /// How much that is now.
+    /// How much that is now, which is less than [`UNSYNCED_BYTES`]. Nothing where
+    /// no one waits for it.
     pub(super) fn bytes(&self) -> u64 {
         self.0
     }
@@ -553,6 +557,24 @@ fn copy_xattrs(original: &File, output: &File) -> Result<(), Error> {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+
+    /// Whoever takes over a file goes on with this count, so that it may not
+    /// grow where no one waits: the first letter typed would wait then.
+    #[test]
+    fn less_than_a_wait_is_left() {
+        let file = tempfile::tempfile().unwrap();
+        let mut unsynced = Unsynced::default();
+        for _ in 0..20 {
+            unsynced.wrote(1 << 20, &file, None).unwrap();
+            assert!(unsynced.bytes() < UNSYNCED_BYTES);
+        }
+        let left = if cfg!(target_os = "linux") {
+            4 << 20
+        } else {
+            0
+        };
+        assert_eq!(unsynced.bytes(), left);
+    }
 
     /// Allow a pre-existing staged provenance value only as an addition to exact source metadata.
     #[test]

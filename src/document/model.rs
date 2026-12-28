@@ -511,7 +511,7 @@ impl Document {
     }
     /// End the work of a worker on this document (see [`Store::leave`]).
     pub(super) fn leave(&self, cancel: &Cancellation) -> Result<(), Error> {
-        let store = self.store.lock().map_err(|_| Error::CorruptStorage)?;
+        let mut store = self.store.lock().map_err(|_| Error::CorruptStorage)?;
         store.leave(cancel)
     }
     /// Shared atomic staging path, optionally reclaiming owner-safe generations.

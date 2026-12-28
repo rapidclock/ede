@@ -133,11 +133,16 @@ impl Source {
         if !cloned {
             self.dirty_bytes += bytes.len() as u64;
             if self.dirty_bytes >= platform::UNSYNCED_BYTES {
-                self.check(IoPoint::Sync)?;
-                self.file.sync_data()?;
-                self.dirty_bytes = 0;
+                self.sync()?;
             }
         }
+        Ok(())
+    }
+    /// Wait for the disk.
+    fn sync(&mut self) -> Result<(), Error> {
+        self.check(IoPoint::Sync)?;
+        self.file.sync_data()?;
+        self.dirty_bytes = 0;
         Ok(())
     }
     /// Forget the pages of this source that are in the shared cache.
@@ -428,42 +433,57 @@ impl Store {
     ///
     /// It has waited for the disk each time that a file had
     /// [`platform::UNSYNCED_BYTES`], so that a little is left. A Replace All in
-    /// many tabs leaves that in the files of each. When all of it comes to
-    /// [`platform::LEFT_BYTES`], the disk gets it here.
+    /// many tabs leaves that in the files of each. The one with which all of it
+    /// comes to [`platform::LEFT_BYTES`] waits here until the disk has it.
     ///
-    /// After an error nothing of these files can be used. One of other files
-    /// changes nothing here, and is not noticed.
-    pub(super) fn leave(&self, cancel: &Cancellation) -> Result<(), Error> {
+    /// After an error nothing of these files can be used. One of the files of
+    /// another document changes nothing here, and is not noticed.
+    pub(super) fn leave(&mut self, cancel: &Cancellation) -> Result<(), Error> {
         let bytes = self.source.dirty_bytes + self.tree.unsynced();
         if !cfg!(target_os = "linux") || bytes == 0 {
             return Ok(());
         }
-        let own = self.directory.path();
-        let resources = &self.source.resources;
-        let mut left = resources.left.lock().map_err(|_| Error::CorruptStorage)?;
-        left.push((own.to_owned(), bytes));
-        let is_little = |left: &[(PathBuf, u64)]| {
-            left.iter().map(|(_, bytes)| bytes).sum::<u64>() < platform::LEFT_BYTES
+        let resources = self.source.resources.clone();
+        let lock = || resources.left.lock().map_err(|_| Error::CorruptStorage);
+        let mut others = {
+            let mut left = lock()?;
+            let is_much = |left: &[(PathBuf, u64)]| {
+                bytes + left.iter().map(|(_, bytes)| bytes).sum::<u64>() >= platform::LEFT_BYTES
+            };
+            if is_much(&left) {
+                // Files that are gone need no disk any more.
+                left.retain(|(folder, _)| folder.exists());
+            }
+            if !is_much(&left) {
+                left.push((self.directory.path().to_owned(), bytes));
+                return Ok(());
+            }
+            // Whoever else ends now does not wait for this one.
+            std::mem::take(&mut *left)
         };
-        if is_little(&left) {
-            return Ok(());
+        let done = self.sync_with(&mut others, cancel);
+        if done.is_err() {
+            lock()?.append(&mut others);
         }
-        // Files that are gone need no disk any more.
-        left.retain(|(folder, _)| folder.exists());
-        if is_little(&left) {
-            return Ok(());
-        }
-        self.source.check(IoPoint::Sync)?;
-        for (folder, _) in left.iter() {
+        done
+    }
+    /// Wait until the disk has these files and those in the folders `others`,
+    /// which loses the ones that are done.
+    fn sync_with(
+        &mut self,
+        others: &mut Vec<(PathBuf, u64)>,
+        cancel: &Cancellation,
+    ) -> Result<(), Error> {
+        let data = self.data.as_mut().expect("live generation");
+        data.source.sync()?;
+        data.tree.sync(&data.source)?;
+        while let Some((folder, _)) = others.last() {
             for name in [TEXT, TREE] {
                 cancel.check()?;
-                let synced = File::open(folder.join(name)).and_then(|file| file.sync_data());
-                if folder == own {
-                    synced?;
-                }
+                let _ = File::open(folder.join(name)).and_then(|file| file.sync_data());
             }
+            others.pop();
         }
-        left.clear();
         Ok(())
     }
     /// Create owner-scoped working files (directory 0700, files 0600).
