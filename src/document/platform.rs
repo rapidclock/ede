@@ -554,8 +554,8 @@ fn copy_xattrs(original: &File, output: &File) -> Result<(), Error> {
     Ok(())
 }
 
-#[cfg(all(test, target_os = "macos"))]
-mod tests {
+#[cfg(test)]
+mod unsynced_tests {
     use super::*;
 
     /// Whoever takes over a file goes on with this count, so that it may not
@@ -575,6 +575,11 @@ mod tests {
         };
         assert_eq!(unsynced.bytes(), left);
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
 
     /// Allow a pre-existing staged provenance value only as an addition to exact source metadata.
     #[test]
