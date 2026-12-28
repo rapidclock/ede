@@ -669,6 +669,7 @@ fn effect(
                     action,
                     Action::New
                         | Action::Open(_)
+                        | Action::OpenOnServer(..)
                         | Action::SelectSession(_)
                         | Action::NewSession(_)
                         | Action::OpenFolder(_)

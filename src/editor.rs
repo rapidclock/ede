@@ -689,6 +689,8 @@ pub(crate) enum Event {
     /// The answer to [`Action::FolderEntry`] with its request id: the new
     /// entry's absolute path, or why nothing changed.
     FolderEntry(u64, Result<PathBuf, String>),
+    /// The same for an entry of a server.
+    FolderEntryOnServer(shared::ServerAnswer),
     /// The connection to the server ended before that was known, with the text
     /// that says so. The answer comes once the server is back.
     FolderEntryLost(u64, String),

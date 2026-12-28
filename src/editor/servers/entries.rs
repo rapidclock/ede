@@ -23,8 +23,8 @@
 use super::{Task, *};
 use crate::{
     editor::shared::{
-        EntryKind, EntryRequest, MOVED, ROOT_STAYS, leads_back, left_behind, not_followed, shown,
-        single_component, wait_for_save,
+        EntryKind, EntryRequest, MOVED, ROOT_STAYS, ServerAnswer, leads_back, left_behind,
+        not_followed, shown, single_component, wait_for_save,
     },
     recovery::{
         ServerSaves,
@@ -51,8 +51,6 @@ pub(super) struct Order {
     /// The number of the panel's request.
     id: u64,
     pub(super) server: Server,
-    /// The session of the panel. The user can have left it since.
-    session: Option<Id>,
     /// Its opened folder.
     root: PathBuf,
     /// Where the folder of the entry was when the user was asked.
@@ -497,7 +495,6 @@ impl Coordinator {
         let order = Order {
             id,
             server,
-            session: self.session_scope(),
             root,
             location,
             what,
@@ -784,16 +781,9 @@ impl Coordinator {
             Ok(unconfirmed) => {
                 drop(lock);
                 self.follow_rename(affected, unconfirmed);
-                self.event(Event::FolderEntry(order.id, Ok(to.clone())));
-                if order.was_lost || self.session_scope() != order.session {
-                    self.event(Event::Outcome(format!(
-                        "Renamed {} to {} on {}",
-                        name_of(from),
-                        name_of(to),
-                        order.server.name
-                    )));
-                }
-                None
+                let (from, server) = (name_of(from), &order.server.name);
+                let told = format!("Renamed {from} to {} on {server}", name_of(to));
+                self.answer_entry(order, Ok(to.clone()), told)
             }
             Err(error) => {
                 let back = lock.filter(|_| !order.was_lost).and_then(|lock| {
@@ -818,24 +808,29 @@ impl Coordinator {
         let What::New(path) = &order.what else {
             return None;
         };
-        self.event(Event::FolderEntry(order.id, Ok(path.clone())));
-        if order.was_lost || self.session_scope() != order.session {
-            self.event(Event::Outcome(format!(
-                "Created {} on {}",
-                name_of(path),
-                order.server.name
-            )));
-        }
-        None
+        let told = format!("Created {} on {}", name_of(path), order.server.name);
+        self.answer_entry(order, Ok(path.clone()), told)
     }
 
     /// Nothing has changed on the server, for this reason.
     fn refuse_entry(&self, order: &Order, reason: String) -> Option<Stage> {
-        self.event(Event::FolderEntry(order.id, Err(reason.clone())));
-        // The panel that would say it is gone, or has gone on.
-        if order.was_lost || self.session_scope() != order.session {
-            self.event(Event::Outcome(reason));
-        }
+        self.answer_entry(order, Err(reason.clone()), reason)
+    }
+
+    /// This is the end of it. The window knows whether anybody still waits for the
+    /// answer, or whether the user has to be told what became of it.
+    fn answer_entry(
+        &self,
+        order: &Order,
+        result: Result<PathBuf, String>,
+        told: String,
+    ) -> Option<Stage> {
+        self.event(Event::FolderEntryOnServer(ServerAnswer {
+            id: order.id,
+            result,
+            told,
+            was_lost: order.was_lost,
+        }));
         None
     }
 

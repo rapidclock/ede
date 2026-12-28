@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     editor::{
         servers::entries::LISTED,
-        shared::{MOVED, ROOT_STAYS},
+        shared::{MOVED, ROOT_STAYS, ServerAnswer},
     },
     recovery::ServerSaves,
     ssh::files::Error as Failure,
@@ -109,16 +109,33 @@ impl Window {
         self.request_at(kind, location);
     }
 
-    /// The answer to what was asked for, and what the user was told with it.
+    /// The answer to what was asked for, and what the user is told in any case.
     #[track_caller]
     fn answer(&mut self) -> (Result<PathBuf, String>, Vec<String>) {
+        let (answer, mut told) = self.answer_and_news();
+        if answer.was_lost {
+            told.push(answer.told);
+        }
+        (answer.result, told)
+    }
+
+    #[track_caller]
+    fn answer_and_news(&mut self) -> (ServerAnswer, Vec<String>) {
         let (mut answer, mut told) = (None, Vec::new());
         self.until("no answer", |window| {
             for event in window.inbox.try_iter() {
                 match event {
                     Event::FolderEntry(id, result) => {
-                        assert_eq!(id, 7);
-                        assert!(answer.replace(result).is_none());
+                        let given = ServerAnswer {
+                            id,
+                            told: result.clone().unwrap_err(),
+                            result,
+                            was_lost: false,
+                        };
+                        assert!(answer.replace(given).is_none());
+                    }
+                    Event::FolderEntryOnServer(given) => {
+                        assert!(answer.replace(given).is_none());
                     }
                     Event::Outcome(text)
                     | Event::Notice(text)
@@ -131,7 +148,12 @@ impl Window {
             }
             answer.is_some()
         });
-        (answer.unwrap(), told)
+        let answer = answer.unwrap();
+        assert_eq!(answer.id, 7);
+        if let Err(reason) = &answer.result {
+            assert_eq!(answer.told, *reason);
+        }
+        (answer, told)
     }
 
     /// Do this and get the answer.
@@ -156,7 +178,7 @@ impl Window {
         self.until("not lost", |window| {
             for event in window.inbox.try_iter() {
                 match event {
-                    Event::FolderEntry(_, answer) => panic!("{answer:?}"),
+                    Event::FolderEntryOnServer(answer) => panic!("{answer:?}"),
                     Event::FolderEntryLost(7, text) => lost = Some(text),
                     _ => {}
                 }
@@ -1006,7 +1028,9 @@ fn an_answer_finds_the_user_elsewhere() {
         let first = window.first();
         window.act(Action::SelectSession(first));
         drop(gate);
-        assert_eq!(window.answer(), (path, vec![told.into()]));
+        let (answer, news) = window.answer_and_news();
+        assert_eq!((answer.result, &*answer.told), (path, told));
+        assert_eq!((answer.was_lost, news), (false, Vec::new()));
         window.act(Action::SelectSession(here));
         assert_eq!(window.tabs(), ["a.txt"]);
     }

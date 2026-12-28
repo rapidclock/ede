@@ -501,7 +501,7 @@ fn a_deletion_can_be_given_up() {
         ),
         (
             Step::Remove,
-            "Delete of logs was stopped after at least 0 entries. The rest is still on web1.",
+            "Delete of logs was stopped. Some of it may be gone from web1.",
         ),
     ] {
         assert_eq!(fs::read_dir(&logs).unwrap().count(), 102);

@@ -552,8 +552,12 @@ fn the_panel_says_what_a_lost_connection_leaves() {
     ede.click_row("notes.txt", 1);
     ede.command(Command::NewFolderDirectory);
     ede.name_it("docs");
-    ede.sees("Connection to web1 lost. ede checks later whether docs was");
+    let told = "Connection to web1 lost. ede checks later whether docs was";
+    ede.sees(told);
     ede.sees_tree(&["> logs", "- notes.txt"]);
+    // That ede waits for the answer is said by this, too.
+    thread::sleep(Duration::from_millis(700));
+    assert!(ede.screen().contains(told), "{}", ede.screen());
     desk.remote.server.go();
     ede.tries_later();
     desk.remote.server.come_back();
@@ -763,6 +767,121 @@ fn a_late_answer_does_not_take_the_keyboard() {
     // The file can be opened as any other.
     ede.click_row("a.txt", 2);
     ede.sees("Opened a.txt from web1");
+}
+
+/// What is typed right after the name of a new file is not for the text that is
+/// still on screen.
+#[test]
+fn letters_after_a_new_file_do_not_go_into_the_one_before() {
+    let Some(desk) = Desk::new() else { return };
+    fs::create_dir(desk.remote.path("site")).unwrap();
+    desk.remote.write("site/notes.txt", b"");
+    let mut ede = desk.start();
+    ede.open_site(&desk);
+    ede.sees_tree(&["- notes.txt"]);
+    for name in ["a", "b", "c"] {
+        ede.click_row("notes.txt", 2);
+        ede.until("not shown", |_| ede.status().contains("Ln 1, Col 1 "));
+        ede.has_loaded();
+        ede.click_row("notes.txt", 1);
+        ede.command(Command::NewFolderFile);
+        ede.write(name);
+        let (mut keys, tab) = (vec![KeyCode::Enter], format!("{name} ×"));
+        while !ede.lines()[0].contains(&tab) {
+            // Not one after the other is on screen, as `press` does.
+            for code in keys.drain(..) {
+                let key = Input::Key(KeyEvent::new(code, KeyModifiers::NONE));
+                ede.keys.send(key).unwrap();
+                ede.sent += 1;
+            }
+            keys.push(KeyCode::Char('x'));
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    ede.click_row("notes.txt", 2);
+    ede.until("changed", |_| {
+        ede.lines()[2].contains("  1  ") && ede.status().contains("0 B")
+    });
+}
+
+/// The answer to a rename comes late, and the row goes elsewhere in the tree. It
+/// is still the selected one.
+#[test]
+fn a_late_rename_keeps_its_row_selected() {
+    let Some(desk) = Desk::new() else { return };
+    fs::create_dir(desk.remote.path("site")).unwrap();
+    for name in ["a.txt", "b.txt", "notes.txt"] {
+        desk.remote.write(format!("site/{name}"), b"");
+    }
+    let mut ede = desk.start();
+    ede.open_site(&desk);
+    ede.sees_tree(&["- a.txt", "- b.txt", "- notes.txt"]);
+    ede.click_row("notes.txt", 2);
+    ede.sees("Opened notes.txt from web1");
+    ede.has_loaded();
+    ede.click_row("a.txt", 1);
+    desk.signal(Signal::SIGSTOP);
+    ede.command(Command::RenameFolderEntry);
+    ede.name_it("z.txt");
+    ede.sees("Waiting for web1…");
+    ede.click_text();
+    ede.write("a");
+    // Nothing else is changed before that has an answer.
+    ede.command(Command::NewFolderFile);
+    ede.sees("Waiting for web1…");
+    desk.signal(Signal::SIGCONT);
+    ede.sees_tree(&["- b.txt", "- notes.txt", "- z.txt"]);
+    assert!(!ede.screen().contains("Waiting for web1…"));
+    ede.command(Command::FocusFolderPanel);
+    ede.command(Command::DeleteFolderEntry);
+    ede.sees("[Delete]");
+    assert_eq!(ede.head().1, "Delete the file z.txt?");
+}
+
+/// The user leaves the session before the server answers, and is back by then.
+/// The panel is a new one, so the status line tells what became of it.
+#[test]
+fn an_answer_is_told_after_the_user_was_elsewhere() {
+    let Some(desk) = Desk::new() else { return };
+    let site = desk.remote.path("site");
+    fs::create_dir(&site).unwrap();
+    desk.remote.write("site/notes.txt", b"");
+    let mut ede = desk.start();
+    ede.open_site(&desk);
+    ede.sees_tree(&["- notes.txt"]);
+    let there = "site @ web1";
+    for (command, name, told) in [
+        (Command::NewFolderFile, "dup", "dup already exists."),
+        (Command::NewFolderFile, "new", "Created new on web1"),
+        (
+            Command::RenameFolderEntry,
+            "other.txt",
+            "Renamed notes.txt to other.txt on web1",
+        ),
+    ] {
+        ede.click_row("notes.txt", 1);
+        desk.signal(Signal::SIGSTOP);
+        ede.command(command);
+        ede.name_it(name);
+        ede.sees("Waiting for web1…");
+        if name == "dup" {
+            fs::write(site.join(name), "").unwrap();
+        }
+        for (key, is_there) in [(KeyCode::Up, false), (KeyCode::Down, true)] {
+            ede.command(Command::Sessions);
+            ede.sees("default");
+            ede.sees(there);
+            ede.press(key);
+            ede.press(KeyCode::Enter);
+            ede.has_closed();
+            ede.until("not gone", |_| ede.lines()[0].contains(there) == is_there);
+        }
+        desk.signal(Signal::SIGCONT);
+        ede.sees(told);
+        ede.sees("notes.txt");
+        ede.command(Command::RefreshFolderPanel);
+        ede.sees(name);
+    }
 }
 
 /// The server does not answer to a confirmed Delete: the user can leave the

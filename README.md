@@ -148,7 +148,7 @@ file transfer is enough. What is different:
 
 | | On a server |
 | --- | --- |
-| Heading | It ends with the state of the connection when ede is not connected, as in `site @ web1 (reconnecting)`. |
+| Heading | It ends with the state of the connection when ede is not connected, such as `(reconnecting)`. Where the panel is narrow, the name in front of it is shortened. |
 | Links | The server follows them, however long the chain is. For a broken link the status line shows what the server says. |
 | Changes made outside ede | Folders on screen are checked every 5 seconds, at most 64 at a time. |
 | Large folders | ede reads at most 50,000 entries of a folder. When there are more, the last row says `or more not shown`. |
@@ -156,10 +156,11 @@ file transfer is enough. What is different:
 
 **New File**, **New Folder**, **Rename** and **Delete** need the connection. Without
 one they are refused with `Not connected to web1`, and nothing is done later by
-itself. You can go on working while the server carries them out. The status line
-says `Waiting for web1…` when that takes longer than half a second. A new file opens
-in a tab when you have not gone on to something else in the meantime. A save to the
-same server waits while a rename there is running.
+itself. You can go on working while the server carries them out. When a new entry
+or a rename takes longer than half a second, the status line says
+`Waiting for web1…`. A new file opens in a tab when you have not gone on to
+something else in the meantime. A save to the same server waits while a rename
+there is running.
 
 - A **Rename** never replaces another entry. On a server that takes `readme.md` and
   `README.md` for the same name, you can still change only the capitals, if the
@@ -179,8 +180,10 @@ same server waits while a rename there is running.
 - After you press **[Delete]** ede looks at the entry on the server once more. Until
   the deletion starts, **[Cancel]** or Escape gives it up.
 - When the connection drops during a deletion, the rest stays on the server, and the
-  status line says how much was deleted. A file in the entry can not be saved while
-  the deletion is running.
+  status line says how much was deleted.
+- This ede saves no file into a folder while it deletes that. Another ede, or any
+  other program, can. Such a file is deleted too when ede had counted one of that
+  name. A tab that has it open keeps its text.
 
 Start with `--safe-config` to use bundled configuration for that run. The
 option comes before file arguments, `--`, or `--follow`. Safe mode skips local

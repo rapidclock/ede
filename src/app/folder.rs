@@ -23,7 +23,7 @@ use crate::{
         Action, TabId, refused_without_connection,
         shared::{
             DeleteReply, DeleteRequest, EntryKind, EntryRequest, MOVED, ROOT_NOT_DELETED,
-            SessionRow, deleted_message, holds_root,
+            ServerAnswer, SessionRow, deleted_message, holds_root,
         },
     },
     recovery::{
@@ -774,6 +774,11 @@ impl Panel {
         }
     }
 
+    /// Whether the answer to this request is still to come.
+    fn awaits(&self, id: u64) -> bool {
+        self.sent.as_ref().is_some_and(|(sent, _)| *sent == id)
+    }
+
     /// What the user is told once, when a server takes its time with something
     /// new or a rename.
     fn wait(&mut self, now: Duration) -> Option<String> {
@@ -1476,6 +1481,7 @@ impl AppState {
             return;
         };
         if panel.sent.is_some() {
+            self.folder_waits();
             return;
         }
         if panel.deleting.is_some() {
@@ -1576,6 +1582,7 @@ impl AppState {
             return;
         };
         if panel.sent.is_some() {
+            self.folder_waits();
             return;
         }
         if panel.deleting.is_some() {
@@ -1630,6 +1637,7 @@ impl AppState {
             return;
         };
         if panel.sent.is_some() {
+            self.folder_waits();
             return;
         }
         if panel.deleting.is_some() {
@@ -2143,12 +2151,11 @@ impl AppState {
     /// panel asked for. The name field goes, as it could no longer be right,
     /// and the panel waits for the answer, which comes after the reconnect.
     pub(super) fn folder_entry_lost(&mut self, id: u64, message: &str) {
-        let Some(panel) = self.folder.as_mut() else {
+        self.show_outcome(StatusMessage::new(Severity::Info, message));
+        self.dirty = true;
+        let Some(panel) = self.folder.as_mut().filter(|panel| panel.awaits(id)) else {
             return;
         };
-        if panel.sent.as_ref().is_none_or(|(sent, _)| *sent != id) {
-            return;
-        }
         panel.menu_after_entry = false;
         // This message says it too.
         panel.is_wait_told = true;
@@ -2157,8 +2164,21 @@ impl AppState {
         if edit.is_some() && self.focus == Some(Control::FolderName) {
             self.focus = Some(Control::FolderTree);
         }
-        self.show_outcome(StatusMessage::new(Severity::Info, message));
-        self.dirty = true;
+    }
+
+    /// The answer to a create or rename request for a server. The panel that
+    /// asked can be gone by now: the user has been in another session, and the
+    /// one on screen has a new panel. The status row tells it then.
+    pub(super) fn folder_server_answer(&mut self, answer: ServerAnswer) -> Option<Intent> {
+        let is_awaited = self
+            .folder
+            .as_ref()
+            .is_some_and(|panel| panel.awaits(answer.id));
+        let intent = self.folder_entry_done(answer.id, answer.result);
+        if !is_awaited || answer.was_lost {
+            self.show_outcome(StatusMessage::new(Severity::Info, &answer.told));
+        }
+        intent
     }
 
     /// The editor's answer to a create or rename request.
@@ -2263,6 +2283,8 @@ impl AppState {
                 }
             }
             Sent::Rename { from } => {
+                // The row of the old name is gone after the next steps.
+                let was_selected = panel.selected.as_deref() == Some(&*from);
                 panel.tree.renamed(&from, &relative);
                 panel.tree.reveal(&relative);
                 panel.touch();
@@ -2270,7 +2292,6 @@ impl AppState {
                 // A folder still being listed under its old name is asked
                 // for again under the new one.
                 panel.request_wanted();
-                let was_selected = panel.selected.as_deref() == Some(&*from);
                 if attends || was_selected || server.is_none() {
                     panel.select_path(&relative);
                 }
@@ -2287,6 +2308,15 @@ impl AppState {
             self.message(&message);
         }
         intent
+    }
+
+    /// The user asks for a change while the one before has no answer. That of a
+    /// server can take long.
+    fn folder_waits(&mut self) {
+        let there = self.folder.as_ref().and_then(|panel| panel.there.as_ref());
+        if let Some(server) = there.map(|there| there.server.name.clone()) {
+            self.message(&waiting_for(&server));
+        }
     }
 
     /// Open the context menu for `target` with its corner at `anchor`.

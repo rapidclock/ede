@@ -34,7 +34,7 @@ pub(crate) use delete::{
     Target as DeleteTarget, UNSAVED_SHOWN, UnsavedFile, count, deleted_message, identify,
 };
 mod entries;
-pub(crate) use entries::{EntryKind, EntryRequest, MOVED, holds_root};
+pub(crate) use entries::{EntryKind, EntryRequest, MOVED, ServerAnswer, holds_root};
 pub(super) use entries::{
     ROOT_STAYS, leads_back, left_behind, not_followed, shown, single_component, wait_for_save,
 };

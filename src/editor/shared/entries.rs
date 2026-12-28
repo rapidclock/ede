@@ -45,6 +45,20 @@ pub(crate) struct EntryRequest {
     pub(crate) location: Option<PathBuf>,
 }
 
+/// The answer to a request for a server. It can take so long that nobody waits
+/// for it any more.
+#[derive(Clone, Debug)]
+pub(crate) struct ServerAnswer {
+    /// The request's number.
+    pub(crate) id: u64,
+    /// The new entry's absolute path, or why nothing changed.
+    pub(crate) result: Result<PathBuf, String>,
+    /// What became of it, for the status row.
+    pub(crate) told: String,
+    /// The user was told that the connection ended before the answer.
+    pub(crate) was_lost: bool,
+}
+
 /// The answer to a request whose folder now resolves somewhere else.
 pub(crate) const MOVED: &str =
     "The folder changed while the name was edited; press Enter to review it.";

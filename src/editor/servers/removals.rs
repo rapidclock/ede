@@ -128,6 +128,9 @@ fn message(stopped: Stopped, name: &str, server: &str, is_given_up: bool) -> Str
                 Open::Itself => format!("{start}. It may be gone from {server}."),
                 Open::Nothing if removed == 0 => format!("{start}. It is still on {server}."),
                 Open::Nothing => format!("{start} after {count}. The rest is still on {server}."),
+                Open::Inside if removed == 0 => {
+                    format!("{start}. Some of it may be gone from {server}.")
+                }
                 Open::Inside => {
                     format!("{start} after at least {count}. The rest is still on {server}.")
                 }

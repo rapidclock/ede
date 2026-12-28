@@ -353,7 +353,7 @@ something else. No approved rule and no decision of the user is changed.
 - **After a cut** the number is exact when all answers had come. Otherwise it
   reads `after at least 37 entries`: a removal whose answer was lost may have
   been made. When nothing was removed: `Delete of NAME was cut off. It is still
-  on web1.` When only the answer for the entry itself is missing: `It may be gone
+  on web1.` When no answer came at all: `Some of it may be gone from web1.` When only the answer for the entry itself is missing: `It may be gone
   from web1.`
 - **A deletion that ended early is told in every Session** of the window, also
   when its panel is not on screen any more.
@@ -421,10 +421,25 @@ What they found, and what changed:
 - **News of the connection were lost** when they came while the status line
   told of a change.
 - **The README** showed a wrong heading and did not name the texts above.
-- **Checks of the code without a test:** a save of another Instance, a page
+- **Checks in the code without a test:** a save of another Instance, a page
   that is being saved into the folder, the last look before the entry itself
   is removed, a Session whose folder is only on the server, an old listing
   that comes late, a listing that was cut short. Each has one now.
+
+What a third review, of these changes only, found in them:
+
+- **Letters went into the wrong document.** The panel now opens a new file
+  itself, and until its Tab was on screen the letters typed after its name went
+  into the Tab that was there before. Keys wait for the new Tab now, also when a
+  file is opened from Open Remote.
+- **Another row was selected after a late rename,** when the new name stands
+  elsewhere in the tree. The next Delete asked about that one.
+- **An answer was told nowhere** when the user had left the Session and was back
+  before it came: the panel is a new one then. The window now decides whether
+  somebody still waits for the answer, not the editor.
+- **Small.** `after at least 0 entries`; nothing was said when the user asked for
+  a second change while the first one waits; three sentences of the README, one
+  of them wrong for a second Instance.
 
 ## Validation record
 
