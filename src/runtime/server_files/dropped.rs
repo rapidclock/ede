@@ -425,7 +425,9 @@ fn a_silent_server_holds_up_no_key() {
     }
     let took = start.elapsed();
     assert!((5..=9).contains(&took.as_secs()), "{took:?}");
-    ede.sees("Connection to web1 lost: the server stopped answering. Reconnecting…");
+    // A message says so too, but a key takes it away, and the last one can have
+    // come after it.
+    ede.sees("[Session 1 @ web1 (reconnecting)]");
     // Other tests use the processor too, so a few may take longer.
     waits.sort_unstable();
     let most = waits[waits.len() * 95 / 100];
