@@ -2118,8 +2118,7 @@ mod tests {
             document.retarget(&path("old"), &path("new"));
             let known = document.file_observation().unwrap();
             let seen = there.observe(&path("new/file"));
-            assert_eq!(known.has_moved_to(&seen), through == "link");
-            assert_eq!(known == seen, through == "real");
+            assert!(known.has_moved_to(&seen));
             saved(&there.save(&mut document));
             assert_eq!(document.path(), Some(path("new/file").as_path()));
             assert_eq!(

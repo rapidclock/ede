@@ -53,15 +53,16 @@ impl Baseline {
     /// file changed in the meantime the old version is kept, and Save
     /// reports the conflict as it would for any external change.
     ///
-    /// A server can not be asked here. When links are involved, only the next
-    /// look at the file tells where it is now, see [`Self::moved`].
+    /// A server can not be asked here. Any folder in `to` can be a link, so
+    /// only the next look at the file tells where it is now, see
+    /// [`Self::moved`].
     pub(super) fn retarget(&mut self, from: &Path, to: &Path) {
         let Some(supplied) = crate::recovery::catalog::registry::rebase(&self.supplied, from, to)
         else {
             return;
         };
         if self.place == Place::Server {
-            self.moved |= self.supplied.as_os_str() != self.resolved.as_os_str();
+            self.moved = true;
             if let Some(resolved) =
                 crate::recovery::catalog::registry::rebase(&self.resolved, from, to)
             {

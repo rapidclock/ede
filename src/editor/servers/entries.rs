@@ -17,7 +17,8 @@
 //! All of it needs a connection. Without one it is refused at once, and nothing
 //! is ever done later by itself. When a connection ends between the last request
 //! and its answer, nobody knows whether that was done. Then ede looks once the
-//! server is back, and says what it found.
+//! server is back, and says what it found. It changes nothing on the server
+//! then: others can have worked with the new name in the meantime.
 
 use super::{Task, *};
 use crate::{
@@ -36,6 +37,8 @@ use std::collections::{HashMap, HashSet};
 
 /// How often the server is asked about paths that came up since it was asked.
 pub(super) const LOOKS: u8 = 3;
+/// How many entries of a folder are listed to find out how a name is written.
+const LISTED: usize = 100_000;
 
 /// One of these that goes on.
 pub(super) struct Entry {
@@ -61,7 +64,7 @@ pub(super) struct Order {
 
 #[derive(Clone)]
 enum What {
-    New { path: PathBuf, directory: bool },
+    New(PathBuf),
     Rename { from: PathBuf, to: PathBuf },
 }
 
@@ -106,7 +109,7 @@ enum Ended {
 enum Found {
     Done,
     NotDone,
-    /// It does not tell.
+    /// It does not tell, for this reason.
     Unknown(String),
     /// The connection ended again.
     Lost,
@@ -174,7 +177,7 @@ impl Entry {
     fn unfinished(&self) -> Option<String> {
         match (&self.order.what, &self.stage) {
             (_, Stage::Looking(..) | Stage::Waiting(..) | Stage::Unclear(_)) => None,
-            (What::New { path, .. }, _) => Some(format!("the new {}", name_of(path))),
+            (What::New(path), _) => Some(format!("the new {}", name_of(path))),
             (What::Rename { from, .. }, _) => Some(format!("the rename of {}", name_of(from))),
         }
     }
@@ -273,6 +276,12 @@ fn make(
         return refused(MOVED.into());
     }
     let path = folder.join(name);
+    // After an answer that got lost, what is there has to be what ede made.
+    match files.look(&path, stop) {
+        Err(Failure::NoSuchFile) => {}
+        Ok(_) => return refused(already_there(&path)),
+        Err(error) => return refused(reason(&error, server)),
+    }
     let made = if directory {
         files.make_folder(&path, 0o777, stop)
     } else {
@@ -323,15 +332,23 @@ fn is_respelled(from: &Path, to: &Path) -> bool {
 }
 
 /// Which of these two names the folder that they are in lists, letter by letter.
+/// The lock for saves is held meanwhile, so this ends at some length.
 fn listed(files: &Files, one: &Path, other: &Path, stop: Stop) -> Result<(bool, bool), Failure> {
-    let mut found = (false, false);
+    let (mut found, mut count) = ((false, false), 0);
     let folder = one.parent().unwrap_or(Path::new("/"));
     let mut each = |entry: files::Name| {
         found.0 |= Some(entry.name.as_os_str()) == one.file_name();
         found.1 |= Some(entry.name.as_os_str()) == other.file_name();
-        true
+        count += 1;
+        found != (true, true) && count < LISTED
     };
     files.list(folder, &mut each, stop)?;
+    if count == LISTED {
+        return Err(Failure::Refused(format!(
+            "{} has too many entries to look for a name in capitals.",
+            name_of(folder)
+        )));
+    }
     Ok(found)
 }
 
@@ -388,19 +405,24 @@ fn check(files: &Files, asked: &Question, stop: Stop) -> Found {
         Err(Failure::NoSuchFile) => Ok(false),
         Err(error) => Err(error),
     };
-    let done = match asked {
-        Question::IsThere(path) => is_there(path),
-        // A server that takes both names for the same finds each of them.
-        Question::IsRenamed(from, to) if is_respelled(from, to) => {
-            listed(files, from, to, stop).map(|names| names == (false, true))
-        }
-        Question::IsRenamed(from, to) => {
-            is_there(from).and_then(|is_there_still| Ok(!is_there_still && is_there(to)?))
-        }
+    let (from, to) = match asked {
+        Question::IsThere(path) => (None, path),
+        Question::IsRenamed(from, to) => (Some(from), to),
     };
-    match done {
-        Ok(true) => Found::Done,
-        Ok(false) => Found::NotDone,
+    let names = match from {
+        None => is_there(to).map(|is_there| (!is_there, is_there)),
+        // A server that takes both names for the same finds each of them.
+        Some(from) if is_respelled(from, to) => listed(files, from, to, stop),
+        Some(from) => is_there(from).and_then(|old| Ok((old, is_there(to)?))),
+    };
+    let old = from.map(|from| name_of(from)).unwrap_or_default();
+    let new = name_of(to);
+    match names {
+        Ok((false, true)) => Found::Done,
+        Ok((true, false)) => Found::NotDone,
+        // Others work there too.
+        Ok((true, true)) => Found::Unknown(format!("both {old} and {new} exist.")),
+        Ok((false, false)) => Found::Unknown(format!("neither {old} nor {new} exists.")),
         Err(Failure::Gone | Failure::Stopped) => Found::Lost,
         Err(error) => Found::Unknown(reason(&error, files.server())),
     }
@@ -459,7 +481,7 @@ impl Coordinator {
                     Ok(make(&files, &new, directory, told, &root, stop))
                 });
                 let stage = Stage::Making(task.map_err(failed)?);
-                (What::New { path, directory }, stage)
+                (What::New(path), stage)
             }
             EntryKind::Rename { from, name } => {
                 if !single_component(&name) {
@@ -526,7 +548,7 @@ impl Coordinator {
         while at < self.servers.entries.len() {
             // The others stay where everybody sees them.
             let Entry { mut order, stage } = self.servers.entries.remove(at);
-            if let Some(stage) = self.go_on_with_entry(&mut order, stage)? {
+            if let Some(stage) = self.go_on_with_entry(&mut order, stage) {
                 self.servers.entries.insert(at, Entry { order, stage });
                 at += 1;
             } else {
@@ -542,20 +564,19 @@ impl Coordinator {
     }
 
     /// The next step of this one. Nothing when it has ended.
-    fn go_on_with_entry(
-        &mut self,
-        order: &mut Order,
-        stage: Stage,
-    ) -> Result<Option<Stage>, Error> {
+    fn go_on_with_entry(&mut self, order: &mut Order, stage: Stage) -> Option<Stage> {
         let next = match stage {
             Stage::Making(mut task) => {
                 let Some(made) = task.result() else {
-                    return Ok(Some(Stage::Making(task)));
+                    return Some(Stage::Making(task));
                 };
-                let Made { path, ended } = made?;
+                let Made { path, ended } = match made {
+                    Ok(made) => made,
+                    Err(error) => return self.refuse_entry(order, error.to_string()),
+                };
                 match ended {
-                    Ended::Done => return self.is_made(order, &path).map(|()| None),
-                    Ended::Refused(reason) => return Ok(self.refuse_entry(order, reason)),
+                    Ended::Done => return self.is_made(order),
+                    Ended::Refused(reason) => return self.refuse_entry(order, reason),
                     Ended::Lost => {
                         order.was_lost = true;
                         self.lost_entry(order);
@@ -565,78 +586,83 @@ impl Coordinator {
             }
             Stage::Looking(looks, mut task) => match task.result() {
                 None => Stage::Looking(looks, task),
-                Some(Err(error)) => return Ok(self.refuse_entry(order, error.to_string())),
-                Some(Ok(Err(reason))) => return Ok(self.refuse_entry(order, reason)),
+                Some(Err(error)) => return self.refuse_entry(order, error.to_string()),
+                Some(Ok(Err(reason))) => return self.refuse_entry(order, reason),
                 Some(Ok(Ok(places))) => Stage::Waiting(looks, places),
             },
             Stage::Waiting(looks, places) => match self.begin_rename(order, looks, places) {
                 Ok(stage) => stage,
-                Err(reason) => return Ok(self.refuse_entry(order, reason)),
+                Err(reason) => return self.refuse_entry(order, reason),
             },
             Stage::Renaming(plan, lock, mut task) => match task.result() {
                 None => Stage::Renaming(plan, lock, task),
-                Some(Ok(Ended::Done)) => match self.is_renamed(order, plan, lock) {
+                Some(Ok(Ended::Done)) => match self.is_renamed(order, plan, Some(lock)) {
                     Some(stage) => stage,
-                    None => return Ok(None),
+                    None => return None,
                 },
-                Some(Ok(Ended::Refused(reason))) => return Ok(self.refuse_entry(order, reason)),
+                Some(Ok(Ended::Refused(reason))) => return self.refuse_entry(order, reason),
                 Some(Ok(Ended::Lost)) => {
                     order.was_lost = true;
                     self.lost_entry(order);
                     Stage::Unclear(Asked::Rename(plan))
                 }
-                Some(Err(error)) => return Ok(self.refuse_entry(order, error.to_string())),
+                Some(Err(error)) => return self.refuse_entry(order, error.to_string()),
             },
             Stage::GoingBack(error, lock, mut task) => match task.result() {
                 None => Stage::GoingBack(error, lock, task),
                 Some(result) => {
                     let What::Rename { from, to } = &order.what else {
-                        return Ok(None);
+                        return None;
                     };
                     let name = |path: &Path| path.file_name().unwrap_or_default().to_owned();
                     let reason = match result {
                         Ok(Ended::Done) => not_followed(&error, &name(from), &name(to)),
+                        Ok(Ended::Lost) => format!(
+                            "Open tabs could not follow the rename of {}. Connection to {} \
+                             lost while ede renamed it back: it is {} or {} there.",
+                            name_of(from),
+                            order.server.name,
+                            name_of(from),
+                            name_of(to),
+                        ),
                         _ => left_behind(&error),
                     };
-                    return Ok(self.refuse_entry(order, reason));
+                    return self.refuse_entry(order, reason);
                 }
             },
-            Stage::Unclear(asked) => self.ask_again(order, asked)?,
+            Stage::Unclear(asked) => self.ask_again(order, asked),
             Stage::Checking(asked, lock, mut task) => match (task.result(), asked) {
                 (None, asked) => Stage::Checking(asked, lock, task),
                 (Some(Ok(Found::Lost)), asked) => Stage::Unclear(asked),
-                (Some(Ok(Found::Done)), Asked::New(path)) => {
-                    return self.is_made(order, &path).map(|()| None);
-                }
+                (Some(Ok(Found::Done)), Asked::New(_)) => return self.is_made(order),
                 (Some(Ok(Found::Done)), Asked::Rename(plan)) => {
-                    let lock = lock.ok_or(Error::CorruptStorage)?;
                     match self.is_renamed(order, plan, lock) {
                         Some(stage) => stage,
-                        None => return Ok(None),
+                        None => return None,
                     }
                 }
                 (Some(Ok(Found::NotDone)), _) => {
                     let text = match &order.what {
-                        What::New { path, .. } => format!("{} was not created", name_of(path)),
+                        What::New(path) => format!("{} was not created", name_of(path)),
                         What::Rename { from, .. } => format!("{} was not renamed", name_of(from)),
                     };
-                    return Ok(self.refuse_entry(order, text));
+                    return self.refuse_entry(order, text);
                 }
                 (Some(Ok(Found::Unknown(reason))), _) => {
                     let text = match &order.what {
-                        What::New { path, .. } => {
+                        What::New(path) => {
                             format!("Unable to check whether {} was created", name_of(path))
                         }
                         What::Rename { from, .. } => {
                             format!("Unable to check whether {} was renamed", name_of(from))
                         }
                     };
-                    return Ok(self.refuse_entry(order, format!("{text}: {reason}")));
+                    return self.refuse_entry(order, format!("{text}: {reason}"));
                 }
-                (Some(Err(error)), _) => return Ok(self.refuse_entry(order, error.to_string())),
+                (Some(Err(error)), _) => return self.refuse_entry(order, error.to_string()),
             },
         };
-        Ok(Some(next))
+        Some(next)
     }
 
     /// Rename, if the lock for it is free and nothing speaks against it.
@@ -744,8 +770,15 @@ impl Coordinator {
     }
 
     /// The server has renamed the entry, and the tabs follow. When they can not,
-    /// it gets its old name back, which is the next stage.
-    fn is_renamed(&mut self, order: &Order, plan: Plan, lock: ServerSaves) -> Option<Stage> {
+    /// it gets its old name back, which is the next stage. Only a rename that has
+    /// just been done is taken back. After a reconnect it can be an old one, and
+    /// others can have gone on with the new name.
+    fn is_renamed(
+        &mut self,
+        order: &Order,
+        plan: Plan,
+        lock: Option<ServerSaves>,
+    ) -> Option<Stage> {
         let What::Rename { from, to } = &order.what else {
             return None;
         };
@@ -769,45 +802,37 @@ impl Coordinator {
                 None
             }
             Err(error) => {
-                let back = self.files_now(&order.server).ok().and_then(|files| {
+                let back = lock.filter(|_| !order.was_lost).and_then(|lock| {
+                    let files = self.files_now(&order.server).ok()?;
                     let (new, old) = (plan.to, plan.from);
                     let task = Task::start(move |cancel| {
                         Ok(rename(&files, &new, &old, &|| cancel.is_cancelled()))
                     });
-                    task.ok()
+                    Some((lock, task.ok()?))
                 });
                 match back {
-                    Some(task) => Some(Stage::GoingBack(error, lock, task)),
-                    None => {
-                        self.refuse_entry(order, left_behind(&error));
-                        None
-                    }
+                    Some((lock, task)) => Some(Stage::GoingBack(error, lock, task)),
+                    None => self.refuse_entry(order, left_behind(&error)),
                 }
             }
         }
     }
 
-    /// The server has made what was asked for. A file is shown, unless the user
-    /// has gone on to something else.
-    fn is_made(&mut self, order: &Order, real: &Path) -> Result<(), Error> {
-        let What::New { path, directory } = &order.what else {
-            return Ok(());
+    /// The server has made what was asked for. The panel opens a new file, unless
+    /// the user has gone on to something else.
+    fn is_made(&self, order: &Order) -> Option<Stage> {
+        let What::New(path) = &order.what else {
+            return None;
         };
-        let is_expected = !order.was_lost && self.session_scope() == order.session;
-        if !is_expected {
+        self.event(Event::FolderEntry(order.id, Ok(path.clone())));
+        if order.was_lost || self.session_scope() != order.session {
             self.event(Event::Outcome(format!(
                 "Created {} on {}",
                 name_of(path),
                 order.server.name
             )));
-        } else if !directory {
-            match self.open_on(&order.server, path, real, &mut None) {
-                Ok(tab) => self.switch_tab(tab)?,
-                Err(error) => self.server_open_error(&order.server, path, &error),
-            }
         }
-        self.event(Event::FolderEntry(order.id, Ok(path.clone())));
-        Ok(())
+        None
     }
 
     /// Nothing has changed on the server, for this reason.
@@ -824,7 +849,7 @@ impl Coordinator {
     fn lost_entry(&self, order: &Order) {
         let server = &order.server.name;
         let what = match &order.what {
-            What::New { path, .. } => format!("{} was created", name_of(path)),
+            What::New(path) => format!("{} was created", name_of(path)),
             What::Rename { from, .. } => format!("{} was renamed", name_of(from)),
         };
         self.event(Event::FolderEntryLost(
@@ -834,24 +859,29 @@ impl Coordinator {
     }
 
     /// The server may be back, and can say whether the last request was done.
-    fn ask_again(&self, order: &Order, asked: Asked) -> Result<Stage, Error> {
+    /// Whatever keeps ede from asking now, it tries again: the user waits for the
+    /// answer, and the tabs still have the old path.
+    fn ask_again(&self, order: &Order, asked: Asked) -> Stage {
         let Ok(files) = self.files_now(&order.server) else {
-            return Ok(Stage::Unclear(asked));
+            return Stage::Unclear(asked);
         };
         let lock = match &asked {
             Asked::New(_) => None,
             Asked::Rename(_) => {
                 let profile = self.shared.as_ref().map(|shared| shared.root().to_owned());
-                match ServerSaves::try_hold(profile.as_deref())? {
-                    Some(lock) => Some(lock),
-                    None => return Ok(Stage::Unclear(asked)),
+                match ServerSaves::try_hold(profile.as_deref()) {
+                    Ok(Some(lock)) => Some(lock),
+                    _ => return Stage::Unclear(asked),
                 }
             }
         };
         let question = asked.question();
         let task =
-            Task::start(move |cancel| Ok(check(&files, &question, &|| cancel.is_cancelled())))?;
-        Ok(Stage::Checking(asked, lock, task))
+            Task::start(move |cancel| Ok(check(&files, &question, &|| cancel.is_cancelled())));
+        match task {
+            Ok(task) => Stage::Checking(asked, lock, task),
+            Err(_) => Stage::Unclear(asked),
+        }
     }
 }
 

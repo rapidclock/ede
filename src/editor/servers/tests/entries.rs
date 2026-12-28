@@ -180,7 +180,7 @@ impl Window {
 }
 
 /// C5: what is made has the permissions that the server's mask leaves, takes the
-/// place of nothing, and a new file is shown and can be saved.
+/// place of nothing, and a new file can be opened and saved. The panel opens it.
 #[test]
 fn something_new_is_made_on_the_server() {
     for (mask, of_file, of_folder) in [("umask 022;", 0o644, 0o755), ("umask 007;", 0o660, 0o770)] {
@@ -195,7 +195,8 @@ fn something_new_is_made_on_the_server() {
         };
         let file = site.join("new.txt");
         assert_eq!(window.entry(new(&file, false)), Ok(file.clone()));
-        window.settled();
+        assert_eq!(window.tabs(), [""; 0]);
+        window.open(&[&file]);
         assert_eq!(window.tabs(), ["new.txt"]);
         assert_eq!(window.message(), "Opened new.txt from web1");
         assert_eq!(mode("new.txt"), of_file);
@@ -213,8 +214,6 @@ fn something_new_is_made_on_the_server() {
         symlink("logs", site.join("link")).unwrap();
         let through = site.join("link/deep.txt");
         assert_eq!(window.entry(new(&through, false)), Ok(through.clone()));
-        window.settled();
-        assert_eq!(window.path_of(window.tab("deep.txt")), through);
         assert!(site.join("logs/deep.txt").exists());
 
         symlink("nowhere", site.join("broken")).unwrap();
@@ -228,7 +227,7 @@ fn something_new_is_made_on_the_server() {
         assert!(!site.join("nowhere").exists());
         let lost = window.refused(new(site.join("missing/new.txt"), false));
         assert_eq!(lost, "The folder no longer exists.");
-        assert_eq!(window.tabs(), ["new.txt", "deep.txt"]);
+        assert_eq!(window.tabs(), ["new.txt"]);
         window.close();
     }
 }
@@ -311,6 +310,51 @@ fn tabs_follow_a_rename_on_their_server() {
     assert_eq!(fs::read(&readme).unwrap(), b"notes one\n");
     assert!(!site.join("notes.txt").exists());
     other.close();
+    window.close();
+}
+
+/// A tab that names its file without a link follows a rename through one, and
+/// takes the file at the new name for its own.
+#[test]
+fn a_tab_follows_a_rename_through_a_link() {
+    let Some(setup) = Setup::new() else { return };
+    let (site, window) = setup.site();
+    window.close();
+    symlink("logs", site.join("way")).unwrap();
+    symlink("site", setup.remote.path("www")).unwrap();
+    let mut window = setup.window();
+    window.open_folder(&web1(), &setup.remote.path("www"));
+    let through = setup.remote.path("www");
+    for (at, (file, link)) in [
+        ("notes.txt", through.join("notes.txt")),
+        ("logs/a.txt", site.join("way/a.txt")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let real = site.join(file);
+        window.open(&[&real]);
+        let tab = window.tab(real.file_name().unwrap().to_str().unwrap());
+        assert_eq!(window.path_of(tab), real);
+        let name = format!("other{at}.txt");
+        let to = link.with_file_name(&name);
+        assert_eq!(window.entry(rename(&link, &name)), Ok(to.clone()));
+        assert_eq!(window.path_of(tab), to);
+        window.act(Action::Switch(tab));
+        window.insert("new ");
+        // The look at the file finds nothing that changed.
+        window.local.look_at_file_now();
+        let moved = real.with_file_name(&name);
+        window.until("does not find it", |window| {
+            let info = window.local.tab.info.as_ref();
+            let known = info.and_then(|info| info.file_observation.as_ref());
+            assert!(!window.message().contains("hanged"), "{}", window.message());
+            known.is_some_and(|known| known.leads_to() == moved)
+        });
+        window.save(None);
+        assert_eq!(window.message(), format!("Saved {name} to web1"));
+        assert_eq!(fs::read(moved).unwrap(), b"new one\n");
+    }
     window.close();
 }
 
@@ -571,6 +615,90 @@ fn a_rename_that_tabs_can_not_follow_is_taken_back() {
     window.close();
 }
 
+impl Setup {
+    /// A window that has renamed `notes.txt` to `other.txt` and can not have its
+    /// tab follow, as another window saves that file. `meanwhile` is done before
+    /// the server gives the entry its old name back. With the answer to the
+    /// rename, and the other window, which can go on when the gate is dropped.
+    fn taken_back(
+        &self,
+        meanwhile: impl Fn(&Files) -> Result<(), Failure> + Send + Sync + 'static,
+    ) -> (Window, Window, Gate, String) {
+        let (site, mut window) = self.site();
+        let notes = site.join("notes.txt");
+        window.open(&[&notes]);
+        let mut other = self.window();
+        other.open(&[&notes]);
+        other.insert("other ");
+        let (coming, came) = channel();
+        let (go, going) = channel::<()>();
+        let going = Mutex::new((going, false));
+        let files = window.files();
+        window.files().at_each_step(move |step| {
+            if step != Step::Change {
+                return Ok(());
+            }
+            let mut turn = going.lock().unwrap();
+            if std::mem::replace(&mut turn.1, true) {
+                return meanwhile(&files);
+            }
+            let _ = coming.send(());
+            let _ = turn.0.recv();
+            Ok(())
+        });
+        window.request(rename(&notes, "other.txt"));
+        window.until("never came there", |_| came.try_recv().is_ok());
+        let saving = Gate::at(&other, Step::Write);
+        other.act(Action::Save(None));
+        saving.reached(&mut other);
+        drop(go);
+        let reason = window.answer().0.unwrap_err();
+        assert_eq!(window.path_of(window.tab("notes.txt")), notes);
+        (window, other, saving, reason)
+    }
+}
+
+/// Somebody takes the old name before the server can give it back: that stays,
+/// and the user hears what the entry is called now.
+#[test]
+fn a_rename_that_is_taken_back_replaces_nothing() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.path("site/notes.txt");
+    let taken = notes.clone();
+    let (window, mut other, saving, reason) = setup.taken_back(move |_| {
+        fs::write(&taken, "somebody else\n").unwrap();
+        Ok(())
+    });
+    assert!(reason.starts_with("Renamed, but open tabs could not follow"));
+    assert_eq!(fs::read(&notes).unwrap(), b"somebody else\n");
+    let renamed = notes.with_file_name("other.txt");
+    assert_eq!(fs::read(renamed).unwrap(), b"one\n");
+    drop(saving);
+    other.saved();
+    assert_eq!(fs::read(&notes).unwrap(), b"somebody else\n");
+    other.close();
+    window.close();
+}
+
+/// The connection ends while the server renames the entry back: ede says that it
+/// does not know what the entry is called.
+#[test]
+fn a_rename_can_be_cut_off_while_it_is_taken_back() {
+    let Some(setup) = Setup::new() else { return };
+    let (window, other, saving, reason) = setup.taken_back(|files| {
+        files.cut();
+        Err(Failure::Gone)
+    });
+    assert_eq!(
+        reason,
+        "Open tabs could not follow the rename of notes.txt. Connection to web1 lost \
+         while ede renamed it back: it is notes.txt or other.txt there."
+    );
+    drop(saving);
+    other.close();
+    window.close();
+}
+
 /// C8: without a connection nothing is done, now or later.
 #[test]
 fn nothing_is_changed_without_a_connection() {
@@ -700,6 +828,141 @@ fn a_change_without_an_answer_is_looked_at_later() {
         window.close();
         fs::remove_dir_all(site).unwrap();
     }
+}
+
+impl Window {
+    /// Cut the connection off at the next request that changes something, after
+    /// `then` has happened on the server.
+    fn cut_at_change(&self, then: impl Fn() + Send + Sync + 'static) {
+        let cut = self.files();
+        self.files().at_each_step(move |step| {
+            if step != Step::Change {
+                return Ok(());
+            }
+            then();
+            cut.cut();
+            Err(Failure::Gone)
+        });
+    }
+
+    /// Have the server back after such a cut.
+    fn back_after_cut(&mut self, setup: &Setup) {
+        self.until("not away", |window| window.away().is_some());
+        setup.remote.server.go();
+        self.come_back(setup);
+    }
+}
+
+/// After a cut the names on the server do not always tell what became of a
+/// request, as others work there too. Then ede says so.
+#[test]
+fn names_that_others_took_leave_it_open() {
+    let Some(setup) = Setup::new() else { return };
+    let (site, mut window) = setup.site();
+    let file = site.join("logs/a.txt");
+    window.open(&[&file]);
+    let tab = window.tab("a.txt");
+    let old = file.clone();
+    window.cut_at_change(move || {
+        fs::rename(&old, old.with_file_name("a.1")).unwrap();
+        fs::write(&old, "new log\n").unwrap();
+    });
+    window.request(rename(&file, "a.1"));
+    window.back_after_cut(&setup);
+    let open = "Unable to check whether a.txt was renamed: both a.txt and a.1 exist.";
+    assert_eq!(window.answer(), (Err(open.into()), vec![open.into()]));
+    assert_eq!(window.path_of(tab), file);
+    for name in ["a.txt", "a.1"] {
+        assert!(site.join("logs").join(name).exists());
+    }
+    let old = file.clone();
+    window.cut_at_change(move || fs::remove_file(&old).unwrap());
+    window.request(rename(&file, "a.2"));
+    window.back_after_cut(&setup);
+    let open = "Unable to check whether a.txt was renamed: neither a.txt nor a.2 exists.";
+    assert_eq!(window.answer().0, Err(open.into()));
+
+    // What was there before is not something that ede made.
+    fs::write(site.join(".env"), "secret").unwrap();
+    window.cut_at_change(|| {});
+    for directory in [false, true] {
+        let reason = window.refused(new(site.join(".env"), directory));
+        assert_eq!(reason, ".env already exists.");
+    }
+    assert!(window.away().is_none());
+    window.close();
+}
+
+/// A rename whose answer got lost is not taken back when tabs can not follow it
+/// after the reconnect: another window works with the new name by then.
+#[test]
+fn a_rename_is_not_taken_back_later() {
+    let Some(setup) = Setup::new() else { return };
+    let (site, mut window) = setup.site();
+    let (old, renamed) = (site.join("logs/a.txt"), site.join("logs/b.txt"));
+    window.open(&[&old]);
+    let mut other = setup.window();
+    other.act(Action::SelectSession(window.session()));
+    let (from, to) = (old.clone(), renamed.clone());
+    window.cut_at_change(move || fs::rename(&from, &to).unwrap());
+    window.request(rename(&old, "b.txt"));
+    window.until("not away", |window| window.away().is_some());
+    other.open(&[&renamed]);
+    other.insert("other ");
+    other.save(None);
+    assert_eq!(other.message(), "Saved b.txt to web1");
+    window.back_after_cut(&setup);
+    let (answer, told) = window.answer();
+    let reason = answer.unwrap_err();
+    assert!(
+        reason.starts_with("Renamed, but open tabs could not follow"),
+        "{reason}"
+    );
+    assert_eq!(told, [reason]);
+    assert_eq!(fs::read(&renamed).unwrap(), b"other one\n");
+    assert!(!old.exists());
+    other.close();
+    window.close();
+}
+
+/// What keeps ede from asking after the reconnect does not end the matter: the
+/// user gets an answer, and the tabs follow.
+#[test]
+fn a_lost_answer_is_asked_for_until_it_is_there() {
+    let Some(setup) = Setup::new() else { return };
+    let (site, mut window) = setup.site();
+    let (old, renamed) = (site.join("logs/a.txt"), site.join("logs/b.txt"));
+    window.open(&[&old]);
+    let tab = window.tab("a.txt");
+    let (from, to) = (old.clone(), renamed.clone());
+    window.cut_at_change(move || fs::rename(&from, &to).unwrap());
+    window.request(rename(&old, "b.txt"));
+    assert!(window.lost().contains("ede checks later"));
+    window.until("not away", |window| window.away().is_some());
+    let waits = |window: &mut Window| {
+        for _ in 0..100 {
+            window.local.poll_background();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(window.local.servers.entries.len(), 1);
+        assert_eq!(window.path_of(tab), old);
+    };
+    // The lock can not be opened, and then a save has it.
+    let lock = setup.options().root.join("server-save.lock");
+    let aside = lock.with_extension("aside");
+    fs::rename(&lock, &aside).unwrap();
+    fs::create_dir(&lock).unwrap();
+    setup.remote.server.go();
+    window.come_back(&setup);
+    waits(&mut window);
+    fs::remove_dir(&lock).unwrap();
+    fs::rename(&aside, &lock).unwrap();
+    let held = window.save_lock();
+    waits(&mut window);
+    drop(held);
+    assert_eq!(window.answer().0, Ok(renamed.clone()));
+    assert_eq!(window.path_of(tab), renamed);
+    window.close();
 }
 
 /// The user has gone to another session, or wants to quit, before the server
