@@ -380,6 +380,17 @@ impl Tree {
         }
     }
 
+    /// The answers to all that was asked for will not come. A folder that is
+    /// expanded can be [asked](Self::asked) for again. One that the user has
+    /// collapsed since would wait for ever, also when it is expanded later.
+    pub(crate) fn forget_unanswered(&mut self) {
+        let expanded = &self.expanded;
+        self.listings.retain(|folder, listing| {
+            let is_kept = folder.as_os_str().is_empty() || expanded.contains(folder);
+            is_kept || !matches!(listing, Listing::Loading)
+        });
+    }
+
     /// Folders to list again because a listed child vanished, for the
     /// caller to request.
     pub(crate) fn take_relists(&mut self) -> Vec<PathBuf> {

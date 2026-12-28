@@ -18,6 +18,7 @@
 use super::{AppState, Intent, Modal};
 use crate::{
     command::{Command, Movement},
+    document::Cancellation,
     editor::{
         Action, TabId, refused_without_connection,
         shared::{
@@ -31,7 +32,7 @@ use crate::{
     },
     ssh::{
         address::Server,
-        connections::{Connections, Hold, State},
+        connections::{Away, Connections, Hold, State},
         schedule::Cause,
     },
     status::{Severity, StatusMessage},
@@ -118,6 +119,9 @@ pub(crate) const POLL_LIMIT: usize = 200;
 /// screen are checked there.
 const POLL_INTERVAL_THERE: Duration = Duration::from_secs(5);
 const POLL_LIMIT_THERE: usize = 64;
+/// How long the user waits for a server's answer to something new or a rename
+/// before ede says that it waits.
+const WAIT_TOLD: Duration = Duration::from_millis(500);
 /// The most finished listings one tick applies (see [`Panel::poll`]).
 pub(crate) const REPLY_LIMIT: usize = 64;
 
@@ -260,10 +264,19 @@ struct There {
     standing: Standing,
 }
 
+fn waiting_for(server: &str) -> String {
+    format!("Waiting for {server}…")
+}
+
 impl There {
     /// What stands in a folder that can be listed once the server is there.
-    fn waiting(&self) -> String {
-        format!("Waiting for {}…", self.server.name)
+    fn waiting(&self) -> Option<String> {
+        let name = &self.server.name;
+        match self.standing {
+            Standing::Connected => None,
+            Standing::Waiting => Some(waiting_for(name)),
+            Standing::NotConnected => Some(refused_without_connection(name)),
+        }
     }
 }
 
@@ -271,9 +284,10 @@ impl There {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Standing {
     Connected,
-    /// A login goes on, or the connection was lost and can come back.
+    /// A login goes on, or the connection was lost and ede tries to have it back.
     Waiting,
-    /// Nobody has connected it, or the login failed.
+    /// Nobody has connected it, the login failed, or ede waits for the user
+    /// before it tries again.
     NotConnected,
 }
 
@@ -326,6 +340,11 @@ pub(crate) struct Panel {
     /// panel's.
     requests: u64,
     sent: Option<(u64, Sent)>,
+    /// When a tick first saw that request, as long as the user has not been
+    /// told that ede waits for the server.
+    sent_at: Option<Duration>,
+    /// Whether the user has been told.
+    is_wait_told: bool,
     /// Shift+F10 arrived while `sent` was outstanding: open the menu for the
     /// selection once the answer lands, instead of dropping the key.
     menu_after_entry: bool,
@@ -418,6 +437,8 @@ impl Panel {
             edit: None,
             requests: 0,
             sent: None,
+            sent_at: None,
+            is_wait_told: false,
             menu_after_entry: false,
             counter: None,
             deleting: None,
@@ -433,7 +454,7 @@ impl Panel {
             changed_after: 0,
             answered: HashMap::new(),
         };
-        let waiting = panel.there.as_ref().map(There::waiting);
+        let waiting = panel.there.as_ref().and_then(There::waiting);
         panel.tree.set_waiting(waiting);
         panel.follow();
         panel.request_wanted();
@@ -449,21 +470,26 @@ impl Panel {
         let state = there.hold.as_ref().map_or(State::New, Hold::state);
         let (standing, files) = match state {
             State::LoggedIn(files, _) => (Standing::Connected, Some(files)),
-            State::LoggingIn | State::Away(_) => (Standing::Waiting, None),
-            State::New | State::Down(_) => (Standing::NotConnected, None),
+            State::LoggingIn | State::Away(Away::Reconnecting { .. }) => (Standing::Waiting, None),
+            State::New | State::Down(_) | State::Away(_) => (Standing::NotConnected, None),
         };
         let changed = there.standing != standing;
         there.standing = standing;
         if changed {
-            let waits = standing != Standing::Connected;
-            self.tree.set_waiting(waits.then(|| there.waiting()));
+            self.tree.set_waiting(there.waiting());
+            // Where the user has scrolled to stays, also when the selected row
+            // is not there.
+            let top = self.top;
             self.reselect();
+            self.top = top;
+            self.clamp_top();
         }
         if self.lister.connect(files) {
             // The connection before took their answers with it.
             self.checking = false;
             self.root_listing = false;
             self.last_check = None;
+            self.tree.forget_unanswered();
             for folder in self.tree.asked() {
                 self.request(folder);
             }
@@ -746,6 +772,18 @@ impl Panel {
                 .unwrap_or(top);
             self.clamp_top();
         }
+    }
+
+    /// What the user is told once, when a server takes its time with something
+    /// new or a rename.
+    fn wait(&mut self, now: Duration) -> Option<String> {
+        let there = self.there.as_ref()?;
+        if self.sent.is_none() || self.is_wait_told {
+            return None;
+        }
+        let since = *self.sent_at.get_or_insert(now);
+        self.is_wait_told = now.saturating_sub(since) >= WAIT_TOLD;
+        self.is_wait_told.then(|| waiting_for(&there.server.name))
     }
 
     /// Record which folders are on screen and, every [`POLL_INTERVAL`],
@@ -1263,6 +1301,7 @@ impl AppState {
         if let Some(panel) = &mut self.folder {
             self.dirty |= panel.follow();
             panel.schedule(now);
+            let wait = panel.wait(now);
             if panel.poll() {
                 self.dirty = true;
             }
@@ -1283,7 +1322,7 @@ impl AppState {
             if self.focus == Some(Control::FolderName) && notice.is_some() {
                 self.focus = Some(Control::FolderTree);
             }
-            if let Some(message) = notice.or(problem) {
+            if let Some(message) = notice.or(problem).or(wait) {
                 self.message(&message);
             }
         }
@@ -1641,6 +1680,7 @@ impl AppState {
             stage: delete::Stage::Confirm,
             survey: delete::Survey::default(),
             slow: false,
+            cancel: Cancellation::default(),
         })));
         self.opener = Some(Control::FolderTree);
         self.focus = Some(Control::FolderDeleteCancel);
@@ -1697,8 +1737,11 @@ impl AppState {
         };
         let checking = dialog.stage == delete::Stage::Checking;
         match command {
-            // A confirmed delete is being checked: wait for the answer.
-            Command::Cancel if checking => Some(None),
+            // A confirmed delete is being checked.
+            Command::Cancel if checking => {
+                self.folder_delete_give_up();
+                Some(None)
+            }
             Command::Cancel => None,
             Command::Tab | Command::FocusNext | Command::FocusPrevious | Command::Move(..) => {
                 self.focus = layout.next(
@@ -1717,6 +1760,9 @@ impl AppState {
                     Some(Control::FolderDeleteConfirm | Control::FolderDeleteAnyway)
                 ) && self.focus.is_some_and(|focus| layout.contains(focus));
                 if checking {
+                    if self.focus == Some(Control::FolderDeleteCancel) {
+                        self.folder_delete_give_up();
+                    }
                     return Some(None);
                 }
                 if !confirm {
@@ -1743,14 +1789,31 @@ impl AppState {
                     root,
                     entry,
                     confirmed,
+                    cancel: dialog.cancel.clone(),
                 };
-                self.focus = None;
+                self.focus = dialog.can_cancel().then_some(Control::FolderDeleteCancel);
                 self.capture = None;
                 self.dirty = true;
                 Some(Some(Intent::Editor(Action::FolderDelete(request))))
             }
             _ => Some(None),
         }
+    }
+
+    /// The user does not want what they have confirmed, as long as the editor
+    /// asks the server about it. Returns whether there is such a dialog, which is
+    /// closed. What the server was asked for by then is still done, and the
+    /// editor's answer says so.
+    pub(super) fn folder_delete_give_up(&mut self) -> bool {
+        let Some(Modal::FolderDelete(dialog)) = &self.modal else {
+            return false;
+        };
+        let is_asked = dialog.stage == delete::Stage::Checking && dialog.can_cancel();
+        if is_asked {
+            dialog.cancel.cancel();
+            self.folder_delete_close();
+        }
+        is_asked
     }
 
     /// Close the Delete confirmation and return focus to the tree.
@@ -2017,6 +2080,7 @@ impl AppState {
         edit.request = Some(id);
         edit.error = None;
         panel.sent = Some((id, sent));
+        (panel.sent_at, panel.is_wait_told) = (None, false);
         panel.sync_draft();
         self.dirty = true;
         self.folder_revoke_field_paste();
@@ -2086,6 +2150,8 @@ impl AppState {
             return;
         }
         panel.menu_after_entry = false;
+        // This message says it too.
+        panel.is_wait_told = true;
         let edit = panel.edit.take_if(|edit| edit.request == Some(id));
         panel.sync_draft();
         if edit.is_some() && self.focus == Some(Control::FolderName) {
@@ -2096,11 +2162,16 @@ impl AppState {
     }
 
     /// The editor's answer to a create or rename request.
+    ///
+    /// The answer of a server can take a while. When the user has gone on to
+    /// something else by then, that keeps the keyboard, and the document on
+    /// screen stays.
     pub(super) fn folder_entry_done(
         &mut self,
         id: u64,
         result: Result<PathBuf, String>,
     ) -> Option<Intent> {
+        let naming = self.folder_naming();
         let panel = self.folder.as_mut()?;
         let sent = match panel.sent.take() {
             Some((sent_id, sent)) if sent_id == id => sent,
@@ -2123,6 +2194,11 @@ impl AppState {
             .edit
             .as_ref()
             .is_some_and(|edit| edit.request == Some(id));
+        let server = panel.there.as_ref().map(|there| there.server.name.clone());
+        let attends = open && (server.is_none() || naming);
+        if let Some(server) = &server {
+            self.withdraw_notice(&waiting_for(server));
+        }
         self.dirty = true;
         let path = match result {
             Ok(path) => path,
@@ -2146,7 +2222,7 @@ impl AppState {
                 return None;
             }
         };
-        if open {
+        if open && let Some(panel) = &mut self.folder {
             panel.edit = None;
             panel.sync_draft();
             self.refresh_status();
@@ -2156,6 +2232,7 @@ impl AppState {
             return None;
         };
         let parent = relative.parent().map(Path::to_path_buf).unwrap_or_default();
+        let (mut intent, mut message) = (None, None);
         match sent {
             Sent::New { directory, .. } => {
                 panel.tree.reveal(&relative);
@@ -2163,8 +2240,10 @@ impl AppState {
                 if directory {
                     panel.set_expanded(&relative, true);
                 }
-                panel.select_path(&relative);
-                if open {
+                if attends || server.is_none() {
+                    panel.select_path(&relative);
+                }
+                if attends {
                     // A new file opens in a focused tab; a new folder keeps
                     // the panel focused.
                     self.focus = Some(if directory {
@@ -2172,6 +2251,15 @@ impl AppState {
                     } else {
                         Control::Content
                     });
+                }
+                // The editor has opened a file of this computer already.
+                if let Some(server) = server {
+                    if !attends {
+                        let name = tree::display_name(relative.file_name().unwrap_or_default());
+                        message = Some(format!("Created {name} on {server}"));
+                    } else if !directory {
+                        intent = panel.open(&relative).map(Intent::Editor);
+                    }
                 }
             }
             Sent::Rename { from } => {
@@ -2182,8 +2270,11 @@ impl AppState {
                 // A folder still being listed under its old name is asked
                 // for again under the new one.
                 panel.request_wanted();
-                panel.select_path(&relative);
-                if open {
+                let was_selected = panel.selected.as_deref() == Some(&*from);
+                if attends || was_selected || server.is_none() {
+                    panel.select_path(&relative);
+                }
+                if attends {
                     self.focus = Some(Control::FolderTree);
                 }
             }
@@ -2192,7 +2283,10 @@ impl AppState {
             // `sync_layout` opens it once the renamed or new row is laid out.
             panel.menu_after_entry = true;
         }
-        None
+        if let Some(message) = message {
+            self.message(&message);
+        }
+        intent
     }
 
     /// Open the context menu for `target` with its corner at `anchor`.
@@ -2270,11 +2364,15 @@ impl AppState {
     /// Where Save As starts for `tab` in a folder session: the opened folder,
     /// unless it is missing, when the caller falls back to the launch directory.
     /// A folder of a server is only for the tabs of its own session. Others can
-    /// be on another computer.
+    /// be on another computer, and so can the tab for a folder of this one.
     pub(crate) fn folder_save_root(&self, tab: Option<TabId>) -> Option<PathBuf> {
         let panel = self.folder.as_ref()?;
         let is_here = |tab: TabId| self.screen.tabs.iter().any(|shown| shown.id == tab);
-        if panel.is_on_server() && !tab.is_some_and(is_here) {
+        let fits = match panel.is_on_server() {
+            true => tab.is_some_and(is_here),
+            false => self.tab_server(tab).is_none(),
+        };
+        if !fits {
             return None;
         }
         // The dialog says it of a server's folder that is not there.

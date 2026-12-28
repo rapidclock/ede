@@ -4235,12 +4235,7 @@ impl AppState {
                 | Modal::FolderOptions
                 | Modal::FolderMenu(_),
             ) => layout.overlay,
-            // A confirmed delete being checked waits for its answer.
-            Some(Modal::FolderDelete(dialog))
-                if dialog.stage != folder::delete::Stage::Checking =>
-            {
-                layout.overlay
-            }
+            Some(Modal::FolderDelete(dialog)) if dialog.can_cancel() => layout.overlay,
             Some(Modal::Settings)
                 if layout.contains(Control::SettingsButton(settings_ui::Button::Exit)) =>
             {
@@ -4261,6 +4256,8 @@ impl AppState {
             None
         } else if self.modal.is_none() && !self.help && self.search.open {
             Some(Intent::DismissSearch)
+        } else if self.folder_delete_give_up() {
+            None
         } else {
             self.close_tabs(layout)
         }

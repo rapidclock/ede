@@ -143,6 +143,30 @@ impl Setup {
 }
 
 impl Window {
+    /// Open `page.txt`, which has the text `page`, over HTTP. The pages are there
+    /// as long as what this returns.
+    fn open_page(&mut self) -> crate::remote::test_server::Server {
+        use crate::remote::{Policy, Request, Url, test_server};
+        let route = test_server::Route::ok("/page.txt", None, b"page\n");
+        let pages = test_server::Server::http(vec![route]);
+        self.act(Action::OpenUrl(Box::new(Request {
+            url: Url::parse(&pages.url("127.0.0.1", "/page.txt")).unwrap(),
+            policy: Arc::new(Policy {
+                enabled: true,
+                http: true,
+                domains: vec!["127.0.0.1".into()],
+                ..Policy::default()
+            }),
+            env_proxy: false,
+            validators: Default::default(),
+        })));
+        self.until("not downloaded", |window| {
+            let stream = window.local.tab.screen.stream.as_ref();
+            stream.is_some_and(|stream| stream.stopped)
+        });
+        pages
+    }
+
     #[track_caller]
     fn until(&mut self, what: &str, mut is_done: impl FnMut(&mut Self) -> bool) {
         let until = deadline();
@@ -1062,31 +1086,14 @@ fn tabs_move_between_sessions_of_one_server() {
 /// and with its group. Another window cannot move it.
 #[test]
 fn an_address_moves_to_a_session_on_a_server() {
-    use crate::remote::{Policy, Request, Url, test_server};
     let Some(setup) = Setup::new() else { return };
     let notes = setup.remote.write("notes.txt", b"one\n");
-    let route = test_server::Route::ok("/page.txt", None, b"page\n");
-    let pages = test_server::Server::http(vec![route]);
     let mut window = setup.window();
     let local = window.session();
     window.open(&[&notes]);
     let on_server = window.session();
     window.act(Action::SelectSession(local));
-    window.act(Action::OpenUrl(Box::new(Request {
-        url: Url::parse(&pages.url("127.0.0.1", "/page.txt")).unwrap(),
-        policy: Arc::new(Policy {
-            enabled: true,
-            http: true,
-            domains: vec!["127.0.0.1".into()],
-            ..Policy::default()
-        }),
-        env_proxy: false,
-        validators: Default::default(),
-    })));
-    window.until("not downloaded", |window| {
-        let stream = window.local.tab.screen.stream.as_ref();
-        stream.is_some_and(|stream| stream.stopped)
-    });
+    let _pages = window.open_page();
     let mut other = setup.window();
     other.act(Action::SelectSession(local));
     let theirs = other.tabs();
@@ -1361,6 +1368,7 @@ fn a_file_here_with_the_same_path_is_another_one() {
             root: setup.remote.path(""),
             entry: Confirmed::Here(identify(&folder).unwrap()),
             confirmed: None,
+            cancel: Cancellation::default(),
         }));
         window.until("not deleted", |_| !folder.exists());
         window.settled();

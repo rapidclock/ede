@@ -181,6 +181,8 @@ pub(super) struct Counter {
     jobs: Mutex<Option<Vec<Job>>>,
     offers: OnceLock<Offers>,
     unfinished: Unfinished,
+    /// The entries that are being removed, see [`Files::removing`].
+    removing: Mutex<Vec<PathBuf>>,
     #[cfg(test)]
     pub(super) hook: Mutex<Option<Hook>>,
 }
@@ -303,6 +305,22 @@ pub(crate) struct Files(pub(super) Arc<Shared>);
 impl fmt::Debug for Files {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("Files").finish_non_exhaustive()
+    }
+}
+
+/// Says that an entry is being removed from the server, until it is dropped.
+pub(crate) struct Removing {
+    files: Files,
+    /// Where the entry really is.
+    real: PathBuf,
+}
+
+impl Drop for Removing {
+    fn drop(&mut self) {
+        let mut removing = lock(&self.files.0.files.removing);
+        if let Some(at) = removing.iter().position(|real| *real == self.real) {
+            removing.swap_remove(at);
+        }
     }
 }
 
@@ -481,6 +499,22 @@ impl Files {
     /// any more.
     pub(crate) fn are_gone(&self) -> bool {
         lock(&self.0.files.jobs).is_none()
+    }
+
+    /// Have everybody with these files know that the entry `real` is being
+    /// removed with all that is in it.
+    pub(crate) fn removing(&self, real: PathBuf) -> Removing {
+        lock(&self.0.files.removing).push(real.clone());
+        let files = self.clone();
+        Removing { files, real }
+    }
+
+    /// Whether the file or folder `real` goes with something that is being
+    /// removed. Whoever only knows a path has to have it resolved first: only
+    /// the server knows about the links in it.
+    pub(crate) fn is_being_removed(&self, real: &Path) -> bool {
+        let removing = lock(&self.0.files.removing);
+        removing.iter().any(|entry| real.starts_with(entry))
     }
 
     /// End the connection because its server does not answer any more.
@@ -1066,7 +1100,9 @@ pub(crate) mod tests {
             let mut fixture = Fixture::real()?;
             let server = Server::start(&options(&mut fixture))?;
             let ssh = fixture.ssh();
-            let folder = server.path("files");
+            // The path of a Mac's own folder for this is longer than the fields
+            // that show it.
+            let folder = fixture.root().join("files");
             fs::create_dir(&folder).unwrap();
             let connection = connect(&fixture, &ssh, &server);
             Some(Self {

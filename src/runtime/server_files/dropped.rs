@@ -30,6 +30,21 @@ impl Program {
         self.tries_later();
     }
 
+    /// The server is back: the next tries come at once, until this is there. One
+    /// that has begun before can fail or not.
+    #[track_caller]
+    pub(super) fn sees_after_tries(&self, text: &str) {
+        self.until(text, |_| {
+            if let Some(Away::Reconnecting {
+                next: Some(next), ..
+            }) = self.away()
+            {
+                self.connections.pass(next);
+            }
+            self.screen().contains(text)
+        });
+    }
+
     /// No try is on its way.
     #[track_caller]
     pub(super) fn tries_later(&self) {
@@ -362,10 +377,7 @@ fn the_dialogs_wait_for_the_server() {
         ede.command(command);
         ede.sees("Waiting for web1…");
         desk.remote.server.come_back();
-        if let Away::Reconnecting { next, .. } = ede.hold().away() {
-            ede.connections.pass(next.unwrap());
-        }
-        ede.sees("other.txt");
+        ede.sees_after_tries("other.txt");
         ede.press(KeyCode::Esc);
         ede.has_closed();
         ede.connections.pass(60 * SECOND);
@@ -379,11 +391,8 @@ fn the_dialogs_wait_for_the_server() {
     ede.press(KeyCode::Enter);
     ede.sees("Waiting for web1…");
     desk.remote.server.come_back();
-    if let Away::Reconnecting { next, .. } = ede.hold().away() {
-        ede.connections.pass(next.unwrap());
-    }
+    ede.sees_after_tries("1 other");
     ede.has_closed();
-    ede.sees("1 other");
 
     // Only the user can go on: the dialog says so, and has the way.
     ede.connections.pass(60 * SECOND);
@@ -392,10 +401,7 @@ fn the_dialogs_wait_for_the_server() {
     ede.sees("Waiting for web1…");
     fs::write(desk.remote.fixture.home.join("known"), "").unwrap();
     desk.remote.server.come_back();
-    if let Away::Reconnecting { next, .. } = ede.hold().away() {
-        ede.connections.pass(next.unwrap());
-    }
-    ede.sees("Waiting for web1. Use Reconnect.");
+    ede.sees_after_tries("Waiting for web1. Use Reconnect.");
     ede.click("[Change]");
     ede.sees("ede target");
     ede.press(KeyCode::Enter);

@@ -366,6 +366,27 @@ impl Worker {
         };
         files.look_all(&paths, &mut found, stop)?;
 
+        // A folder that is reached through links can be another one now, while
+        // the one that was listed is as it was.
+        let reached = |(at, stamp): &(usize, &Stamp)| {
+            let shown = self.path(&checks[*at].folder);
+            let is_same = |real: &PathBuf| real.as_os_str() == shown.as_os_str();
+            match &stamp.identity {
+                Identity::There(real) if !is_stale[*at] && !is_same(real) => Some((*at, shown)),
+                _ => None,
+            }
+        };
+        let (at, shown): (Vec<_>, Vec<_>) = stamped.iter().filter_map(reached).unzip();
+        let mut found = |place: usize, real: Result<PathBuf, _>| {
+            let now = real.ok().map(Identity::There);
+            let before = checks[at[place]]
+                .stamp
+                .as_ref()
+                .map(|stamp| &stamp.identity);
+            is_stale[at[place]] = now.as_ref() != before;
+        };
+        files.resolve_all(&shown, &mut found, stop)?;
+
         let (mut links, mut paths) = (Vec::new(), Vec::new());
         for (at, check) in checks.iter().enumerate().filter(|(at, _)| !is_stale[*at]) {
             let folder = self.path(&check.folder);

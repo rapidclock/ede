@@ -225,7 +225,7 @@ impl Coordinator {
             if let Some(copy) = replace {
                 self.abandon_remote_copy(copy);
             }
-            return Err(shared::wait_for_delete());
+            return Err(Error::being_deleted());
         }
         let written = path.clone();
         match self.spawn_export(tab, path, server.as_deref()) {

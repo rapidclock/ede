@@ -1692,7 +1692,7 @@ impl Coordinator {
             .map(|(path, _): &(Arc<Path>, document::Permit)| path.to_path_buf())
             .or_else(|| self.state(id).and_then(|state| state.screen.path.clone()));
         if written.is_some_and(|path| self.deleting(server.as_deref(), &path)) {
-            return Err(super::shared::wait_for_delete());
+            return Err(Error::being_deleted());
         }
         self.saves.push_back(SaveIntent {
             tab: id,

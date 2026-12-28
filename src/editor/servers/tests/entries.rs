@@ -74,7 +74,7 @@ fn new(path: impl AsRef<Path>, directory: bool) -> EntryKind {
     }
 }
 
-fn rename(from: impl AsRef<Path>, name: impl AsRef<OsStr>) -> EntryKind {
+pub(super) fn rename(from: impl AsRef<Path>, name: impl AsRef<OsStr>) -> EntryKind {
     EntryKind::Rename {
         from: from.as_ref().to_owned(),
         name: name.as_ref().to_owned(),
@@ -142,7 +142,7 @@ impl Window {
 
     /// Why this is not done.
     #[track_caller]
-    fn refused(&mut self, kind: EntryKind) -> String {
+    pub(super) fn refused(&mut self, kind: EntryKind) -> String {
         self.entry(kind).unwrap_err()
     }
 

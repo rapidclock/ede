@@ -51,6 +51,9 @@ pub(super) struct Notices {
     /// connection does not take its place: a connection that has dropped is back
     /// after a moment, and nobody would have read it.
     is_outcome: bool,
+    /// The last news of a connection that came meanwhile. The user reads it
+    /// after that.
+    waiting: Option<String>,
     /// What the editor said last, until a frame has shown it or, once another
     /// message has taken its place, until the user goes on from it.
     news: Option<News>,
@@ -138,6 +141,9 @@ impl Notices {
         if self.notice.take().is_none() {
             self.news.take_if(|news| news.shown);
         }
+        if let Some(text) = self.waiting.take() {
+            self.show(StatusMessage::new(Severity::Info, &text));
+        }
     }
 
     /// A frame has shown the row, with the editor's `message` last in it.
@@ -171,10 +177,13 @@ impl AppState {
         self.notices.is_outcome = true;
     }
 
-    /// Show news of a connection, unless the row tells of something that was
-    /// done with it.
+    /// Show news of a connection. While the row tells of something that was done
+    /// with it, they wait until the user goes on.
     pub(super) fn connection_message(&mut self, text: &str) {
-        if self.notices.notice.is_none() || !self.notices.is_outcome {
+        if self.notices.notice.is_some() && self.notices.is_outcome {
+            self.notices.waiting = Some(text.into());
+        } else {
+            self.notices.waiting = None;
             self.message(text);
         }
     }
@@ -184,6 +193,14 @@ impl AppState {
         let text = StatusMessage::new(Severity::Info, text);
         let notice = self.notices.notice.as_ref();
         notice.is_some_and(|notice| notice.text() == text.text())
+    }
+
+    /// Take the window's own notice back if it is `text`, which is over.
+    pub(super) fn withdraw_notice(&mut self, text: &str) {
+        if self.is_notice(text) {
+            self.notices.end();
+            self.refresh_status();
+        }
     }
 
     /// The editor told `message` by an event. A screen that tells it too is no
@@ -312,7 +329,11 @@ mod tests {
             app.connection_message(text);
             assert_eq!(app.status.text(), NOTICE);
         }
+        // The last of them follows, and then nothing.
         app.input(Input::Text("x".into()), &layout);
+        assert_eq!(app.status.text(), "Reconnected to web1");
+        app.input(Input::Text("x".into()), &layout);
+        assert_eq!(app.status.text(), "Ready");
         app.connection_message("Reconnected to web1");
         assert_eq!(app.status.text(), "Reconnected to web1");
         // Everything else takes its place at once.

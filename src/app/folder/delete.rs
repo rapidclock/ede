@@ -14,10 +14,12 @@
 //! what is on it is all that is deleted.
 //!
 //! Cancel, Escape and a click outside back out at either step. While the
-//! editor is checking a confirmed delete, the dialog waits for its answer.
+//! editor is checking a confirmed delete, the dialog waits for its answer. That
+//! is there at once, unless a server is asked: then the user can still cancel.
 
 use super::tree;
 use crate::{
+    document::Cancellation,
     editor::{
         noted::{self, Amount, Noted},
         refused_without_connection,
@@ -261,6 +263,8 @@ pub(crate) struct Dialog {
     pub(crate) survey: Survey,
     /// Counting has taken longer than [`SLOW`].
     pub(crate) slow: bool,
+    /// Gives a confirmed delete up. The editor has a clone of it.
+    pub(crate) cancel: Cancellation,
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -268,6 +272,11 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 }
 
 impl Dialog {
+    /// Whether the user can still back out.
+    pub(crate) fn can_cancel(&self) -> bool {
+        self.stage != Stage::Checking || self.server.is_some()
+    }
+
     /// What **Delete** deletes, once the entry has been read and counted.
     pub(crate) fn ready(&self) -> Option<Confirmed> {
         let identity = match &self.survey.identity {
@@ -344,8 +353,8 @@ impl Dialog {
         };
         let link = identity.is_some_and(|identity| identity.link);
         let folder = identity.map_or(self.listed_folder, |identity| identity.folder);
-        if self.server.is_some() {
-            return self.text_there(link, folder);
+        if let Some(server) = &self.server {
+            return self.text_there(&server.name, link, folder);
         }
         let mut lines = vec![if link {
             format!("Delete link {name}?")
@@ -369,8 +378,8 @@ impl Dialog {
         lines.join("\n")
     }
 
-    /// The first question for an entry of a server.
-    fn text_there(&self, link: bool, folder: bool) -> String {
+    /// The first question for an entry of `server`, also while that is asked.
+    fn text_there(&self, server: &str, link: bool, folder: bool) -> String {
         let name = &self.name;
         let count = self.survey.count;
         let amount = format!(
@@ -402,7 +411,10 @@ impl Dialog {
         } else if count.unreadable {
             lines.push("Some folders could not be read.".into());
         }
-        lines.push("This cannot be undone.".into());
+        lines.push(match self.stage {
+            Stage::Checking => format!("Waiting for {server}…"),
+            _ => "This cannot be undone.".into(),
+        });
         lines.join("\n")
     }
 }
@@ -423,6 +435,7 @@ mod tests {
             stage: Stage::Confirm,
             survey,
             slow: false,
+            cancel: Cancellation::default(),
         }
     }
 

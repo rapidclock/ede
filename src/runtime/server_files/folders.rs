@@ -448,7 +448,14 @@ fn changes_a_folder(desk: &Desk, size: (u16, u16)) {
     ede.click_row("kept", 1);
     ede.command(Command::DeleteFolderEntry);
     ede.sees("[Delete]");
-    assert_eq!(ede.dialog()[2], "It is outside site, at HOME/outside/kept");
+    // A long path goes on in the next line.
+    let text = ede.dialog()[2..]
+        .concat()
+        .replace("HOME", &desk.remote.home());
+    let kept = desk.remote.path("outside/kept");
+    let expected = format!("It is outside site, at {}", kept.display());
+    let plain = |text: &str| text.replace(' ', "");
+    assert!(plain(&text).starts_with(&plain(&expected)), "{text}");
     ede.click("[Delete]");
     ede.sees("Deleted kept on web1.");
     assert_eq!(
@@ -466,8 +473,7 @@ fn changes_a_folder(desk: &Desk, size: (u16, u16)) {
 
     // A tab with unsaved edits has the second question.
     ede.click_row("notes.txt", 2);
-    ede.mouse(MouseEventKind::Down(MouseButton::Left), (50, 9));
-    ede.mouse(MouseEventKind::Up(MouseButton::Left), (50, 9));
+    ede.click_text();
     ede.write("mine");
     ede.sees("1 mine");
     ede.click_row("notes.txt", 1);
@@ -593,6 +599,316 @@ fn the_panel_says_what_a_lost_connection_leaves() {
     ede.sees("(disconnected)");
     refuses(&mut ede);
     desk.remote.server.come_back();
+}
+
+/// A folder that was expanded without a connection, and collapsed again, is
+/// listed when it is expanded later.
+#[test]
+fn a_folder_that_was_collapsed_while_it_waited_is_listed() {
+    let Some(desk) = Desk::new() else { return };
+    fs::create_dir_all(desk.remote.path("site/b")).unwrap();
+    desk.remote.write("site/b/two", b"");
+    let mut ede = desk.start();
+    ede.open_site(&desk);
+    ede.sees_tree(&["> b"]);
+    ede.lose(&desk);
+    ede.click_row("b", 2);
+    ede.sees_tree(&["v b", "  Waiting for web1…"]);
+    ede.click_row("b", 2);
+    ede.sees_tree(&["> b"]);
+    desk.remote.server.come_back();
+    ede.sees_after_tries("site @ web1  ");
+    ede.click_row("b", 2);
+    ede.sees_tree(&["v b", "  - two"]);
+}
+
+/// A link leads to another folder than before, as when a new version of a site
+/// goes live. Neither of the two folders has changed.
+#[test]
+fn a_link_that_leads_elsewhere_is_noticed() {
+    let Some(desk) = Desk::new() else { return };
+    let link = |to: &str, name: &str| {
+        let link = desk.remote.path(name);
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(to, link).unwrap();
+    };
+    for (at, name) in [(1, "old.txt"), (2, "new.txt")] {
+        for folder in ["releases", "site/releases"] {
+            let folder = format!("{folder}/{at}");
+            fs::create_dir_all(desk.remote.path(&folder)).unwrap();
+            desk.remote.write(format!("{folder}/{name}"), b"");
+            // One that has just changed is listed again anyway.
+            let day = Duration::from_secs(2 * 24 * 60 * 60);
+            let folder = fs::File::open(desk.remote.path(&folder)).unwrap();
+            folder
+                .set_modified(std::time::SystemTime::now() - day)
+                .unwrap();
+        }
+    }
+    link("releases/1", "site/current");
+    let mut ede = desk.start();
+    ede.open_site(&desk);
+    ede.sees_tree(&["> current →", "> releases"]);
+    ede.click_row("current →", 2);
+    ede.sees_tree(&["v current →", "  - old.txt", "> releases"]);
+    link("releases/2", "site/current");
+    ede.sees_tree(&["v current →", "  - new.txt", "> releases"]);
+
+    // The opened folder itself.
+    fs::rename(desk.remote.path("site"), desk.remote.path("before")).unwrap();
+    link("releases/1", "site");
+    let mut ede = desk.start();
+    ede.open_site(&desk);
+    ede.sees_tree(&["- old.txt"]);
+    link("releases/2", "site");
+    ede.sees_tree(&["- new.txt"]);
+}
+
+/// Save As of a file on a server starts at the server, also when the session on
+/// screen has a folder of this computer.
+#[test]
+fn a_folder_of_this_computer_is_not_for_files_of_a_server() {
+    let Some(desk) = Desk::new() else { return };
+    let notes = desk.remote.write("notes.txt", b"one\n");
+    let project = desk.here().join("project");
+    fs::create_dir(&project).unwrap();
+    let mut ede = desk.start();
+    open(&mut ede, &desk, "notes.txt");
+    ede.write("more ");
+    ede.command(Command::Open);
+    ede.sees("[Open Folder]");
+    ede.replace(&project.display().to_string());
+    ede.click("[Open Folder]");
+    ede.has_closed();
+    ede.until("not opened", |_| ede.lines()[0].contains("project"));
+    fs::write(notes, "changed there\n").unwrap();
+    ede.command(Command::Quit);
+    ede.sees("Unsaved changes");
+    ede.click("[Save]");
+    ede.sees("changed on web1");
+    ede.command(Command::SaveAs);
+    ede.sees("Save As (new path)");
+    ede.until("not at the server", |_| ede.row("Path") == "HOME/");
+}
+
+impl Program {
+    /// Click next to the dialog.
+    fn click_beside(&mut self) {
+        let place = (99, 20);
+        self.mouse(MouseEventKind::Down(MouseButton::Left), place);
+        self.mouse(MouseEventKind::Up(MouseButton::Left), place);
+    }
+
+    /// Click into the text of the tab.
+    fn click_text(&mut self) {
+        self.mouse(MouseEventKind::Down(MouseButton::Left), (50, 9));
+        self.mouse(MouseEventKind::Up(MouseButton::Left), (50, 9));
+    }
+}
+
+/// A slow server has not answered yet when the user goes on to write: what is
+/// typed goes to the text on screen, before and after the answer.
+#[test]
+fn a_late_answer_does_not_take_the_keyboard() {
+    let Some(desk) = Desk::new() else { return };
+    fs::create_dir(desk.remote.path("site")).unwrap();
+    desk.remote.write("site/notes.txt", b"");
+    let mut ede = desk.start();
+    ede.open_site(&desk);
+    ede.sees_tree(&["- notes.txt"]);
+    ede.click_row("notes.txt", 2);
+    ede.sees("Opened notes.txt from web1");
+    ede.sees("Ln 1, Col 1 ");
+    let mut text = "1 ".to_owned();
+    for (command, name, tree) in [
+        (
+            Command::NewFolderDirectory,
+            "docs",
+            &["v docs", "- notes.txt"][..],
+        ),
+        (
+            Command::NewFolderFile,
+            "a.txt",
+            &["v docs", "- a.txt", "- notes.txt"],
+        ),
+        (
+            Command::RenameFolderEntry,
+            "other.txt",
+            &["v docs", "- a.txt", "- other.txt"],
+        ),
+    ] {
+        ede.click_row("notes.txt", 1);
+        desk.signal(Signal::SIGSTOP);
+        ede.command(command);
+        ede.name_it(name);
+        ede.sees("Waiting for web1…");
+        ede.click_text();
+        ede.write("abc");
+        text += "abc";
+        ede.sees(&text);
+        desk.signal(Signal::SIGCONT);
+        ede.sees_tree(tree);
+        if command != Command::RenameFolderEntry {
+            ede.sees(&format!("Created {name} on web1"));
+        }
+        ede.write("def");
+        text += "def";
+        ede.sees(&text);
+        ede.press(KeyCode::Delete);
+        assert!(!ede.has_dialog());
+        assert!(!ede.lines()[0].contains("a.txt"), "{}", ede.lines()[0]);
+    }
+    // The file can be opened as any other.
+    ede.click_row("a.txt", 2);
+    ede.sees("Opened a.txt from web1");
+}
+
+/// The server does not answer to a confirmed Delete: the user can leave the
+/// dialog, and nothing is deleted.
+#[test]
+fn a_delete_that_waits_can_be_cancelled() {
+    let Some(desk) = Desk::new() else { return };
+    fs::create_dir(desk.remote.path("site")).unwrap();
+    let notes = desk.remote.write("site/notes.txt", b"");
+    let mut ede = desk.start();
+    ede.open_site(&desk);
+    ede.sees_tree(&["- notes.txt"]);
+    for at in 0..3 {
+        ede.click_row("notes.txt", 1);
+        ede.command(Command::DeleteFolderEntry);
+        ede.sees("[Delete]");
+        desk.signal(Signal::SIGSTOP);
+        ede.click("[Delete]");
+        ede.sees("Waiting for web1…");
+        assert_eq!(ede.head().1, "Delete the file notes.txt?");
+        assert!(!ede.screen().contains("[Delete]"), "{}", ede.screen());
+        match at {
+            0 => ede.press(KeyCode::Esc),
+            1 => ede.press(KeyCode::Enter),
+            _ => ede.click_beside(),
+        }
+        ede.has_closed();
+        desk.signal(Signal::SIGCONT);
+        ede.command(Command::RefreshFolderPanel);
+        thread::sleep(Duration::from_millis(300));
+        assert!(notes.exists());
+        ede.sees_tree(&["- notes.txt"]);
+    }
+    // And it can be deleted afterwards.
+    ede.click_row("notes.txt", 1);
+    ede.command(Command::DeleteFolderEntry);
+    ede.sees("[Delete]");
+    ede.click("[Delete]");
+    ede.sees("Deleted notes.txt on web1.");
+    assert!(!notes.exists());
+}
+
+/// A saved folder comes on screen while its server is disconnected by the user:
+/// nothing is on its way, so the panel says so and has the way to change that.
+#[test]
+fn a_folder_of_a_disconnected_server_offers_a_retry() {
+    let Some(desk) = Desk::new() else { return };
+    fs::create_dir_all(desk.remote.path("site/logs")).unwrap();
+    desk.remote.write("notes.txt", b"one\n");
+    let mut ede = desk.start();
+    ede.open_site(&desk);
+    ede.sees_tree(&["> logs"]);
+    ede.keys.send(Input::Command(Command::Quit)).unwrap();
+    ede.has_ended();
+
+    let mut ede = desk.start();
+    ede.sees("New Scratch");
+    open(&mut ede, &desk, "notes.txt");
+    ede.command(Command::DisconnectServer);
+    ede.sees("(disconnected)");
+    ede.command(Command::Sessions);
+    ede.sees("site @ web1");
+    ede.click("site @ web1");
+    ede.press(KeyCode::Enter);
+    ede.has_closed();
+    ede.sees_tree(&["Not connected to web1", "[Retry]"]);
+    ede.click("[Retry]");
+    ede.sees_tree(&["> logs"]);
+    // The tree stays where the user has it, and a folder in it says the same.
+    ede.command(Command::DisconnectServer);
+    ede.sees("(disconnected)");
+    ede.click_row("logs", 2);
+    ede.sees_tree(&["v logs", "  Not connected to web1"]);
+}
+
+/// The part of the tree that the user looks at stays when the connection drops
+/// and comes back. The selected entry can be elsewhere.
+#[test]
+fn the_tree_does_not_jump_when_the_connection_drops() {
+    let Some(desk) = Desk::new() else { return };
+    fs::create_dir(desk.remote.path("site")).unwrap();
+    for at in 0..60 {
+        desk.remote.write(format!("site/z{at:02}"), b"");
+    }
+    let mut ede = desk.start();
+    ede.open_site(&desk);
+    ede.sees("- z05");
+    ede.click_row("z01", 1);
+    for _ in 0..5 {
+        ede.mouse(MouseEventKind::ScrollDown, (5, 9));
+    }
+    ede.until("not scrolled", |_| !ede.panel()[2].contains("z0"));
+    let shown = ede.panel()[2..].to_vec();
+    ede.lose(&desk);
+    ede.sees("(reconnecting)");
+    assert_eq!(ede.panel()[2..], shown);
+    desk.remote.server.come_back();
+    ede.sees_after_tries("site @ web1  ");
+    assert_eq!(ede.panel()[2..], shown);
+}
+
+/// The user has gone to another session when the connection ends a deletion:
+/// how far it came stays in sight there, before the news of the connection.
+#[test]
+fn a_cut_deletion_is_told_in_another_session() {
+    let Some(desk) = Desk::new() else { return };
+    let site = desk.remote.path("site");
+    fs::create_dir_all(site.join("logs")).unwrap();
+    for at in 0..300 {
+        desk.remote.write(format!("site/logs/{at}"), b"");
+    }
+    let mut ede = desk.start();
+    ede.open_site(&desk);
+    ede.sees_tree(&["> logs"]);
+    ede.click_row("logs", 1);
+    ede.command(Command::DeleteFolderEntry);
+    ede.sees("Delete the folder logs with 300 files and 0 folders?");
+    let files = ede.hold().files().unwrap();
+    let (cut, rounds) = (files.clone(), Mutex::new(0));
+    let (go, going) = mpsc::channel::<()>();
+    let going = Mutex::new(going);
+    files.at_each_step(move |step| {
+        if step == Step::Check {
+            let mut rounds = rounds.lock().unwrap();
+            *rounds += 1;
+            if *rounds == 3 {
+                let _ = going.lock().unwrap().recv();
+                cut.cut();
+            }
+        }
+        Ok(())
+    });
+    ede.click("[Delete]");
+    ede.sees("Deleting logs");
+    ede.command(Command::Sessions);
+    ede.sees("[Rename]");
+    ede.press(KeyCode::Home);
+    ede.press(KeyCode::Enter);
+    ede.has_closed();
+    ede.until("not gone on", |_| !ede.lines()[0].contains("site @ web1"));
+    // Time stands still, so that the server stays away.
+    ede.connections.pass(Duration::ZERO);
+    go.send(()).unwrap();
+    let told = "Delete of logs was cut off after 64 entries. The rest is still on web1.";
+    ede.sees(told);
+    ede.until("not lost", |_| ede.away().is_some());
+    thread::sleep(Duration::from_millis(300));
+    assert!(ede.screen().contains(told), "{}", ede.screen());
 }
 
 /// Find in the session of a server's folder looks at the open tabs, and says

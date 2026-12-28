@@ -322,6 +322,7 @@ impl ServerSave<'_> {
         let mut baseline = baseline.clone();
         baseline.locate(self.check_same(&baseline, stop)?);
         let baseline = &baseline;
+        self.check_stays(&baseline.resolved)?;
         self.check_text(baseline, stop)?;
 
         let is_unclear = || {
@@ -420,6 +421,7 @@ impl ServerSave<'_> {
         let folder = path.parent().ok_or(Error::InvalidRange)?;
         let name = path.file_name().ok_or(Error::InvalidRange)?;
         let resolved = files.resolve(folder, stop)?.join(name);
+        self.check_stays(&resolved)?;
         self.check_free(&resolved)?;
         // Where every file is open to others, this one is too, as in a folder
         // of this computer.
@@ -476,6 +478,15 @@ impl ServerSave<'_> {
         Err(Error::Server(format!(
             "{server} did not keep the whole text"
         )))
+    }
+
+    /// A deletion that goes on would take this file with it, just after the save
+    /// has said that it is done.
+    fn check_stays(&self, resolved: &Path) -> Result<(), Error> {
+        if self.files.is_being_removed(resolved) {
+            return Err(Error::being_deleted());
+        }
+        Ok(())
     }
 
     /// Nothing may have this name on the server.

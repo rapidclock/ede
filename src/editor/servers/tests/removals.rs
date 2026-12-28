@@ -18,9 +18,17 @@ impl Window {
         Arc::new(noted.unwrap())
     }
 
-    /// The user confirms to delete this in the folder `root`.
-    fn confirm(&mut self, path: &Path, root: &Path, noted: &Arc<Noted>, lost: Option<&[&Path]>) {
+    /// The user confirms to delete this in the folder `root`, and can give it up
+    /// with what this returns.
+    fn confirm(
+        &mut self,
+        path: &Path,
+        root: &Path,
+        noted: &Arc<Noted>,
+        lost: Option<&[&Path]>,
+    ) -> Cancellation {
         self.told();
+        let cancel = Cancellation::default();
         let lost = lost.map(|lost| lost.iter().map(|&path| path.to_owned()).collect());
         self.act(Action::FolderDelete(DeleteRequest {
             id: 7,
@@ -28,7 +36,9 @@ impl Window {
             root: root.to_owned(),
             entry: Confirmed::There(web1(), noted.clone()),
             confirmed: lost,
+            cancel: cancel.clone(),
         }));
+        cancel
     }
 
     /// The first answer that says how it goes on.
@@ -376,6 +386,166 @@ fn a_save_and_a_deletion_do_not_meet() {
     window.close();
 }
 
+/// A tab that is opened through a link after a deletion has begun can not save
+/// into it: only the server knows that the link leads there.
+#[test]
+fn a_save_through_a_link_does_not_meet_a_deletion() {
+    let Some(setup) = Setup::new() else { return };
+    let (site, mut window) = setup.site();
+    symlink("logs", site.join("way")).unwrap();
+    let logs = site.join("logs");
+    let noted = window.noted(&logs);
+    let gate = Gate::at(&window, Step::Check);
+    window.confirm(&logs, &site, &noted, None);
+    assert_eq!(window.reply(), DeleteReply::Started);
+    gate.reached(&mut window);
+    let through = site.join("way/old/b.txt");
+    window.open(&[&through]);
+    window.insert("important ");
+    for to in [None, Some(site.join("way/new.txt"))] {
+        window.told();
+        window.save(to.as_deref());
+        let message = window.message().to_owned();
+        assert!(
+            message.contains("Wait for the delete to finish."),
+            "{message}"
+        );
+    }
+    assert_eq!(fs::read(&through).unwrap(), b"one\n");
+    assert!(!logs.join("new.txt").exists());
+    drop(gate);
+    assert_eq!(window.reply(), DeleteReply::Done(Ok(4)));
+    // Afterwards the path counts as any other.
+    assert_eq!(window.text(), "important one\n");
+    fs::create_dir_all(logs.join("old")).unwrap();
+    window.save(Some(&site.join("way/old/new.txt")));
+    let text = fs::read(logs.join("old/new.txt")).unwrap();
+    assert_eq!(text, b"important one\n");
+    window.close();
+}
+
+/// The save of another window that goes into the folder is waited for.
+#[test]
+fn the_save_of_another_window_stops_a_deletion() {
+    let Some(setup) = Setup::new() else { return };
+    let (site, mut window) = setup.site();
+    let (logs, a) = (site.join("logs"), site.join("logs/a.txt"));
+    let mut other = setup.window();
+    other.open(&[&a]);
+    other.insert("other ");
+    let gate = Gate::at(&other, Step::Write);
+    other.ask_to_save();
+    gate.reached(&mut other);
+    let wait = "Wait for a.txt to finish saving.";
+    assert_eq!(window.not_deleted(&logs, &site), wait);
+    drop(gate);
+    other.saved();
+    assert_eq!(fs::read(&a).unwrap(), b"other one\n");
+    other.close();
+    window.close();
+}
+
+/// A page that is being saved into the folder counts as a save there, although
+/// it is no file of the server yet.
+#[test]
+fn a_page_that_is_saved_into_a_folder_is_waited_for() {
+    let Some(setup) = Setup::new() else { return };
+    let (site, mut window) = setup.site();
+    let logs = site.join("logs");
+    let _pages = window.open_page();
+    let page = window.tab("page.txt");
+    let saved = logs.join("saved.txt");
+    let gate = Gate::at(&window, Step::Write);
+    window.act(Action::SaveRemoteCopy(page, saved.clone()));
+    gate.reached(&mut window);
+    assert_eq!(
+        window.not_deleted(&logs, &site),
+        "Wait for saved.txt to finish saving."
+    );
+    assert_eq!(
+        window.refused(entries::rename(&logs, "archive")),
+        "Wait for logs to finish saving."
+    );
+    drop(gate);
+    window.until("not saved", |window| window.local.export.is_none());
+    assert_eq!(fs::read(&saved).unwrap(), b"page\n");
+    window.settled();
+    window.close();
+}
+
+/// The user gives a deletion up that waits for its turn: nothing is deleted. One
+/// that has just begun stops, and says how far it came.
+#[test]
+fn a_deletion_can_be_given_up() {
+    let Some(setup) = Setup::new() else { return };
+    let (site, mut window) = setup.site();
+    let logs = site.join("logs");
+    for at in 0..100 {
+        fs::write(logs.join(format!("{at}.log")), "").unwrap();
+    }
+    let noted = window.noted(&logs);
+    let lock = window.save_lock();
+    let cancel = window.confirm(&logs, &site, &noted, None);
+    window.until("does not wait", |window| {
+        window.local.servers.removals[0].waits_for_lock()
+    });
+    cancel.cancel();
+    window.until("still there", |window| {
+        window.local.servers.removals.is_empty()
+    });
+    drop(lock);
+    for (step, end) in [
+        (
+            Step::LookAgain,
+            "Delete of logs was stopped. It is still on web1.",
+        ),
+        (
+            Step::Remove,
+            "Delete of logs was stopped after at least 0 entries. The rest is still on web1.",
+        ),
+    ] {
+        assert_eq!(fs::read_dir(&logs).unwrap().count(), 102);
+        let gate = Gate::at(&window, step);
+        let cancel = window.confirm(&logs, &site, &noted, None);
+        assert_eq!(window.reply(), DeleteReply::Started);
+        gate.reached(&mut window);
+        cancel.cancel();
+        drop(gate);
+        assert_eq!(window.reply(), DeleteReply::Done(Err(end.into())));
+        assert_eq!(window.message(), end);
+    }
+    assert!(window.away().is_none());
+    assert!(fs::read_dir(&logs).unwrap().count() > 60);
+    window.close();
+}
+
+/// The connection ends after the last request, so that the entry can be gone.
+#[test]
+fn a_cut_after_the_last_request_leaves_it_open() {
+    let Some(setup) = Setup::new() else { return };
+    let (site, mut window) = setup.site();
+    let notes = site.join("notes.txt");
+    let noted = window.noted(&notes);
+    let (cut, gone) = (window.files(), notes.clone());
+    window.files().at_each_step(move |step| {
+        if step == Step::Remove {
+            // The server does it, and its answer does not arrive.
+            fs::remove_file(&gone).unwrap();
+            let cut = cut.clone();
+            thread::spawn(move || cut.cut());
+            thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    });
+    window.confirm(&notes, &site, &noted, None);
+    let end = "Delete of notes.txt was cut off. It may be gone from web1.";
+    assert_eq!(window.end(), Err(end.into()));
+    window.until("not away", |window| window.away().is_some());
+    setup.remote.server.go();
+    window.come_back(&setup);
+    window.close();
+}
+
 /// Without a connection nothing is deleted, not later either. A deletion that
 /// loses it in the middle says how far it came.
 #[test]
@@ -403,7 +573,7 @@ fn a_deletion_needs_the_connection() {
         Ok(())
     });
     window.confirm(&logs, &site, &noted, None);
-    let nothing = "Delete of logs was cut off after 0 entries. The rest is still on web1.";
+    let nothing = "Delete of logs was cut off. It is still on web1.";
     assert_eq!(window.end(), Err(nothing.into()));
     window.until("not away", |window| window.away().is_some());
     setup.remote.server.go();

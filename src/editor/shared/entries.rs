@@ -1787,6 +1787,7 @@ pub(in crate::editor::shared) mod tests {
                 root: root.path().to_path_buf(),
                 entry: super::super::Confirmed::Here(super::super::identify(&docs).unwrap()),
                 confirmed: None,
+                cancel: crate::document::Cancellation::default(),
             });
             assert!(
                 events.try_iter().any(|event| matches!(

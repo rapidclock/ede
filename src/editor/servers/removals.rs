@@ -12,11 +12,13 @@
 //!    [`noted`](super::noted)).
 //!
 //! All of it needs a connection. When that ends in the middle, the rest stays on
-//! the server. Nothing is done later by itself.
+//! the server. Nothing is done later by itself. The user can give it up while the
+//! dialog waits. If the thread has just begun by then, it stops, and the user
+//! hears how far it came.
 
 use super::{
     entries::{LOOKS, Looking, Places, look_for, reached},
-    noted::{Noted, Stopped},
+    noted::{Noted, Open, Stopped},
     *,
 };
 use crate::{
@@ -39,6 +41,8 @@ pub(super) struct Removal {
     noted: Arc<Noted>,
     /// The files whose unsaved edits the user agreed to lose.
     confirmed: Option<Vec<PathBuf>>,
+    /// The user no longer wants it.
+    cancel: Cancellation,
     stage: Stage,
 }
 
@@ -73,7 +77,8 @@ impl Removal {
     fn check_place(&self, places: &Places) -> Result<(), String> {
         let real = reached(&self.path, places).ok_or("The folder no longer exists.")?;
         if real.as_os_str() != self.noted.real().as_os_str() {
-            return Err(message(Stopped::Changed, &self.name(), &self.server.name));
+            let changed = message(Stopped::Changed, &self.name(), &self.server.name, false);
+            return Err(changed);
         }
         let root = places.leads_to.get(&self.root);
         if !self.noted.is_link() && root.is_none_or(|root| root.starts_with(&real)) {
@@ -96,8 +101,9 @@ fn entries(count: usize) -> String {
     }
 }
 
-/// The message for a deletion of `name` that has stopped.
-fn message(stopped: Stopped, name: &str, server: &str) -> String {
+/// The message for a deletion of `name` that has stopped, because the user wanted
+/// that or not.
+fn message(stopped: Stopped, name: &str, server: &str, is_given_up: bool) -> String {
     match stopped {
         Stopped::Changed | Stopped::Moved(0) => {
             format!("{name} changed on {server}; nothing was deleted")
@@ -113,14 +119,19 @@ fn message(stopped: Stopped, name: &str, server: &str) -> String {
         } => failed_message(&path, &reason, removed),
         Stopped::Cut {
             removed,
-            is_certain,
+            without_answer,
         } => {
-            let at_least = if is_certain { "" } else { "at least " };
-            let removed = entries(removed);
-            format!(
-                "Delete of {name} was cut off after {at_least}{removed}. \
-                 The rest is still on {server}."
-            )
+            let ended = if is_given_up { "stopped" } else { "cut off" };
+            let start = format!("Delete of {name} was {ended}");
+            let count = entries(removed);
+            match without_answer {
+                Open::Itself => format!("{start}. It may be gone from {server}."),
+                Open::Nothing if removed == 0 => format!("{start}. It is still on {server}."),
+                Open::Nothing => format!("{start} after {count}. The rest is still on {server}."),
+                Open::Inside => {
+                    format!("{start} after at least {count}. The rest is still on {server}.")
+                }
+            }
         }
     }
 }
@@ -138,6 +149,7 @@ impl Coordinator {
             root,
             entry,
             confirmed,
+            cancel,
         } = request;
         let Confirmed::There(server, noted) = entry else {
             return Err("No server".into());
@@ -152,6 +164,7 @@ impl Coordinator {
             root,
             noted,
             confirmed,
+            cancel,
             stage,
         });
         Ok(())
@@ -161,6 +174,12 @@ impl Coordinator {
     pub(super) fn poll_removals(&mut self) -> bool {
         let mut changed = false;
         for mut removal in std::mem::take(&mut self.servers.removals) {
+            if removal.cancel.is_cancelled() {
+                // Nobody waits for an answer.
+                removal.stop();
+                changed = true;
+                continue;
+            }
             let reply = match self.go_on_with_removal(&mut removal) {
                 Ok(None) => {
                     self.servers.removals.push(removal);
@@ -219,9 +238,13 @@ impl Coordinator {
         let name = removal.name();
         let (noted, shown) = (removal.noted.clone(), name.clone());
         let server = removal.server.name.clone();
+        let cancel = removal.cancel.clone();
+        // From here on no save may begin in it, by whatever path.
+        let removing = files.removing(noted.real().to_owned());
         let reply = self.run_delete(removal.id, name, target, move |progress| {
-            let removed = noted.remove(&files, progress, &|| false);
-            removed.map_err(|stopped| message(stopped, &shown, &server))
+            let removed = noted.remove(&files, progress, &|| cancel.is_cancelled());
+            drop(removing);
+            removed.map_err(|stopped| message(stopped, &shown, &server, cancel.is_cancelled()))
         });
         Ok(Some(reply))
     }

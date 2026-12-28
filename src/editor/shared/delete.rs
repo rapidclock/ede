@@ -359,14 +359,6 @@ fn wait_for_file(path: &Path) -> String {
     super::entries::wait_for_save(&super::entries::shown(path.file_name().unwrap_or_default()))
 }
 
-/// The refusal of a save or copy into a folder that is being deleted.
-pub(crate) fn wait_for_delete() -> Error {
-    Error::Io(io::Error::new(
-        io::ErrorKind::WouldBlock,
-        "Wait for the delete to finish.",
-    ))
-}
-
 /// A delete target, matched by its path and, for a real file or folder,
 /// by where that path resolves, so tabs and saves that reach it through
 /// another path (a symlinked folder, another root spelling) match too. A
@@ -453,6 +445,10 @@ pub(crate) struct DeleteRequest {
     /// The unsaved files the user agreed to lose, once asked: the paths of
     /// the [`DeleteReply::Unsaved`] files.
     pub(crate) confirmed: Option<Vec<PathBuf>>,
+    /// Set when the user no longer wants it. On a server it takes a while
+    /// before anything is deleted, and that can last. An entry of this computer
+    /// is deleted at once.
+    pub(crate) cancel: Cancellation,
 }
 
 /// A file with unsaved edits that a delete would remove: a tab's path for
@@ -541,6 +537,7 @@ impl Coordinator {
             root,
             entry,
             confirmed,
+            cancel: _,
         } = request;
         let Confirmed::Here(identity) = entry else {
             return DeleteReply::Refused("The entry is on a server.".into());
@@ -746,6 +743,14 @@ impl Coordinator {
                         Err(reason) => reason.clone(),
                     };
                     finished = true;
+                    // On a server it can have ended with the connection, and
+                    // the panel can be gone, or the user has given it up. What is
+                    // left stays in sight wherever the user is.
+                    if let Err(reason) = &result
+                        && deletion.target.server().is_some()
+                    {
+                        self.event(Event::Outcome(reason.clone()));
+                    }
                     (deletion.id, DeleteReply::Done(result))
                 }
                 None => {
@@ -880,6 +885,7 @@ mod tests {
             root: root.to_path_buf(),
             entry: Confirmed::Here(identify(path).unwrap()),
             confirmed,
+            cancel: Cancellation::default(),
         }
     }
 

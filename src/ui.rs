@@ -1572,7 +1572,7 @@ impl LayoutSnapshot {
                     (Stage::Unsaved(_), Some(_)) => Some(Control::FolderDeleteAnyway),
                     _ => None,
                 };
-                if dialog.stage != Stage::Checking {
+                if dialog.can_cancel() {
                     let group: Vec<_> = confirm.into_iter().map(button).collect();
                     result.add_dialog_buttons(overlay, Some(Control::FolderDeleteCancel), &group);
                 }

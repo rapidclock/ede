@@ -1313,7 +1313,9 @@ fn the_files_of_a_server_in_a_small_window() {
     assert_eq!(ede.dialog()[4], "[Up]    [Back] [›] [Open] [Cancel]");
     ede.click("[›]");
     ede.sees("[‹]");
-    assert_eq!(ede.row("Path"), "HOME/page127");
+    // The field shows the end of a long path.
+    let path = ede.row("Path");
+    assert!(path.ends_with("/page127"), "{path}");
     assert_eq!(ede.dialog()[4], "    [Back] [‹] >›< [Open] [Cancel]");
 }
 

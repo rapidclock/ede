@@ -69,9 +69,22 @@ pub(crate) enum Stopped {
         reason: String,
         removed: usize,
     },
-    /// The connection ended. `is_certain` is false when the server had been
-    /// asked for more than it answered.
-    Cut { removed: usize, is_certain: bool },
+    /// The connection ended, or the user did not want it any more.
+    Cut {
+        removed: usize,
+        without_answer: Open,
+    },
+}
+
+/// What the server had been asked to remove when it was cut off, without an
+/// answer. That can be gone or not.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Open {
+    Nothing,
+    /// Something that is in the entry.
+    Inside,
+    /// The entry itself, which was the last.
+    Itself,
 }
 
 /// All that is in a folder, in blocks. Each has one folder and some of the
@@ -498,7 +511,13 @@ impl Removal<'_> {
             return Err(match stopped {
                 Stopped::Cut { removed, .. } => Stopped::Cut {
                     removed,
-                    is_certain: !was_asked || answers == paths.len(),
+                    without_answer: if !was_asked || answers == paths.len() {
+                        Open::Nothing
+                    } else if paths.iter().any(|path| path.as_os_str().is_empty()) {
+                        Open::Itself
+                    } else {
+                        Open::Inside
+                    },
                 },
                 stopped => stopped,
             });
@@ -552,7 +571,7 @@ impl Removal<'_> {
         if matches!(error, Error::Gone | Error::Stopped) {
             return Stopped::Cut {
                 removed: self.removed,
-                is_certain: true,
+                without_answer: Open::Nothing,
             };
         }
         let name = PathBuf::from(self.noted.real.file_name().unwrap_or_default());
@@ -830,6 +849,31 @@ mod tests {
         }
     }
 
+    /// The way to the entry changes when all that was in it is gone: an empty
+    /// folder of the same name elsewhere stays.
+    #[test]
+    fn the_last_step_looks_at_the_way_too() {
+        let Some(remote) = Remote::new() else {
+            return;
+        };
+        let files = remote.files();
+        for at in ["way/top", "other/top"] {
+            fs::create_dir_all(remote.path(at)).unwrap();
+        }
+        fs::write(remote.path("way/top/file"), "x").unwrap();
+        let noted = note_it(&files, &remote.path("way/top"));
+        let mut progress = |removed| {
+            if removed == 1 {
+                fs::rename(remote.path("way"), remote.path("away")).unwrap();
+                symlink("other", remote.path("way")).unwrap();
+            }
+        };
+        let result = noted.remove(&files, &mut progress, ON);
+        assert_eq!(result, Err(Stopped::Moved(1)));
+        assert!(remote.path("other/top").exists());
+        assert!(remote.path("away/top").exists());
+    }
+
     /// Only what was noted goes. What came since stays, and so does its folder.
     #[test]
     fn what_was_not_noted_stays() {
@@ -913,14 +957,15 @@ mod tests {
                 Ok(())
             });
             let removed = remove_it(&files, &noted);
-            let Err(Stopped::Cut {
-                removed,
-                is_certain,
-            }) = removed
-            else {
-                panic!("{removed:?}");
+            let without_answer = match step {
+                Step::Check => Open::Nothing,
+                _ => Open::Inside,
             };
-            assert_eq!((removed, is_certain), (6, step == Step::Check));
+            let cut = Stopped::Cut {
+                removed: 6,
+                without_answer,
+            };
+            assert_eq!(removed, Err(cut));
             assert_eq!(fs::read_dir(top.join("a/b/c")).unwrap().count(), 0);
             remote.connect_again();
             let again = note_it(&remote.files(), &top);
