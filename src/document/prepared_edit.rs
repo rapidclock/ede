@@ -475,12 +475,15 @@ mod tests {
     /// Watches how much waits for the disk while a document is written.
     #[cfg(target_os = "linux")]
     mod waiting {
-        use crate::document::{FaultInjector, IoPoint};
+        use crate::document::{Cancellation, FaultInjector, IoPoint};
         use std::{
             fs::{self, File},
             io,
             path::{Path, PathBuf},
-            sync::atomic::{AtomicBool, AtomicU64, Ordering},
+            sync::{
+                Mutex,
+                atomic::{AtomicBool, AtomicU64, Ordering},
+            },
         };
 
         /// The working files of one document, at each write to them.
@@ -493,6 +496,8 @@ mod tests {
             pub(super) syncs: AtomicU64,
             /// Which of the next syncs fails, from 1.
             pub(super) sync_fails: AtomicU64,
+            /// The next sync is done, and stops the work with this.
+            pub(super) sync_stops: Mutex<Option<Cancellation>>,
             /// The names of files that a compaction keeps can't be moved.
             pub(super) names_stay: AtomicBool,
         }
@@ -526,6 +531,11 @@ mod tests {
                     if fails == 1 {
                         return Err(io::Error::from_raw_os_error(nix::libc::EIO));
                     }
+                }
+                if point == IoPoint::Sync
+                    && let Some(cancel) = self.sync_stops.lock().unwrap().take()
+                {
+                    cancel.cancel();
                 }
                 if point == IoPoint::KeepName && self.names_stay.load(Ordering::Acquire) {
                     return Err(io::Error::from_raw_os_error(nix::libc::EIO));
@@ -748,6 +758,24 @@ mod tests {
         assert_eq!((store.source.dirty_bytes, store.tree.unsynced()), (0, 0));
     }
 
+    /// Quit and typing stop the work, which does not wait for the files of all
+    /// others then. The next one does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_change_that_waits_for_others_can_be_stopped() {
+        let (_folder, disk, document) = watched(10, false);
+        let _other = much_is_left(&document);
+        let resources = document.store.lock().unwrap().source.resources.clone();
+        let cancel = Cancellation::default();
+        *disk.sync_stops.lock().unwrap() = Some(cancel.clone());
+        let task = document.prepare_edit().unwrap();
+        let stopped = task.run(stage(&document, 1, 0), &cancel);
+        assert!(matches!(stopped, Err(Error::Cancelled)));
+        // It had come to the others: both of its own files were done.
+        assert_eq!(disk.syncs.load(Ordering::Acquire), 2);
+        assert_eq!(resources.left.lock().unwrap().len(), 1);
+    }
+
     /// The text that a compaction keeps can be without a name in its folder.
     #[cfg(target_os = "linux")]
     #[test]
@@ -760,8 +788,10 @@ mod tests {
         document.finish_edit(prepared, &cancel).unwrap();
         let store = document.store.lock().unwrap();
         assert!(!store.source.is_named_in(store.directory.path()));
-        let waiting = crate::test_support::unsynced(&store.source.file).unwrap_or(0);
-        assert_eq!(waiting, 0);
+        for file in [&store.source.file, store.tree.file()] {
+            let waiting = crate::test_support::unsynced(file).unwrap_or(0);
+            assert_eq!(waiting, 0);
+        }
     }
 
     /// Each Replace Next copies the text and leaves that, but what was left

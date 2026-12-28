@@ -103,8 +103,8 @@ Linux x86_64, 4 cores, ext4, Rust from `rust-toolchain.toml`.
   (`cachestat`) before each write what waits in each working file, for four
   changes of 1,000 lines after each other, and counts the syncs. Before the fix
   it failed with "125730816 bytes wait".
-  `little_of_many_documents_waits_for_the_disk` asks for all files together, for 30 documents that are opened and then changed
-  (168 MB before the fix), and `what_a_worker_leaves_is_counted` looks at each
+  `little_of_many_documents_waits_for_the_disk` asks for all files together, for
+  30 documents that are opened and then changed (168 MB before the fix), and `what_a_worker_leaves_is_counted` looks at each
   kind of work. `replace_next_does_not_wait_for_what_is_gone` checks that files
   that were removed do not count.
   `document::server::tests::little_of_a_fetched_file_waits_for_the_disk` reads
@@ -121,7 +121,7 @@ Linux x86_64, 4 cores, ext4, Rust from `rust-toolchain.toml`.
   still be applied. Nothing in ede did that.
 - Criterion 4: `typing_does_not_wait_for_the_disk`, also with the compaction that
   typing brings, and after a change and a reload in the background.
-- 41 faults planted one at a time were each noticed by one of these tests: no
+- 43 faults planted one at a time were each noticed by one of these tests: no
   wait (in pages, in copies, in a compaction, for text, for the 32 bytes), a
   count that is not set back, that starts anew with each replacement or that
   forgets the end of a copy, an error that is ignored, not noted, or noted and
@@ -163,11 +163,11 @@ Linux x86_64, 4 cores, ext4, Rust from `rust-toolchain.toml`.
 - Criterion 7. These waits are compiled for Linux only.
 - `cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings`
   and `cargo test --locked` passed.
-- Two separate reviews. The first found the many tabs, the files of a server, the
+- Three separate reviews. The first found the many tabs, the files of a server, the
   cost of Replace Next, and tests that checked less than this text said. The
   second found that a large file of a server would have waited at the first letter
   typed on macOS, that an error in a document's own files was not tested at the
-  end of a change, and that a text without a name was missed there. All of it is
-  fixed or written down here. The first also named a writer that is older and not
+  end of a change, and that a text without a name was missed there. The third found
+  two cases without a test. All of it is fixed or written down here. The first also named a writer that is older and not
   part of this: the copy of an unnamed tab for the next start
   (`recovery::catalog::registry::tabs`) waits only once it is complete.
