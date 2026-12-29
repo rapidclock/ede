@@ -41,9 +41,12 @@ them:
 ### How the files are picked
 
 1. **Capabilities.** Once per Connection ede runs one command that tells
-   it whether the login allows commands, whether `find` and `grep` exist,
-   and whether `grep --null` works. A login without them uses [reading the
-   files](#reading-the-files).
+   it whether the login allows commands, whether `find` and `grep` exist
+   and do what the command below asks of them, whether `grep --null`
+   works, and whether `find` is that of BusyBox, which does not notice a
+   loop of links. A login without them uses [reading the
+   files](#reading-the-files), and so does a server with BusyBox when a
+   link in the folder leads to another folder.
 2. **The command.** It runs in the form of [stage
    06](06_logging_in.md#commands-on-the-server), which is what lets
    Cancel end it. The folder and the query are written into it inside
@@ -53,6 +56,7 @@ them:
 
    ```sh
    ( LC_ALL=C; export LC_ALL
+     unset GREP_OPTIONS
      cd -- 'FOLDER' || exit 3
      exec find -L . \( -name .git -o -name '.*' ! -name . \) -prune -o \
        -type f ! -size +32768 \
@@ -64,6 +68,8 @@ them:
    - The command only names files. It prints each name followed by a NUL;
      without `grep --null`, followed by a line break (a file whose name
      holds a line break is then not found, and the README says so).
+   - `grep` looks at one line at a time. Of a query with line breaks it
+     gets the longest line.
 3. **Match case off.** `grep` gets `-i`, which in this setting folds the
    letters A to Z only. ede's matcher folds by Unicode. So that no file is
    missed:
@@ -101,6 +107,10 @@ them:
 - Status while the command runs: `Searching on web1…`; then `Searching N
   files…` as locally. **Cancel search** and Escape end the command and
   keep what was found.
+- When `find` ends by a signal or with another error than its own (the
+  server kills it, for example), the names that came are searched and the
+  Summary says `The search on web1 ended early: some files may be
+  missing`.
 - What `find` and `grep` print as errors is counted, not shown line by
   line: the Summary gains `N folders or files could not be read on web1`.
 - The Summary's per-file counts cover the files ede read. It adds the
@@ -180,6 +190,12 @@ local ones), and **Export Retained Copy**.
   boundary in Tab Details as the local follower does:
   - the open file is shorter than what ede has read: it was cut short;
     ede follows from its start;
+  - the open file changed since the last look (in size, time or owner):
+    ede reads the 4 KiB before its position again together with the new
+    text. When they are not what it has, the file was cut short and
+    written again, and ede follows from its start. The server's times are
+    in whole seconds, so ede does this once more at the first look that
+    finds no change;
   - the path's answer differs from the open file's in size, time or
     owner: ede opens the path anew and compares. On a busy file this
     happens now and then and costs three small requests.
@@ -189,12 +205,16 @@ local ones), and **Export Retained Copy**.
     the new one from its position and closes the old. When they do not
     match, or the new file is shorter than the position, the path names a
     new file: ede reads the old one to its end, then follows the new one
-    from its start.
+    from its start. Whoever writes the file goes over to the new one a
+    little later, so ede stays with the old one until a look finds that it
+    has not grown, and for five looks at most.
 - **Not Connected.** The Tab keeps what it has and shows `waiting for
   web1` where a follower shows its state. After the reconnect ede opens
   the path again and compares the last 4 KiB before its position (less
   for a shorter file) with what it has. When they match it goes on from
-  its position; otherwise it treats the file as replaced.
+  its position; otherwise it treats the file as replaced, and Tab Details
+  says `File replaced while not connected`. A follower that is opened
+  while not connected waits in the same way.
 - Export Retained Copy in a server's Session saves on the server, as Save
   As does there; Save Copy to This Computer writes it here.
 
@@ -252,6 +272,160 @@ Mutation checks:
 - With candidates not checked against their reported path, C4's `vendor`
   case fails.
 
+## Implementation notes and amendments
+
+Each item says what the first text of this stage said, what is built, and
+why. All of them are choices or findings of the implementation. **The
+user has not seen them.** The body above is corrected where it said
+something else. No approved rule and no decision of the user is changed.
+
+### Search
+
+- **Links.** C1 said that on a server without commands the walk stops
+  after three links, as locally. There the server follows the links as
+  well (`STAT`, `REALPATH`), and ede can not count them without asking for
+  each. So a chain of any length is followed on a server in both ways of
+  searching.
+- **BusyBox.** Its `find -L` walks a loop of links for ever. ede asks it
+  first for links that lead to a folder, and reads the files itself when
+  there is one.
+- **A query with line breaks** can not be given to `grep` as it is, which
+  would take it for several queries. It gets the longest line, and ede's
+  matcher decides.
+- **Hard links.** A local search finds a file with two names once, by its
+  device and inode. SFTP tells neither, so it is found under both names.
+- **A server that ends the programs** leaves a list that is not whole. The
+  first text did not say what then. What came is searched, the Summary
+  says `The search on web1 ended early: some files may be missing`, and
+  Replace All does not count as complete.
+- **Replace All.** Not connected at the start, it works on the Tabs, and
+  the confirmation says that the files were not searched. When the
+  connection drops during the count, it is refused as after a search that
+  was cancelled.
+- **The number in the limit's notice** is the one that was reached. 8 MiB
+  of names can come before 100,000 files.
+- **`GREP_OPTIONS`** of the account is not used. It could colour the names.
+
+### Following
+
+- **What was cut short and written again between two looks** can be longer
+  than before, and the first text would have gone on in the middle of the
+  new text. The 4 KiB before the position are now read again with every
+  round of new text.
+- **The end of the old file.** The first text went over to the new file as
+  soon as the old one was read. A program that is told to open its log
+  anew writes some more lines to the old one first. See the five looks
+  above.
+- **An open file that fails** for another reason than the connection, such
+  as a network folder on the server that went away, is opened again. If
+  what is there then has another text, the boundary is called `Rotation
+  with a gap in the old file`, as locally.
+- **What can not be followed.** A folder, a pipe or a device is refused
+  with `Not a regular file`. ede asks before it opens, as opening a pipe
+  would never end.
+- **The state in the status row** is covered by the news of the connection
+  until the next key, as every other state.
+- **The dialog.** `ssh://web1` and `ssh://web1/logs` are addresses of
+  folders. They lead to step 2 in that folder, so that a file can be
+  picked there.
+- **At launch,** `--follow` with an address that leads to a folder is
+  refused in the window, as only the server knows it: `Open old on web1: a
+  folder cannot be opened with piped input or --follow`.
+- **Export Retained Copy** in a server's Session starts in the folder of
+  the followed file. As locally, it is offered once the capture has
+  stopped.
+
+### Three tests that failed on the user's Mac
+
+- **`working_files_stay_in_the_profile`** read a file that was still being
+  saved. The Tab's `*` becomes `*↑` when the save starts, and the test took
+  that for its end. Shown with a disk that was made slow; the save was right.
+- **`ssh_connection_comes_back`** cut the connection between the text on
+  screen and `Opened notes.txt…`, which then covered the news.
+- **`saving_a_remote_tab_switches_it_to_the_local_copy`** expected an empty
+  list of servers. ede finds `~/.ssh/config` through the account, as `ssh`
+  does, and not through `HOME`. Only the tests that start the whole
+  program reach the real one, and they only read it. All of them passed
+  with a config that has hosts and options.
+
 ## Validation record
 
-Status: pending. Design draft; no check has been run.
+Status: implemented on `stage/server_search_and_follow` at
+`0.5.0-dev.10`, based on `9eb57f1` of `feat/ssh-and-unlimited-tabs`.
+
+The checks ran on Linux with OpenSSH_9.6p1, GNU `find` and `grep`, and the
+`find` and `grep` of BusyBox. The results and the planted faults are the
+implementer's.
+
+### Tests for each check
+
+"pick" is `mod tests` of [`src/ssh/find.rs`](../../../src/ssh/find.rs),
+"scan" that of
+[`src/editor/search/server.rs`](../../../src/editor/search/server.rs),
+"follower" that of [`src/stream/server.rs`](../../../src/stream/server.rs),
+"find window" is
+[`src/runtime/server_files/search.rs`](../../../src/runtime/server_files/search.rs)
+and "follow window"
+[`src/runtime/server_files/following.rs`](../../../src/runtime/server_files/following.rs),
+which run the whole program with a screen, and "terminal" is
+[`tests/terminal/ssh.rs`](../../../tests/terminal/ssh.rs).
+
+| Check | Tests |
+| --- | --- |
+| C1 | scan: `a_server_gives_the_results_of_this_computer`, `a_long_chain_of_links_is_followed_on_a_server`. |
+| C2 | scan: `only_candidates_are_read`. |
+| C3 | pick: `every_other_form_of_a_letter_is_known`, `what_grep_looks_for_misses_nothing`, `files_are_picked_by_the_server`. scan: `a_server_gives_the_results_of_this_computer`. |
+| C4, C5 | scan: `a_server_gives_the_results_of_this_computer`, `what_can_not_be_read_is_counted` (not as root), `open_files_are_left_to_the_tabs`. pick: `busybox_is_kept_out_of_loops`. |
+| C6 | pick: `files_are_picked_by_the_server`. scan: `a_server_gives_the_results_of_this_computer`. |
+| C7 | scan: `a_limit_ends_the_search`, `cancel_ends_the_search`. terminal: `ssh_search_on_a_server_ends_with_ede`. |
+| C8 | scan: `a_grep_without_null_misses_only_names_with_a_line_break`. |
+| C9 | scan: `a_cut_ends_the_search_and_keeps_the_results`, `an_early_end_is_said`. find window: `find_without_a_connection`. |
+| C10 | find window: `replace_all_in_the_folder_of_a_server`. |
+| C11 | follower: `a_growing_file_is_followed` (64 MiB). follow window: `a_file_of_a_server_is_followed`. |
+| C12 | follower: `a_new_file_is_followed_from_its_start`, `a_new_file_is_followed_after_a_while`, `a_busy_file_is_one_file`. The last one looks 300 times, once a millisecond and not once a second, and the file grows between the two questions of every look. |
+| C13 | follower: `a_dropped_connection_loses_no_line` (also cut at each of its requests). follow window: `a_follower_waits_for_its_server`. |
+| C14 | follow window: `a_file_of_a_server_is_followed`, `a_followed_file_stays_with_its_server`, `a_launch_follows_a_file_of_a_server`, `letters_after_the_name_of_a_file_to_follow_change_no_text`. |
+| C15 | follow window: `followers_share_four_places`. |
+| C16 | find window: `find_searches_the_folder_of_a_server`. follow window: `a_file_of_a_server_is_followed`, `the_text_of_a_follower_is_exported_to_its_server`. |
+| C17 | terminal: `ssh_server_folder_is_searched_and_a_log_followed`. |
+
+### Planted faults
+
+Run on 2026-12-28. Each fault was noticed by the tests named. Those that the
+stage asks for:
+
+| Fault | Tests that failed |
+| --- | --- |
+| No `-e` for `ſ` and the Kelvin sign | `a_server_gives_the_results_of_this_computer`, `files_are_picked_by_the_server`, `what_grep_looks_for_misses_nothing` |
+| `-i` for a query outside ASCII | `a_server_gives_the_results_of_this_computer`, `files_are_picked_by_the_server`, `what_grep_looks_for_misses_nothing` |
+| No rule for a single quote | `files_are_picked_by_the_server`, `a_word_is_quoted_for_the_shell` |
+| Files that `grep` named are not checked for Whole Word | `a_server_gives_the_results_of_this_computer` |
+| No comparison after a reconnect | `a_dropped_connection_loses_no_line`, `a_follower_waits_for_its_server` |
+| Any difference counts as "replaced" | `a_busy_file_is_one_file` |
+| The reported path is not looked at for `.git` | `a_server_gives_the_results_of_this_computer` |
+
+Added to these:
+
+| Fault | Tests that failed |
+| --- | --- |
+| Hidden files are not left out by `find` | `a_server_gives_the_results_of_this_computer`, `files_are_picked_by_the_server` |
+| BusyBox is used in a folder with loops | `busybox_is_kept_out_of_loops` |
+| A NUL is expected of every `grep` | `a_grep_without_null_misses_only_names_with_a_line_break`, `files_are_picked_by_the_server` |
+| What could not be read is not counted | `a_program_that_is_killed_gives_a_part` |
+| The command goes on after the limit | `a_limit_ends_the_search`, `files_are_picked_by_the_server` |
+| Only `find` is ended, and not the `grep` that it started | `cancel_ends_the_search` |
+| Nothing is ended when ede closes the command | `cancel_ends_the_search`, `the_end_of_the_connection_ends_its_commands` |
+| A file is searched at each of its paths | `a_server_gives_the_results_of_this_computer` |
+| Files that are open are searched again | `open_files_are_left_to_the_tabs`, `find_searches_the_folder_of_a_server`, `replace_all_in_the_folder_of_a_server` |
+| The names stay in the order in which they came | `find_searches_the_folder_of_a_server`, `only_candidates_are_read` |
+| A list that is not whole is not told | `an_early_end_is_said` |
+| A cut search counts as complete | `find_without_a_connection` |
+| No comparison when the open file changed | `a_new_file_is_followed_from_its_start` |
+| No second comparison when it stands still | `a_new_file_is_followed_from_its_start` |
+| The new file is followed at once | `a_new_file_is_followed_from_its_start`, `a_new_file_is_followed_after_a_while` |
+| The old file is followed as long as it grows | `a_new_file_is_followed_after_a_while` |
+| ede looks at the old file again when it is about to leave it | `a_new_file_is_followed_after_a_while` |
+| A replacement during a drop is not named as such | `a_dropped_connection_loses_no_line`, `a_follower_waits_for_its_server` |
+| Export Retained Copy goes to this computer | `the_text_of_a_follower_is_exported_to_its_server` |
+| Letters go on into the Tab before while the new one comes | `letters_after_the_name_of_a_file_to_follow_change_no_text` |
+| A follower opens in any server's Session | `a_followed_file_stays_with_its_server` |
