@@ -1599,7 +1599,8 @@ mod tests {
                 .map(|at| format!("f{at:03}"))
                 .collect();
             assert_eq!(labels(&there), expected);
-            assert!((40..200).contains(&expected.len()), "{}", expected.len());
+            // Those after one that was slow to come are not among them.
+            assert!((1..200).contains(&expected.len()), "{}", expected.len());
         }
     }
 }

@@ -981,10 +981,11 @@ mod tests {
                 part(&["a", "b"]),
             ),
             // One that has only met something that it may not read goes on. Two
-            // walks can come to the same file.
+            // walks, and two programs, can come to the same file.
             (
                 "grep",
-                "printf 'grep: %s: Permission denied\\n' /x/./y/z /x/y/./z /x/./y/w >&2",
+                "printf '%s: Permission denied\\n' 'grep: /x/./y/z' 'grep: /x/y/./z' \
+                 \"find: '/x/./y/w'\" 'grep: /x/./y/w' >&2",
                 (some(&["a", "b", "l"]), Picked::All, 2),
             ),
         ] {
