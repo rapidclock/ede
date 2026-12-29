@@ -21,8 +21,10 @@ use crate::{
         profile::transact_tab_made,
     },
     text::safe,
+    ui::fit_cells,
 };
 use std::{io, time::UNIX_EPOCH};
+use unicode_width::UnicodeWidthStr;
 
 /// How long to wait before kept edits that are over are taken off their row again.
 const RETRY: Duration = Duration::from_secs(1);
@@ -40,6 +42,16 @@ pub(super) struct Keeping {
     waited: Vec<session::SaveIntent>,
     cancel: Cancellation,
     worker: Option<JoinHandle<io::Result<KeptCheckpoint>>>,
+}
+
+/// Kept edits that this window has in its own text.
+pub(super) struct OwnKept {
+    pub(super) id: KeptId,
+    /// The text of those that this window has stored, or tried to. A save of an
+    /// older one does not end them.
+    text: Option<(DocumentId, document::Revision)>,
+    /// They are saved or discarded, and the row may still have them.
+    pub(super) is_over: bool,
 }
 
 impl Drop for Keeping {
@@ -101,9 +113,14 @@ pub(crate) fn short_warning(warning: &Warning, name: &str, server: &str) -> Opti
     let Found::File { len, modified } = warning.found else {
         return None;
     };
+    // Each sentence has a row of the smallest terminal, where a dialog has 34 cells
+    // for its text.
+    let room = 34 - " changed on .".len();
+    let server = fit_cells(server, room.saturating_sub(name.width()).max(10) as u16);
+    let name = fit_cells(name, (room - server.width()) as u16);
     let now = now(len, modified);
     Some(format!(
-        "{name} changed on {server}. Overwrite loses that change.\nNow: {now}"
+        "{name} changed on {server}.\nOverwrite loses that change.\nNow: {now}"
     ))
 }
 
@@ -137,7 +154,16 @@ impl Coordinator {
     pub(super) fn has_other_kept(&self, id: TabId) -> bool {
         self.kept_on_row(id).is_some_and(|kept| {
             let state = self.state(id);
-            state.is_none_or(|state| !state.own_kept.contains(&kept))
+            state.is_none_or(|state| state.own_kept.iter().all(|own| own.id != kept))
+        })
+    }
+
+    /// Whether these kept edits of tab `id` are saved or discarded, and their row
+    /// has them only because it could not be written yet.
+    pub(super) fn is_over(&self, id: TabId, kept: KeptId) -> bool {
+        self.state(id).is_some_and(|state| {
+            let mut own = state.own_kept.iter();
+            own.any(|own| own.id == kept && own.is_over)
         })
     }
 
@@ -150,11 +176,11 @@ impl Coordinator {
     /// Whether closing tab `id` would discard kept edits that the user was not
     /// asked about.
     pub(super) fn would_lose_kept(&self, id: TabId, has_discarded: bool) -> bool {
-        let is_over = self.state(id).is_some_and(|state| state.kept_is_over);
         if has_discarded {
             self.has_other_kept(id)
         } else {
-            self.kept_on_row(id).is_some() && !is_over
+            let kept = self.kept_on_row(id);
+            kept.is_some_and(|kept| !self.is_over(id, kept))
         }
     }
 
@@ -273,21 +299,22 @@ impl Coordinator {
         true
     }
 
-    /// Whether the server has the kept edits of tab `id`, now that this revision
-    /// of its document is saved. A save that was cut off can have written an older
-    /// text.
-    pub(super) fn has_kept_text(
-        &self,
+    /// This revision of the document of tab `id` is saved, and with it the kept
+    /// edits that are in it. A save that was cut off can have written an older text
+    /// than the kept one.
+    pub(super) fn end_saved_kept(
+        &mut self,
         id: TabId,
         saved: DocumentId,
         revision: Option<document::Revision>,
-    ) -> bool {
-        self.state(id).is_none_or(|state| {
-            let is_older = |(document, kept): (DocumentId, document::Revision)| {
+    ) {
+        let is_modified = self.state(id).is_some_and(|state| state.screen.modified);
+        self.end_kept_that(id, |own| {
+            let is_newer = own.text.is_some_and(|(document, kept)| {
                 document == saved && revision.is_some_and(|revision| revision.0 < kept.0)
-            };
-            !state.screen.modified || !state.kept_at.is_some_and(is_older)
-        })
+            });
+            !(is_modified && is_newer)
+        });
     }
 
     fn publish_kept(
@@ -299,8 +326,8 @@ impl Coordinator {
         let closed = || io::Error::other("the tab is closed");
         let at = self.kept_authority(id).ok_or_else(closed)?;
         let state = self.state(id).ok_or_else(closed)?;
-        let own = state.own_kept.iter().chain(&state.unreadable_kept);
-        let own = own.copied().collect();
+        let own = state.own_kept.iter().map(|own| own.id);
+        let own = own.chain(state.unreadable_kept).collect();
         let profile = self.shared.as_ref().ok_or_else(closed)?.profile();
         let kept = edits.id();
         let change = TabChange::Keep {
@@ -315,14 +342,20 @@ impl Coordinator {
                 state.own_kept.clear();
                 state.unreadable_kept = None;
             }
-            state.own_kept.push(kept);
-            state.kept_at = Some(text);
-            state.kept_is_over = false;
+            state.own_kept.push(OwnKept {
+                id: kept,
+                text: Some(text),
+                is_over: false,
+            });
         }
         let (row, unconfirmed) = made?;
         self.adopt_row(id, row);
-        // A save that had been cut off can have written just this text by now.
-        if self.state(id).is_some_and(|state| !state.screen.modified) {
+        // A save that had been cut off can have written just this text by now. With
+        // the mark the server has another one, whatever the user has undone.
+        if self.state(id).is_some_and(|state| {
+            let is_marked = |info: &DocumentInfo| info.changed_meanwhile;
+            !state.screen.modified && !state.info.as_ref().is_some_and(is_marked)
+        }) {
             self.end_kept(id);
         }
         // A crash of the computer could undo that. To quit now would leave them
@@ -338,10 +371,17 @@ impl Coordinator {
     /// The edits that this window has in the text of tab `id` are saved or
     /// discarded, so the profile lets go of them.
     pub(super) fn end_kept(&mut self, id: TabId) {
-        if let Some(state) = self.state_mut(id)
-            && !state.own_kept.is_empty()
-        {
-            state.kept_is_over = true;
+        self.end_kept_that(id, |_| true);
+    }
+
+    fn end_kept_that(&mut self, id: TabId, is_over: impl Fn(&OwnKept) -> bool) {
+        let Some(state) = self.state_mut(id) else {
+            return;
+        };
+        for own in &mut state.own_kept {
+            own.is_over |= is_over(own);
+        }
+        if state.own_kept.iter().any(|own| own.is_over) {
             self.ending_kept.push((id, Instant::now()));
             self.poll_ending_kept();
         }
@@ -392,10 +432,12 @@ impl Coordinator {
 
     /// Nothing is left to do for tab `id` after this, unless it fails.
     fn try_end_kept(&mut self, id: TabId) -> io::Result<()> {
-        let state = self.state(id).filter(|state| state.kept_is_over);
-        let Some(ended) = state.map(|state| state.own_kept.clone()) else {
+        let own = self.state(id).into_iter().flat_map(|state| &state.own_kept);
+        let ended = own.filter(|own| own.is_over).map(|own| own.id);
+        let ended: Vec<_> = ended.collect();
+        if ended.is_empty() {
             return Ok(());
-        };
+        }
         let (Some(at), Some(shared)) = (self.kept_authority(id), &self.shared) else {
             return Ok(());
         };
@@ -403,13 +445,12 @@ impl Coordinator {
         let change = move |registry: &mut _| transact_tab_made(registry, change);
         match shared.profile().call(change) {
             Ok((row, _)) => self.adopt_row(id, row),
-            // The row has none, or those of another window.
+            // The row has none, or others.
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
         if let Some(state) = self.state_mut(id) {
-            state.own_kept.clear();
-            state.kept_is_over = false;
+            state.own_kept.retain(|own| !own.is_over);
             state.kept_told.clear();
         }
         Ok(())
@@ -477,9 +518,12 @@ impl Coordinator {
             state.unreadable_kept = kept;
             return;
         }
-        state.own_kept = kept.into_iter().collect();
-        state.kept_at = None;
-        state.kept_is_over = false;
+        let own = kept.map(|id| OwnKept {
+            id,
+            text: None,
+            is_over: false,
+        });
+        state.own_kept = own.into_iter().collect();
         if *outcome == Restored::AlreadyThere {
             self.end_kept(id);
         }

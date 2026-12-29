@@ -13,7 +13,7 @@
 
 use super::*;
 use crate::recovery::{
-    catalog::registry::{Approved, ChooseAgain, CloseBatch, CloseSurvey},
+    catalog::registry::{Approved, ChooseAgain, CloseBatch, CloseSurvey, KeptId},
     profile::transact_request,
 };
 
@@ -177,12 +177,8 @@ impl Coordinator {
         shared.closing = None;
         let mut blockers = survey.blockers.clone();
         let mut files = 0;
-        let mut kept: HashSet<_> = survey
-            .tabs
-            .iter()
-            .filter(|row| row.kind.kept().is_some())
-            .map(|row| row.id)
-            .collect();
+        let kept = |row: &CatalogTab| Some((row.id, row.kind.kept()?.id()));
+        let mut kept: HashMap<_, _> = survey.tabs.iter().filter_map(kept).collect();
         for tab in self.tabs.iter().filter(|tab| tab.scope == Some(id)) {
             let Some(state) = self.state_of(tab) else {
                 continue;
@@ -203,11 +199,15 @@ impl Coordinator {
             } else if state.screen.path.is_some() && state.screen.modified {
                 files += 1;
             }
-            let row = tab.shared.as_ref().map(|shared| shared.row().id);
             // Those of this window are in the text that it asks about. Nobody was
             // asked about those of another one.
-            let is_asked = files != before && !self.has_other_kept(tab.id);
-            if let Some(row) = row.filter(|_| is_asked || state.kept_is_over) {
+            let is_asked = files != before;
+            let is_told = |kept: &KeptId| {
+                let mut own = state.own_kept.iter();
+                own.any(|own| own.id == *kept && (is_asked || own.is_over))
+            };
+            let row = tab.shared.as_ref().map(|shared| shared.row().id);
+            if let Some(row) = row.filter(|row| kept.get(row).is_some_and(is_told)) {
                 kept.remove(&row);
             }
         }

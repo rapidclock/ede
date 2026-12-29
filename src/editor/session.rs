@@ -207,16 +207,11 @@ pub(super) struct TabState {
     pub(super) loaded_message: Option<String>,
     /// The kept edits that this window has in its own text: it has brought them
     /// back, or has stored them. The row of the tab has one of them at most.
-    pub(super) own_kept: Vec<KeptId>,
+    pub(super) own_kept: Vec<super::kept::OwnKept>,
     /// The kept edits on the row that this window could not read. They stay there
     /// until the user keeps newer ones.
     pub(super) unreadable_kept: Option<KeptId>,
-    /// The text of those that this window has stored. A save of an older one does
-    /// not end them.
-    pub(super) kept_at: Option<(DocumentId, document::Revision)>,
-    /// Those are saved or discarded, and the row may still have them.
-    pub(super) kept_is_over: bool,
-    /// Why it still has them, as far as the user was told.
+    /// Why the row still has some that are over, as far as the user was told.
     pub(super) kept_told: String,
     /// While no tab is shown, the status text that says so. Any other message
     /// reports something else and stays.
@@ -2663,8 +2658,8 @@ impl Coordinator {
             self.saves.retain(|next| next.tab != id);
         }
         self.report_save(id, result.clone(), message);
-        if result == SaveResult::Saved && self.has_kept_text(id, completion.document, revision) {
-            self.end_kept(id);
+        if result == SaveResult::Saved {
+            self.end_saved_kept(id, completion.document, revision);
         }
         if let Some(guard) = self.waiting_guard.take_if(|guard| guard.tab == id) {
             match guard.decision {

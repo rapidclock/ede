@@ -780,3 +780,67 @@ fn overwrite_does_not_wait_for_the_server() {
     ede.sees("Saved app.conf to web1 over the changed file");
     assert_eq!(fs::read(&conf).unwrap(), b"# mine port = 1\n");
 }
+
+/// In the smallest terminal long names of the file and of the server leave room for
+/// what is asked.
+#[test]
+fn long_names_leave_room_for_the_question() {
+    let Some(desk) = Desk::new() else { return };
+    let (server, name) = (
+        "production-web-frontend-01",
+        "a-quite-long-name-of-a-configuration-file.conf",
+    );
+    let config = desk.root.path().join("config/config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, text.replace("web1", server)).unwrap();
+    let conf = desk.remote.write(name, b"port = 1\n");
+    let mut ede = desk.start();
+    ede.command(Command::OpenUrl);
+    ede.sees("ede target");
+    ede.write(&format!("ssh://{server}{}", conf.display()));
+    ede.press(KeyCode::Enter);
+    ede.has_closed();
+    ede.has_loaded();
+    ede.sees("1 port");
+    ede.write("# mine ");
+    desk.remote.server.go();
+    ede.sees("reconnecting");
+    ede.command(Command::Quit);
+    ede.sees_buttons(&[">Keep Edits< [Discard]   [Cancel]"]);
+    ede.ends_with(KeyCode::Enter);
+    desk.remote.server.come_back();
+    port_2(&conf);
+
+    let mut ede = desk.start();
+    ede.command(Command::Sessions);
+    ede.sees("Session 1");
+    ede.click("  Session 1");
+    ede.press(KeyCode::Enter);
+    ede.has_closed();
+    ede.sees("Not connected to");
+    ede.resize(SMALL);
+    ede.command(Command::CloseTab);
+    ede.sees("Discard");
+    let expected = [
+        "Close — a-quite-long-name-of-a-co…",
+        "This Tab has kept edits that are",
+        "not on production-web-frontend-01.",
+        "Discard them?",
+    ];
+    assert_eq!(ede.text(), expected);
+    ede.press(KeyCode::Esc);
+    ede.has_closed();
+    ede.press(KeyCode::Enter);
+    ede.sees("1 # mine");
+    ede.has_loaded();
+    ede.save_asks();
+    let text = ede.text();
+    let expected = [
+        "a-quite-lo… changed on productio….",
+        "Overwrite loses that change.",
+        "Now: 12 bytes, changed",
+    ];
+    assert_eq!(text.len(), 4, "{text:?}");
+    assert_eq!(text[..2], expected[..2]);
+    assert!(text[2..].join(" ").starts_with(expected[2]), "{text:?}");
+}

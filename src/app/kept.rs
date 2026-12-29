@@ -195,8 +195,7 @@ impl AppState {
         let server = self.tab_server(tab);
         let server = server.map_or("the server", |server| &server.name);
         let lines = warning_lines(warning, self.tab_label(tab), server);
-        let name = crate::ui::fit_cells(self.tab_label(tab), 30);
-        let short = short_warning(warning, &name, server);
+        let short = short_warning(warning, self.tab_label(tab), server);
         Modal::SaveConflict(conflict, lines.join("\n"), short)
     }
 }

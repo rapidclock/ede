@@ -3432,7 +3432,12 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 safe_lines(short.unwrap_or(text).split('\n'))
             }
             Some(Modal::DiscardKept(dialog)) => {
-                let lines = app.kept_question_text(dialog);
+                let mut lines = app.kept_question_text(dialog);
+                let rows = wrapped_rows(&lines.join("\n"), inner.width);
+                if rows > usize::from(inner.height) {
+                    // The question matters more than the end of a long name.
+                    lines[0] = fit_cells(&lines[0], inner.width);
+                }
                 safe_lines(lines.iter().map(String::as_str))
             }
             Some(Modal::TabDetails { .. }) => app.tab_details(),

@@ -659,6 +659,29 @@ fn a_session_says_which_edits_go_with_it() {
     two.close();
 }
 
+/// The same for edits that were kept so shortly before the question that this
+/// window has not heard of them.
+#[test]
+fn a_session_says_which_edits_were_just_kept() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    let mut one = setup.window();
+    one.open(&[&notes]);
+    let session = one.session();
+    let mut two = setup.window();
+    two.act(Action::SelectSession(session));
+    two.connect();
+    two.insert("other ");
+    one.lose(&setup);
+    one.insert("mine ");
+    assert_eq!(one.keep(), Ok(()));
+    one.close();
+    assert!(!two.has_kept());
+    let (_, kept, files) = two.survey(session);
+    assert_eq!((kept, files), (1, 1));
+    two.close();
+}
+
 /// Kept edits stay until their text is saved. A save of an older text that waited
 /// is not made after them, and one that was cut off can still arrive.
 #[test]
@@ -753,6 +776,96 @@ fn a_save_waits_on_when_nothing_is_kept() {
     }
 }
 
+/// When newer edits could not be kept, the older kept ones still end with the save
+/// that waited.
+#[test]
+fn a_failed_keep_leaves_older_kept_edits_as_they_were() {
+    use document::IoPoint;
+    let Some(setup) = Setup::new() else { return };
+    let faults = Arc::new(FailsAt::default());
+    for point in [IoPoint::Write, IoPoint::JournalWrite] {
+        let notes = kept(&setup, |_| ());
+        let mut window = setup.window_of(Options {
+            faults: Some(faults.clone()),
+            ..setup.options()
+        });
+        window.act(Action::SelectSession(window.other_session()));
+        window.connect();
+        window.lose(&setup);
+        window.insert("second ");
+        window.ask_to_save();
+        window.insert("third ");
+        faults.set(Some(point));
+        window.keep().unwrap_err();
+        faults.set(None);
+        assert!(setup.stored().contains(&"mine one\n".into()));
+        window.act(Action::CancelGuard);
+        window.come_back(&setup);
+        window.saved();
+        let saved = "second mine one\n";
+        assert_eq!(fs::read_to_string(&notes).unwrap(), saved);
+        assert_eq!(setup.stored(), [""; 0], "{point:?}");
+        assert!(window.is_modified() && !window.has_kept());
+        window.undo();
+        let session = window.session();
+        window.close_session(session);
+        window.close();
+    }
+}
+
+/// With the mark the server has another text than the one that the edits were
+/// made to. The user who has undone them and keeps that finds it again.
+#[test]
+fn undone_edits_are_kept_beside_a_changed_file() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = kept(&setup, theirs);
+    let mut window = setup.next_window();
+    window.connect();
+    window.lose(&setup);
+    window.undo();
+    assert!(!window.is_modified());
+    window.ask_to_save();
+    assert_eq!(window.keep(), Ok(()));
+    assert!(window.has_kept());
+    window.close();
+    setup.remote.server.come_back();
+
+    let mut window = setup.next_window();
+    window.connect();
+    assert_eq!(window.text(), "one\n");
+    let (conflict, _) = window.warned();
+    let result = window.result_of(Action::Overwrite(conflict));
+    assert_eq!(result, SaveResult::Saved);
+    assert_eq!(fs::read_to_string(&notes).unwrap(), "one\n");
+    assert_eq!(setup.stored(), [""; 0]);
+    window.close();
+}
+
+/// A save that was cut off turns out to have written the text that is being kept
+/// at that moment. Then nothing is left to keep.
+#[test]
+fn edits_that_arrive_while_they_are_kept_end() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    let mut window = setup.window();
+    window.open(&[&notes]);
+    window.insert("mine ");
+    cut_off(&mut window, &setup, Action::Save(None));
+    let quit = After::QuitTab(window.local.tab.screen.tab.unwrap());
+    window.act(Action::Guard(quit));
+    window.local.action(Action::KeepEdits(quit)).unwrap();
+    // The profile is slower than the server.
+    let keeping = window.local.keeping.take();
+    assert!(keeping.is_some());
+    window.come_back(&setup);
+    window.until("not known", |window| !window.is_modified());
+    window.local.keeping = keeping;
+    window.until("not kept", |window| window.local.keeping.is_none());
+    assert_eq!(setup.stored(), [""; 0]);
+    assert!(!window.has_kept());
+    window.close();
+}
+
 /// When the profile can not be written after a save, the user is told, and the
 /// kept edits go at the latest when ede is quit.
 #[test]
@@ -776,7 +889,8 @@ fn kept_edits_that_do_not_go_are_told() {
     });
     assert_eq!(setup.stored(), ["mine one\n", "one\n"]);
     faults.set(None);
-    window.local.end_kept_at_quit();
+    window.act(Action::FinishQuit);
+    window.until("does not end", |window| window.local.quit_ready);
     assert_eq!(setup.stored(), [""; 0]);
     window.close();
 }

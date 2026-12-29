@@ -80,7 +80,8 @@ struct Entry {
     before: Option<(u64, Stage)>,
     /// Nobody else tells how the login that goes on ends.
     is_told: bool,
-    /// How the last login ended that did not succeed.
+    /// How the last login ended, if it did not succeed. Nothing while another one
+    /// goes on, and after a disconnect.
     failure: Option<Arc<Down>>,
 }
 
@@ -485,6 +486,7 @@ impl Connections {
     fn start(&self, table: &mut Table, at: usize, by_user: bool) {
         let now = self.0.clock.now().0;
         let entry = &mut table.entries[at];
+        entry.failure = None;
         if let Some(loss) = &mut entry.loss {
             loss.schedule.begin();
         }
@@ -873,6 +875,7 @@ impl Hold {
             let was_there = matches!(entry.stage, Stage::LoggedIn(..));
             entry.before = None;
             entry.is_told = false;
+            entry.failure = None;
             // This ends `ssh`. A password that it is just about to remember is
             // not remembered any more, or is among those that are wiped.
             entry.stage = Stage::Lost(Rest::Disconnected);

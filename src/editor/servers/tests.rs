@@ -800,6 +800,48 @@ fn a_reconnect_beside_a_lost_session_ends() {
     window.close();
 }
 
+/// A Reconnect that the user ends with Disconnect says that, and not how an earlier
+/// login had ended.
+#[test]
+fn a_reconnect_tells_how_it_ended_itself() {
+    let Some(setup) = Setup::new() else { return };
+    let one = setup.remote.write("one.txt", b"one\n");
+    let two = setup.remote.write("two.txt", b"two\n");
+    let mut window = setup.window();
+    let here = window.session();
+    window.open(&[&one]);
+    let first = window.session();
+    window.act(Action::SelectSession(here));
+    window.open(&[&two]);
+    let second = window.session();
+    window.close();
+
+    let mut window = setup.window();
+    window.act(Action::SelectSession(first));
+    window.connect();
+    window.lose(&setup);
+    window.connections.hold(&web1()).reconnect();
+    window.until("no try failed", |window| {
+        window.connections.hold(&web1()).failure().is_some()
+    });
+    window.connections.hold(&web1()).disconnect();
+    assert!(window.connections.hold(&web1()).failure().is_none());
+    window.act(Action::Reconnect(first));
+    window.until("no try failed", |window| {
+        window.connections.hold(&web1()).failure().is_some()
+    });
+    setup.remote.server.come_back();
+    window.act(Action::SelectSession(second));
+    window.reconnect();
+    window.connections.hold(&web1()).disconnect();
+    window.until("no end", |window| {
+        !window.local.unconnected().unwrap().connects
+    });
+    let page = window.local.unconnected().unwrap();
+    assert_eq!(page.failure, ["disconnected by you"]);
+    window.close();
+}
+
 /// A session that is closed while it connects is not connected any more, and
 /// nothing is said about it.
 #[test]
