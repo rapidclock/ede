@@ -1612,6 +1612,7 @@ fn a_launch_with_the_files_of_a_server() {
             address: first.clone(),
             paths: paths.to_vec(),
             no_folder: None,
+            follows: false,
         });
         vec![address.clone()]
     });

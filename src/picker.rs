@@ -390,7 +390,7 @@ pub(crate) fn read(request: &Request, cancel: &Cancellation) -> io::Result<Outco
 fn read_there(at: &At, request: &Request) -> io::Result<Outcome> {
     let opens = match &request.operation {
         Operation::LogIn(_) => true,
-        Operation::Activate(_, mode) | Operation::Inspect { mode, .. } => *mode == Mode::Open,
+        Operation::Activate(_, mode) | Operation::Inspect { mode, .. } => !mode.destination(),
         _ => false,
     };
     match read_at(at, request)? {

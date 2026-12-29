@@ -736,7 +736,17 @@ impl Coordinator {
     /// Add a tab that is used at once: what it needs for that is reserved up
     /// front.
     pub(super) fn admit_tab(&mut self, path: Option<PathBuf>) -> Result<TabId, Error> {
-        let id = self.admit_tab_in_scope(path, self.session_scope(), self.session_server())?;
+        self.admit_awake_tab(path, self.session_scope(), self.session_server())
+    }
+
+    /// Add a tab to `scope` that is in use from now on.
+    pub(super) fn admit_awake_tab(
+        &mut self,
+        path: Option<PathBuf>,
+        scope: Option<crate::recovery::Id>,
+        server: Option<Arc<Server>>,
+    ) -> Result<TabId, Error> {
+        let id = self.admit_tab_in_scope(path, scope, server)?;
         if let Err(error) = self.charge_in_use(id) {
             self.remove_tab(id)?;
             return Err(error);

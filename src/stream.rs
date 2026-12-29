@@ -61,6 +61,8 @@ pub(crate) struct OnServer {
     pub paths: Vec<PathBuf>,
     /// Why a path can not be a folder, which only the server knows about.
     pub no_folder: Option<&'static str>,
+    /// Whether the only path is a file to follow.
+    pub follows: bool,
 }
 
 /// The folder that a login starts in, as a path that a server takes. The path

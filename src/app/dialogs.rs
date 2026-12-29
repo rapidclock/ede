@@ -279,8 +279,9 @@ impl AppState {
         // What a session on a server saves goes to that server. The tab can be
         // in another session than the one on screen, as when ede quits.
         let saves = matches!(mode, picker::Mode::Save | picker::Mode::SaveRemote);
+        let is_kept_there = saves || mode == picker::Mode::Export;
         let tab_or_shown = tab.or(self.screen.tab);
-        let place = saves.then(|| self.place_of(tab_or_shown)).flatten();
+        let place = is_kept_there.then(|| self.place_of(tab_or_shown)).flatten();
         // A folder session saves into its folder; the picker can browse anywhere.
         let root = saves.then(|| self.folder_save_root(tab_or_shown)).flatten();
         let directory = if let Some(root) = root {
@@ -400,12 +401,12 @@ impl AppState {
         let path = match dialog.deferred.take()? {
             Ok(picker::Outcome::LoggedIn) => return None,
             Ok(picker::Outcome::Remote(path, leads_to)) => {
-                let hold = dialog.place.hold()?.clone();
+                let (hold, mode) = (dialog.place.hold()?.clone(), dialog.mode);
                 if self.picker_path_busy(&path) {
                     self.report_busy_picker_path(&path);
                     return None;
                 }
-                return self.open_on(hold, path, leads_to);
+                return self.open_on(hold, path, leads_to, mode);
             }
             Ok(picker::Outcome::Page { page, enter }) => {
                 dialog.accept(page, enter);

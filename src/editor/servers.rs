@@ -107,6 +107,8 @@ struct Look {
     paths: Vec<PathBuf>,
     /// Why a folder is not opened, if it is not.
     no_folder: Option<&'static str>,
+    /// Whether the file is followed.
+    follows: bool,
     /// Begins once the server is there. The result tells what each path is.
     task: Option<Task<Vec<Result<Found, Error>>>>,
     /// The session that the launch has made for them.
@@ -447,6 +449,7 @@ impl Coordinator {
             hold,
             paths: files.paths,
             no_folder: files.no_folder,
+            follows: files.follows,
             task: None,
             made: Made {
                 session,
@@ -577,7 +580,11 @@ impl Coordinator {
         found: Result<Vec<Result<Found, Error>>, Error>,
     ) -> Result<(), Error> {
         let Look {
-            hold, paths, made, ..
+            hold,
+            paths,
+            follows,
+            made,
+            ..
         } = look;
         let server = hold.server();
         let found = match found {
@@ -595,9 +602,10 @@ impl Coordinator {
         }
         let mut first = None;
         for (path, found) in paths.into_iter().zip(found) {
-            let mut made = Some(made);
+            let mut into = Some(made);
             let opened = match found {
-                Ok(Found::File(leads_to)) => self.open_on(server, &path, &leads_to, &mut made),
+                Ok(Found::File(_)) if follows => self.follow_found(&hold, &path, made),
+                Ok(Found::File(leads_to)) => self.open_on(server, &path, &leads_to, &mut into),
                 Ok(Found::Folder(_)) => Err(Error::UnsupportedType),
                 Err(error) => Err(error),
             };
@@ -613,10 +621,11 @@ impl Coordinator {
         };
         if self.is_elsewhere(made) {
             let label = self.tabs.with_id(first).map(|tab| tab.label.clone());
-            let name = &server.name;
+            let does = if follows { "followed" } else { "open" };
             self.event(Event::Notice(format!(
-                "{} is open in its Session on {name}",
-                label.as_deref().unwrap_or_default()
+                "{} is {does} in its Session on {}",
+                label.as_deref().unwrap_or_default(),
+                server.name
             )));
             return Ok(());
         }
@@ -759,11 +768,60 @@ impl Coordinator {
         let before = self.session_scope();
         self.create_and_attach(String::new(), None, None)?;
         let made = self.session_scope().map(|session| Made { session, before });
-        let followed = self.add_stream(source, true);
-        if followed.is_err() {
-            self.leave_made(made)?;
+        self.follow_in(source, made)
+    }
+
+    /// Follow the file `path` of a server: in the session on screen when that is
+    /// on the same server, and otherwise in a new one.
+    pub(super) fn follow_there(&mut self, hold: Hold, path: &Path) -> Result<(), Error> {
+        let server = hold.server().clone();
+        self.servers.keep(hold.clone());
+        let source = crate::stream::Source::FollowOnServer(hold, path.to_owned());
+        let here = self.session_server();
+        if here.is_some_and(|here| here.has_same_login(&server)) {
+            return self.follow_in(source, None);
         }
-        followed
+        let before = self.session_scope();
+        if let Err(error) = self.create_and_attach(String::new(), None, Some(server.clone())) {
+            self.release_servers();
+            return Err(error);
+        }
+        let made = self.session_scope().map(|session| Made { session, before });
+        self.follow_in(source, made)?;
+        self.event(Event::Notice(format!(
+            "Following {} in a new Session on {}",
+            session::path_label(path),
+            server.name
+        )));
+        Ok(())
+    }
+
+    /// Follow a file in the session on screen, which was `made` for it, or was
+    /// there. It goes away again when the file can not be followed.
+    fn follow_in(
+        &mut self,
+        source: crate::stream::Source,
+        made: Option<Made>,
+    ) -> Result<(), Error> {
+        if let Err(error) = self.add_stream(source, true) {
+            self.leave_made(made)?;
+            self.release_servers();
+            return Err(error);
+        }
+        let tab = TabId(self.next_tab);
+        self.servers.new.push(NewTab { tab, made });
+        Ok(())
+    }
+
+    /// Follow the file of a launch in the session that was `made` for it, which
+    /// need not be on screen any more.
+    fn follow_found(&mut self, hold: &Hold, path: &Path, made: Made) -> Result<TabId, Error> {
+        let source = crate::stream::Source::FollowOnServer(hold.clone(), path.to_owned());
+        let server = Arc::new(hold.server().clone());
+        let tab = self.add_stream_in(source, Some(made.session), Some(server))?;
+        let made = Some(made);
+        self.servers.new.push(NewTab { tab, made });
+        Ok(tab)
     }
 
     /// Go back from a session that was made for files of which none opened, and
@@ -1054,7 +1112,11 @@ fn find(
 }
 
 /// `Open NAME on SERVER: REASON`
-pub(super) fn server_error_message(server: &Server, path: &Path, error: &Error) -> String {
+pub(super) fn server_error_message(
+    server: &Server,
+    path: &Path,
+    error: &dyn std::fmt::Display,
+) -> String {
     format!(
         "Open {} on {}: {error}",
         session::path_label(path),

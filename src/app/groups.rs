@@ -1784,7 +1784,7 @@ pub(crate) mod tests {
             }
 
             let app = close(tabs, kept, |app| {
-                assert!(app.open_remote().is_none());
+                assert!(app.open_remote(picker::Mode::Open).is_none());
                 app.edit_field(FieldEdit::Text("mine".into()));
             });
             assert!(

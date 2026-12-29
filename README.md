@@ -1424,6 +1424,7 @@ that a command starts unbound and is available when its surface permits it.
 | `global` | `focus_folder_panel` | Ctrl+T |
 | `global` | `folder_options` | — |
 | `global` | `follow_file` | — |
+| `global` | `follow_remote_file` | — |
 | `global` | `go_to` | Ctrl+G |
 | `global` | `help` | F1 |
 | `global` | `language` | — |

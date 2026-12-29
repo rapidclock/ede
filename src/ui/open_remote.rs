@@ -27,6 +27,7 @@ const GAP: u16 = 3;
 
 /// What the first line says while there is nothing else to say.
 const HELP: &str = "Pick an SSH server, or type an ssh:// or http(s):// address below";
+const HELP_FOLLOW: &str = "Pick an SSH server, or type an ssh:// address below";
 const NO_SERVERS: &str = "No SSH servers yet. Add one in Settings > SSH, or type an address below.";
 const READING: &str = "Reading ~/.ssh/config…";
 
@@ -91,11 +92,11 @@ impl LayoutSnapshot {
             Control::PathField,
             Rect::new(inner.x + label, inner.y, inner.width - label, 1),
         );
-        let group = [
-            button(Control::PickerOpen),
-            button(Control::PickerOpenFolder),
-            button(Control::PathCancel),
-        ];
+        let open = (Control::PickerOpen, dialog.mode.label().width() as u16 + 2);
+        let mut group = vec![open, button(Control::PathCancel)];
+        if !dialog.follows() {
+            group.insert(1, button(Control::PickerOpenFolder));
+        }
         let (buttons, _) = dialog_buttons(inner, bottom, None, &group);
         for (control, area) in buttons {
             self.add(control, area);
@@ -120,7 +121,8 @@ pub(super) fn render(
     } else if let Some(text) = dialog.opens_home() {
         (safe(&text), Style::new())
     } else {
-        (HELP.into(), DIM)
+        let help = if dialog.follows() { HELP_FOLLOW } else { HELP };
+        (help.into(), DIM)
     };
     let pad = padding(overlay);
     let first = Rect {
@@ -146,7 +148,7 @@ pub(super) fn render(
         frame.render_widget(Paragraph::new(ADDRESS), label);
         let focused = app.focus == Some(Control::PathField);
         render_text_field(frame, &dialog.address, focused, area, |_, _| Style::new());
-        if is_http(dialog.address.text.trim()) {
+        if is_http(dialog.address.text.trim()) && !dialog.follows() {
             let left = layout.target_area(Control::PickerOpen);
             let width = left.map_or(0, |button| button.x.saturating_sub(inner.x + 1));
             let below = Rect::new(inner.x, area.y + 1, width, 1);
