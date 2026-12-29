@@ -908,7 +908,7 @@ mod tests {
         tree.write("a", "needle");
         tree.write("b", "needle");
         symlink("a", tree.folder.join("l")).unwrap();
-        let part = |files: &[&str]| (some(files), Picked::Part);
+        let part = |files: &[&str]| (some(files), Picked::Part, 0);
         for (program, does, expected) in [
             // `grep` is killed, for files and for links.
             ("grep", "case $* in */b*) kill -9 $$;; esac", part(&["l"])),
@@ -930,17 +930,20 @@ mod tests {
                 "case $1 in -L) kill -9 $$;; esac",
                 part(&["a", "b"]),
             ),
-            // One that has only met something that it may not read goes on.
+            // One that has only met something that it may not read goes on. Two
+            // walks can come to the same file.
             (
                 "grep",
-                "echo 'grep: /x/./y: Permission denied' >&2",
-                (some(&["a", "b", "l"]), Picked::All),
+                "printf 'grep: %s: Permission denied\\n' /x/./y/z /x/y/./z /x/./y/w >&2",
+                (some(&["a", "b", "l"]), Picked::All, 2),
             ),
         ] {
             let script = format!("#!/bin/sh\n{does}\nexec /usr/bin/{program} \"$@\"\n");
             let path = format!("programs/{program}");
             tree.shell.fixture.program(&path, &script);
-            assert_eq!(tree.pick("needle", true), expected, "{does}");
+            let mut picker = tree.picker("needle", true, false).unwrap();
+            let (files, _, picked, unread) = tree.walk(&mut picker, &[""]);
+            assert_eq!((files, picked, unread), expected, "{does}");
             fs::remove_file(tree.shell.fixture.root().join(path)).unwrap();
         }
     }

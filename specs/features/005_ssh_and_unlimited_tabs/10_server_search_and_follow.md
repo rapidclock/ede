@@ -366,7 +366,11 @@ something else. No approved rule and no decision of the user is changed.
   `/sys` (4,096), are read to their end, as locally.
 - **The end of a command** has to reach the programs that the programs of
   the command have started. The script of stage 06 now goes down level by
-  level.
+  level and stops each program. They go on from the bottom up: the command
+  itself ends the script, and what is still stopped then would stay.
+- **Paths that the programs do not know.** The file transfer of some servers
+  shows other paths than their programs see. When the opened folder is not
+  there for `sh`, ede reads the files itself.
 - **Replace All.** Not connected at the start, it works on the Tabs, and
   the confirmation says that the files were not searched. When the
   connection drops during the count, it is refused as after a search that
@@ -410,6 +414,30 @@ something else. No approved rule and no decision of the user is changed.
 - **What can not be noticed.** A file that is at the path for less than the
   second between two looks is not seen. Of a file that was empty when the
   connection dropped, nothing tells whether it was replaced.
+
+### After the reviews
+
+Two separate reviews found these faults. Each one is fixed, with tests, and
+the body above says how it is now.
+
+- **Folders with links to each other** were walked once for every way that
+  leads there, and files were missing in the results.
+- **A `grep` that was killed or ran out of memory** left a list that
+  counted as whole.
+- **A connection that ended before the first name came** was told as an
+  early end, and not as `not connected`.
+- **A log that was replaced twice in a row** lost the file in between, and
+  one that was empty and then replaced lost what it got last.
+- **A new file of the same length and second** went unnoticed.
+- **Export Retained Copy** could take the name of the log while the log was
+  missing for a moment, and **Save Copy to This Computer** refused the same
+  path here.
+- Smaller ones: files of an untrue size, output without an end, a wrong
+  text after Replace All without a connection, a link to a device counted as
+  unreadable.
+
+Two more came to light while these were fixed: a query with `{}` found
+nothing, and a cancelled command could leave stopped programs on the server.
 
 ### Three tests that failed on the user's Mac
 
