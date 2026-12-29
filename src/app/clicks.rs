@@ -94,6 +94,7 @@ impl AppState {
             // The wheel or another button.
             _ => {
                 self.last_press = None;
+                self.folder_forget_first_press();
                 return false;
             }
         }
@@ -149,6 +150,7 @@ impl AppState {
         };
         if !by_itself {
             self.last_press = None;
+            self.folder_forget_first_press();
         }
     }
 

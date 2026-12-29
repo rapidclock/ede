@@ -470,6 +470,12 @@ What a fifth review found in the changes after the fourth:
   removed `Waiting for web1…`. That text also came when ede was not connected
   and did not try to be.
 
+A sixth review of those last changes found nothing of weight. Space and Enter in
+what was left of a name opened the selected file once the tree had the keyboard,
+a key or the wheel between two presses did not end the double-click, and in a
+tree that was scrolled to its end the second press did nothing. All three are
+corrected.
+
 On a Mac a test made a file whose group is not one of the user's, and so without
 the bit that it was about. The test now makes sure of the bit, and of the group.
 
@@ -605,6 +611,8 @@ For what was changed after the reviews:
 | A lost connection is not told once the panel is gone | `an_answer_is_told_after_the_user_was_elsewhere` |
 | The document gets the keyboard when the name field goes away | `letters_for_a_name_that_is_gone_change_no_text` |
 | The second press of a double-click is for what is under the pointer | `a_double_click_below_a_new_name_opens_what_is_there` |
+| Space or Enter opens a file when the name field has just gone away | `letters_for_a_name_that_is_gone_change_no_text` |
+| A key or the wheel does not end that double-click; it counts only when the row has another number | `the_second_press_after_a_name_is_for_the_same_entry` |
 | A rename that the user did not wait for is not told | `a_late_answer_does_not_take_the_keyboard`, `keys_in_a_name_that_waits` |
 | Down stays in a name that waits, or Enter says nothing | `keys_in_a_name_that_waits` |
 | The context menu says nothing, or `Waiting for web1…` without a connection | `the_panel_says_what_it_waits_for` |

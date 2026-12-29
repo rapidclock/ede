@@ -265,8 +265,8 @@ struct Press {
     /// The line on screen.
     line: u16,
     at: Instant,
-    /// It also closed the name field, and the rows below that moved up.
-    moves_rows: bool,
+    /// It also closed the name field, and the rows can have moved.
+    ends_name: bool,
 }
 
 /// The server that has the opened folder of a panel.
@@ -345,6 +345,10 @@ pub(crate) struct Panel {
     pub(crate) dragging: bool,
     /// The inline name field, while one is open.
     pub(crate) edit: Option<Edit>,
+    /// The field went away under the user, and the tree has the keyboard now.
+    /// Until the user does something in the tree, Space and the next Enter are
+    /// the rest of the name.
+    pub(crate) name_is_gone: bool,
     /// The last request id used, and the outstanding request. Ids go on
     /// from the window's previous panel (`AppState::folder_requests`), so
     /// a late answer to that panel's request never matches one of this
@@ -446,6 +450,7 @@ impl Panel {
             click: None,
             dragging: false,
             edit: None,
+            name_is_gone: false,
             requests: 0,
             sent: None,
             sent_at: None,
@@ -1006,8 +1011,14 @@ impl Panel {
         self.keep_visible();
     }
 
+    /// Whether an Enter is that of a name whose field is gone. It is so once.
+    fn takes_end_of_name(&mut self) -> bool {
+        std::mem::take(&mut self.name_is_gone)
+    }
+
     /// Select row `index` and scroll it into view.
     pub(crate) fn select(&mut self, index: usize) {
+        self.name_is_gone = false;
         self.wanted = None;
         let rows = self.tree.rows();
         let index = index.min(rows.len().saturating_sub(1));
@@ -2730,7 +2741,11 @@ impl AppState {
                 Some(None)
             }
             Command::Activate | Command::Newline => Some(match self.focus {
-                Some(Control::FolderTree | Control::FolderRow(_)) => self.folder_activate(),
+                Some(Control::FolderTree | Control::FolderRow(_)) => {
+                    // The one that was to end the name opens nothing.
+                    let ends_name = self.folder.as_mut().is_some_and(Panel::takes_end_of_name);
+                    (!ends_name).then(|| self.folder_activate()).flatten()
+                }
                 Some(Control::FolderOptions) => {
                     self.open_folder_options();
                     None
@@ -2959,7 +2974,7 @@ impl AppState {
         layout: &LayoutSnapshot,
     ) -> Option<Control> {
         let panel = self.folder.as_ref()?;
-        let press = panel.click.as_ref().filter(|press| press.moves_rows)?;
+        let press = panel.click.as_ref().filter(|press| press.ends_name)?;
         let is_second = mouse.kind == MouseEventKind::Down(MouseButton::Left)
             && self.modal.is_none()
             && !self.help
@@ -2971,6 +2986,13 @@ impl AppState {
             );
         let entry = press.entry.as_deref().filter(|_| is_second)?;
         panel.tree.index_of(entry).map(Control::FolderRow)
+    }
+
+    /// Something came after that press, and the next one stands for itself.
+    pub(super) fn folder_forget_first_press(&mut self) {
+        if let Some(press) = self.folder.as_mut().and_then(|panel| panel.click.as_mut()) {
+            press.ends_name = false;
+        }
     }
 
     /// Pointer input over the panel: rows, the divider and the wheel.
@@ -2993,7 +3015,7 @@ impl AppState {
             .folder
             .as_mut()
             .is_some_and(|panel| std::mem::take(&mut panel.dragging));
-        let mut moves_rows = false;
+        let mut ends_name = false;
         let geometry = layout.folder.as_ref()?;
         if ended && mouse.kind == MouseEventKind::Up(MouseButton::Left) {
             self.dirty = true;
@@ -3083,7 +3105,7 @@ impl AppState {
                     self.dirty = true;
                     return Some(intent);
                 }
-                moves_rows = hit != moved;
+                ends_name = true;
                 hit = moved;
             }
             _ => {}
@@ -3185,7 +3207,7 @@ impl AppState {
                     entry,
                     line: mouse.row,
                     at: now,
-                    moves_rows,
+                    ends_name,
                 });
                 Some(None)
             }
@@ -4401,6 +4423,77 @@ mod tests {
             matches!(&intent, Some(Intent::Editor(Action::Open(path))) if *path == root.path().join("docs/child.txt")),
             "{intent:?}"
         );
+    }
+
+    /// The first press of a double-click closes the name field, and the rows
+    /// move. The second one is for the same entry, unless a key or the wheel came
+    /// between them: then it is for what is under the pointer.
+    #[test]
+    fn the_second_press_after_a_name_is_for_the_same_entry() {
+        let root = tempfile::tempdir().unwrap();
+        for at in 0..30 {
+            fs::write(root.path().join(format!("f{at:02}")), "x").unwrap();
+        }
+        let opened = |intent: Option<Intent>| match intent {
+            Some(Intent::Editor(Action::Open(path))) => {
+                Some(path.file_name().unwrap().to_str().unwrap().to_owned())
+            }
+            _ => None,
+        };
+        for (between, expected) in [
+            ("nothing", (Some("f02"), "f02")),
+            ("a key", (None, "f03")),
+            ("the wheel", (None, "f06")),
+        ] {
+            let mut app = folder_app(root.path(), None);
+            select_entry(&mut app, "f00");
+            let (layout, _) = frame(&mut app, 80, 12);
+            app.input(Input::Command(Command::NewFolderFile), &layout);
+            let (layout, _) = frame(&mut app, 80, 12);
+            let y = row_y(&layout, 3);
+            assert!(press(&mut app, &layout, 4, y).is_none());
+            assert_eq!(selected(&app), "f02");
+            let (layout, _) = frame(&mut app, 80, 12);
+            match between {
+                "a key" => drop(key(&mut app, &layout, KeyCode::Down, KeyModifiers::NONE)),
+                "the wheel" => drop(mouse(&mut app, &layout, MouseEventKind::ScrollDown, 4, y)),
+                _ => {}
+            }
+            let (layout, _) = frame(&mut app, 80, 12);
+            let second = opened(press(&mut app, &layout, 4, y));
+            let (opens, selects) = expected;
+            assert_eq!(second.as_deref(), opens, "{between}");
+            assert_eq!(selected(&app), selects, "{between}");
+        }
+
+        // The tree is at its end, and the field below the press: the rows above
+        // it move down.
+        fs::create_dir(root.path().join("z")).unwrap();
+        for at in 0..30 {
+            fs::create_dir(root.path().join(format!("d{at:02}"))).unwrap();
+            fs::remove_file(root.path().join(format!("f{at:02}"))).unwrap();
+        }
+        let mut app = folder_app(root.path(), None);
+        select_entry(&mut app, "z");
+        let (layout, _) = frame(&mut app, 80, 12);
+        app.input(Input::Command(Command::NewFolderFile), &layout);
+        settle(&mut app);
+        let _ = frame(&mut app, 80, 12);
+        app.folder.as_mut().unwrap().scroll(true, 40);
+        let (layout, _) = frame(&mut app, 80, 12);
+        let y = row_y(&layout, 27);
+        let is_open = |app: &AppState| {
+            let row = &app.folder.as_ref().unwrap().tree.rows()[27];
+            assert_eq!(row.label(), "d27");
+            matches!(row.kind, RowKind::Entry { expanded, .. } if expanded)
+        };
+        let x = layout.folder.unwrap().tree.x + 4;
+        assert!(press(&mut app, &layout, x, y).is_none());
+        let (layout, _) = frame(&mut app, 80, 12);
+        assert_ne!(row_y(&layout, 27), y);
+        assert!(!is_open(&app));
+        press(&mut app, &layout, x, y);
+        assert!(is_open(&app));
     }
 
     /// A press that the terminal left out is known only when the button is up

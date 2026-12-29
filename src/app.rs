@@ -1043,6 +1043,11 @@ impl AppState {
                     !geometry.collapsed && panel.edit_in_view(usize::from(geometry.tree.height))
                 })
             });
+        if self.focus != Some(Control::FolderTree)
+            && let Some(panel) = &mut self.folder
+        {
+            panel.name_is_gone = false;
+        }
         if !naming && !self.focus.is_some_and(|focus| layout.contains(focus)) {
             if layout.search_bounds().is_some()
                 && matches!(
@@ -1053,9 +1058,11 @@ impl AppState {
                 self.search_focus(0);
             } else if self.focus == Some(Control::FolderName)
                 && layout.contains(Control::FolderTree)
+                && let Some(panel) = &mut self.folder
             {
                 // The name field is gone: what it was for is, or a dialog closed
-                // it. Letters for it may not go into the document.
+                // it. The rest of the name may not go into the document.
+                panel.name_is_gone = true;
                 self.focus = Some(Control::FolderTree);
             } else {
                 self.focus = if layout.contains(Control::Content) {
@@ -2281,6 +2288,12 @@ impl AppState {
                     } else if self.focus_tabs_filter() {
                         self.edit_field(FieldEdit::Text(text));
                     }
+                    return None;
+                }
+                if text == " "
+                    && self.focus == Some(Control::FolderTree)
+                    && self.folder.as_ref().is_some_and(|panel| panel.name_is_gone)
+                {
                     return None;
                 }
                 // Space activates a focused workspace control, like Enter.

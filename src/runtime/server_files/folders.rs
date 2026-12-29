@@ -1049,13 +1049,17 @@ fn letters_for_a_name_that_is_gone_change_no_text() {
     ede.click_row("notes.txt", 2);
     ede.sees("Opened notes.txt from web1");
     ede.has_loaded();
-    let is_unchanged = |ede: &mut Program| {
+    // The next Enter is the user's own again.
+    let is_unchanged = |ede: &mut Program, end: &[KeyCode]| {
         ede.write("xyz");
+        end.iter().for_each(|code| ede.press(*code));
         ede.press(KeyCode::Backspace);
         let lines = ede.lines();
         assert!(!lines[0].contains('*'), "{}", ede.screen());
+        assert!(!lines[0].contains("a.txt"), "{}", ede.screen());
         assert!(!ede.screen().contains("xy"), "{}", ede.screen());
     };
+    let rest = [KeyCode::Char(' '), KeyCode::Char(' '), KeyCode::Enter];
 
     for is_sent in [false, true] {
         for command in [Command::Help, Command::Sessions, Command::FolderOptions] {
@@ -1069,7 +1073,7 @@ fn letters_for_a_name_that_is_gone_change_no_text() {
             ede.command(command);
             ede.press(KeyCode::Esc);
             ede.has_closed();
-            is_unchanged(&mut ede);
+            is_unchanged(&mut ede, &rest);
             if is_sent {
                 desk.signal(Signal::SIGCONT);
                 ede.sees("a.txt already exists");
@@ -1094,13 +1098,17 @@ fn letters_for_a_name_that_is_gone_change_no_text() {
     ede.command(Command::RenameFolderEntry);
     ede.name_it("z.txt");
     ede.sees_tree(&["- notes.txt", "- z.txt"]);
-    is_unchanged(&mut ede);
+    is_unchanged(&mut ede, &rest);
     go.send(()).unwrap();
     ede.sees("Renamed a.txt to z.txt on web1");
-    is_unchanged(&mut ede);
+    is_unchanged(&mut ede, &[]);
     ede.command(Command::DeleteFolderEntry);
     ede.sees("[Delete]");
     assert_eq!(ede.head().1, "Delete the file z.txt?");
+    ede.press(KeyCode::Esc);
+    ede.has_closed();
+    ede.press(KeyCode::Enter);
+    ede.sees("Opened z.txt from web1");
 }
 
 /// The server renames an entry, and the connection ends with its answer. What
