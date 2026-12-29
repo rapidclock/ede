@@ -824,13 +824,8 @@ fn a_reconnect_tells_how_it_ended_itself() {
     window.until("no try failed", |window| {
         window.connections.hold(&web1()).failure().is_some()
     });
+    window.come_back(&setup);
     window.connections.hold(&web1()).disconnect();
-    assert!(window.connections.hold(&web1()).failure().is_none());
-    window.act(Action::Reconnect(first));
-    window.until("no try failed", |window| {
-        window.connections.hold(&web1()).failure().is_some()
-    });
-    setup.remote.server.come_back();
     window.act(Action::SelectSession(second));
     window.reconnect();
     window.connections.hold(&web1()).disconnect();

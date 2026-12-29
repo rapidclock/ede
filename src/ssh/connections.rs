@@ -80,8 +80,8 @@ struct Entry {
     before: Option<(u64, Stage)>,
     /// Nobody else tells how the login that goes on ends.
     is_told: bool,
-    /// How the last login ended, if it did not succeed. Nothing while another one
-    /// goes on, and after a disconnect.
+    /// How the last login ended, if it did not succeed. Nothing once another one
+    /// has begun.
     failure: Option<Arc<Down>>,
 }
 
@@ -875,7 +875,6 @@ impl Hold {
             let was_there = matches!(entry.stage, Stage::LoggedIn(..));
             entry.before = None;
             entry.is_told = false;
-            entry.failure = None;
             // This ends `ssh`. A password that it is just about to remember is
             // not remembered any more, or is among those that are wiped.
             entry.stage = Stage::Lost(Rest::Disconnected);

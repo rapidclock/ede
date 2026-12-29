@@ -291,7 +291,8 @@ still leads where it led, and ede has read the file in full:
   this order.
 - In a terminal of fewer than 12 rows the dialog uses every row. Where the
   text has no room it is shorter: `NAME changed on web1. Overwrite loses
-  that change.` and `Now: 1,204 bytes, changed 2026-12-24 11:02.`
+  that change.` and `Now: 1,204 bytes, changed 2026-12-24 11:02.` Long names
+  are cut there.
 - **Keep Editing** closes the dialog and changes nothing. **Open Saved
   Version** and **Save As** are those of
   [stage 07](07_server_files.md#conflicts).
@@ -617,6 +618,19 @@ was seen to fail without the fix. The body above says how it is now.
   see; a Session closed while it connected was told as reconnected. Two
   lines of code that keep the mark had no test.
 
+A second look at these fixes found more:
+
+- **Keep Edits kept nothing and did not say so** when the edits had been undone
+  in a Tab with the mark. Its text is unmodified then, and the server still has
+  another one. Now it is stored, and Save asks after the next start.
+- **Close Session did not count the edits that another window had kept within the
+  last quarter of a second**, when the file had unsaved changes here too.
+- When newer edits could not be kept, older kept ones outlasted a later save, and
+  came back over it as unsaved. Each stored text now has its own end.
+- A Reconnect that the user ended with Disconnect could give the reason of an
+  earlier failure. In a terminal of 40 by 8, long names of the file and of the
+  server left no room for the question.
+
 ## Validation record
 
 Status: implemented on `stage/quit_and_reopen` at `0.5.0-dev.11`, based on
@@ -714,6 +728,22 @@ After the reviews, 17 more were planted in the fixes:
 | The dialog is cut in a small terminal | `the_warning_before_a_changed_file_is_replaced` |
 | An HTTP(S) address opens in a waiting Session | `each_session_waits_for_its_own_reconnect` |
 
-Of the first list, two were not noticed at first. The order of the row and the stored
-files was only checked for the files themselves, not for their names in the
-folder, and nothing pressed Save Copy in the menu. Both tests are there now.
+And in the fixes of the second look:
+
+| Fault | Test that failed |
+| --- | --- |
+| Undone edits are not kept beside a changed file | `undone_edits_are_kept_beside_a_changed_file` |
+| Kept edits stay when a save has written them meanwhile | `edits_that_arrive_while_they_are_kept_end` |
+| Older kept edits outlast a save after a Keep that failed | `a_failed_keep_leaves_older_kept_edits_as_they_were` |
+| Nothing is tried again when ede really quits | `kept_edits_that_do_not_go_are_told` |
+| Close Session counts from what this window knows | `a_session_says_which_edits_were_just_kept` |
+| An earlier failure stays after a new login | `a_reconnect_tells_how_it_ended_itself` |
+| Long names are not shortened: in one dialog, in the other | `long_names_leave_room_for_the_question` |
+
+Two more changed nothing that a test could see: when texts that have ended stay
+in the window's own list, and when a text of which the user was told that it is
+not kept ends with the others.
+
+Of the first list, two were not noticed at first. The order of the row and the
+stored files was only checked for the files themselves, not for their names in
+the folder, and nothing pressed Save Copy in the menu. Both tests are there now.
