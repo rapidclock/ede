@@ -67,7 +67,7 @@ pub(crate) enum NewTab {
 /// A separately synchronized immutable object that can be installed after admission.
 pub(crate) struct ScratchCheckpoint {
     staged: tempfile::NamedTempFile,
-    object: Id,
+    pub(super) object: Id,
     pub(super) len: u64,
     pub(super) format: crate::document::Format,
     /// CRC-32 of the whole file.
@@ -164,18 +164,18 @@ pub(crate) enum TabChange {
         object: ScratchCheckpoint,
         details: RemoteDetails,
     },
-    /// Keep edits to a file on a server on the row, which has those that this
-    /// Instance has `restored` or none. Its membership is unchanged, as the
+    /// Keep edits to a file on a server on the row, in the place of those that
+    /// this Instance has in its `own` text. Its membership is unchanged, as the
     /// file is.
     Keep {
         at: TabAuthority,
         edits: Box<KeptCheckpoint>,
-        restored: Option<KeptId>,
+        own: Vec<KeptId>,
     },
-    /// The kept edits of the row with this identity are saved or discarded.
+    /// These kept edits are saved or discarded. The row has one of them.
     EndKept {
         at: TabAuthority,
-        ended: KeptId,
+        ended: Vec<KeptId>,
     },
 }
 
@@ -720,9 +720,9 @@ impl Registry {
             TabChange::Keep {
                 at,
                 edits,
-                restored,
+                own,
             } => {
-                let tab = self.with_kept(rows, at, *edits, restored)?;
+                let tab = self.with_kept(rows, at, *edits, &own)?;
                 (
                     None,
                     Some(TabUpdate {
@@ -732,7 +732,7 @@ impl Registry {
                 )
             }
             TabChange::EndKept { at, ended } => {
-                let tab = Self::without_kept(rows, at, ended)?;
+                let tab = Self::without_kept(rows, at, &ended)?;
                 (
                     None,
                     Some(TabUpdate {

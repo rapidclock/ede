@@ -8,7 +8,7 @@
 //! save asks before it replaces that ([`Coordinator::overwrite`]).
 //!
 //! The row has them until they are saved or discarded by a window that has them
-//! in its own text ([`TabState::restored`]).
+//! in its own text ([`TabState::own_kept`]).
 
 use super::{session::TabState, *};
 use crate::{
@@ -23,6 +23,9 @@ use crate::{
     text::safe,
 };
 use std::{io, time::UNIX_EPOCH};
+
+/// How long to wait before kept edits that are over are taken off their row again.
+const RETRY: Duration = Duration::from_secs(1);
 
 /// Edits on their way into the profile. When they are there, the quit goes on.
 /// Dropping it cancels the work.
@@ -110,9 +113,10 @@ impl Coordinator {
     /// Whether the row of tab `id` has kept edits that this window has not got in
     /// its own text.
     fn has_other_kept(&self, id: TabId) -> bool {
-        let kept = self.kept_on_row(id);
-        let state = self.state(id);
-        kept.is_some() && state.is_none_or(|state| state.restored != kept)
+        self.kept_on_row(id).is_some_and(|kept| {
+            let state = self.state(id);
+            state.is_none_or(|state| !state.own_kept.contains(&kept))
+        })
     }
 
     /// Which kept edits the row of tab `id` has.
@@ -196,6 +200,7 @@ impl Coordinator {
 
     /// Put texts that are stored on their row, and go on with the quit.
     pub(super) fn poll_keeping(&mut self) -> bool {
+        self.poll_ending_kept();
         let is_done = |keeping: &mut Keeping| {
             let worker = keeping.worker.as_ref();
             worker.is_none_or(JoinHandle::is_finished)
@@ -218,23 +223,27 @@ impl Coordinator {
     fn publish_kept(&mut self, id: TabId, edits: KeptCheckpoint) -> io::Result<()> {
         let closed = || io::Error::other("the tab is closed");
         let at = self.kept_authority(id).ok_or_else(closed)?;
-        let restored = self.state(id).ok_or_else(closed)?.restored;
+        let own = self.state(id).ok_or_else(closed)?.own_kept.clone();
         let profile = self.shared.as_ref().ok_or_else(closed)?.profile();
+        let kept = edits.id();
         let change = TabChange::Keep {
             at,
             edits: Box::new(edits),
-            restored,
+            own,
         };
-        let (row, unconfirmed) =
-            profile.call(move |registry| transact_tab_made(registry, change))?;
-        let kept = row.kind.kept().map(|kept| kept.id());
-        self.adopt_row(id, row);
+        let made = profile.call(move |registry| transact_tab_made(registry, change));
+        // After an error the row can have them nevertheless.
         if let Some(state) = self.state_mut(id) {
-            state.restored = kept;
+            if made.is_ok() {
+                state.own_kept.clear();
+            }
+            state.own_kept.push(kept);
             state.kept_is_over = false;
         }
-        // The row has them, but a crash of the computer could undo that. To quit
-        // now would leave them nowhere else.
+        let (row, unconfirmed) = made?;
+        self.adopt_row(id, row);
+        // A crash of the computer could undo that. To quit now would leave them
+        // nowhere else.
         unconfirmed.map_or(Ok(()), Err)
     }
 
@@ -243,42 +252,56 @@ impl Coordinator {
         matches!(row.kind, TabKind::Named { .. }).then(|| TabAuthority::from(row))
     }
 
-    /// The edits that this window had brought back into tab `id` are saved or
+    /// The edits that this window has in the text of tab `id` are saved or
     /// discarded, so the profile lets go of them.
     pub(super) fn end_kept(&mut self, id: TabId) {
         if let Some(state) = self.state_mut(id)
-            && state.restored.is_some()
+            && !state.own_kept.is_empty()
         {
             state.kept_is_over = true;
-            self.retry_end_kept(id);
+            self.ending_kept.push((id, Instant::now()));
+            self.poll_ending_kept();
         }
     }
 
-    /// The same, when the row could not be changed before.
-    pub(super) fn retry_end_kept(&mut self, id: TabId) {
-        let state = self.state(id).filter(|state| state.kept_is_over);
-        let Some(ended) = state.and_then(|state| state.restored) else {
-            return;
-        };
-        if self.kept_on_row(id) == Some(ended) {
-            let (Some(at), Some(shared)) = (self.kept_authority(id), self.shared.as_ref()) else {
-                return;
-            };
-            let change = TabChange::EndKept { at, ended };
-            let result = shared
-                .profile()
-                .call(move |registry| transact_tab_made(registry, change));
-            match result {
-                Ok((row, _)) => self.adopt_row(id, row),
-                // Another window has ended them, or the tab is elsewhere now. The
-                // row that comes tells.
-                Err(_) => return,
+    /// Take kept edits that are over off their rows, and try again later when
+    /// that is not possible. If ede ends before, they are found to be saved when
+    /// they come back.
+    fn poll_ending_kept(&mut self) {
+        let now = Instant::now();
+        let mut later = Vec::new();
+        for (id, due) in std::mem::take(&mut self.ending_kept) {
+            if due > now {
+                later.push((id, due));
+            } else if !self.try_end_kept(id) {
+                later.push((id, now + RETRY));
             }
         }
+        self.ending_kept = later;
+    }
+
+    /// Whether nothing is left to do for tab `id`.
+    fn try_end_kept(&mut self, id: TabId) -> bool {
+        let state = self.state(id).filter(|state| state.kept_is_over);
+        let Some(ended) = state.map(|state| state.own_kept.clone()) else {
+            return true;
+        };
+        let (Some(at), Some(shared)) = (self.kept_authority(id), &self.shared) else {
+            return true;
+        };
+        let change = TabChange::EndKept { at, ended };
+        let change = move |registry: &mut _| transact_tab_made(registry, change);
+        match shared.profile().call(change) {
+            Ok((row, _)) => self.adopt_row(id, row),
+            // The row has none, or those of another window.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
         if let Some(state) = self.state_mut(id) {
-            state.restored = None;
+            state.own_kept.clear();
             state.kept_is_over = false;
         }
+        true
     }
 
     /// What tab `id` is opened from: the file that came from its server, or its
@@ -344,7 +367,7 @@ impl Coordinator {
         if *outcome == Restored::Damaged {
             return;
         }
-        state.restored = kept;
+        state.own_kept = kept.into_iter().collect();
         state.kept_is_over = false;
         if *outcome == Restored::AlreadyThere {
             self.end_kept(id);

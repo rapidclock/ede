@@ -42,6 +42,13 @@ impl Kept {
     }
 }
 
+impl KeptCheckpoint {
+    /// What the edits are known by once they are on a row.
+    pub(crate) fn id(&self) -> KeptId {
+        self.text.object
+    }
+}
+
 impl ObjectWriter {
     /// Write the texts of kept edits. When one can not be written, none of
     /// them is left.
@@ -97,14 +104,14 @@ impl Registry {
     }
 
     /// The row `at` with these edits. Those that it had are replaced when they
-    /// are the ones that this Instance has `restored`. Those of another window
-    /// are not in the new ones and would be lost.
+    /// are among those that this Instance has in its own text. Those of another
+    /// window are not in the new ones and would be lost.
     pub(super) fn with_kept(
         &self,
         rows: &Records,
         at: TabAuthority,
         edits: KeptCheckpoint,
-        restored: Option<KeptId>,
+        own: &[KeptId],
     ) -> io::Result<Tab> {
         let mut tab = tabs::require_tab(rows, at)?.clone();
         if rows.server(tab.session).is_none() {
@@ -113,10 +120,7 @@ impl Registry {
         let TabKind::Named { kept, .. } = &mut tab.kind else {
             return Err(tabs::stale_tab());
         };
-        if kept
-            .as_ref()
-            .is_some_and(|kept| Some(kept.id()) != restored)
-        {
+        if kept.as_ref().is_some_and(|kept| !own.contains(&kept.id())) {
             return Err(io::Error::other(
                 "Another window has kept edits to this file already",
             ));
@@ -159,11 +163,19 @@ impl Registry {
         Ok(tab)
     }
 
-    /// The row `at` without the kept edits `ended`.
-    pub(super) fn without_kept(rows: &Records, at: TabAuthority, ended: KeptId) -> io::Result<Tab> {
+    /// The row `at` without its kept edits, if those are among `ended`.
+    pub(super) fn without_kept(
+        rows: &Records,
+        at: TabAuthority,
+        ended: &[KeptId],
+    ) -> io::Result<Tab> {
         let mut tab = tabs::require_tab(rows, at)?.clone();
         match &mut tab.kind {
-            TabKind::Named { kept, .. } if kept.as_ref().is_some_and(|kept| kept.id() == ended) => {
+            TabKind::Named { kept, .. }
+                if kept
+                    .as_ref()
+                    .is_some_and(|kept| ended.contains(&kept.id())) =>
+            {
                 *kept = None;
                 Ok(tab)
             }
@@ -271,7 +283,7 @@ mod tests {
             let change = TabChange::Keep {
                 at: self.at(),
                 edits: Box::new(edits),
-                restored,
+                own: restored.into_iter().collect(),
             };
             self.tab = transact_tab(&mut self.registry, change)?;
             Ok(self.kept().unwrap())
@@ -279,7 +291,10 @@ mod tests {
 
         fn end(&mut self, ended: KeptId) -> io::Result<()> {
             let at = self.at();
-            let ended = TabChange::EndKept { at, ended };
+            let ended = TabChange::EndKept {
+                at,
+                ended: vec![ended],
+            };
             transact_tab(&mut self.registry, ended).map(drop)
         }
 

@@ -108,11 +108,20 @@ impl Setup {
     }
 
     fn window_with(&self, options: OpenOptions) -> Window {
+        self.window_on(options, self.options())
+    }
+
+    /// A window with another storage in the profile.
+    fn window_of(&self, storage: Options) -> Window {
+        self.window_on(OpenOptions::default(), storage)
+    }
+
+    fn window_on(&self, options: OpenOptions, storage: Options) -> Window {
         let connections = Connections::new(self.remote.ssh.clone());
         let known = self.remote.fixture.home.join("known");
         let target = |name: &str| self.remote.server.target(name, &known);
         connections.configure(&config([target("web1"), target("web2")]));
-        let shared = Shared::new(self.options()).unwrap();
+        let shared = Shared::new(storage).unwrap();
         let options = OpenOptions {
             working_directory: Some(shared.work().to_owned()),
             ..options
@@ -2340,11 +2349,16 @@ fn a_save_that_is_given_up_waits_no_more() {
 /// has the file.
 #[track_caller]
 fn cut_off(window: &mut Window, setup: &Setup, action: Action) {
+    cut_off_at(window, setup, Step::Confirm, action);
+}
+
+#[track_caller]
+fn cut_off_at(window: &mut Window, setup: &Setup, at: Step, action: Action) {
     window.connections.pass(Duration::ZERO);
     let files = window.connections.hold(&web1()).files().unwrap();
     let cut = files.clone();
     files.at_each_step(move |step| {
-        if step == Step::Confirm {
+        if step == at {
             cut.cut();
         }
         Ok(())

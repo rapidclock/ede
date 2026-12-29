@@ -1406,6 +1406,9 @@ struct Coordinator {
     waiting_guard: Option<WaitingGuard>,
     /// Edits that are being stored in the profile so that ede can be quit.
     keeping: Option<kept::Keeping>,
+    /// Tabs whose kept edits are over and still on their rows, and when to take
+    /// them off.
+    ending_kept: Vec<(TabId, Instant)>,
     acknowledged: u64,
     active_open_admission: Option<(TabId, u64)>,
     summaries: Arc<[TabSummary]>,
@@ -1527,6 +1530,7 @@ impl Coordinator {
             servers: servers::Servers::default(),
             waiting_guard: None,
             keeping: None,
+            ending_kept: Vec::new(),
             acknowledged: 0,
             active_open_admission: None,
             summaries: Arc::default(),

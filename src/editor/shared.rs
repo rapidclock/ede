@@ -1660,6 +1660,13 @@ impl Coordinator {
         let entry = self.tabs.with_id_mut(id).ok_or(Error::Closed)?;
         let current = entry.shared.as_mut().ok_or(Error::Closed)?;
         current.adopt_placement(&row);
+        // Another window has kept edits there, or has ended them. The text here
+        // stays what it is.
+        if let (TabKind::Named { kept: old, .. }, TabKind::Named { kept: new, .. }) =
+            (&mut current.row.kind, &row.kind)
+        {
+            old.clone_from(new);
+        }
         // Another window renamed this tab's file or a folder containing it:
         // the row keeps its membership and only its path changes. Follow it
         // in place, keeping unsaved edits, even while this window has a claim.

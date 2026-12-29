@@ -205,10 +205,10 @@ pub(super) struct TabState {
     /// "Ready": the report of what replaced the tab, such as a remote
     /// tab's saved local copy, which can arrive before its load ends.
     pub(super) loaded_message: Option<String>,
-    /// The kept edits of the tab's row that this window has in its own text:
-    /// it has brought them back, or has stored them.
-    pub(super) restored: Option<KeptId>,
-    /// Those are saved or discarded, and the row still has them.
+    /// The kept edits that this window has in its own text: it has brought them
+    /// back, or has stored them. The row of the tab has one of them at most.
+    pub(super) own_kept: Vec<KeptId>,
+    /// Those are saved or discarded, and the row may still have them.
     pub(super) kept_is_over: bool,
     /// While no tab is shown, the status text that says so. Any other message
     /// reports something else and stays.
@@ -2681,6 +2681,7 @@ impl Coordinator {
     /// Start quit as an ordered list of decisions. The UI commits only after all resolve.
     pub(super) fn guard(&mut self, after: After) -> Result<(), Error> {
         self.waiting_guard = None;
+        self.keeping = None;
         self.stream_guard = None;
         self.close_beside = None;
         if let After::Close(id) = after
