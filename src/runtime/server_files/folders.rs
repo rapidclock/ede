@@ -25,7 +25,7 @@ impl Program {
 
     /// Wait for these rows in the tree.
     #[track_caller]
-    fn sees_tree(&self, expected: &[&str]) {
+    pub(super) fn sees_tree(&self, expected: &[&str]) {
         self.until(&format!("{expected:?} are not there"), |_| {
             self.panel().get(2..).is_some_and(|rows| rows == expected)
         });
@@ -33,7 +33,7 @@ impl Program {
 
     /// Click on the row with this name in the tree, twice for `times` 2.
     #[track_caller]
-    fn click_row(&mut self, name: &str, times: usize) {
+    pub(super) fn click_row(&mut self, name: &str, times: usize) {
         // The next click is no part of this one.
         thread::sleep(crate::input::CLICK_INTERVAL);
         let lines = self.lines();
@@ -63,7 +63,7 @@ impl Program {
 
     /// Open a folder of the server in a session of its own.
     #[track_caller]
-    fn open_site(&mut self, desk: &Desk) {
+    pub(super) fn open_site(&mut self, desk: &Desk) {
         self.address(&format!("ssh://web1{}/site", desk.remote.home()));
         self.press(KeyCode::Enter);
         self.has_closed();
@@ -73,7 +73,7 @@ impl Program {
     /// Wait until this session is on screen: its label is on the button, which is
     /// not there below a dialog. What the status row tells can come before.
     #[track_caller]
-    fn is_in(&self, session: &str) {
+    pub(super) fn is_in(&self, session: &str) {
         // It can have the focus.
         let labels = [format!("[{session}] [Tabs]"), format!(">{session}< [Tabs]")];
         self.until(session, |_| {
@@ -84,7 +84,7 @@ impl Program {
 
     /// Open Remote, with this address in its field.
     #[track_caller]
-    fn address(&mut self, text: &str) {
+    pub(super) fn address(&mut self, text: &str) {
         self.command(Command::OpenUrl);
         self.sees("Open Remote");
         // From a session on a server the dialog shows its files.
@@ -1376,37 +1376,6 @@ fn a_cut_deletion_is_told_in_another_session() {
     assert!(ede.screen().contains(told), "{}", ede.screen());
     ede.press(KeyCode::Down);
     ede.sees("Reconnected to web1");
-}
-
-/// Find in the session of a server's folder looks at the open tabs, and says
-/// that the other files were not searched. This computer's folder of the same
-/// path is not searched either.
-#[test]
-fn find_says_that_a_folder_of_a_server_is_not_searched() {
-    let Some(desk) = Desk::new() else { return };
-    fs::create_dir(desk.remote.path("site")).unwrap();
-    for name in ["a.txt", "b.txt"] {
-        desk.remote.write(format!("site/{name}"), b"needle\n");
-    }
-    let mut ede = desk.start();
-    ede.open_site(&desk);
-    ede.sees_tree(&["- a.txt", "- b.txt"]);
-    ede.click_row("a.txt", 2);
-    ede.sees("1 needle");
-    ede.command(Command::Find);
-    ede.write("needle");
-    ede.click("Options");
-    thread::sleep(crate::input::CLICK_INTERVAL);
-    ede.click("[Current tab]");
-    ede.sees(">Current session<");
-    ede.click("[Find]");
-    // The list has the focus now. That would end a click that has begun.
-    ede.sees("1 of 1 match");
-    ede.click("[Summary]");
-    ede.sees("a.txt · 1 match · Complete");
-    ede.press(KeyCode::End);
-    ede.sees("Files that are not open were not searched on web1");
-    assert!(!ede.dialog().iter().any(|line| line.contains("b.txt")));
 }
 
 /// Save As in the session of a server's folder starts in that folder, also for a
