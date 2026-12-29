@@ -1021,48 +1021,6 @@ mod tests {
         assert_eq!(failed.err().unwrap().raw_os_error(), Some(nix::libc::EIO));
     }
 
-    /// TEMPORARY, for the measurement on GitHub.
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore = "measurement"]
-    fn measure_large_copies() {
-        let fixture = tempfile::tempdir().unwrap();
-        let mut options = options(fixture.path());
-        let watch = std::env::var_os("EDE_WATCH").is_some();
-        let disk = Arc::new(Watched {
-            objects: options.root.join("objects"),
-            ..Watched::default()
-        });
-        if watch {
-            options.faults = Some(disk.clone());
-        }
-        let registry = Registry::open(options).unwrap();
-        let path = fixture.path().join("large");
-        let mib: usize = std::env::var("EDE_MIB").unwrap().parse().unwrap();
-        let mut file = File::create(&path).unwrap();
-        let piece = "line of 16 bytes".repeat(1 << 16);
-        for index in 0..mib {
-            file.write_all(piece.as_bytes()).unwrap();
-            if index % 8 == 7 {
-                file.sync_data().unwrap();
-            }
-        }
-        file.sync_all().unwrap();
-        let cancel = Cancellation::default();
-        let document = Document::open(&path, Default::default(), &cancel, |_| {}).unwrap();
-        let snapshot = document.snapshot().unwrap();
-        for copy in 0..5 {
-            eprintln!("copy {copy} begins");
-            let started = std::time::Instant::now();
-            drop(registry.writer().prepare(Some(&snapshot), &cancel).unwrap());
-            eprintln!(
-                "copy {copy} done in {:.2} s, most waiting {} MB",
-                started.elapsed().as_secs_f64(),
-                disk.most.load(Ordering::Acquire) >> 20
-            );
-        }
-    }
-
     /// What a stream has read is only in the window that reads it, so only that
     /// window can remove its row, until it is gone.
     #[test]
