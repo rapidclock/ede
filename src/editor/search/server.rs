@@ -195,17 +195,17 @@ impl Level {
 /// A file of this size, if the server says how large it is.
 fn file(real: PathBuf, size: Option<u64>) -> What {
     match size {
-        Some(size) if !gives_no_answer(&real) => What::File { real, size },
+        Some(size) if size > 0 || !gives_no_answer(&real) => What::File { real, size },
         _ => What::Left(Left::Unreadable),
     }
 }
 
-/// Whether whoever reads this file waits until something happens in the system.
-/// The file transfer would answer nothing else meanwhile.
+/// Whether whoever reads this file, which has no bytes, can wait until something
+/// happens in the system. The file transfer would answer nothing else meanwhile.
+/// See also `ENDLESS` in [`crate::ssh::find`].
 fn gives_no_answer(real: &Path) -> bool {
     let name = real.file_name().unwrap_or_default().as_bytes();
-    (real.starts_with("/proc") || real.starts_with("/sys"))
-        && (name == b"kmsg" || name.starts_with(b"trace_pipe"))
+    name == b"kmsg" || name == b"revision" || name.starts_with(b"trace_pipe")
 }
 
 fn reason(error: &files::Error) -> String {

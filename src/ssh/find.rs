@@ -30,8 +30,12 @@ const FOLDED: [(char, char); 2] = [('s', '\u{17f}'), ('k', '\u{212a}')];
 const GIT: &str = r"\( -name .git \) -prune";
 const HIDDEN: &str = r"\( -name .git -o -name '.*' ! -name . \) -prune";
 /// Files that a system makes while they are read, and that have no end, or none
-/// before something happens. A file of no bytes holds no text anywhere else.
-const ENDLESS: &str = r"-size 0 \( -name kmsg -o -name pagemap -o -name 'trace_pipe*' \)";
+/// before something happens: in `/proc` the messages of the system and the
+/// memory of each program, in `/sys` what AppArmor and the kernel's own records
+/// tell. A file of no bytes holds no text anywhere else. They are told as a
+/// `grep` would that can not read them.
+const ENDLESS: &str = r#"-size 0 \( -name kmsg -o -name pagemap -o -name revision -o -name 'trace_pipe*' \) \
+    -exec sh -c 'printf "grep: %s: Not read\n" "$@" >&2' sh {} +"#;
 
 /// The most bytes that the programs may print, and the most that one part of
 /// that can have. No path is nearly as long.
@@ -424,11 +428,17 @@ find -L "$@" -prune {size} -exec sh -c 'eval "$ede_grep"' l {{}} +
         let start = [
             b"( LC_ALL=C; export LC_ALL; unset GREP_OPTIONS\n  cd -- ",
             &*quoted_bytes(what.folder.as_os_str().as_bytes()),
-            b" || exit 3\n  n=0; for f in",
-            &names,
+            b" || exit 3\n",
+        ];
+        let comparison = [
+            b"  n=0; for f in",
+            &*names,
             b"; do\n    [ -e \"./$f\" ] || [ -L \"./$f\" ] || n=$((n+1))\n  done\n  [ $n -le ",
             most_missing.as_bytes(),
-            b" ] || exit 3\n  ede_grep=",
+            b" ] || exit 3\n",
+        ];
+        let programs = [
+            b"  ede_grep=",
             grep.as_bytes(),
             b"\n  ede_links=",
             links.as_bytes(),
@@ -440,6 +450,8 @@ find -L "$@" -prune {size} -exec sh -c 'eval "$ede_grep"' l {{}} +
         Some(Picker {
             commands: self.clone(),
             start: start.concat(),
+            comparison: comparison.concat(),
+            programs: programs.concat(),
             end,
             unread: HashSet::new(),
             room: OUTPUT,
@@ -451,8 +463,11 @@ find -L "$@" -prune {size} -exec sh -c 'eval "$ede_grep"' l {{}} +
 /// other.
 pub(crate) struct Picker {
     commands: Commands,
-    /// The command before and after the folders to walk.
+    /// The command before and after the folders to walk. The first one also
+    /// compares what is in the opened folder.
     start: Vec<u8>,
+    comparison: Vec<u8>,
+    programs: Vec<u8>,
     end: String,
     /// What the programs said that they could not read, as hashes. A folder can
     /// be walked twice, when a link leads to one above it.
@@ -476,6 +491,8 @@ impl Picker {
         stop: &dyn Fn() -> bool,
     ) -> io::Result<Picked> {
         let mut command = self.start.clone();
+        command.append(&mut self.comparison);
+        command.extend_from_slice(&self.programs);
         for root in roots {
             command.push(b' ');
             command.extend(quoted_bytes(&[without_slash(root), b"/."].concat()));
@@ -1059,7 +1076,7 @@ mod tests {
             if is_busybox && !tree.use_busybox() {
                 return;
             }
-            for name in ["kmsg", "pagemap", "trace_pipe", "a/trace_pipe_raw"] {
+            for name in ["kmsg", "pagemap", "revision", "a/trace_pipe_raw"] {
                 tree.write(name, "");
             }
             for name in ["b/kmsg", "pagemap2", "empty"] {
@@ -1074,9 +1091,10 @@ mod tests {
                 );
                 tree.shell.fixture.program("programs/grep", &real);
             }
+            let mut picker = tree.picker("needle", true, false).unwrap();
             assert_eq!(
-                tree.pick("needle", true),
-                (some(&["b/kmsg", "pagemap2"]), Picked::All)
+                tree.walk(&mut picker, &[""]),
+                (some(&["b/kmsg", "pagemap2"]), vec![], Picked::All, 4)
             );
             if is_busybox {
                 continue;
@@ -1086,7 +1104,7 @@ mod tests {
                 read.contains("/empty") && read.contains("/b/kmsg"),
                 "{read}"
             );
-            for name in ["/./kmsg", "/pagemap ", "trace_pipe"] {
+            for name in ["/./kmsg", "/pagemap ", "revision", "trace_pipe"] {
                 assert!(!read.contains(name), "{read}");
             }
         }

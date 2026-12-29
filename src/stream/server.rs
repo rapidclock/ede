@@ -32,7 +32,7 @@ const REPLACED: &str = "File replaced while not connected";
 /// being read.
 struct Next {
     file: Opened,
-    /// How often the one that is being read has grown since.
+    /// How often the one that is being read has changed since.
     late: u8,
     /// Whether the two have to be compared, once that one is read to its end.
     is_doubted: bool,
@@ -197,13 +197,18 @@ impl Follower {
         };
         if let Some(reason) = reason {
             // What is there now is read from its start. When the open file was
-            // written anew, its text comes before that of the file that has
-            // its path since. The next look finds that one again.
-            let next = self.next.take().map(|next| next.file);
-            let next = next.filter(|_| reason != TRUNCATED);
-            if let Some(file) = next.or_else(|| self.file.take()) {
+            // written anew, its text comes before that of the file that waits,
+            // but not as often as somebody writes it anew.
+            let mut next = self.next.take();
+            let kept = next.take_if(|next| reason == TRUNCATED && next.late < LATE);
+            if let Some(file) = next.map(|next| next.file).or_else(|| self.file.take()) {
                 self.begin(file);
             }
+            self.next = kept.map(|next| Next {
+                late: next.late + 1,
+                is_due: false,
+                ..next
+            });
         }
         Ok(reason)
     }
@@ -932,5 +937,69 @@ mod tests {
         log.follower.look_at = Instant::now();
         log.gives("one\ntwo, and more than before\nthree\n");
         assert_eq!(log.reasons, [TRUNCATED, ROTATED]);
+    }
+
+    /// The file that waits is not lost when the open one is written anew, also
+    /// when it has another name by then.
+    #[test]
+    fn a_file_that_waits_stays_when_the_open_one_is_written_anew() {
+        for (anew, expected, reasons) in [
+            ("", "a\nb 1\nb 2\nc\n", &[TRUNCATED, ROTATED][..]),
+            (
+                "anew\n",
+                "a\nanew\nb 1\nb 2\nc\n",
+                &[TRUNCATED, ROTATED, ROTATED],
+            ),
+        ] {
+            let Some(mut log) = Log::new(b"a\n") else {
+                return;
+            };
+            log.gives("a\n");
+            let [path, first, second] =
+                ["app.log", "app.log.1", "app.log.2"].map(|name| log.remote.path(name));
+            let far = Duration::from_secs(1000);
+            fs::rename(&path, &first).unwrap();
+            log.remote.write("app.log", b"b 1\n");
+            // One look finds it.
+            log.follower.interval = far;
+            log.follower.look_at = Instant::now();
+            log.until("no other file", |log| log.follower.next.is_some());
+            append(&path, "b 2\n");
+            fs::rename(&path, second).unwrap();
+            log.remote.write("app.log", b"c\n");
+            fs::write(first, anew).unwrap();
+            log.follower.interval = Duration::from_millis(20);
+            log.follower.look_at = Instant::now();
+            log.gives(expected);
+            assert_eq!(log.reasons, reasons, "{anew}");
+        }
+    }
+
+    /// As where a link leads to the file of the next job, while the one before
+    /// still writes how far it is.
+    #[test]
+    fn a_file_that_is_written_anew_for_ever_is_left() {
+        let Some(mut log) = Log::new(b"job 1: 0\n") else {
+            return;
+        };
+        log.gives("job 1: 0\n");
+        let old = log.remote.path("app.log.1");
+        fs::rename(log.remote.path("app.log"), &old).unwrap();
+        log.remote.write("app.log", b"job 2\n");
+        let (mut at, end) = (0, deadline());
+        while !log.text.ends_with(b"job 2\n") {
+            assert!(Instant::now() < end, "{:?}", log.reasons);
+            at += 1;
+            // Of another length each time, so that every look sees it.
+            fs::write(&old, format!("job 1: {}\n", "x".repeat(at % 7))).unwrap();
+            log.follower.look_at = Instant::now();
+            log.read();
+        }
+        assert!(
+            log.reasons.len() <= usize::from(LATE) + 1,
+            "{:?}",
+            log.reasons
+        );
+        assert_eq!(log.reasons.last(), Some(&ROTATED));
     }
 }

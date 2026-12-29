@@ -91,6 +91,7 @@ fn find_searches_the_folder_of_a_server() {
         ede.sees_tree(&["> .git", "> logs", "- a.txt", "- b.txt", "- none"]);
         ede.click_row("a.txt", 2);
         ede.sees("1 a needle");
+        ede.has_loaded();
         // What is in a tab counts, and not what is on the server.
         ede.write("needle ");
         ede.sees("1 needle a needle");
