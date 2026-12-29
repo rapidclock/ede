@@ -7698,6 +7698,39 @@ mod tests {
         }
     }
 
+    /// The row of an entry is gone while the entry is being renamed. The
+    /// selection waits for the new name, and for no longer than the answer.
+    #[test]
+    fn the_selection_waits_for_the_answer_of_a_rename() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = folder_app(root.path(), None);
+        let (answers, results) = std::sync::mpsc::channel();
+        let panel = app.folder.as_mut().unwrap();
+        panel.there = Some(there());
+        panel.lister = tree::Lister::answered_by(results);
+        for (request, names) in [(11, ["b", "c"]), (12, ["c", "z"])] {
+            let entry = |name: &str| tree::Entry {
+                name: name.into(),
+                kind: Kind::File,
+                link: None,
+            };
+            let listed = Ok(vec![entry(names[0]), entry(names[1])].into());
+            let reply = tree::Reply::Listed(request, PathBuf::new(), listed);
+            answers.send(reply).unwrap();
+            app.folder_tick(Duration::ZERO);
+            let panel = app.folder.as_mut().unwrap();
+            if request == 11 {
+                panel.select(0);
+                let from = "b".into();
+                panel.sent = Some((7, Sent::Rename { from }));
+            }
+            assert_eq!(panel.selected, Some("b".into()));
+        }
+        app.folder_entry_done(7, Err("Not known.".into()));
+        assert_eq!(app.folder.as_ref().unwrap().selected, Some("c".into()));
+        assert_eq!(selected(&app), "c");
+    }
+
     /// Save As starts in the folder of a server only for the tabs of its
     /// session. Another tab can be of another computer.
     #[test]

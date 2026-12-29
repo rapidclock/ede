@@ -15,7 +15,10 @@
 //! Nothing is tried again. What was asked for when the connection ended may have
 //! been done.
 
-use crate::ssh::files::{Attributes, Error, Files, Name, Step, Stop};
+use crate::{
+    document::Unsynced,
+    ssh::files::{Attributes, Error, Files, Name, Step, Stop},
+};
 use std::{
     collections::HashSet,
     ffi::OsStr,
@@ -96,6 +99,8 @@ pub(crate) enum Open {
 struct List {
     /// The first blocks, when they are too many for the memory.
     file: Option<(File, u64)>,
+    /// What of the file the disk may not have yet.
+    unsynced: Unsynced,
     memory: Vec<u8>,
     /// The most bytes in all.
     most: u64,
@@ -105,6 +110,7 @@ impl Default for List {
     fn default() -> Self {
         Self {
             file: None,
+            unsynced: Unsynced::default(),
             memory: Vec::new(),
             most: LIST,
         }
@@ -153,8 +159,10 @@ impl List {
                 Some(file) => file,
                 None => self.file.insert((tempfile::tempfile_in(work)?, 0)),
             };
+            let bytes = self.memory.len() as u64;
             file.write_all(&self.memory)?;
-            *size += self.memory.len() as u64;
+            *size += bytes;
+            self.unsynced.wrote(bytes, file, None)?;
             self.memory.clear();
         }
         Ok(())
@@ -1008,6 +1016,24 @@ mod tests {
             let all = in_file + list.memory.len() as u64;
             assert!((most..most + 2 * BLOCK as u64).contains(&all), "{all}");
         }
+    }
+
+    /// Linux counts what waits for the disk as memory of ede, and kills it when
+    /// a limit is reached before the disk has taken enough.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn little_of_a_long_list_waits_for_the_disk() {
+        let work = tempfile::tempdir().unwrap();
+        let mut list = List::default();
+        let block = vec![0; BLOCK];
+        for _ in 0..(40 << 20) / BLOCK {
+            list.push(Path::new("a"), &block, Some(work.path()))
+                .unwrap();
+        }
+        let (file, size) = list.file.unwrap();
+        assert!(size > 32 << 20);
+        let waiting = crate::test_support::unsynced(&file).unwrap_or(0);
+        assert!(waiting <= 8 << 20, "{waiting} bytes wait");
     }
 
     /// A long list goes to a file, and is read from its end like a short one.
