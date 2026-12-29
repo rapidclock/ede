@@ -430,8 +430,9 @@ What a third review, of these changes only, found in them:
 
 - **Letters went into the wrong document.** The panel now opens a new file
   itself, and until its Tab was on screen the letters typed after its name went
-  into the Tab that was there before. Keys wait for the new Tab now, also when a
-  file is opened from Open Remote.
+  into the Tab that was there before. Keys do nothing now until the new Tab is
+  there, as with a file of this computer, also when a file is opened from Open
+  Remote.
 - **Another row was selected after a late rename,** when the new name stands
   elsewhere in the tree. The next Delete asked about that one.
 - **An answer was told nowhere** when the user had left the Session and was back
@@ -440,6 +441,25 @@ What a third review, of these changes only, found in them:
 - **Small.** `after at least 0 entries`; nothing was said when the user asked for
   a second change while the first one waits; three sentences of the README, one
   of them wrong for a second Instance.
+
+What a fourth review found in the changes after the third:
+
+- **Another row could still be selected after a late rename,** when the user had
+  gone to a row in the renamed folder, or when the folder was listed again
+  before the answer. The selection now moves with the folder, and waits for the
+  answer when the row of the old name is gone.
+- **The mouse did nothing in the panel while a server was slow.** The name field
+  stayed open and took every click. Whoever leaves a name that is on its way
+  now closes the field, by a click or by Escape. ede still does what it was
+  asked for, and the status line says what came of it. On this computer the
+  answer comes at once, and nothing changed.
+- **Small.** An answer in the moment of a change of Session was told nowhere.
+  `Waiting for web1…` went away with the next key in the name field. Two
+  messages had no test.
+
+The list that a deletion reads from also waits for the disk every 8 MiB, as all
+that writes much does since
+[Replace All was corrected](../../defects/replace_all_memory.md).
 
 ## Validation record
 
@@ -561,6 +581,14 @@ For what was changed after the reviews:
 | `Waiting for web1…` covers that the connection was lost | `the_panel_says_what_a_lost_connection_leaves` |
 | A new panel keeps an answer for the one before to itself | `an_answer_is_told_after_the_user_was_elsewhere` |
 | What a lost answer turned out to be is not told | `a_rename_without_an_answer_is_told_later` |
+| A row in a renamed folder does not stay selected | `an_entry_in_a_renamed_folder_stays_selected` |
+| The nearest row is selected as soon as the old name is gone (two places) | `a_lost_rename_keeps_its_row_selected`, `the_selection_waits_for_the_answer_of_a_rename` |
+| The selection waits for a new name after the answer, too | `the_selection_waits_for_the_answer_of_a_rename` |
+| The name field stays open while a server is slow; Escape, a letter or the context menu says nothing | `the_panel_can_be_used_while_it_waits` |
+| An answer on the way to another Session is told nowhere | `an_answer_on_the_way_to_another_session_is_told` |
+| A lost connection is not told once the panel is gone | `an_answer_is_told_after_the_user_was_elsewhere` |
+| A refused name is told below the field and in the status line | `a_refused_name_is_told_once` |
+| The list of a deletion does not wait for the disk | `little_of_a_long_list_waits_for_the_disk` |
 
 ### Regression
 
