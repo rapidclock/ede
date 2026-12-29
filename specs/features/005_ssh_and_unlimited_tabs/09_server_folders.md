@@ -527,7 +527,7 @@ which runs the whole program with a screen, and "terminal" is
 
 ### Planted faults
 
-Run on 2026-12-26. Each fault was noticed by the tests named. Those that the
+Run on 2026-12-26 and 2026-12-28. Each fault was noticed by the tests named. Those that the
 stage asks for:
 
 | Fault | Tests that failed |
@@ -621,14 +621,15 @@ For what was changed after the reviews:
 
 ### Regression
 
-All tests, after the last change of the code: 2,301 passed, none failed, 33
-are ignored in ordinary runs. 1,977 of them are unit tests, 226 use a
-terminal.
+All tests, after the last change of the code, on GitHub's Linux: 2,356 passed,
+none failed, 33 are ignored in ordinary runs. 2,032 of them are unit tests, 226
+use a terminal.
 
 Clippy is clean for Linux and for the macOS target.
 
-The new unit tests ran six times side by side. Two of them were too strict
-about time and were corrected. The unit tests of `src/ssh/`, of the window,
+The new unit tests ran six times side by side. Tests that were too strict about
+time, or did not wait until ede takes keys, were corrected; three of those were
+older. The unit tests of `src/ssh/`, of the window,
 the editor, the panel and the catalog also ran as an ordinary user with 256
 open files allowed (`ulimit -Sn 256`): 1,101 passed, none failed. The two
 new terminal tests ran 20 times beside four busy loops without a failure.
