@@ -25,9 +25,9 @@ pub enum SaveTarget {
     /// Replace the acknowledged destination only if its complete baseline still matches.
     Current,
     /// Replace the version of a server's file that the user was last warned
-    /// about, and no other. Only a document with kept edits to a file that has
-    /// changed since has one.
-    Overwrite,
+    /// about, and no other. The number is that of the warning. Only a document
+    /// with kept edits to a file that has changed since has one.
+    Overwrite(u64),
     /// Create a path atomically, failing if another writer already created it.
     New(PathBuf),
 }
@@ -259,7 +259,7 @@ impl SaveTask {
             .buffers
             .acquire(store.source.limits.text_page_bytes * 4 + (256 << 10))?;
         let expected = match target {
-            SaveTarget::Current | SaveTarget::Overwrite => Some(
+            SaveTarget::Current | SaveTarget::Overwrite(_) => Some(
                 self.baseline
                     .as_ref()
                     .ok_or(Error::SaveAsRequired("unnamed document"))?,
@@ -277,7 +277,7 @@ impl SaveTask {
                 excluded: &self.excluded,
             };
             return match (target, expected, &self.mark) {
-                (SaveTarget::Current | SaveTarget::Overwrite, Some(baseline), Some(mark)) => {
+                (SaveTarget::Current | SaveTarget::Overwrite(_), Some(baseline), Some(mark)) => {
                     let look = Look {
                         baseline,
                         mark,
@@ -293,7 +293,7 @@ impl SaveTask {
             return Err(Error::Disconnected);
         }
         let supplied = match target {
-            SaveTarget::Current | SaveTarget::Overwrite => expected
+            SaveTarget::Current | SaveTarget::Overwrite(_) => expected
                 .expect("current target has baseline")
                 .supplied
                 .clone(),

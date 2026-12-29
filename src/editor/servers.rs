@@ -336,6 +336,10 @@ fn amount(done: u64, total: u64) -> String {
 impl Coordinator {
     /// `sessions` are those that are on servers now.
     pub(super) fn keep_servers(&mut self, sessions: Vec<(Id, Server)>) {
+        let mut joins = std::mem::take(&mut self.servers.joins);
+        // One that was closed is not to be connected any more.
+        joins.retain(|join| sessions.iter().any(|(session, _)| *session == join.session));
+        self.servers.joins = joins;
         self.servers.in_catalog = sessions;
         self.release_servers();
     }
@@ -578,6 +582,10 @@ impl Coordinator {
         let mut changed = false;
         for join in std::mem::take(&mut self.servers.joins) {
             let name = &join.hold.server().name;
+            let why = |away: &Away| {
+                let failure = join.hold.failure();
+                failure.map_or_else(|| vec![away.text()], |down| down.lines(name))
+            };
             let failure = match join.hold.state() {
                 State::LoggedIn(..) => {
                     self.servers.join(join.session);
@@ -589,7 +597,10 @@ impl Coordinator {
                     continue;
                 }
                 State::Down(down) => down.lines(name),
-                State::Away(away) if away.rests() => vec![away.text()],
+                State::Away(away) if away.rests() => why(&away),
+                // This try was for the session. The next ones are for those that
+                // were connected.
+                State::Away(away @ Away::Reconnecting { next: Some(_), .. }) => why(&away),
                 State::New => vec![format!("Not connected to {name}")],
                 State::LoggingIn | State::Away(_) => {
                     self.servers.joins.push(join);

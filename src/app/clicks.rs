@@ -224,7 +224,7 @@ pub(crate) mod tests {
         };
         let changed: Ask = |app, tab| {
             let conflict = NamedConflict::sample(TabId(tab));
-            app.modal = Some(Modal::SaveConflict(conflict, "changed".into(), false));
+            app.modal = Some(Modal::SaveConflict(conflict, "changed".into(), None));
         };
         let scratch: Ask = |app, tab| {
             let conflict = NamedConflict::sample(TabId(tab));
@@ -232,7 +232,11 @@ pub(crate) mod tests {
         };
         let changed_meanwhile: Ask = |app, tab| {
             let conflict = NamedConflict::sample(TabId(tab));
-            app.modal = Some(Modal::SaveConflict(conflict, "changed".into(), true));
+            app.modal = Some(Modal::SaveConflict(
+                conflict,
+                "changed".into(),
+                Some("changed".into()),
+            ));
         };
         let kept: Ask = |app, tab| {
             app.expect_guard_for(tab, After::Close(TabId(tab)));

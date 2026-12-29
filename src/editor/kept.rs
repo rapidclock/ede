@@ -33,6 +33,11 @@ pub(super) struct Keeping {
     after: After,
     sequence: u64,
     tab: TabId,
+    /// The text that is kept.
+    text: (DocumentId, document::Revision),
+    /// The saves of the tab that waited for its server. The kept edits take their
+    /// place, and until those are there they are held back.
+    waited: Vec<session::SaveIntent>,
     cancel: Cancellation,
     worker: Option<JoinHandle<io::Result<KeptCheckpoint>>>,
 }
@@ -84,15 +89,33 @@ pub(crate) fn warning_lines(warning: &Warning, name: &str, server: &str) -> Vec<
             format!("Your edits are still in this tab. Save As writes them to a file on {server}.");
         return vec![first, rest];
     };
+    let now = format!("On {server} now: {}", now(len, modified));
+    let rest = "Your edits are still in this tab. Overwrite puts your text over the file. The \
+                change made meanwhile is lost.";
+    vec![first, now, rest.into()]
+}
+
+/// The same where the whole of it has no room, or nothing when the file can not
+/// be overwritten.
+pub(crate) fn short_warning(warning: &Warning, name: &str, server: &str) -> Option<String> {
+    let Found::File { len, modified } = warning.found else {
+        return None;
+    };
+    let now = now(len, modified);
+    Some(format!(
+        "{name} changed on {server}. Overwrite loses that change.\nNow: {now}"
+    ))
+}
+
+/// `1,204 bytes, changed 2026-12-24 11:02.`
+fn now(len: u64, modified: i64) -> String {
     let unit = if len == 1 { "byte" } else { "bytes" };
-    let mut now = format!("On {server} now: {} {unit}", with_commas(len));
+    let mut now = format!("{} {unit}", with_commas(len));
     if let Ok(modified) = u64::try_from(modified) {
         let time = UNIX_EPOCH + Duration::from_secs(modified);
         now += &format!(", changed {}", crate::clock::date_minute(time));
     }
-    let rest = "Your edits are still in this tab. Overwrite puts your text over the file. The \
-                change made meanwhile is lost.";
-    vec![first, now + ".", rest.into()]
+    now + "."
 }
 
 /// `1,204`
@@ -111,7 +134,7 @@ fn with_commas(number: u64) -> String {
 impl Coordinator {
     /// Whether the row of tab `id` has kept edits that this window has not got in
     /// its own text.
-    fn has_other_kept(&self, id: TabId) -> bool {
+    pub(super) fn has_other_kept(&self, id: TabId) -> bool {
         self.kept_on_row(id).is_some_and(|kept| {
             let state = self.state(id);
             state.is_none_or(|state| !state.own_kept.contains(&kept))
@@ -158,12 +181,15 @@ impl Coordinator {
     }
 
     pub(super) fn start_keeping(&mut self, after: After, id: TabId, sequence: u64) {
+        self.stop_keeping();
         match self.spawn_keeping(id) {
-            Ok((cancel, worker)) => {
+            Ok((text, cancel, worker)) => {
                 self.keeping = Some(Keeping {
                     after,
                     sequence,
                     tab: id,
+                    text,
+                    waited: self.take_waiting_saves(id),
                     cancel,
                     worker: Some(worker),
                 });
@@ -172,11 +198,33 @@ impl Coordinator {
         }
     }
 
+    /// The edits are not to be kept after all. What waited for the server waits
+    /// again.
+    pub(super) fn stop_keeping(&mut self) {
+        if let Some(mut keeping) = self.keeping.take() {
+            self.go_on_waiting(std::mem::take(&mut keeping.waited));
+        }
+    }
+
+    fn go_on_waiting(&mut self, saves: Vec<session::SaveIntent>) {
+        if !saves.is_empty() {
+            self.saves.extend(saves);
+            self.save_retry = Some(Instant::now());
+        }
+    }
+
     /// Write the texts of tab `id` on a thread of its own.
     fn spawn_keeping(
         &mut self,
         id: TabId,
-    ) -> Result<(Cancellation, JoinHandle<io::Result<KeptCheckpoint>>), Error> {
+    ) -> Result<
+        (
+            (DocumentId, document::Revision),
+            Cancellation,
+            JoinHandle<io::Result<KeptCheckpoint>>,
+        ),
+        Error,
+    > {
         let document = self.state(id).and_then(|state| state.screen.document);
         let document = document.ok_or(Error::Busy)?;
         self.need_document(document)?;
@@ -187,13 +235,14 @@ impl Coordinator {
         let Response::KeptEdits(edits) = self.call(request)? else {
             return Err(Error::CorruptStorage);
         };
+        let text = (document, edits.text.revision());
         let writer = self.shared.as_ref().ok_or(Error::Closed)?;
         let writer = writer.profile().objects.clone();
         let cancel = Cancellation::default();
         let token = cancel.clone();
         let thread = thread::Builder::new().name("ede-keep".into());
         let worker = thread.spawn(move || writer.prepare_kept(*edits, &token))?;
-        Ok((cancel, worker))
+        Ok((text, cancel, worker))
     }
 
     /// Put texts that are stored on their row, and go on with the quit.
@@ -209,16 +258,53 @@ impl Coordinator {
         let stored = keeping.worker.take().map(JoinHandle::join);
         let stored = stored.unwrap_or_else(|| Err(Box::new("no worker")));
         let stored = stored.unwrap_or_else(|_| Err(io::Error::other("the worker stopped")));
-        let result = stored.and_then(|edits| self.publish_kept(keeping.tab, edits));
+        let id = keeping.tab;
+        let result = stored.and_then(|edits| self.publish_kept(id, edits, keeping.text));
         let (after, sequence) = (keeping.after, keeping.sequence);
-        self.event(match result {
-            Ok(()) => Event::Proceed(sequence, after),
-            Err(error) => Event::NotKept(sequence, after, error.to_string()),
-        });
+        let waited = std::mem::take(&mut keeping.waited);
+        match result {
+            Ok(()) => {
+                if !waited.is_empty()
+                    && let Some(tab) = self.tabs.with_id(id)
+                {
+                    let text = format!("Your edits to {} are kept. Save to write them.", tab.label);
+                    if let Some(state) = self.state_mut(id) {
+                        state.screen.report_news(text);
+                    }
+                }
+                self.event(Event::Proceed(sequence, after));
+            }
+            Err(error) => {
+                self.go_on_waiting(waited);
+                self.event(Event::NotKept(sequence, after, error.to_string()));
+            }
+        }
         true
     }
 
-    fn publish_kept(&mut self, id: TabId, edits: KeptCheckpoint) -> io::Result<()> {
+    /// Whether the server has the kept edits of tab `id`, now that this revision
+    /// of its document is saved. A save that was cut off can have written an older
+    /// text.
+    pub(super) fn has_kept_text(
+        &self,
+        id: TabId,
+        saved: DocumentId,
+        revision: Option<document::Revision>,
+    ) -> bool {
+        self.state(id).is_none_or(|state| {
+            let is_older = |(document, kept): (DocumentId, document::Revision)| {
+                document == saved && revision.is_some_and(|revision| revision.0 < kept.0)
+            };
+            !state.screen.modified || !state.kept_at.is_some_and(is_older)
+        })
+    }
+
+    fn publish_kept(
+        &mut self,
+        id: TabId,
+        edits: KeptCheckpoint,
+        text: (DocumentId, document::Revision),
+    ) -> io::Result<()> {
         let closed = || io::Error::other("the tab is closed");
         let at = self.kept_authority(id).ok_or_else(closed)?;
         let state = self.state(id).ok_or_else(closed)?;
@@ -239,10 +325,15 @@ impl Coordinator {
                 state.unreadable_kept = None;
             }
             state.own_kept.push(kept);
+            state.kept_at = Some(text);
             state.kept_is_over = false;
         }
         let (row, unconfirmed) = made?;
         self.adopt_row(id, row);
+        // A save that had been cut off can have written just this text by now.
+        if self.state(id).is_some_and(|state| !state.screen.modified) {
+            self.end_kept(id);
+        }
         // A crash of the computer could undo that. To quit now would leave them
         // nowhere else.
         unconfirmed.map_or(Ok(()), Err)
@@ -266,29 +357,56 @@ impl Coordinator {
     }
 
     /// Take kept edits that are over off their rows, and try again later when
-    /// that is not possible. If ede ends before, they are found to be saved when
-    /// they come back.
+    /// that is not possible.
     fn poll_ending_kept(&mut self) {
         let now = Instant::now();
         let mut later = Vec::new();
         for (id, due) in std::mem::take(&mut self.ending_kept) {
             if due > now {
                 later.push((id, due));
-            } else if !self.try_end_kept(id) {
+            } else if let Err(error) = self.try_end_kept(id) {
                 later.push((id, now + RETRY));
+                self.say_that_they_stay(id, &error);
             }
         }
         self.ending_kept = later;
     }
 
-    /// Whether nothing is left to do for tab `id`.
-    fn try_end_kept(&mut self, id: TabId) -> bool {
+    /// Kept edits come back after the next start although they are over, unless
+    /// the profile can be written before. That is told once for each reason.
+    fn say_that_they_stay(&mut self, id: TabId, error: &io::Error) {
+        let Some(tab) = self.tabs.with_id(id) else {
+            return;
+        };
+        let text = format!(
+            "The old kept edits to {} are still in the profile: {error}. ede tries again.",
+            tab.label
+        );
+        if let Some(state) = self.state_mut(id)
+            && state.kept_told != text
+        {
+            state.screen.report_news(text.clone());
+            state.kept_told = text;
+        }
+    }
+
+    /// The last chance to take kept edits off that are over.
+    pub(super) fn end_kept_at_quit(&mut self) {
+        let now = Instant::now();
+        for (_, due) in &mut self.ending_kept {
+            *due = now;
+        }
+        self.poll_ending_kept();
+    }
+
+    /// Nothing is left to do for tab `id` after this, unless it fails.
+    fn try_end_kept(&mut self, id: TabId) -> io::Result<()> {
         let state = self.state(id).filter(|state| state.kept_is_over);
         let Some(ended) = state.map(|state| state.own_kept.clone()) else {
-            return true;
+            return Ok(());
         };
         let (Some(at), Some(shared)) = (self.kept_authority(id), &self.shared) else {
-            return true;
+            return Ok(());
         };
         let change = TabChange::EndKept { at, ended };
         let change = move |registry: &mut _| transact_tab_made(registry, change);
@@ -296,13 +414,14 @@ impl Coordinator {
             Ok((row, _)) => self.adopt_row(id, row),
             // The row has none, or those of another window.
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => return false,
+            Err(error) => return Err(error),
         }
         if let Some(state) = self.state_mut(id) {
             state.own_kept.clear();
             state.kept_is_over = false;
+            state.kept_told.clear();
         }
-        true
+        Ok(())
     }
 
     /// What tab `id` is opened from: the file that came from its server, or its
@@ -368,6 +487,7 @@ impl Coordinator {
             return;
         }
         state.own_kept = kept.into_iter().collect();
+        state.kept_at = None;
         state.kept_is_over = false;
         if *outcome == Restored::AlreadyThere {
             self.end_kept(id);

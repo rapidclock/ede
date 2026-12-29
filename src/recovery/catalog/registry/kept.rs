@@ -194,7 +194,7 @@ mod tests {
             catalog::{
                 Placement, Reader, Record, codec, publish,
                 registry::{
-                    Change, CloseBatch, MoveBatch, MoveItem, NewTab, TabChange,
+                    Approved, Change, CloseBatch, MoveBatch, MoveItem, NewTab, TabChange,
                     closing::tests::{create, named, options},
                 },
             },
@@ -541,7 +541,7 @@ mod tests {
             tabs: {
                 let rows = work.registry.saved();
                 let tab = rows.tab(work.tab.id).unwrap();
-                vec![(TabAuthority::from(tab), None)]
+                vec![Approved::of(tab)]
             },
             destination: None,
             checkpoints: Vec::new(),

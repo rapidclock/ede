@@ -25,7 +25,8 @@ impl Program {
     #[track_caller]
     fn text(&self) -> Vec<String> {
         let dialog = self.dialog();
-        let lines = dialog[1..].iter().take_while(|line| !line.is_empty());
+        let is_text = |line: &&String| !line.is_empty() && !line.starts_with(['[', '>']);
+        let lines = dialog[1..].iter().take_while(is_text);
         lines.cloned().collect()
     }
 
@@ -361,6 +362,8 @@ fn closing_a_tab_with_kept_edits_asks() {
     ede.resize(SMALL);
     let two = ["[Save Copy to This Computer…]", "[Discard]   >Cancel<"];
     assert_eq!(ede.buttons(), two);
+    let question = "Close — app.conf This Tab has kept edits that are not on web1. Discard them?";
+    assert_eq!(ede.text().join(" "), question);
     ede.resize(WIDE);
     for code in [KeyCode::Enter, KeyCode::Esc] {
         asks(&mut ede);
@@ -522,6 +525,11 @@ fn the_warning_before_a_changed_file_is_replaced() {
     ede.resize(SMALL);
     let below = "[Open Saved] [Save As] [Overwrite]";
     assert_eq!(ede.buttons(), [">Keep Editing<", below]);
+    // The whole text has no room there. What Overwrite does is still said.
+    let text = ede.text().join(" ");
+    let expected = "app.conf changed on web1. Overwrite loses that change. Now: ";
+    let now_there = now().replace("On web1 now: ", "");
+    assert_eq!(text, format!("{expected}{now_there}"));
     ede.resize(WIDE);
 
     // Enter and Escape edit on, wherever the focus was the last time.

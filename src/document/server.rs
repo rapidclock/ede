@@ -8,7 +8,7 @@ use super::{
     Cancellation, Error,
     history::State,
     index::Validator,
-    kept::{Found, Mark, There, Warned, Warning, are_same},
+    kept::{Found, Mark, There, Warned, Warning, are_same, leads_to},
     model::{Baseline, Place},
     platform::{self, Version},
     save::SaveTarget,
@@ -274,7 +274,7 @@ impl ServerSave<'_> {
                 self.replace(baseline, Content::Text(baseline.state), committed)
             }
             (SaveTarget::Current, _) => Err(Error::SaveAsRequired("unnamed document")),
-            (SaveTarget::Overwrite, _) => Err(Error::SaveConflict),
+            (SaveTarget::Overwrite(_), _) => Err(Error::SaveConflict),
         };
         saved.map_err(|error| self.explained(error))
     }
@@ -292,6 +292,9 @@ impl ServerSave<'_> {
     /// rather say what is there now: only an overwrite saves, and only when
     /// that is what the user was warned about. `warned` is set to what they are
     /// warned about from now on.
+    ///
+    /// A save can have found another file after the warning that the user has
+    /// answered. Then they are asked about that one.
     pub(super) fn run_marked(
         &self,
         target: &SaveTarget,
@@ -299,7 +302,12 @@ impl ServerSave<'_> {
         committed: &mut bool,
         warned: &mut Option<Box<Mark>>,
     ) -> Result<Baseline, Error> {
-        if matches!(target, SaveTarget::Overwrite)
+        let mut is_answered = true;
+        if let SaveTarget::Overwrite(number) = target {
+            is_answered = *number == look.mark.number;
+        }
+        if matches!(target, SaveTarget::Overwrite(_))
+            && is_answered
             && let Some(version) = &look.mark.warned
         {
             match self.overwrite(look.baseline, version, committed) {
@@ -307,7 +315,8 @@ impl ServerSave<'_> {
                 saved => return saved.map_err(|error| self.explained(error)),
             }
         }
-        let (warning, mark) = self.look(look)?;
+        let (mut warning, mark) = self.look(look)?;
+        warning.again |= !is_answered;
         *warned = Some(Box::new(mark));
         Err(Error::ChangedMeanwhile(Box::new(warning)))
     }
@@ -326,6 +335,8 @@ impl ServerSave<'_> {
         let expected = Baseline {
             resolved: version.resolved.clone(),
             version: version.version.clone(),
+            // The server has said where that is.
+            moved: false,
             ..baseline.clone()
         };
         if !self.was_cut {
@@ -363,15 +374,20 @@ impl ServerSave<'_> {
             |_, _| {},
         );
         let nothing = |found| {
+            let number = mark.number + 1;
             let warning = Warning {
+                number,
                 again: mark.warned.is_some(),
                 found,
             };
-            Ok((warning, Mark::default()))
+            let mark = Mark {
+                warned: None,
+                number,
+            };
+            Ok((warning, mark))
         };
-        let leads_there = |resolved: &Path| {
-            baseline.moved || resolved.as_os_str() == baseline.resolved.as_os_str()
-        };
+        let leads_there =
+            |resolved: &Path| leads_to(resolved, &baseline.resolved, baseline.moved, supplied);
         // Also of something that can not be read.
         let stop = &|| self.is_stopped();
         match self.files.resolve(supplied, stop) {
@@ -402,10 +418,18 @@ impl ServerSave<'_> {
             len: file.version.len,
             modified: file.version.modified_on_server(),
         };
+        let is_new = again || mark.warned.is_none();
+        let number = mark.number + u64::from(is_new);
+        let warning = Warning {
+            number,
+            again,
+            found,
+        };
         let mark = Mark {
             warned: Some(Warned::new(file)),
+            number,
         };
-        Ok((Warning { again, found }, mark))
+        Ok((warning, mark))
     }
 
     /// The file as the earlier try left it, if that has put the text there.

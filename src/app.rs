@@ -310,8 +310,9 @@ pub(crate) enum Modal {
     SearchDetails(crate::editor::search::Summary),
     SaveError(String),
     /// A save that would have replaced a file which is not the one that the tab
-    /// was read from, what to say about it, and whether **Overwrite** is offered.
-    SaveConflict(NamedConflict, String, bool),
+    /// was read from, and what to say about it. When **Overwrite** is offered,
+    /// also what to say where the whole of that has no room.
+    SaveConflict(NamedConflict, String, Option<String>),
     /// Whether to discard the kept edits of a tab that is to close.
     DiscardKept(Box<kept::Dialog>),
     ScratchConflict(NamedConflict, String),
@@ -1530,7 +1531,7 @@ impl AppState {
                     self.help = false;
                     (self.modal, self.focus) = match result {
                         SaveResult::Conflict(conflict) => (
-                            Some(Modal::SaveConflict(conflict, message, false)),
+                            Some(Modal::SaveConflict(conflict, message, None)),
                             Some(Control::KeepEditing),
                         ),
                         // Never on Overwrite: the user has not read it yet.

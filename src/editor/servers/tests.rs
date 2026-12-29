@@ -15,7 +15,7 @@ use crate::{
         Options,
         catalog::{
             Placement,
-            registry::{Change, CloseBatch, PlaceTo},
+            registry::{Approved, Change, CloseBatch, PlaceTo},
         },
         profile::transact,
     },
@@ -751,7 +751,7 @@ fn a_session_that_another_window_closes_ends_the_connection() {
         let change = Change::Close(CloseBatch {
             session: (survey.session.id, survey.session.membership),
             viewers: Vec::new(),
-            tabs: survey.tabs.iter().map(|tab| (tab.into(), None)).collect(),
+            tabs: survey.tabs.iter().map(Approved::of).collect(),
             destination: None,
             checkpoints: Vec::new(),
         });
@@ -759,6 +759,64 @@ fn a_session_that_another_window_closes_ends_the_connection() {
     });
     closed.unwrap();
     window.until("still connected", |_| setup.connections() == 0);
+    assert_eq!(window.told(), [""; 0]);
+    window.close();
+}
+
+/// Whoever reconnects a session is told when that does not succeed, also while ede
+/// goes on trying for another session on that server. That does not connect this
+/// one.
+#[test]
+fn a_reconnect_beside_a_lost_session_ends() {
+    let Some(setup) = Setup::new() else { return };
+    let one = setup.remote.write("one.txt", b"one\n");
+    let two = setup.remote.write("two.txt", b"two\n");
+    let mut window = setup.window();
+    let here = window.session();
+    window.open(&[&one]);
+    let first = window.session();
+    window.act(Action::SelectSession(here));
+    window.open(&[&two]);
+    let second = window.session();
+    window.close();
+
+    let mut window = setup.window();
+    window.act(Action::SelectSession(first));
+    window.connect();
+    window.lose(&setup);
+    window.act(Action::SelectSession(second));
+    window.reconnect();
+    assert!(window.local.unconnected().unwrap().connects);
+    window.until("no end", |window| {
+        !window.local.unconnected().unwrap().connects
+    });
+    let page = window.local.unconnected().unwrap();
+    assert!(page.failure[0].contains("Could not reach web1"), "{page:?}");
+    window.come_back(&setup);
+    window.settled();
+    assert!(window.local.unconnected().is_some());
+    window.connect();
+    assert_eq!(window.text(), "two\n");
+    window.close();
+}
+
+/// A session that is closed while it connects is not connected any more, and
+/// nothing is said about it.
+#[test]
+fn a_session_can_be_closed_while_it_connects() {
+    let Some(setup) = Setup::new() else { return };
+    let one = setup.remote.write("one.txt", b"one\n");
+    let mut window = setup.window();
+    window.open(&[&one]);
+    let session = window.session();
+    window.close();
+    let mut window = setup.window();
+    window.act(Action::SelectSession(session));
+    window.reconnect();
+    window.close_session(session);
+    window.until("goes on", |window| {
+        window.local.servers.joins.is_empty() && setup.connections() == 0
+    });
     assert_eq!(window.told(), [""; 0]);
     window.close();
 }

@@ -132,6 +132,13 @@ fn each_session_waits_for_its_own_reconnect() {
             ede.command(command);
             assert_eq!(ede.page(), page);
         }
+        // Nobody could see a page from the web here.
+        ede.address("http://127.0.0.1:9/page");
+        ede.press(KeyCode::Enter);
+        ede.sees("Not connected to web1. Use Reconnect.");
+        assert!(ede.has_dialog());
+        ede.press(KeyCode::Esc);
+        ede.has_closed();
         for command in [Command::Save, Command::Find, Command::New] {
             ede.command(command);
             assert_eq!(ede.page(), page);

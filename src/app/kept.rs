@@ -5,8 +5,8 @@
 use super::{AppState, Control, Intent, LayoutSnapshot, Modal, picker};
 use crate::{
     command::{Command, Movement},
-    document::{Found, Warning},
-    editor::{Action, After, NamedConflict, TabId, warning_lines},
+    document::Warning,
+    editor::{Action, After, NamedConflict, TabId, short_warning, warning_lines},
     status::{Severity, StatusMessage},
 };
 
@@ -195,7 +195,8 @@ impl AppState {
         let server = self.tab_server(tab);
         let server = server.map_or("the server", |server| &server.name);
         let lines = warning_lines(warning, self.tab_label(tab), server);
-        let may_overwrite = matches!(warning.found, Found::File { .. });
-        Modal::SaveConflict(conflict, lines.join("\n"), may_overwrite)
+        let name = crate::ui::fit_cells(self.tab_label(tab), 30);
+        let short = short_warning(warning, &name, server);
+        Modal::SaveConflict(conflict, lines.join("\n"), short)
     }
 }

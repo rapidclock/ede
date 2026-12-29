@@ -13,7 +13,7 @@
 
 use super::*;
 use crate::recovery::{
-    catalog::registry::{ChooseAgain, CloseBatch, CloseSurvey},
+    catalog::registry::{Approved, ChooseAgain, CloseBatch, CloseSurvey},
     profile::transact_request,
 };
 
@@ -57,7 +57,7 @@ pub(crate) struct CloseSummary {
     pub(crate) unloadable: usize,
     /// Named files with unsaved edits in this window.
     pub(crate) files: usize,
-    /// Tabs with kept edits, unless they are among `files`.
+    /// Tabs with kept edits, unless these are in the text of one of `files`.
     pub(crate) kept: usize,
     /// Other windows that will switch to `default`.
     pub(crate) viewers: usize,
@@ -204,7 +204,10 @@ impl Coordinator {
                 files += 1;
             }
             let row = tab.shared.as_ref().map(|shared| shared.row().id);
-            if let Some(row) = row.filter(|_| files != before || state.kept_is_over) {
+            // Those of this window are in the text that it asks about. Nobody was
+            // asked about those of another one.
+            let is_asked = files != before && !self.has_other_kept(tab.id);
+            if let Some(row) = row.filter(|_| is_asked || state.kept_is_over) {
                 kept.remove(&row);
             }
         }
@@ -620,7 +623,14 @@ impl Coordinator {
                 .map(|row| (row.id, content_of(row)))
                 .collect()
         };
-        let known: HashSet<Id> = observed.iter().map(|row| row.id).collect();
+        // The user knows of every tab, and of the kept edits that go with it.
+        // Those can have been saved since.
+        let kept = |row: &CatalogTab| row.kind.kept().map(|kept| kept.id());
+        let known: HashMap<Id, _> = observed.iter().map(|row| (row.id, kept(row))).collect();
+        let is_known = |row: &CatalogTab| {
+            let before = known.get(&row.id);
+            before.is_some_and(|before| kept(row).is_none() || kept(row) == *before)
+        };
         let unchanged = match choice {
             CloseChoice::Close | CloseChoice::SaveIndividually => {
                 scratches(&survey.tabs).is_empty()
@@ -628,7 +638,7 @@ impl Coordinator {
             CloseChoice::DiscardAll | CloseChoice::MoveAll(..) => {
                 scratches(&survey.tabs) == scratches(&observed)
             }
-        } && survey.tabs.iter().all(|row| known.contains(&row.id));
+        } && survey.tabs.iter().all(is_known);
         if !unchanged {
             return Err(io::Error::other("Session changed. Review Close again.").into());
         }
@@ -732,11 +742,7 @@ impl Coordinator {
             }
             captures.push((id, snapshot, mark.view));
         }
-        let batch_tabs = survey
-            .tabs
-            .iter()
-            .map(|row| (TabAuthority::from(row), content_of(row)))
-            .collect();
+        let batch_tabs = survey.tabs.iter().map(Approved::of).collect();
         let mut batch = CloseBatch {
             session: (target, survey.session.membership),
             viewers: warned,

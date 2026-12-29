@@ -155,6 +155,9 @@ pub(super) struct Mark {
     /// The file as the user was last told about it. `None` when there was
     /// nothing that could be replaced.
     pub(super) warned: Option<Warned>,
+    /// The number of that warning. The next one has the same when it is about the
+    /// same file.
+    pub(super) number: u64,
 }
 
 /// A file of a server that the user knows about.
@@ -191,6 +194,8 @@ impl Mark {
 /// What a save of a marked document found on the server instead of saving.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Warning {
+    /// Which file it is about: an overwrite names it with this.
+    pub number: u64,
     /// Whether the user was told about another version before.
     pub again: bool,
     /// What the server has.
@@ -237,6 +242,15 @@ impl StoredText {
             place += count as u64;
         }
     }
+}
+
+/// Whether the path of a file, which leads to `resolved` now, still leads where
+/// it did, as far as that can be told without its text. After a rename in it,
+/// where it should lead is only known when no link is in the new path.
+pub(super) fn leads_to(resolved: &Path, before: &Path, moved: bool, supplied: &Path) -> bool {
+    // Compared by bytes: `Path` takes some different texts for the same.
+    let resolved = resolved.as_os_str();
+    resolved == before.as_os_str() || moved && resolved == supplied.as_os_str()
 }
 
 /// Whether two files have the same bytes.
@@ -310,7 +324,11 @@ impl Document {
         let texts = texts.ok().map(|(base, text, cut)| {
             let mut whole = true;
             for text in [&base, &text].into_iter().chain(&cut) {
-                whole &= text.is_whole(format, cancel)?;
+                whole &= match text.is_whole(format, cancel) {
+                    // Nobody can read it, as when it is not there.
+                    Err(Error::Io(_)) => false,
+                    is_whole => is_whole?,
+                };
             }
             Ok::<_, Error>(whole.then_some((base, text, cut)))
         });
@@ -324,18 +342,17 @@ impl Document {
                 There::Unclear(reason) => Err(Error::Server(reason)),
             };
         };
-        let leads_there =
-            |resolved: &Path| noted.moved || resolved.as_os_str() == noted.resolved.as_os_str();
+        let leads_there = |resolved: &Path| leads_to(resolved, &noted.resolved, noted.moved, &path);
         let mut base = base.file;
+        let elsewhere = || {
+            let reason = "its link leads elsewhere".into();
+            (Restored::Unclear(reason), None, Some(Mark::default()))
+        };
         // The values that the next save compares with, and the mark.
         let (restored, seen, mark) = match there {
             There::Gone => (Restored::Gone, None, Some(Mark::default())),
             There::Unclear(reason) => (Restored::Unclear(reason), None, Some(Mark::default())),
-            There::File(file) if !leads_there(&file.resolved) => (
-                Restored::Unclear("its link leads elsewhere".into()),
-                None,
-                Some(Mark::default()),
-            ),
+            There::File(file) if !noted.moved && !leads_there(&file.resolved) => elsewhere(),
             There::File(file) => {
                 let now = file.file.as_file();
                 if are_same(now, &text.file, cancel)? {
@@ -353,9 +370,13 @@ impl Document {
                 if is_known {
                     let seen = (file.resolved, file.version);
                     (Restored::Unchanged, Some(seen), None)
+                } else if !leads_there(&file.resolved) {
+                    // Another file at the end of a path that was renamed: only
+                    // its text could have said that it is the same.
+                    elsewhere()
                 } else {
                     let warned = Some(Warned::new(*file));
-                    (Restored::Changed, None, Some(Mark { warned }))
+                    (Restored::Changed, None, Some(Mark { warned, number: 1 }))
                 }
             }
         };
@@ -528,7 +549,8 @@ mod tests {
     }
 
     fn overwrite(server: &Server, document: &mut Document) -> SaveReport {
-        server.save_to(document, SaveTarget::Overwrite)
+        let number = document.mark.as_ref().map_or(0, |mark| mark.number);
+        server.save_to(document, SaveTarget::Overwrite(number))
     }
 
     /// C7: what the server has decides what becomes of the edits. They are in
@@ -718,7 +740,7 @@ mod tests {
     #[test]
     fn damaged_edits_are_not_shown() {
         type Damage = fn(&mut Stored);
-        let damages: [(&str, Damage); 5] = [
+        let damages: [(&str, Damage); 6] = [
             ("a changed byte in the text", |stored| {
                 stored.texts.1.file.write_at(b"N", 0).unwrap();
             }),
@@ -734,6 +756,12 @@ mod tests {
                 stored.texts.1.file.set_len(len).unwrap();
             }),
             ("another length", |stored| stored.texts.1.len -= 1),
+            ("a text that can not be read", |stored| {
+                let file = File::open(std::env!("CARGO_MANIFEST_DIR")).unwrap();
+                let len = file.metadata().unwrap().len();
+                let check = stored.texts.1.check;
+                stored.texts.1 = StoredText { file, len, check };
+            }),
         ];
         let Some(server) = Server::new() else {
             return;
@@ -826,7 +854,7 @@ mod tests {
 
         // From now on it is a document as any other.
         fs::write(&path, "theirs again\n").unwrap();
-        for target in [SaveTarget::Current, SaveTarget::Overwrite] {
+        for target in [SaveTarget::Current, SaveTarget::Overwrite(1)] {
             let report = server.save_to(&mut document, target);
             assert_eq!(report.outcome, SaveOutcome::NotCommitted);
             assert!(matches!(report.error, Some(Error::SaveConflict)));
@@ -987,10 +1015,10 @@ mod tests {
                     assert!(document.attention);
                     // It only looks, and as often as it takes.
                     cut_at(&server, Step::Arrived);
-                    let report = server.save_as(&mut document, SaveTarget::Overwrite, true);
+                    let report = server.save_as(&mut document, SaveTarget::Overwrite(1), true);
                     assert_eq!(report.outcome, uncertain, "{at:?}");
                     server.remote.connect_again();
-                    let report = server.save_as(&mut document, SaveTarget::Overwrite, true);
+                    let report = server.save_as(&mut document, SaveTarget::Overwrite(1), true);
                     if is_new {
                         saved(&report);
                         assert!(!document.is_marked() && !document.is_dirty());
@@ -1015,7 +1043,7 @@ mod tests {
             overwrite(&server, &mut document);
             fs::write(&path, "third\n").unwrap();
             server.remote.connect_again();
-            let report = server.save_as(&mut document, SaveTarget::Overwrite, true);
+            let report = server.save_as(&mut document, SaveTarget::Overwrite(1), true);
             let warning = found(report);
             assert!(warning.again && matches!(warning.found, Found::File { len: 6, .. }));
             assert_eq!(server.read("file"), b"third\n", "{at:?}");
@@ -1064,6 +1092,7 @@ mod tests {
         let (path, mut document) = warned(&server);
         document.undo(document.revision()).unwrap();
         assert!(!document.is_dirty() && document.is_marked());
+        assert!(document.prepare_refresh().is_err());
         document.redo(document.revision()).unwrap();
         let asleep = document.sleep(&[]).map_err(|(_, error)| error).unwrap();
         assert!(asleep.info().changed_meanwhile);

@@ -47,7 +47,7 @@ mod streams;
 pub(crate) use streams::{INCOMPLETE_DOWNLOAD, StreamStatus};
 #[path = "editor/syntax.rs"]
 mod syntax_state;
-pub(crate) use kept::warning_lines;
+pub(crate) use kept::{short_warning, warning_lines};
 pub(crate) use recovery::RecoveryPage;
 #[cfg(test)]
 pub(crate) use recovery::RecoveryRow;
@@ -270,6 +270,9 @@ pub(crate) struct NamedConflict {
     pub(crate) tab: TabId,
     document: DocumentId,
     revision: document::Revision,
+    /// The number of the warning about a file that changed while edits were
+    /// kept, if it is about one. **Overwrite** is for the file of that warning.
+    warning: u64,
 }
 
 #[cfg(test)]
@@ -280,6 +283,7 @@ impl NamedConflict {
             tab,
             document: DocumentId(0),
             revision: document::Revision(0),
+            warning: 0,
         }
     }
 }
@@ -2917,7 +2921,7 @@ impl Coordinator {
                 self.quit_ready = false;
                 self.stream_guard = None;
                 self.waiting_guard = None;
-                self.keeping = None;
+                self.stop_keeping();
                 self.cancel_shared_quit();
                 self.capture_shared_close(None)?;
                 self.cancel_retained_close()?;

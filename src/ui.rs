@@ -886,8 +886,8 @@ impl LayoutSnapshot {
             ),
             Some(Modal::SettingsDiagnostic { .. }) => (17, 0),
             Some(Modal::SaveError(_)) => (5, 0),
-            Some(Modal::SaveConflict(conflict, _, may_overwrite)) => {
-                (19, conflict.tab.0 << 1 | u64::from(*may_overwrite))
+            Some(Modal::SaveConflict(conflict, _, short)) => {
+                (19, conflict.tab.0 << 1 | u64::from(short.is_some()))
             }
             Some(Modal::DiscardKept(dialog)) => (31, dialog.tab.0),
             Some(Modal::ScratchConflict(conflict, _)) => (22, conflict.tab.0),
@@ -1141,7 +1141,13 @@ impl LayoutSnapshot {
             result.overlay_rect(64, 12)
         } else if let Some(Modal::FolderMenu(menu)) = app.surface() {
             folder::menu_rect(area, menu)
-        } else if matches!(app.surface(), Some(Modal::CloseSession(_))) && area.height < 12 {
+        } else if matches!(
+            app.surface(),
+            Some(
+                Modal::CloseSession(_) | Modal::DiscardKept(_) | Modal::SaveConflict(_, _, Some(_))
+            )
+        ) && area.height < 12
+        {
             // Consent text must stay readable at 40×8: use every row for the dialog.
             let width = result.overlay_rect(76, 22).width;
             Rect::new(
@@ -1720,7 +1726,7 @@ impl LayoutSnapshot {
                 result.add(Control::SaveErrorAs, Rect::new(overlay.x + 1, y, 11, 1));
                 result.add(Control::PathCancel, Rect::new(overlay.x + 15, y, 10, 1));
             }
-            Some(Modal::SaveConflict(_, _, true)) => {
+            Some(Modal::SaveConflict(_, _, Some(_))) => {
                 let x = overlay.x + 1;
                 let wide = !conflict_buttons_wrap(overlay, true);
                 let above = y - u16::from(!wide);
@@ -2771,7 +2777,7 @@ fn fit_picker_buttons(
 }
 
 /// Fit `text` into `cells`, replacing its tail with `…` when it is too wide.
-fn fit_cells(text: &str, cells: u16) -> String {
+pub(crate) fn fit_cells(text: &str, cells: u16) -> String {
     let cells = usize::from(cells);
     if text.width() <= cells {
         return text.to_owned();
@@ -3288,8 +3294,8 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             overlay.height
                 - 3
                 - u16::from(
-                    matches!(app.surface(), Some(Modal::SaveConflict(_, _, may_overwrite))
-                            if conflict_buttons_wrap(overlay, *may_overwrite))
+                    matches!(app.surface(), Some(Modal::SaveConflict(_, _, short))
+                            if conflict_buttons_wrap(overlay, short.is_some()))
                         || (matches!(app.surface(), Some(Modal::DiscardKept(_)))
                             && kept_buttons_wrap(overlay))
                         || (matches!(app.surface(), Some(Modal::ScratchConflict(..)))
@@ -3417,7 +3423,14 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                     format!("{failed}{verb} — {label}\n{guidance}")
                 }
             }
-            Some(Modal::SaveConflict(_, text, _)) => safe_lines(text.split('\n')),
+            Some(Modal::SaveConflict(_, text, short)) => {
+                let fits = |text: &str| {
+                    let text = safe_lines(text.split('\n'));
+                    wrapped_rows(&text, inner.width) <= usize::from(inner.height)
+                };
+                let short = short.as_ref().filter(|_| !fits(text));
+                safe_lines(short.unwrap_or(text).split('\n'))
+            }
             Some(Modal::DiscardKept(dialog)) => {
                 let lines = app.kept_question_text(dialog);
                 safe_lines(lines.iter().map(String::as_str))
