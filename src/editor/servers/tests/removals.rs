@@ -405,10 +405,16 @@ fn a_save_through_a_link_does_not_meet_a_deletion() {
     for to in [None, Some(site.join("way/new.txt"))] {
         window.told();
         window.save(to.as_deref());
-        let message = window.message().to_owned();
+        // The status row can tell of the deletion again by now, so read what
+        // the dialog about the save says.
+        let refused = window.inbox.try_iter().find_map(|event| match event {
+            Event::Saved(_, SaveResult::Failed, text) => Some(text),
+            _ => None,
+        });
+        let refused = refused.expect("the save is refused");
         assert!(
-            message.contains("Wait for the delete to finish."),
-            "{message}"
+            refused.contains("Wait for the delete to finish."),
+            "{refused}"
         );
     }
     assert_eq!(fs::read(&through).unwrap(), b"one\n");

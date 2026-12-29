@@ -70,15 +70,16 @@ impl Program {
         self.sees(" in a new Session on web1");
     }
 
-    /// The label of the session button, which is not there below a dialog.
+    /// Wait until this session is on screen: its label is on the button, which is
+    /// not there below a dialog. What the status row tells can come before.
     #[track_caller]
-    fn session(&self) -> String {
-        self.sees(" [Tabs]");
-        let first = self.lines().remove(0);
-        let end = first.find(" [Tabs]").unwrap() - 1;
+    fn is_in(&self, session: &str) {
         // It can have the focus.
-        let start = first[..end].rfind(['[', '>']).unwrap();
-        first[start + 1..end].to_owned()
+        let labels = [format!("[{session}] [Tabs]"), format!(">{session}< [Tabs]")];
+        self.until(session, |_| {
+            let first = self.lines().remove(0);
+            labels.iter().any(|label| first.contains(label))
+        });
     }
 
     /// Open Remote, with this address in its field.
@@ -119,11 +120,11 @@ fn open_folder_in_open_remote() {
     ede.press(KeyCode::Enter);
     ede.sees("Opened site in a new Session on web1");
     ede.has_closed();
-    assert_eq!(ede.session(), "site @ web1");
+    ede.is_in("site @ web1");
     ede.address(&at("/site/"));
     ede.click("[Open Folder]");
     ede.sees("Opened site (2) in a new Session on web1");
-    assert_eq!(ede.session(), "site (2) @ web1");
+    ede.is_in("site (2) @ web1");
 
     // No path is the home folder, and that is said before.
     for (button, name) in [("[Open]", "rt"), ("[Open Folder]", "rt (2)")] {
@@ -133,7 +134,7 @@ fn open_folder_in_open_remote() {
         ede.click(button);
         ede.sees(&format!("Opened {name} in a new Session on web1"));
         ede.has_closed();
-        assert_eq!(ede.session(), format!("{name} @ web1"));
+        ede.is_in(&format!("{name} @ web1"));
     }
 
     // What is no folder is refused, and the dialog stays.
