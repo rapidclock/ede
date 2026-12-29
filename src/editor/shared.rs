@@ -117,7 +117,15 @@ impl AttachedTab {
     #[cfg(test)]
     pub(super) fn heap_bytes(&self) -> usize {
         match &self.row.kind {
-            TabKind::Named { path, diagnostic } => path.capacity() + diagnostic.capacity(),
+            TabKind::Named {
+                path,
+                diagnostic,
+                kept,
+            } => {
+                let kept = kept.as_ref();
+                let kept = kept.map_or(0, |kept| size_of_val(&**kept) + kept.noted.heap_bytes());
+                path.capacity() + diagnostic.capacity() + kept
+            }
             _ => 0,
         }
     }

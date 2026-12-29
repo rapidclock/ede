@@ -45,7 +45,7 @@ jobs:
           chmod +x "$RUNNER_TEMP/ede-lib"
           uname -r
           set +e
-          for watch in "" 1; do
+          for watch in "" "" ""; do
             echo "== watch=$watch"
             sudo systemd-run --wait --pipe --collect \
               --property=MemoryMax=256M --property=MemorySwapMax=0 \

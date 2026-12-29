@@ -249,10 +249,7 @@ fn catalog_round_trips_native_path_and_view_binding() {
         order: 0,
         membership: 2,
         placement: Placement::Ungrouped,
-        kind: TabKind::Named {
-            path: std::ffi::OsString::from_vec(b"/tmp/file-\xff".to_vec()).into(),
-            diagnostic: String::new(),
-        },
+        kind: TabKind::named(std::ffi::OsString::from_vec(b"/tmp/file-\xff".to_vec()).into()),
         view: Some(SavedView {
             binding: Binding::Named(NamedVersion {
                 device: 1,
@@ -302,10 +299,7 @@ fn audit_accepts_a_session_with_thousands_of_tabs() {
                 membership: 1,
                 placement: Placement::Ungrouped,
                 kind: if order < ordinary {
-                    TabKind::Named {
-                        path: format!("/tmp/file-{order}").into(),
-                        diagnostic: String::new(),
-                    }
+                    TabKind::named(format!("/tmp/file-{order}").into())
                 } else {
                     TabKind::Scratch {
                         content: 1,
@@ -1215,10 +1209,7 @@ fn every_kind(options: &Options) -> Vec<u8> {
         tab(
             0x61,
             0,
-            TabKind::Named {
-                path: "/tmp/file.txt".into(),
-                diagnostic: String::new(),
-            },
+            TabKind::named("/tmp/file.txt".into()),
             Some(SavedView {
                 binding: Binding::Named(NamedVersion {
                     device: 1,
@@ -1272,15 +1263,7 @@ fn every_kind(options: &Options) -> Vec<u8> {
             },
             None,
         ),
-        tab(
-            0x64,
-            3,
-            TabKind::Named {
-                path: "/tmp/pinned.txt".into(),
-                diagnostic: String::new(),
-            },
-            None,
-        ),
+        tab(0x64, 3, TabKind::named("/tmp/pinned.txt".into()), None),
         tab(
             0x65,
             4,

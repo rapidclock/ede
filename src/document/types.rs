@@ -198,6 +198,12 @@ pub enum Error {
     ResourceLimit(&'static str),
     /// Destination contents, identity, link or metadata changed.
     SaveConflict,
+    /// The document has kept edits to a file of a server that has changed since,
+    /// so that nothing was saved. The user has to know what is there now.
+    ChangedMeanwhile(Box<super::Warning>),
+    /// An overwrite whose connection ended did not happen, and the file still is
+    /// the one that the user was warned about.
+    NotOverwritten,
     /// This destination cannot safely be replaced under the current policy.
     SaveAsRequired(&'static str),
     /// A save worker panicked; publication may have occurred and needs explicit user attention.
@@ -244,7 +250,10 @@ impl fmt::Display for Error {
             Self::ReadOnly => f.write_str("Document is read-only"),
             Self::Cancelled => f.write_str("Operation cancelled"),
             Self::ResourceLimit(reason) => write!(f, "Storage resource limit: {reason}"),
-            Self::SaveConflict => f.write_str("Destination changed; save conflict"),
+            Self::SaveConflict | Self::ChangedMeanwhile(_) => {
+                f.write_str("Destination changed; save conflict")
+            }
+            Self::NotOverwritten => f.write_str("The file was not replaced"),
             Self::SaveAsRequired(reason) => write!(f, "Save As required: {reason}"),
             Self::SaveWorkerPanicked => {
                 f.write_str("Save worker stopped; destination may have changed")

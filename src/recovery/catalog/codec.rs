@@ -5,10 +5,11 @@
 //! [`journal`].
 
 use super::{
-    Binding, Folder, FolderPanel, Group, NamedVersion, Placement, Receipt, Record, RemoteCache,
-    RemoteDetails, RemoteRow, SavedView, Session, StreamSource, Tab, TabKind, journal,
+    Binding, Folder, FolderPanel, Group, Kept, NamedVersion, Placement, Receipt, Record,
+    RemoteCache, RemoteDetails, RemoteRow, SavedView, Session, Stored, StreamSource, Tab, TabKind,
+    journal,
 };
-use crate::document::{Format, Newline};
+use crate::document::{Format, Newline, Noted};
 use crate::recovery::{Id, View, invalid};
 use crate::ssh::address::{Kind, Server};
 use std::{
@@ -345,22 +346,34 @@ fn decode_tab(data: &mut &[u8], placement: Placement) -> io::Result<Tab> {
     let membership = data.word()?;
     let kind = match data.byte()? {
         1 => TabKind::Named {
-            path: std::ffi::OsString::from_vec(data.field()?.to_vec()).into(),
+            path: data.path()?,
             diagnostic: data.string()?,
+            kept: None,
+        },
+        5 => TabKind::Named {
+            path: data.path()?,
+            diagnostic: data.string()?,
+            kept: Some(Box::new(Kept {
+                base: data.stored()?,
+                text: data.stored()?,
+                cut: data.optional(Decoder::stored)?,
+                format: data.format()?,
+                noted: Noted {
+                    resolved: data.path()?,
+                    moved: data.flag()?,
+                    len: data.word()?,
+                    modified: data.word()?.cast_signed(),
+                    mode: data.number()?,
+                    owner: (data.number()?, data.number()?),
+                },
+            })),
         },
         2 => TabKind::Scratch {
             content: data.word()?,
             creator: data.id()?,
             object: data.id()?,
             len: data.word()?,
-            format: Format {
-                bom: data.flag()?,
-                newline: if data.flag()? {
-                    Newline::CrLf
-                } else {
-                    Newline::Lf
-                },
-            },
+            format: data.format()?,
             recovery: data.flag()?,
             diagnostic: data.string()?,
         },
@@ -461,6 +474,22 @@ impl Encoder {
         Ok(())
     }
 
+    fn number(&mut self, value: u32) {
+        self.0.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn format(&mut self, format: Format) {
+        self.flag(format.bom);
+        self.flag(format.newline == Newline::CrLf);
+    }
+
+    fn stored(&mut self, text: Stored) {
+        self.id(text.creator);
+        self.id(text.object);
+        self.word(text.len);
+        self.number(text.check);
+    }
+
     /// Every field of a tab record after its kind and placement.
     fn tab(&mut self, tab: Tab) -> io::Result<()> {
         self.id(tab.id);
@@ -468,10 +497,33 @@ impl Encoder {
         self.word(tab.order);
         self.word(tab.membership);
         match tab.kind {
-            TabKind::Named { path, diagnostic } => {
-                self.byte(1);
+            TabKind::Named {
+                path,
+                diagnostic,
+                kept,
+            } => {
+                // Kind 5 came with 0.5.0. Only a session on a server has it,
+                // and older versions refuse a catalog with one of those.
+                self.byte(if kept.is_some() { 5 } else { 1 });
                 self.bytes(path.as_os_str().as_bytes())?;
                 self.string(diagnostic)?;
+                if let Some(kept) = kept {
+                    self.stored(kept.base);
+                    self.stored(kept.text);
+                    self.optional(kept.cut, |bytes, cut| {
+                        bytes.stored(cut);
+                        Ok(())
+                    })?;
+                    self.format(kept.format);
+                    let noted = kept.noted;
+                    self.bytes(noted.resolved.as_os_str().as_bytes())?;
+                    self.flag(noted.moved);
+                    self.word(noted.len);
+                    self.word(noted.modified.cast_unsigned());
+                    self.number(noted.mode);
+                    self.number(noted.owner.0);
+                    self.number(noted.owner.1);
+                }
             }
             TabKind::Scratch {
                 content,
@@ -487,8 +539,7 @@ impl Encoder {
                 self.id(creator);
                 self.id(object);
                 self.word(len);
-                self.flag(format.bom);
-                self.flag(format.newline == Newline::CrLf);
+                self.format(format);
                 self.flag(recovery);
                 self.string(diagnostic)?;
             }
@@ -644,6 +695,38 @@ trait Decoder {
         std::str::from_utf8(self.field()?)
             .map(str::to_owned)
             .map_err(|_| invalid("Invalid session metadata text"))
+    }
+
+    fn path(&mut self) -> io::Result<PathBuf> {
+        Ok(std::ffi::OsString::from_vec(self.field()?.to_vec()).into())
+    }
+
+    fn number(&mut self) -> io::Result<u32> {
+        let mut number = 0;
+        for shift in [0, 8, 16, 24] {
+            number |= u32::from(self.byte()?) << shift;
+        }
+        Ok(number)
+    }
+
+    fn format(&mut self) -> io::Result<Format> {
+        Ok(Format {
+            bom: self.flag()?,
+            newline: if self.flag()? {
+                Newline::CrLf
+            } else {
+                Newline::Lf
+            },
+        })
+    }
+
+    fn stored(&mut self) -> io::Result<Stored> {
+        Ok(Stored {
+            creator: self.id()?,
+            object: self.id()?,
+            len: self.word()?,
+            check: self.number()?,
+        })
     }
 
     fn optional<T>(
@@ -1092,10 +1175,7 @@ mod tests {
                 view,
             })
         };
-        let named = |path: &str| TabKind::Named {
-            path: path.into(),
-            diagnostic: String::new(),
-        };
+        let named = |path: &str| TabKind::named(path.into());
         let scratch = |object: u128, recovery: bool, diagnostic: &str| TabKind::Scratch {
             content: 2,
             creator: Id(0x71),

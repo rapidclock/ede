@@ -33,6 +33,10 @@ pub enum Request {
     /// Take over a file of a server that was read into the working folder.
     #[doc(hidden)]
     OpenFetched(Box<super::Fetched>),
+    /// Make a document again from edits that were kept when ede was quit.
+    /// Answers with [`Response::Restored`].
+    #[doc(hidden)]
+    OpenKept(Box<super::OpenKept>),
     /// Restore a validated recovery object as an unnamed document with fresh history.
     Restore {
         /// Immutable recovery-object path, never a named save destination.
@@ -140,6 +144,15 @@ pub enum Request {
         /// What the answer to the request said.
         revision: Revision,
     },
+    /// What to store of a document of a server with edits that can not be saved
+    /// now. Answers with [`Response::KeptEdits`].
+    KeptEdits {
+        /// Document with the edits.
+        document: DocumentId,
+        /// The text of a save that was cut off, which [`Request::KeepText`] has
+        /// kept, if nobody could look since whether it arrived.
+        cut: Option<Revision>,
+    },
     /// Reclaim unreachable working data; external leases must first be released.
     Compact(DocumentId),
     /// Follow a rename on disk: a saved path at or inside `from` moves to the
@@ -207,6 +220,7 @@ impl Request {
         match self {
             Self::Open(_)
             | Self::OpenFetched(_)
+            | Self::OpenKept(_)
             | Self::Restore { .. }
             | Self::RestorePinned { .. }
             | Self::New
@@ -231,6 +245,7 @@ impl Request {
             | Self::Redo { document, .. } => Some(*document),
             Self::KeepText { document, .. }
             | Self::KeptText { document, .. }
+            | Self::KeptEdits { document, .. }
             | Self::Refresh { document, .. }
             | Self::FinishEdit { document, .. }
             | Self::Sleep { document, .. }
@@ -261,6 +276,15 @@ pub enum Response {
         /// Initial monotonic epoch.
         revision: Revision,
     },
+    /// A document was made again from kept edits.
+    Restored {
+        /// New identity.
+        document: DocumentId,
+        /// Initial monotonic epoch.
+        revision: Revision,
+        /// What became of the edits.
+        outcome: super::Restored,
+    },
     /// Current document metadata, read on the owning worker.
     Info(DocumentInfo),
     /// Measured managed usage for the owner's current revision.
@@ -289,6 +313,8 @@ pub enum Response {
     Saved(SaveReport),
     /// The text of this revision is kept for a save.
     TextKept(Revision),
+    /// What to store of edits that can not be saved now.
+    KeptEdits(Box<super::KeptEdits>),
     /// Compaction finished without changing text, revision, or undo semantics.
     Compacted,
     /// The document's files are closed.
@@ -335,6 +361,9 @@ pub struct DocumentInfo {
     pub compaction_pending: bool,
     /// Last acknowledged named-file version; absent for unnamed documents.
     pub file_observation: Option<super::FileObservation>,
+    /// The document has kept edits to a file of a server that has changed
+    /// since. A save asks first.
+    pub changed_meanwhile: bool,
 }
 /// A bounded progress slot keeps preview until consumed and coalesces numeric progress.
 struct Progress {
@@ -454,6 +483,9 @@ struct OwnedDocument {
     closed: Arc<AtomicBool>,
     _permit: Permit,
 }
+/// A document that was just prepared, and what became of its kept edits if it
+/// has some.
+type Prepared = (OwnedDocument, Option<super::Restored>);
 /// What an open document reserves of the buffer pool besides its working files.
 const DOCUMENT_CHARGE: usize = 4096;
 /// A document as its owner has it: open, or with all its files closed.
@@ -642,7 +674,7 @@ impl super::cleanup::Garbage for ClosedAsleep {
 /// A named document prepared off the owner, still subject to cancellation on transfer.
 struct PreparedOpen {
     envelope: Envelope,
-    result: Result<OwnedDocument, Error>,
+    result: Result<Prepared, Error>,
     return_to: SyncSender<PreparedOpen>,
 }
 /// Rejected prepared storage is fully reclaimed before its terminal completion.
@@ -1118,6 +1150,7 @@ fn prepare_opens(
                     }
                 }
             };
+            let mut restored = None;
             let (mut document, restore) = match request {
                 Request::Open(path) => (
                     Document::open_shared(
@@ -1139,6 +1172,17 @@ fn prepare_opens(
                     )?,
                     None,
                 ),
+                Request::OpenKept(kept) => {
+                    let (document, outcome) = Document::open_kept(
+                        *kept,
+                        options.clone(),
+                        resources.clone(),
+                        &envelope.cancel,
+                        progress,
+                    )?;
+                    restored = Some(outcome);
+                    (document, None)
+                }
                 Request::Restore { path, format, len } => (
                     Document::open_shared(
                         &path,
@@ -1164,11 +1208,12 @@ fn prepare_opens(
             if let Some((format, len)) = restore {
                 document.restore_scratch(format, len)?;
             }
-            Ok(OwnedDocument {
+            let owned = OwnedDocument {
                 document,
                 closed: envelope.closed.clone(),
                 _permit: permit,
-            })
+            };
+            Ok((owned, restored))
         })();
         if result.is_err() {
             resources.cleanup.wait();
@@ -1237,13 +1282,20 @@ impl Envelope {
 }
 
 /// Assign the service identity only when the owner accepts the prepared document.
-fn install(id: DocumentId, mut owned: OwnedDocument, documents: &mut Documents) -> Response {
+fn install(id: DocumentId, (mut owned, restored): Prepared, documents: &mut Documents) -> Response {
     owned.document.id = id;
     let revision = owned.document.revision();
     documents.held.insert(id, Held::Open(Box::new(owned)));
-    Response::Ready {
-        document: id,
-        revision,
+    match restored {
+        Some(outcome) => Response::Restored {
+            document: id,
+            revision,
+            outcome,
+        },
+        None => Response::Ready {
+            document: id,
+            revision,
+        },
     }
 }
 
@@ -1312,7 +1364,9 @@ fn worker(
                 result.map(|owned| install(envelope.document, owned, &mut documents))
             };
             let revision = match &result {
-                Ok(Response::Ready { revision, .. }) => Some(*revision),
+                Ok(Response::Ready { revision, .. } | Response::Restored { revision, .. }) => {
+                    Some(*revision)
+                }
                 _ => None,
             };
             if outbox
@@ -1360,6 +1414,7 @@ fn worker(
             envelope.request,
             Request::Open(_)
                 | Request::OpenFetched(_)
+                | Request::OpenKept(_)
                 | Request::Restore { .. }
                 | Request::RestorePinned { .. }
         ) {
@@ -1558,11 +1613,14 @@ fn execute(
             };
             Ok(install(
                 envelope.document,
-                OwnedDocument {
-                    document,
-                    closed: envelope.closed.clone(),
-                    _permit: permit,
-                },
+                (
+                    OwnedDocument {
+                        document,
+                        closed: envelope.closed.clone(),
+                        _permit: permit,
+                    },
+                    None,
+                ),
                 documents,
             ))
         }
@@ -1590,6 +1648,9 @@ fn execute(
                 }
                 Request::KeptText { revision, .. } => {
                     Ok(Response::Snapshot(document.kept_text(revision)?))
+                }
+                Request::KeptEdits { cut, .. } => {
+                    Ok(Response::KeptEdits(Box::new(document.kept_edits(cut)?)))
                 }
                 Request::BackgroundSnapshot(_) => {
                     Ok(Response::Snapshot(document.background_snapshot()?))
@@ -1659,6 +1720,7 @@ fn execute(
                 | Request::Save { .. }
                 | Request::Open(_)
                 | Request::OpenFetched(_)
+                | Request::OpenKept(_)
                 | Request::Restore { .. }
                 | Request::RestorePinned { .. }
                 | Request::Adopt(_)

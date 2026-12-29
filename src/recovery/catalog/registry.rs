@@ -31,6 +31,8 @@ use unicase::UniCase;
 mod closing;
 pub(crate) use closing::{ChooseAgain, CloseBatch, CloseSurvey, KeptElsewhere};
 mod deletion;
+mod kept;
+pub(crate) use kept::{KeptId, PinnedKept};
 mod maintenance;
 pub(super) use maintenance::refuse_older;
 mod movement;
@@ -657,10 +659,10 @@ impl Update {
     fn obsolete_objects(&self, rows: &Records) -> Vec<(Id, Id)> {
         self.tabs
             .iter()
-            .filter_map(|tab| {
-                let old = maintenance::object_of(rows.tab(tab.replaces?)?)?;
-                let new = tab.replacement.as_ref().and_then(maintenance::object_of);
-                (new != Some(old)).then_some(old)
+            .filter_map(|tab| Some((rows.tab(tab.replaces?)?, tab.replacement.as_ref())))
+            .flat_map(|(old, new)| {
+                let new: Vec<_> = new.into_iter().flat_map(maintenance::objects_of).collect();
+                maintenance::objects_of(old).filter(move |old| !new.contains(old))
             })
             .collect()
     }

@@ -4,6 +4,7 @@ use super::{
     Snapshot, StagedTransaction, StorageStats, TextRange,
     history::{History, State},
     index::Validator,
+    kept::Mark,
     platform::{self, Version},
     resources::Resources,
     server::Fetched,
@@ -120,6 +121,8 @@ pub struct Document {
     /// Texts that saves wait with, for as long as it takes.
     pub(super) kept: Vec<Kept>,
     pub(super) attention: bool,
+    /// That the document has kept edits to a file that has changed since.
+    pub(super) mark: Option<Box<Mark>>,
     pub(super) history: History,
     pub(super) id: DocumentId,
     pub(super) revision: Revision,
@@ -217,7 +220,7 @@ impl Document {
         Ok(document)
     }
 
-    fn read_open(
+    pub(super) fn read_open(
         original: Original,
         version: Version,
         named: Option<(&Path, PathBuf)>,
@@ -350,6 +353,7 @@ impl Document {
             baseline,
             kept: Vec::new(),
             attention: false,
+            mark: None,
             history,
             id: DocumentId(identity()?),
             revision: Revision(0),
@@ -364,18 +368,22 @@ impl Document {
         if self.current.root.entry.bytes != len || self.current.format.bom != format.bom {
             return Err(Error::CorruptStorage);
         }
+        self.start_with(format)?;
+        self.baseline = None;
+        Ok(())
+    }
+    /// Start the history anew, with this format.
+    pub(super) fn start_with(&mut self, format: Format) -> Result<(), Error> {
         let store = self.store.lock().map_err(|_| Error::CorruptStorage)?;
         let state = State {
             format,
             ..self.current
         };
-        let history = History::new(
+        self.history = History::new(
             replacement_file(&store.directory.path().join(HISTORY))?,
             state,
         )?;
         self.current = state;
-        self.baseline = None;
-        self.history = history;
         Ok(())
     }
     /// Follow a rename of the save destination, or of a folder containing it
@@ -383,6 +391,9 @@ impl Document {
     pub(super) fn retarget(&mut self, from: &Path, to: &Path) {
         if let Some(baseline) = &mut self.baseline {
             baseline.retarget(from, to);
+        }
+        if let Some(mark) = &mut self.mark {
+            mark.retarget(from, to);
         }
     }
     /// The file was found again after a rename (see [`Baseline::locate`]).
@@ -435,7 +446,11 @@ impl Document {
         let kept = self.kept.iter().find(|kept| kept.0 == revision);
         self.capture(*kept.ok_or(Error::StaleRevision)?, true)
     }
-    fn capture(&self, (revision, state): Kept, blocking: bool) -> Result<Snapshot, Error> {
+    pub(super) fn capture(
+        &self,
+        (revision, state): Kept,
+        blocking: bool,
+    ) -> Result<Snapshot, Error> {
         let store = self.store.lock().map_err(|_| Error::CorruptStorage)?;
         let limit = store.source.limits.leases;
         let mut reader = store.reader()?;

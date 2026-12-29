@@ -736,6 +736,7 @@ impl Coordinator {
             history_begin: 0,
             compaction_pending: false,
             file_observation: None,
+            changed_meanwhile: false,
         });
         live.snapshot = Some(snapshot);
         if !active {

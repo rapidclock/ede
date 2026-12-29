@@ -4,9 +4,10 @@
 use super::{
     Cancellation, DocumentId, Error, IoPoint, Revision,
     history::State,
+    kept::Mark,
     model::{Baseline, Document, Place},
     platform::{self, Version},
-    server::ServerSave,
+    server::{Look, ServerSave},
     snapshot::Snapshot,
     source::Reader,
 };
@@ -23,6 +24,10 @@ use std::{
 pub enum SaveTarget {
     /// Replace the acknowledged destination only if its complete baseline still matches.
     Current,
+    /// Replace the version of a server's file that the user was last warned
+    /// about, and no other. Only a document with kept edits to a file that has
+    /// changed since has one.
+    Overwrite,
     /// Create a path atomically, failing if another writer already created it.
     New(PathBuf),
 }
@@ -79,20 +84,19 @@ impl Document {
         if snapshot.document() != self.id() || !snapshot.is_of(&self.store) {
             return Err(Error::Closed);
         }
+        let store = self.store.lock().map_err(|_| Error::CorruptStorage)?;
         Ok(SaveTask {
             document: self.id(),
             revision: snapshot.revision(),
             state: *snapshot.state,
-            reader: self
-                .store
-                .lock()
-                .map_err(|_| Error::CorruptStorage)?
-                .reader()?,
+            folder: store.directory.path().parent().map(Path::to_owned),
+            reader: store.reader()?,
             baseline: self.baseline.clone(),
             target,
             excluded: [None, None],
             files: None,
             was_cut: false,
+            mark: self.mark.clone(),
         })
     }
     /// Reconcile precisely the state published by a save, preserving newer edits.
@@ -104,11 +108,25 @@ impl Document {
                 let kept = self.kept.iter().position(|(kept, _)| *kept == saved);
                 kept.map(|at| self.kept.remove(at));
                 self.attention = false;
+                self.mark = None;
             }
             None if completion.report.outcome == SaveOutcome::CommittedDurabilityUncertain => {
                 self.attention = true
             }
+            // An overwrite that did not happen leaves nothing uncertain.
+            None if matches!(
+                completion.report.error,
+                Some(Error::NotOverwritten | Error::ChangedMeanwhile(_))
+            ) =>
+            {
+                self.attention = false;
+            }
             None => {}
+        }
+        if let Some(mark) = completion.mark
+            && self.is_marked()
+        {
+            self.mark = Some(mark);
         }
         completion.report
     }
@@ -136,11 +154,13 @@ impl Snapshot {
                     source: self.reader.source.reader()?,
                     tree: self.reader.tree.reader()?,
                 },
+                folder: None,
                 baseline: None,
                 target: SaveTarget::New(path),
                 excluded: sources.map(|source| source.map(Path::to_owned)),
                 files: files?,
                 was_cut,
+                mark: None,
             })
         })();
         match result {
@@ -160,6 +180,8 @@ pub(super) struct SaveTask {
     revision: Revision,
     state: State,
     reader: Reader,
+    /// Where the working files of all documents are.
+    folder: Option<PathBuf>,
     baseline: Option<Baseline>,
     target: SaveTarget,
     excluded: [Option<PathBuf>; 2],
@@ -168,10 +190,15 @@ pub(super) struct SaveTask {
     files: Option<Files>,
     /// Whether an earlier try can have put the text there already.
     was_cut: bool,
+    /// That the document has kept edits to a file that has changed since.
+    mark: Option<Box<Mark>>,
 }
 /// Worker result, reconciled on the mutable document owner before acknowledgement.
 pub(super) struct SaveCompletion {
     baseline: Option<Baseline>,
+    /// What the user is warned about from now on, when the file was looked at
+    /// for that.
+    mark: Option<Box<Mark>>,
     report: SaveReport,
 }
 
@@ -195,7 +222,8 @@ impl SaveTask {
     /// Perform all potentially slow filesystem work using immutable read handles.
     pub(super) fn run(self, cancel: &Cancellation, profile: Option<&Path>) -> SaveCompletion {
         let mut committed = false;
-        let result = self.save_inner(cancel, profile, &mut committed);
+        let mut mark = None;
+        let result = self.save_inner(cancel, profile, &mut committed, &mut mark);
         let (baseline, outcome, error) = match result {
             Ok(baseline) => (Some(baseline), SaveOutcome::Saved, None),
             Err(error) if committed => {
@@ -205,6 +233,7 @@ impl SaveTask {
         };
         SaveCompletion {
             baseline,
+            mark,
             report: SaveReport {
                 document: self.document,
                 revision: self.revision,
@@ -219,6 +248,7 @@ impl SaveTask {
         cancel: &Cancellation,
         profile: Option<&Path>,
         committed: &mut bool,
+        warned: &mut Option<Box<Mark>>,
     ) -> Result<Baseline, Error> {
         cancel.check()?;
         let store = &self.reader;
@@ -229,7 +259,7 @@ impl SaveTask {
             .buffers
             .acquire(store.source.limits.text_page_bytes * 4 + (256 << 10))?;
         let expected = match target {
-            SaveTarget::Current => Some(
+            SaveTarget::Current | SaveTarget::Overwrite => Some(
                 self.baseline
                     .as_ref()
                     .ok_or(Error::SaveAsRequired("unnamed document"))?,
@@ -237,7 +267,7 @@ impl SaveTask {
             SaveTarget::New(_) => None,
         };
         if let Some(files) = &self.files {
-            return ServerSave {
+            let save = ServerSave {
                 files,
                 reader: store,
                 state: self.state,
@@ -245,14 +275,25 @@ impl SaveTask {
                 profile,
                 was_cut: self.was_cut,
                 excluded: &self.excluded,
-            }
-            .run(target, expected, committed);
+            };
+            return match (target, expected, &self.mark) {
+                (SaveTarget::Current | SaveTarget::Overwrite, Some(baseline), Some(mark)) => {
+                    let look = Look {
+                        baseline,
+                        mark,
+                        folder: self.folder.as_deref().ok_or(Error::CorruptStorage)?,
+                        headroom: store.source.limits.disk_reserve_bytes,
+                    };
+                    save.run_marked(target, &look, committed, warned)
+                }
+                _ => save.run(target, expected, committed),
+            };
         }
         if expected.is_some_and(|baseline| baseline.place == Place::Server) {
             return Err(Error::Disconnected);
         }
         let supplied = match target {
-            SaveTarget::Current => expected
+            SaveTarget::Current | SaveTarget::Overwrite => expected
                 .expect("current target has baseline")
                 .supplied
                 .clone(),

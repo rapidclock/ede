@@ -86,6 +86,8 @@ impl EditTask {
             baseline: self.baseline.clone(),
             kept: self.kept.clone(),
             attention: self.attention,
+            // The document that is edited keeps its own.
+            mark: None,
             history,
             id: self.before.document(),
             revision: self.before.revision(),
@@ -274,6 +276,7 @@ impl Document {
             prepared.candidate.kept = self.kept.clone();
         }
         prepared.candidate.attention = self.attention;
+        prepared.candidate.mark = self.mark.clone();
         let info = if prepared.publish {
             prepared.candidate.info()?
         } else {

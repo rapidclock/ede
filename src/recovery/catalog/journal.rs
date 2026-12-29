@@ -84,24 +84,46 @@ impl Key {
 
 /// The CRC-32 of zlib and PNG, by which torn and damaged bytes are noticed.
 pub(super) fn crc32(bytes: &[u8]) -> u32 {
-    const TABLE: [u32; 256] = {
-        let mut table = [0; 256];
-        let mut byte = 0;
-        while byte < 256 {
-            let mut value = byte as u32;
-            let mut bit = 0;
-            while bit < 8 {
-                value = (value >> 1) ^ if value & 1 == 1 { 0xedb8_8320 } else { 0 };
-                bit += 1;
+    let mut check = Check::default();
+    check.add(bytes);
+    check.value()
+}
+
+/// The same of bytes that come in pieces.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Check(u32);
+
+impl Default for Check {
+    fn default() -> Self {
+        Self(!0)
+    }
+}
+
+impl Check {
+    pub(crate) fn add(&mut self, bytes: &[u8]) {
+        const TABLE: [u32; 256] = {
+            let mut table = [0; 256];
+            let mut byte = 0;
+            while byte < 256 {
+                let mut value = byte as u32;
+                let mut bit = 0;
+                while bit < 8 {
+                    value = (value >> 1) ^ if value & 1 == 1 { 0xedb8_8320 } else { 0 };
+                    bit += 1;
+                }
+                table[byte] = value;
+                byte += 1;
             }
-            table[byte] = value;
-            byte += 1;
-        }
-        table
-    };
-    !bytes.iter().fold(!0, |crc, byte| {
-        (crc >> 8) ^ TABLE[(crc as u8 ^ byte) as usize]
-    })
+            table
+        };
+        self.0 = bytes.iter().fold(self.0, |crc, byte| {
+            (crc >> 8) ^ TABLE[(crc as u8 ^ byte) as usize]
+        });
+    }
+
+    pub(crate) fn value(self) -> u32 {
+        !self.0
+    }
 }
 
 /// The first bytes of a file whose base has this generation, this many

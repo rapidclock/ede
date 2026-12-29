@@ -11,6 +11,7 @@ mod closed;
 mod compact;
 mod history;
 mod index;
+mod kept;
 mod live;
 mod model;
 mod platform;
@@ -28,6 +29,8 @@ mod tree;
 mod types;
 
 pub use closed::{ClosedText, KeptText};
+pub use kept::{Found, KeptEdits, Noted, OpenKept, Restored, Warning};
+pub(crate) use kept::{StoredText, There};
 #[doc(hidden)]
 pub use live::CaptureAdoption;
 pub(crate) use live::{Capture, CaptureFactory};

@@ -83,10 +83,7 @@ mod tests {
             order: id as u64,
             membership: 1,
             placement,
-            kind: TabKind::Named {
-                path: format!("/{id}").into(),
-                diagnostic: String::new(),
-            },
+            kind: TabKind::named(format!("/{id}").into()),
             view: None,
         })
     }

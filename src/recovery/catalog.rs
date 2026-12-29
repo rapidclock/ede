@@ -6,10 +6,11 @@ use super::{
 };
 #[cfg(test)]
 use crate::document::Cancellation;
-use crate::document::{Format, IoPoint};
+use crate::document::{Format, IoPoint, Noted};
 use crate::ssh::address::Server;
 use codec::{MAGIC, truncated};
 pub(crate) use groups::{Group, Placement};
+pub(crate) use journal::Check;
 use std::{
     fs::{self, File},
     io::{self, BufWriter, Read, Seek, SeekFrom, Write},
@@ -143,6 +144,9 @@ pub(crate) enum TabKind {
     Named {
         path: PathBuf,
         diagnostic: String,
+        /// Edits that were kept when ede was quit. Only a tab whose file is on
+        /// a server can have them.
+        kept: Option<Box<Kept>>,
     },
     Scratch {
         content: u64,
@@ -163,7 +167,60 @@ pub(crate) enum TabKind {
     },
 }
 
+/// Edits to a file on a server that could not be saved when ede was quit. They
+/// are in the recovery store until they are saved or discarded.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Kept {
+    /// The file as ede had read or saved it last.
+    pub(crate) base: Stored,
+    /// The text with the edits.
+    pub(crate) text: Stored,
+    /// The text that a save was writing when the connection ended, if nobody
+    /// could look since whether it arrived.
+    pub(crate) cut: Option<Stored>,
+    /// Of all of them.
+    pub(crate) format: Format,
+    /// What the server had said about the file.
+    pub(crate) noted: Noted,
+}
+
+/// A complete text in the recovery store, stored as a scratch's is, and how to
+/// tell that it still is what was written.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Stored {
+    pub(crate) creator: Id,
+    pub(crate) object: Id,
+    /// Text bytes, excluding a stored byte-order mark.
+    pub(crate) len: u64,
+    /// CRC-32 of the whole file.
+    pub(crate) check: u32,
+}
+
+impl Kept {
+    /// The two or three texts.
+    pub(crate) fn texts(&self) -> impl Iterator<Item = Stored> {
+        [self.base, self.text].into_iter().chain(self.cut)
+    }
+}
+
 impl TabKind {
+    /// A tab of the file `path`, without kept edits.
+    pub(crate) fn named(path: PathBuf) -> Self {
+        Self::Named {
+            path,
+            diagnostic: String::new(),
+            kept: None,
+        }
+    }
+
+    /// The edits that were kept for this tab.
+    pub(crate) fn kept(&self) -> Option<&Kept> {
+        match self {
+            Self::Named { kept, .. } => kept.as_deref(),
+            _ => None,
+        }
+    }
+
     /// Whether this is a Recovery scratch the legacy upgrade kept aside. It is
     /// not shown as a tab until the user restores it.
     pub(crate) fn is_retained(&self) -> bool {

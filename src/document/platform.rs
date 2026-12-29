@@ -159,19 +159,32 @@ impl Version {
     /// What a server says about one of its files. It has no numbers that tell
     /// one file from another, and its times are whole seconds.
     pub(super) fn on_server(file: &crate::ssh::files::Attributes) -> Self {
-        let (uid, gid) = file.owner.unwrap_or((u32::MAX, u32::MAX));
+        Self::noted(
+            file.size.unwrap_or_default(),
+            file.mode.unwrap_or_default(),
+            file.owner.unwrap_or((u32::MAX, u32::MAX)),
+            file.times.map_or(-1, |(_, changed)| changed.into()),
+        )
+    }
+    /// The same from what was noted of an earlier answer.
+    pub(super) fn noted(len: u64, mode: u32, (uid, gid): (u32, u32), modified: i64) -> Self {
         Self {
             dev: 0,
             ino: 0,
-            len: file.size.unwrap_or_default(),
-            mode: file.mode.unwrap_or_default(),
+            len,
+            mode,
             uid,
             gid,
             links: 1,
-            modified: (file.times.map_or(-1, |(_, changed)| changed.into()), 0),
+            modified: (modified, 0),
             changed: (0, 0),
             flags: 0,
         }
+    }
+    /// When the file of a server was changed, in seconds since 1970. It is -1
+    /// when the server does not say.
+    pub(super) fn modified_on_server(&self) -> i64 {
+        self.modified.0
     }
     /// Whether two observations refer to the same filesystem object.
     pub fn same_object(&self, other: &Self) -> bool {

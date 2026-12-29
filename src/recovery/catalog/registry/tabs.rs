@@ -2,15 +2,18 @@
 
 use super::{
     Group, KeptElsewhere, Placement, Records, Registry, Session, Tab, TabUpdate, Update,
-    closing::read_elsewhere, instance_is_live, invalid, placement::session_groups,
+    closing::read_elsewhere,
+    instance_is_live, invalid,
+    kept::{KeptCheckpoint, KeptId},
+    placement::session_groups,
 };
 use crate::{
-    document::{ByteOffset, Cancellation, IoPoint, Snapshot},
+    document::{ByteOffset, Cancellation, IoPoint, Snapshot, Unsynced},
     recovery::{
         Id, Options, View,
         catalog::{
-            Binding, REMOTE_CACHE_LIMIT, Record, RemoteCache, RemoteDetails, RemoteRow, SavedView,
-            StreamSource, TabKind, codec, groups::DisplayOrder,
+            Binding, Check, REMOTE_CACHE_LIMIT, Record, RemoteCache, RemoteDetails, RemoteRow,
+            SavedView, StreamSource, TabKind, codec, groups::DisplayOrder,
         },
         check_cancel, document_error, private_open,
     },
@@ -65,8 +68,10 @@ pub(crate) enum NewTab {
 pub(crate) struct ScratchCheckpoint {
     staged: tempfile::NamedTempFile,
     object: Id,
-    len: u64,
-    format: crate::document::Format,
+    pub(super) len: u64,
+    pub(super) format: crate::document::Format,
+    /// CRC-32 of the whole file.
+    pub(super) check: u32,
 }
 
 /// Cloneable inputs for bulk preparation on a worker outside the registry lock.
@@ -92,10 +97,14 @@ impl ObjectWriter {
             (snapshot.len(), snapshot.format())
         });
         self.0.reserve(staged.as_file(), len.saturating_add(3))?;
+        let mut check = Check::default();
         if let Some(snapshot) = snapshot {
             if format.bom {
-                staged.write_all(&[0xef, 0xbb, 0xbf])?;
+                let mark = [0xef, 0xbb, 0xbf];
+                staged.write_all(&mark)?;
+                check.add(&mark);
             }
+            let mut unsynced = Unsynced::default();
             let mut offset = 0;
             while offset < len {
                 check_cancel(cancel)?;
@@ -103,8 +112,12 @@ impl ObjectWriter {
                 let window = snapshot
                     .read_window_with_cancel(ByteOffset(offset), 64 << 10, cancel)
                     .map_err(document_error)?;
-                staged.write_all(window.text().as_bytes())?;
-                offset += window.text().len() as u64;
+                let text = window.text().as_bytes();
+                staged.write_all(text)?;
+                check.add(text);
+                offset += text.len() as u64;
+                let faults = self.0.faults.as_deref();
+                unsynced.wrote(text.len() as u64, staged.as_file(), faults)?;
             }
         }
         self.0.check(IoPoint::Sync)?;
@@ -114,6 +127,7 @@ impl ObjectWriter {
             object: Id::fresh()?,
             len,
             format,
+            check: check.value(),
         })
     }
 }
@@ -149,6 +163,19 @@ pub(crate) enum TabChange {
         at: TabAuthority,
         object: ScratchCheckpoint,
         details: RemoteDetails,
+    },
+    /// Keep edits to a file on a server on the row, which has those that this
+    /// Instance has `restored` or none. Its membership is unchanged, as the
+    /// file is.
+    Keep {
+        at: TabAuthority,
+        edits: Box<KeptCheckpoint>,
+        restored: Option<KeptId>,
+    },
+    /// The kept edits of the row with this identity are saved or discarded.
+    EndKept {
+        at: TabAuthority,
+        ended: KeptId,
     },
 }
 
@@ -450,10 +477,7 @@ impl Registry {
                 order,
                 membership: generation,
                 placement: Placement::Ungrouped,
-                kind: TabKind::Named {
-                    path: path.clone(),
-                    diagnostic: String::new(),
-                },
+                kind: TabKind::named(path.clone()),
                 view: None,
             };
             let fits = || {
@@ -565,7 +589,14 @@ impl Registry {
                     peers.check_path(rows.server(at.session), destination)?;
                     check_path_duplicate(rows, at.session, at.id, destination)?;
                 }
-                let (kind, view) = self.install_kind(kind, generation)?;
+                let (mut kind, view) = self.install_kind(kind, generation)?;
+                // Kept edits end when the window that has them says so. This
+                // one can be another, which has saved its own text.
+                if let (TabKind::Named { kept, .. }, Some(old)) = (&mut kind, tab.kind.kept()) {
+                    let mut old = Box::new(old.clone());
+                    old.noted.moved = true;
+                    *kept = Some(old);
+                }
                 tab.membership = generation;
                 tab.kind = kind;
                 tab.view = view;
@@ -656,22 +687,39 @@ impl Registry {
                 if *owner != self.instance || object.len > REMOTE_CACHE_LIMIT {
                     return Err(stale_tab());
                 }
-                let ScratchCheckpoint {
-                    staged,
-                    object,
-                    len,
-                    ..
-                } = object;
-                staged
-                    .persist_noclobber(self.options.object_path(self.instance, object))
-                    .map_err(|error| error.error)?;
-                File::open(self.options.root.join("objects"))?.sync_all()?;
+                let len = object.len;
+                let object = self.persist(object)?;
+                self.sync_objects()?;
                 remote.cache = Some(RemoteCache {
                     creator: self.instance,
                     object,
                     len,
                     details,
                 });
+                (
+                    None,
+                    Some(TabUpdate {
+                        replaces: Some(at.id),
+                        replacement: Some(tab),
+                    }),
+                )
+            }
+            TabChange::Keep {
+                at,
+                edits,
+                restored,
+            } => {
+                let tab = self.with_kept(rows, at, *edits, restored)?;
+                (
+                    None,
+                    Some(TabUpdate {
+                        replaces: Some(at.id),
+                        replacement: Some(tab),
+                    }),
+                )
+            }
+            TabChange::EndKept { at, ended } => {
+                let tab = Self::without_kept(rows, at, ended)?;
                 (
                     None,
                     Some(TabUpdate {
@@ -712,19 +760,27 @@ impl Registry {
         })
     }
 
+    /// Give a prepared text its name in the recovery store.
+    pub(super) fn persist(&self, checkpoint: ScratchCheckpoint) -> io::Result<Id> {
+        let ScratchCheckpoint { staged, object, .. } = checkpoint;
+        staged
+            .persist_noclobber(self.options.object_path(self.instance, object))
+            .map_err(|error| error.error)?;
+        Ok(object)
+    }
+
+    /// Make sure that the names in the recovery store survive a crash.
+    pub(super) fn sync_objects(&self) -> io::Result<()> {
+        File::open(self.options.root.join("objects"))?.sync_all()
+    }
+
     pub(super) fn install_kind(
         &self,
         kind: NewTab,
         generation: u64,
     ) -> io::Result<(TabKind, Option<SavedView>)> {
         Ok(match kind {
-            NewTab::Named(path) => (
-                TabKind::Named {
-                    path,
-                    diagnostic: String::new(),
-                },
-                None,
-            ),
+            NewTab::Named(path) => (TabKind::named(path), None),
             NewTab::Stream(source, label) => (
                 TabKind::Stream {
                     owner: self.instance,
@@ -744,17 +800,9 @@ impl Registry {
                 None,
             ),
             NewTab::Scratch(checkpoint, view) => {
-                let ScratchCheckpoint {
-                    staged,
-                    object,
-                    len,
-                    format,
-                } = checkpoint;
-                let destination = self.options.object_path(self.instance, object);
-                staged
-                    .persist_noclobber(destination)
-                    .map_err(|error| error.error)?;
-                File::open(self.options.root.join("objects"))?.sync_all()?;
+                let (len, format) = (checkpoint.len, checkpoint.format);
+                let object = self.persist(checkpoint)?;
+                self.sync_objects()?;
                 (
                     TabKind::Scratch {
                         content: generation,
@@ -847,7 +895,7 @@ pub(super) fn check_path_duplicate(
     Ok(())
 }
 
-fn stale_tab() -> io::Error {
+pub(super) fn stale_tab() -> io::Error {
     io::Error::new(
         io::ErrorKind::NotFound,
         "Tab membership changed in another window",
