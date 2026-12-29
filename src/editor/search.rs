@@ -9,6 +9,7 @@
 //! not count as a use of the tab, and the tab sleeps again afterwards
 //! ([`Coordinator::borrow_tab`]).
 use super::*;
+use crate::app::folder::tree::Identity;
 use crate::search::{Progress, Query, ScanOptions, validate_field};
 use std::{
     collections::{HashMap, HashSet},
@@ -18,8 +19,9 @@ pub(crate) mod folder;
 #[cfg(test)]
 mod many_tests;
 pub(crate) mod results;
+mod server;
 pub(super) mod unread;
-use folder::{FileMatches, Left, Scan, Scope, grouped, plural};
+use folder::{Cut, FileMatches, Left, Limit, Scan, Scope, Way, grouped, plural};
 use results::{Index, JumpTo, Keep, Matches, Origin, PageRequest, Results, Rows, Writer};
 use unread::{Refusal, Source, Unread};
 
@@ -144,9 +146,6 @@ pub(crate) struct Status {
     pub notices: Vec<String>,
     /// Files of tabs that are not loaded and could not be read.
     skipped: folder::Skipped,
-    /// The server whose folder has files that were not searched, as they are
-    /// not open.
-    unsearched: Option<String>,
 }
 
 /// Progress of the folder scan, for the status line and Search Details.
@@ -159,50 +158,138 @@ pub(crate) struct FolderStatus {
     pub files: Vec<(Arc<str>, u64)>,
     pub matches: u64,
     pub skipped: folder::Skipped,
-    pub limited: bool,
+    pub limited: Option<Limit>,
     pub truncated: bool,
     pub error: Option<String>,
+    /// The name of the server that has the folder.
+    pub server: Option<String>,
+    pub way: Way,
+    /// Files and folders that the programs of the server could not look at.
+    pub unread: u64,
+    /// The programs of the server ended early.
+    pub is_part: bool,
+    pub cut: Option<Cut>,
 }
 
 impl FolderStatus {
-    /// The summary when only unopened files matched: their counts first,
-    /// then that the open tabs had none, then the file limit if it applied.
-    fn describe_unopened_only(&self) -> String {
-        let text = self.describe();
-        let limit = format!("; {}", limit_notice());
-        match text.strip_suffix(limit.as_str()).filter(|_| self.limited) {
-            Some(head) => format!("{head}; none in open tabs{limit}"),
-            None => format!("{text}; none in open tabs"),
+    /// How a scan stands, without the files that it found.
+    fn of(progress: &folder::Progress, server: Option<String>) -> Self {
+        Self {
+            scanning: !progress.done,
+            cancelled: progress.cancelled,
+            examined: progress.examined,
+            files: Vec::new(),
+            matches: 0,
+            skipped: progress.skipped,
+            limited: progress.limited,
+            truncated: progress.truncated,
+            error: progress.error.clone(),
+            server,
+            way: progress.way,
+            unread: progress.unread,
+            is_part: progress.is_part,
+            cut: progress.cut,
         }
     }
 
-    /// `N matches in M unopened files`, with the file limit when it applied.
+    fn server_name(&self) -> &str {
+        self.server.as_deref().unwrap_or_default()
+    }
+
+    /// The status line while only the folder scan runs.
+    fn progress_message(&self) -> String {
+        let files = format!(
+            "{} {}",
+            grouped(self.examined),
+            plural(self.examined, "file", "files")
+        );
+        match self.way {
+            Way::Here | Way::Picked => format!("Searching {files}…"),
+            Way::Picking => format!("Searching on {}…", self.server_name()),
+            Way::Every => format!(
+                "Searching {files} on {} (reading each file)…",
+                self.server_name()
+            ),
+        }
+    }
+
+    /// The summary when only unopened files matched: their counts first,
+    /// then that the open tabs had none, then what limited the search.
+    fn describe_unopened_only(&self) -> String {
+        format!("{}; none in open tabs{}", self.found(), self.bounds())
+    }
+
+    /// `N matches in M unopened files`, with what limited the search.
     fn describe(&self) -> String {
-        let mut text = if let Some(error) = &self.error {
-            error.clone()
-        } else {
-            let files = self.files.len() as u64;
-            format!(
-                "{} {} in {} unopened {}",
-                grouped(self.matches),
-                plural(self.matches, "match", "matches"),
-                grouped(files),
-                plural(files, "file", "files")
-            )
-        };
-        if self.limited {
-            text.push_str(&format!("; {}", limit_notice()));
+        if self.cut == Some(Cut::Before) {
+            return format!("not connected to {}", self.server_name());
+        }
+        self.found() + &self.bounds()
+    }
+
+    fn found(&self) -> String {
+        if let Some(error) = &self.error {
+            return error.clone();
+        }
+        let files = self.files.len() as u64;
+        format!(
+            "{} {} in {} unopened {}",
+            grouped(self.matches),
+            plural(self.matches, "match", "matches"),
+            grouped(files),
+            plural(files, "file", "files")
+        )
+    }
+
+    fn bounds(&self) -> String {
+        let mut text = String::new();
+        if let Some(limit) = self.limited {
+            text.push_str(&format!("; {}", limit.notice()));
+        }
+        if self.cut.is_some() {
+            text.push_str(&format!("; not connected to {}", self.server_name()));
         }
         text
     }
-}
 
-/// The notice when the walk stopped at its file limit.
-pub(crate) fn limit_notice() -> String {
-    format!(
-        "Searched the first {} files",
-        grouped(folder::Limits::default().files)
-    )
+    /// Whether every file was searched that ought to be. Without a connection,
+    /// none ought to be.
+    fn is_whole(&self) -> bool {
+        !self.cancelled && self.error.is_none() && !self.is_part && self.cut != Some(Cut::During)
+    }
+
+    /// What Search Details say of a folder on a server.
+    fn server_notices(&self) -> Vec<String> {
+        let mut notices = Vec::new();
+        let server = self.server_name();
+        if self.unread != 0 {
+            notices.push(format!(
+                "{} {} could not be read on {server}",
+                grouped(self.unread),
+                plural(self.unread, "folder or file", "folders or files")
+            ));
+        }
+        if self.is_part {
+            notices.push(format!(
+                "The search on {server} ended early: some files may be missing"
+            ));
+        }
+        match self.way {
+            Way::Picked => notices.push(
+                "Files without a possible match were not read (picked by the server's grep)".into(),
+            ),
+            Way::Every if self.is_whole() => {
+                notices.push("Every file was read over the connection".into());
+            }
+            _ => {}
+        }
+        if self.cut.is_some() {
+            notices.push(format!(
+                "Files that are not open were not searched: not connected to {server}"
+            ));
+        }
+        notices
+    }
 }
 
 /// What Replace All would change, for its confirmation.
@@ -216,9 +303,11 @@ pub(crate) struct Counts {
     pub file_matches: u64,
     /// The count ran to the end (not cancelled or stopped by an error).
     pub complete: bool,
-    /// The walk stopped at its file limit: later files are neither counted
-    /// nor replaced.
-    pub limited: bool,
+    /// Later files are neither counted nor replaced.
+    pub limited: Option<Limit>,
+    /// The server of the folder is not connected, so its files that are not
+    /// open are neither counted nor replaced.
+    pub only_tabs: bool,
 }
 impl Status {
     pub(crate) fn total(&self) -> u64 {
@@ -255,8 +344,8 @@ impl Status {
                     grouped(folder.examined)
                 ));
             }
-            if folder.limited {
-                notices.push(limit_notice());
+            if let Some(limit) = folder.limited {
+                notices.push(limit.notice());
             }
             if folder.truncated {
                 notices.push(format!(
@@ -267,10 +356,8 @@ impl Status {
             skipped.add_all(&folder.skipped);
         }
         notices.extend(skipped.lines());
-        if let Some(server) = &self.unsearched {
-            notices.push(format!(
-                "Files that are not open were not searched on {server}"
-            ));
+        if let Some(folder) = &self.folder {
+            notices.extend(folder.server_notices());
         }
         Summary {
             files,
@@ -391,18 +478,16 @@ struct FolderSearch {
 /// Files that are open in tabs.
 struct OpenFiles {
     paths: HashSet<PathBuf>,
-    /// The device and inode of each.
-    identities: HashSet<folder::FileIdentity>,
+    identities: HashSet<Identity>,
 }
 
 impl OpenFiles {
     /// Whether `file` is one of them, by its path or, through another path such
     /// as a link, by its identity.
     fn has(&self, file: &FileMatches) -> bool {
+        let identity = file.identity.as_ref();
         self.paths.contains(&file.path)
-            || file
-                .identity
-                .is_some_and(|identity| self.identities.contains(&identity))
+            || identity.is_some_and(|identity| self.identities.contains(identity))
     }
 }
 
@@ -896,7 +981,6 @@ impl State {
             self.notices.clear();
             self.status.counted = None;
             self.status.notices.clear();
-            self.status.unsearched = None;
             self.status.rows.error = None;
             self.status.rows.feedback_incomplete = false;
             self.results.reset_page(&mut self.status.rows);
@@ -1181,9 +1265,6 @@ impl State {
                 replacing,
                 message: "Searching".into(),
                 rows,
-                unsearched: (run.request.all)
-                    .then(|| owner.server_of_folder())
-                    .flatten(),
                 ..Status::default()
             };
         }
@@ -3101,15 +3182,6 @@ fn target_is_stream(owner: &Coordinator, tab: TabId) -> bool {
 /// How long folder scan progress may wait before it is published again.
 const FOLDER_PUBLISH: Duration = Duration::from_millis(100);
 
-/// The status line while only the folder scan runs.
-fn progress_message(examined: u64) -> String {
-    format!(
-        "Searching {} {}…",
-        grouped(examined),
-        plural(examined, "file", "files")
-    )
-}
-
 /// Current session search of a folder session's unopened files.
 impl State {
     /// Start, keep or drop the folder scan for a newly admitted search.
@@ -3140,12 +3212,7 @@ impl State {
         };
         if rescan {
             self.clear_folder();
-            let scan = Scan::start(
-                scope.clone(),
-                &request.query,
-                owner.session_paths(),
-                self.limits(),
-            )?;
+            let scan = self.scan(owner, &scope, &request.query)?;
             self.folder = Some(FolderSearch {
                 query: request.query.clone(),
                 scope,
@@ -3163,6 +3230,18 @@ impl State {
             self.clear_folder();
         }
         Ok(())
+    }
+
+    fn scan(&self, owner: &Coordinator, scope: &Scope, query: &Query) -> Result<Scan, Error> {
+        let (open, limits) = (owner.session_paths(), self.limits());
+        let Some(server) = &scope.server else {
+            return Scan::start(scope.clone(), query, open, limits);
+        };
+        match owner.files_of(server) {
+            Ok(Some(files)) => Scan::on_server(files, scope.clone(), query, open, limits),
+            // Nothing waits for a login or a reconnect.
+            Ok(None) | Err(_) => Ok(Scan::not_connected()),
+        }
     }
 
     fn limits(&self) -> folder::Limits {
@@ -3185,21 +3264,14 @@ impl State {
             }
             return false;
         };
-        let (new, progress) = search.scan.read(|progress| {
+        let server = search.scope.server.as_ref();
+        let (new, mut status) = search.scan.read(|progress| {
             (
                 progress.files[search.seen..].to_vec(),
-                (
-                    progress.done,
-                    progress.cancelled,
-                    progress.examined,
-                    progress.skipped,
-                    progress.limited,
-                    progress.truncated,
-                    progress.error.clone(),
-                ),
+                FolderStatus::of(progress, server.map(|server| server.name.clone())),
             )
         });
-        let (done, cancelled, examined, skipped, limited, truncated, error) = progress;
+        let (done, examined) = (!status.scanning, status.examined);
         search.seen += new.len();
         // This poll is the first to see the walk end.
         let finished = search.walking && done;
@@ -3231,12 +3303,14 @@ impl State {
             changed = true;
         }
         changed |= self.status.folder.is_none() || finished;
-        let shown = search.examined.max(if done { examined } else { 0 });
+        if !done {
+            status.examined = search.examined;
+        }
         // A highlight pass does not hold the status line or the count.
         let idle = !self.searching_tabs();
         // The tab search finished: show the scan's progress, or complete the
         // message and count if the scan finished first.
-        let searching = (idle && !done).then(|| progress_message(shown));
+        let searching = (idle && !done).then(|| status.progress_message());
         changed |= idle
             && if done {
                 self.tab_message.is_some() || self.count.is_some()
@@ -3246,27 +3320,14 @@ impl State {
         if !changed {
             return false;
         }
-        let status = FolderStatus {
-            scanning: !done,
-            cancelled,
-            examined: shown,
-            files: self
-                .results
-                .files
-                .iter()
-                .map(|file| (file.label.clone(), file.count))
-                .collect(),
-            matches: self.results.files.iter().map(|file| file.count).sum(),
-            skipped,
-            limited,
-            truncated,
-            error,
-        };
+        let files = self.results.files.iter();
+        status.files = files.map(|file| (file.label.clone(), file.count)).collect();
+        status.matches = self.results.files.iter().map(|file| file.count).sum();
         if idle {
             if let Some(searching) = searching {
                 self.status.message = searching;
             } else if let Some(base) = self.tab_message.take() {
-                self.status.message = if cancelled {
+                self.status.message = if status.cancelled {
                     format!(
                         "{base}; Folder search cancelled; {} so far",
                         status.describe()
@@ -3279,6 +3340,7 @@ impl State {
                 };
             }
         }
+        let is_whole = status.is_whole();
         self.status.folder = Some(status);
         self.refresh_busy();
         if done
@@ -3287,12 +3349,7 @@ impl State {
         {
             // A failed scan (the folder is gone or unreadable) did not count
             // the whole session any more than a cancelled one did.
-            let failed = self
-                .status
-                .folder
-                .as_ref()
-                .is_some_and(|folder| folder.error.is_some());
-            self.publish_count(owner, token, !cancelled && !failed);
+            self.publish_count(owner, token, is_whole);
         }
         true
     }
@@ -3340,7 +3397,12 @@ impl State {
                 .status
                 .folder
                 .as_ref()
-                .is_some_and(|folder| folder.limited),
+                .and_then(|folder| folder.limited),
+            only_tabs: self
+                .status
+                .folder
+                .as_ref()
+                .is_some_and(|folder| folder.cut == Some(Cut::Before)),
         }
     }
 
@@ -3600,16 +3662,25 @@ impl Coordinator {
     /// The files of this session's tabs, except those whose paths are `known`:
     /// opened since a folder scan that left the known ones out.
     fn opened_since(&self, known: &HashSet<PathBuf>) -> OpenFiles {
-        use std::os::unix::fs::MetadataExt;
         let mut paths: HashSet<PathBuf> = self.session_paths().into_iter().collect();
         paths.retain(|path| !known.contains(path));
-        let found = paths.iter().filter_map(|path| std::fs::metadata(path).ok());
-        OpenFiles {
-            identities: found
-                .map(|metadata| (metadata.dev(), metadata.ino()))
-                .collect(),
-            paths,
-        }
+        let identities = if self.session_server().is_some() {
+            // The server said it when it sent the file.
+            let scope = self.session_scope();
+            let tabs = self.tabs.iter().filter(|tab| tab.scope == scope);
+            let states = tabs.filter_map(|tab| self.state_of(tab));
+            let opened = states.filter(|state| {
+                let path = state.screen.path.as_ref();
+                path.is_some_and(|path| paths.contains(path))
+            });
+            let seen = opened.filter_map(|state| state.info.as_ref()?.file_observation.as_ref());
+            seen.map(|seen| Identity::There(seen.leads_to().to_owned()))
+                .collect()
+        } else {
+            let found = paths.iter().filter_map(|path| std::fs::metadata(path).ok());
+            found.map(|metadata| folder::identity(&metadata)).collect()
+        };
+        OpenFiles { paths, identities }
     }
 
     /// Paths of this session's tabs, which the folder scan leaves to the tab search.
@@ -3648,6 +3719,7 @@ mod tests {
             folder: Some(Scope {
                 root: root.to_path_buf(),
                 show_hidden: false,
+                server: None,
             }),
             count: None,
         }
@@ -3665,7 +3737,7 @@ mod tests {
                 files: vec![("a.txt".into(), 1), ("sub/b.txt".into(), 2)],
                 matches: 3,
                 cancelled: true,
-                limited: true,
+                limited: Some(Limit::Walked),
                 truncated: true,
                 error: Some("Folder unreadable".into()),
                 skipped: folder::Skipped {
@@ -3686,7 +3758,7 @@ mod tests {
             [
                 "Folder unreadable".to_owned(),
                 "Folder search cancelled after 1,234 files".into(),
-                limit_notice(),
+                Limit::Walked.notice(),
                 format!(
                     "The list shows the first {} matches in unopened files",
                     folder::grouped(folder::Limits::default().rows as u64)
@@ -4002,7 +4074,7 @@ mod tests {
         let Some((7, counts)) = worker.search.status.counted else {
             panic!("no count: {:?}", worker.search.status.counted);
         };
-        assert!(counts.complete && counts.limited, "{counts:?}");
+        assert!(counts.complete && counts.limited.is_some(), "{counts:?}");
     }
 
     /// S5: the count for the confirmation, then Replace All opens each
@@ -4028,7 +4100,8 @@ mod tests {
                     files: 2,
                     file_matches: 3,
                     complete: true,
-                    limited: false,
+                    limited: None,
+                    only_tabs: false,
                 }
             ))
         );
@@ -4185,12 +4258,12 @@ mod tests {
             status.describe_unopened_only(),
             "2 matches in 1 unopened file; none in open tabs"
         );
-        status.limited = true;
+        status.limited = Some(Limit::Walked);
         assert_eq!(
             status.describe_unopened_only(),
             format!(
                 "2 matches in 1 unopened file; none in open tabs; {}",
-                limit_notice()
+                Limit::Walked.notice()
             )
         );
     }
@@ -4251,6 +4324,7 @@ mod tests {
         moved.folder = Some(Scope {
             root: elsewhere.path().to_path_buf(),
             show_hidden: false,
+            server: None,
         });
         worker.action(Action::Search(moved)).unwrap();
         settle(&mut worker);
@@ -5087,7 +5161,8 @@ mod tests {
                     files: 2,
                     file_matches: 3,
                     complete: true,
-                    limited: false,
+                    limited: None,
+                    only_tabs: false,
                 }
             )),
             "{outcomes:?}"
@@ -5286,7 +5361,8 @@ mod tests {
                     files: 1,
                     file_matches: 2,
                     complete: true,
-                    limited: false,
+                    limited: None,
+                    only_tabs: false,
                 }
             ))
         );
@@ -5370,8 +5446,23 @@ mod tests {
     /// The scan's progress line counts one file as `1 file`.
     #[test]
     fn scan_progress_uses_the_singular_for_one_file() {
-        assert_eq!(progress_message(0), "Searching 0 files…");
-        assert_eq!(progress_message(1), "Searching 1 file…");
-        assert_eq!(progress_message(1_240), "Searching 1,240 files…");
+        let message = |examined, way| {
+            let server = Some("web1".into());
+            let status = FolderStatus {
+                examined,
+                way,
+                server,
+                ..FolderStatus::default()
+            };
+            status.progress_message()
+        };
+        assert_eq!(message(0, Way::Here), "Searching 0 files…");
+        assert_eq!(message(1, Way::Here), "Searching 1 file…");
+        assert_eq!(message(1_240, Way::Picked), "Searching 1,240 files…");
+        assert_eq!(message(0, Way::Picking), "Searching on web1…");
+        assert_eq!(
+            message(1_240, Way::Every),
+            "Searching 1,240 files on web1 (reading each file)…"
+        );
     }
 }

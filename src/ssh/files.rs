@@ -1146,10 +1146,17 @@ pub(crate) mod tests {
 
         /// A server that runs this script in the place of `ls`.
         pub(crate) fn with_ls(script: &str) -> Option<Self> {
+            let remote = Self::with_programs()?;
+            remote.program("ls", script);
+            Some(remote)
+        }
+
+        /// A server that looks for the programs of a command in a folder of the
+        /// test first, see [`Self::program`].
+        pub(crate) fn with_programs() -> Option<Self> {
             Self::with(|fixture| {
                 let programs = fixture.root().join("programs");
                 fs::create_dir(&programs).unwrap();
-                make_program(&programs.join("ls"), &format!("#!/bin/sh\n{script}\n"));
                 let force = fixture.program(
                     "force",
                     &format!(
@@ -1164,6 +1171,12 @@ pub(crate) mod tests {
                     force.display()
                 )
             })
+        }
+
+        /// Have the server run this script in the place of a program.
+        pub(crate) fn program(&self, name: &str, script: &str) {
+            let path = self.fixture.root().join("programs").join(name);
+            make_program(&path, &format!("#!/bin/sh\n{script}\n"));
         }
 
         pub(crate) fn files(&self) -> Files {

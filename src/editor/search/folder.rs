@@ -20,10 +20,14 @@
 //! previews (with the exact matched text) are kept, never the file's text. Results
 //! appear in [`Progress`] as each file finishes, and cancellation stops the
 //! walk at the next file or candidate.
+//!
+//! A folder on a server is searched by [`server`](super::server), with the
+//! same types and the same rules.
 use crate::{
     app::folder::tree::{self, Identity, Kind, Link},
     document::{Cancellation, Error},
     search::{Literal, Query},
+    ssh::address::Server,
 };
 use std::{
     collections::HashSet,
@@ -36,7 +40,10 @@ use std::{
         fs::{MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread::{self, JoinHandle},
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -57,6 +64,8 @@ pub(crate) struct Scope {
     pub(crate) root: PathBuf,
     /// The side panel's **Show hidden files** choice.
     pub(crate) show_hidden: bool,
+    /// The server that has the folder, when it is not on this computer.
+    pub(crate) server: Option<Server>,
 }
 
 /// Bounds of one scan. Production uses [`Limits::default`]; tests shrink them.
@@ -116,9 +125,9 @@ pub(crate) struct FileMatches {
     pub(crate) path: PathBuf,
     /// The root-relative path for display, with control characters replaced.
     pub(crate) label: Arc<str>,
-    /// The file's device and inode when it was read, so a tab opened on it
-    /// later through another path (a link) is recognized as the same file.
-    pub(crate) identity: Option<FileIdentity>,
+    /// What tells the file from others: a tab opened on it later through
+    /// another path (a link) is recognized as the same file.
+    pub(crate) identity: Option<Identity>,
     /// Every match in the file.
     pub(crate) count: u64,
     /// The first matches, within the scan's row budget.
@@ -193,6 +202,55 @@ impl Skipped {
     }
 }
 
+/// Why the last files of a folder were not searched.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Limit {
+    /// The walk stopped at [`Limits::files`].
+    Walked,
+    /// The server's `grep` named so many files that could have a match, and
+    /// was not asked for more.
+    Picked(u64),
+}
+
+impl Limit {
+    pub(crate) fn notice(self) -> String {
+        match self {
+            Self::Walked => format!(
+                "Searched the first {} files",
+                grouped(Limits::default().files)
+            ),
+            Self::Picked(files) => format!(
+                "Stopped after {} {} with a possible match",
+                grouped(files),
+                plural(files, "file", "files")
+            ),
+        }
+    }
+}
+
+/// How a scan comes to the files that it reads.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Way {
+    /// It walks a folder of this computer.
+    #[default]
+    Here,
+    /// The programs of the server still look for the files.
+    Picking,
+    /// The programs of the server have picked them.
+    Picked,
+    /// It walks the folder of a server and reads every file.
+    Every,
+}
+
+/// When a scan had no connection to the server.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Cut {
+    /// Already at its start: nothing was searched.
+    Before,
+    /// It ended while the scan went on.
+    During,
+}
+
 /// What a scan has found so far, shared with the search coordinator.
 #[derive(Debug, Default)]
 pub(crate) struct Progress {
@@ -202,8 +260,15 @@ pub(crate) struct Progress {
     pub(crate) examined: u64,
     /// The files and folders left out so far, by reason.
     pub(crate) skipped: Skipped,
-    /// The walk stopped at [`Limits::files`].
-    pub(crate) limited: bool,
+    /// Later files were not searched.
+    pub(crate) limited: Option<Limit>,
+    pub(crate) way: Way,
+    /// Files and folders that the programs of the server could not look at.
+    pub(crate) unread: u64,
+    /// The programs of the server ended before they had looked at everything.
+    pub(crate) is_part: bool,
+    /// There was no connection for all or a part of it.
+    pub(crate) cut: Option<Cut>,
     /// Some matches are counted but not listed (see [`Limits::rows`]).
     pub(crate) truncated: bool,
     /// The folder could not be listed; nothing was searched.
@@ -235,24 +300,42 @@ impl Scan {
         limits: Limits,
     ) -> Result<Self, Error> {
         let literal = query.compile()?;
+        Self::spawn(literal, limits, Way::Here, move |search| {
+            Walk {
+                scope,
+                open,
+                search,
+            }
+            .run(&mut Searched::new());
+        })
+    }
+
+    /// Let `walk` search on a new thread.
+    pub(super) fn spawn(
+        literal: Literal,
+        limits: Limits,
+        way: Way,
+        walk: impl FnOnce(Search) + Send + 'static,
+    ) -> Result<Self, Error> {
         let cancel = Cancellation::default();
-        let progress = Arc::new(Mutex::new(Progress::default()));
+        let progress = Arc::new(Mutex::new(Progress {
+            way,
+            ..Progress::default()
+        }));
+        let search = Search {
+            literal,
+            limits,
+            cancel: cancel.clone(),
+            progress: progress.clone(),
+            rows: AtomicUsize::new(0),
+        };
         let handle = thread::Builder::new()
             .name("ede-search-folder".into())
             .spawn({
                 let cancel = cancel.clone();
                 let progress = progress.clone();
                 move || {
-                    Walk {
-                        literal,
-                        scope,
-                        open,
-                        limits,
-                        cancel: cancel.clone(),
-                        progress: progress.clone(),
-                        rows: 0,
-                    }
-                    .run(&mut Searched::new());
+                    walk(search);
                     let mut progress = lock(&progress);
                     progress.cancelled = cancel.is_cancelled() && !progress.complete;
                     progress.done = true;
@@ -263,6 +346,19 @@ impl Scan {
             progress,
             handle: Some(handle),
         })
+    }
+
+    /// The scan of a folder whose server is not connected. It has ended.
+    pub(super) fn not_connected() -> Self {
+        Self {
+            cancel: Cancellation::default(),
+            progress: Arc::new(Mutex::new(Progress {
+                cut: Some(Cut::Before),
+                done: true,
+                ..Progress::default()
+            })),
+            handle: None,
+        }
     }
 
     /// Run `read` on the progress so far.
@@ -294,7 +390,7 @@ impl Scan {
 
 /// Lock the shared progress. A poisoned lock is still read: the walk only
 /// appends to it, so what a panicked walk left behind is consistent.
-fn lock(progress: &Mutex<Progress>) -> std::sync::MutexGuard<'_, Progress> {
+pub(super) fn lock(progress: &Mutex<Progress>) -> std::sync::MutexGuard<'_, Progress> {
     progress.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
@@ -320,35 +416,68 @@ struct Level {
     entries: std::vec::IntoIter<tree::Entry>,
 }
 
-/// The state of one scan on its thread: what to look for, where, within
-/// which bounds, and where to report. [`Scan::start`] builds it and calls
+/// What every scan has on its thread: what to look for, within which bounds,
+/// and where to report. [`Scan::spawn`] builds it.
+pub(super) struct Search {
+    /// The compiled query.
+    pub(super) literal: Literal,
+    pub(super) limits: Limits,
+    /// Set by [`Scan::stop`] and [`Scan::join`].
+    pub(super) cancel: Cancellation,
+    /// Results and counters, read by the coordinator while the walk runs.
+    pub(super) progress: Arc<Mutex<Progress>>,
+    /// Hits kept so far against [`Limits::rows`].
+    rows: AtomicUsize,
+}
+
+/// The matches in one text.
+pub(super) struct Matches {
+    pub(super) count: u64,
+    /// The first ones.
+    pub(super) hits: Vec<Hit>,
+}
+
+/// Search `text`, and describe the first `rows` matches. `None` when the scan
+/// was cancelled meanwhile.
+pub(super) fn search_text(
+    literal: &Literal,
+    text: &str,
+    rows: usize,
+    cancel: &Cancellation,
+) -> Option<Matches> {
+    let mut hits = Vec::new();
+    let mut lines = Lines::default();
+    let mut cancelled = false;
+    let count = literal.find_in(text, cancel, |range| {
+        if hits.len() < rows {
+            match hit(text, range, &mut lines, cancel) {
+                Some(hit) => hits.push(hit),
+                None => cancelled = true,
+            }
+        }
+        !cancelled
+    });
+    let count = count.ok().filter(|_| !cancelled)?;
+    Some(Matches { count, hits })
+}
+
+/// The walk of a folder of this computer. [`Scan::start`] builds it and calls
 /// [`Walk::run`] once.
 struct Walk {
-    /// The compiled query.
-    literal: Literal,
     /// The folder to walk and whether hidden names are included.
     scope: Scope,
     /// Paths of the session's tabs, which the tab search covers. Taken by
     /// [`Walk::run`].
     open: Vec<PathBuf>,
-    limits: Limits,
-    /// Set by [`Scan::stop`] and [`Scan::join`].
-    cancel: Cancellation,
-    /// Results and counters, read by the coordinator while the walk runs.
-    progress: Arc<Mutex<Progress>>,
-    /// Hits kept so far against [`Limits::rows`].
-    rows: usize,
+    search: Search,
 }
 
-/// Files already searched, by device and inode: a file reached again
-/// through a link is not searched (or replaced) twice.
-type Searched = HashSet<FileIdentity>;
-
-/// The device and inode of a file.
-pub(crate) type FileIdentity = (u64, u64);
+/// Files already searched: a file reached again through a link is not searched
+/// (or replaced) twice.
+type Searched = HashSet<Identity>;
 
 /// What reading one file found.
-enum Outcome {
+pub(super) enum Outcome {
     Searched(Option<FileMatches>),
     Skipped(Left),
     /// Open in a tab, where the tab search covers it, or already searched
@@ -362,9 +491,12 @@ enum Outcome {
 /// skips however it is reached. A `.git` folder holding the opened folder
 /// (`root_real`, resolved) does not count: the user chose to search there.
 fn into_git(path: &Path, root_real: Option<&Path>) -> bool {
-    let Ok(real) = std::fs::canonicalize(path) else {
-        return false;
-    };
+    std::fs::canonicalize(path).is_ok_and(|real| is_in_git(&real, root_real))
+}
+
+/// Whether the full path `real` is that of a `.git` folder or of something in
+/// one, other than one that holds the opened folder.
+pub(super) fn is_in_git(real: &Path, root_real: Option<&Path>) -> bool {
     let mut prefix = PathBuf::new();
     for component in real.components() {
         prefix.push(component);
@@ -375,6 +507,51 @@ fn into_git(path: &Path, root_real: Option<&Path>) -> bool {
         }
     }
     false
+}
+
+impl Search {
+    /// Take in what became of the next file, in tree order. False when the
+    /// scan has ended.
+    pub(super) fn publish(&self, outcome: Outcome) -> bool {
+        let mut progress = lock(&self.progress);
+        match outcome {
+            Outcome::Cancelled => return false,
+            // Counting these would let links to files already searched use up
+            // the file limit.
+            Outcome::Covered => return true,
+            Outcome::Skipped(left) => progress.skipped.add(left),
+            Outcome::Searched(None) => {}
+            Outcome::Searched(Some(mut found)) => {
+                found.hits.truncate(self.rows_left());
+                self.rows.fetch_add(found.hits.len(), Ordering::Relaxed);
+                progress.truncated |= found.count > found.hits.len() as u64;
+                progress.files.push(Arc::new(found));
+            }
+        }
+        progress.examined += 1;
+        true
+    }
+
+    /// How many more matches the list has room for.
+    pub(super) fn rows_left(&self) -> usize {
+        self.limits.rows - self.rows.load(Ordering::Relaxed)
+    }
+
+    /// Whether so many files were examined that no more are.
+    pub(super) fn is_at_limit(&self) -> bool {
+        lock(&self.progress).examined >= self.limits.files
+    }
+
+    /// The scan is over. Later files were left out when there is a limit.
+    pub(super) fn complete(&self, limited: Option<Limit>) {
+        let mut progress = lock(&self.progress);
+        progress.limited = limited;
+        progress.complete = true;
+    }
+
+    pub(super) fn fail(&self, root: &Path, error: &str) {
+        lock(&self.progress).error = Some(root_message(root, error));
+    }
 }
 
 impl Walk {
@@ -390,17 +567,17 @@ impl Walk {
         let root = match tree::list_contents(&self.scope.root) {
             Ok(contents) => contents,
             Err(error) => {
-                lock(&self.progress).error = Some(root_message(&self.scope.root, &error));
+                self.search.fail(&self.scope.root, &error);
                 return;
             }
         };
         // Files open in tabs are recognized by path and by identity, so a
         // file reached through a link is not searched twice either.
         let open = std::mem::take(&mut self.open);
-        let open_files: HashSet<FileIdentity> = open
+        let open_files: HashSet<Identity> = open
             .iter()
             .filter_map(|path| std::fs::metadata(path).ok())
-            .map(|metadata| (metadata.dev(), metadata.ino()))
+            .map(|metadata| identity(&metadata))
             .collect();
         let open_paths: HashSet<PathBuf> = open.into_iter().collect();
         let root_real = std::fs::canonicalize(&self.scope.root).ok();
@@ -415,9 +592,8 @@ impl Walk {
             relative: PathBuf::new(),
             entries: root.entries.into_iter(),
         }];
-        let mut examined = 0u64;
         while let Some(level) = stack.last_mut() {
-            if self.cancel.is_cancelled() {
+            if self.search.cancel.is_cancelled() {
                 return;
             }
             let Some(entry) = level.entries.next() else {
@@ -459,21 +635,19 @@ impl Walk {
                                 entries: contents.entries.into_iter(),
                             });
                         }
-                        Err(_) => lock(&self.progress).skipped.unreadable += 1,
+                        Err(_) => lock(&self.search.progress).skipped.unreadable += 1,
                     }
                 }
                 Kind::File | Kind::Special => {
                     if entry.link.is_some() && into_git(&path, root_real.as_deref()) {
                         continue;
                     }
-                    if examined == self.limits.files {
-                        let mut progress = lock(&self.progress);
-                        progress.limited = true;
-                        progress.complete = true;
+                    if self.search.is_at_limit() {
+                        self.search.complete(Some(Limit::Walked));
                         return;
                     }
                     #[cfg(test)]
-                    if let Some(step) = &self.limits.step {
+                    if let Some(step) = &self.search.limits.step {
                         let _ = step.lock().map(|step| step.recv());
                     }
                     let outcome = match (&entry.kind, &entry.link) {
@@ -484,34 +658,21 @@ impl Walk {
                         _ if open_paths.contains(path.as_path()) => Outcome::Covered,
                         _ => self.search(&path, &relative, &open_files, searched),
                     };
-                    let mut progress = lock(&self.progress);
-                    match outcome {
-                        Outcome::Cancelled => return,
-                        // Counting these would let links to files already
-                        // searched use up the file limit.
-                        Outcome::Covered => continue,
-                        Outcome::Skipped(left) => progress.skipped.add(left),
-                        Outcome::Searched(found) => {
-                            if let Some(found) = found {
-                                progress.truncated |= found.count > found.hits.len() as u64;
-                                progress.files.push(Arc::new(found));
-                            }
-                        }
+                    if !self.search.publish(outcome) {
+                        return;
                     }
-                    examined += 1;
-                    progress.examined = examined;
                 }
             }
         }
-        lock(&self.progress).complete = true;
+        self.search.complete(None);
     }
 
     /// Read and search one file.
     fn search(
-        &mut self,
+        &self,
         path: &Path,
         relative: &Path,
-        open: &HashSet<FileIdentity>,
+        open: &HashSet<Identity>,
         searched: &mut Searched,
     ) -> Outcome {
         // Non-blocking, so a FIFO that replaced a listed file cannot hang
@@ -529,40 +690,43 @@ impl Walk {
         if !metadata.is_file() {
             return Outcome::Skipped(Left::Special);
         }
-        let identity = (metadata.dev(), metadata.ino());
-        if open.contains(&identity) || !searched.insert(identity) {
+        let identity = identity(&metadata);
+        if open.contains(&identity) || !searched.insert(identity.clone()) {
             return Outcome::Covered;
         }
-        let text = match read_text(&file, self.limits.size) {
+        let search = &self.search;
+        let text = match read_text(&file, search.limits.size) {
             Ok(text) => text,
             Err(left) => return Outcome::Skipped(left),
         };
-        let text = text.as_str();
-        let mut hits = Vec::new();
-        let mut lines = Lines::default();
-        let budget = self.limits.rows - self.rows;
-        let mut cancelled = false;
-        let count = self.literal.find_in(text, &self.cancel, |range| {
-            if hits.len() < budget {
-                match hit(text, range, &mut lines, &self.cancel) {
-                    Some(hit) => hits.push(hit),
-                    None => cancelled = true,
-                }
-            }
-            !cancelled
-        });
-        let count = match count {
-            Ok(count) if !cancelled => count,
-            _ => return Outcome::Cancelled,
+        let rows = search.rows_left();
+        let Some(found) = search_text(&search.literal, &text, rows, &search.cancel) else {
+            return Outcome::Cancelled;
         };
-        self.rows += hits.len();
-        Outcome::Searched((count != 0).then(|| FileMatches {
+        Outcome::Searched(found.of_file(path, relative, identity))
+    }
+}
+
+/// What tells a file of this computer from others.
+pub(in crate::editor) fn identity(metadata: &std::fs::Metadata) -> Identity {
+    Identity::Here(metadata.dev(), metadata.ino())
+}
+
+impl Matches {
+    /// What the results say about the file with this text, if it has any.
+    pub(super) fn of_file(
+        self,
+        path: &Path,
+        relative: &Path,
+        identity: Identity,
+    ) -> Option<FileMatches> {
+        (self.count != 0).then(|| FileMatches {
             path: path.to_path_buf(),
-            label: crate::app::folder::tree::display_name(relative.as_os_str()).into(),
+            label: tree::display_name(relative.as_os_str()).into(),
             identity: Some(identity),
-            count,
-            hits,
-        }))
+            count: self.count,
+            hits: self.hits,
+        })
     }
 }
 
@@ -581,7 +745,12 @@ pub(super) fn read_text(file: &File, limit: u64) -> Result<String, Left> {
     if bytes.len() as u64 > limit {
         return Err(Left::Large);
     }
-    if memchr::memchr(0, &bytes[..bytes.len().min(SNIFF)]).is_some() {
+    text_of(bytes)
+}
+
+/// The text of a file with these bytes, by the rules of [`read_text`].
+pub(super) fn text_of(mut bytes: Vec<u8>) -> Result<String, Left> {
+    if is_binary_start(&bytes) {
         return Err(Left::Binary);
     }
     if bytes.starts_with(&[0xff, 0xfe])
@@ -597,6 +766,11 @@ pub(super) fn read_text(file: &File, limit: u64) -> Result<String, Left> {
         return Err(Left::Binary);
     }
     String::from_utf8(bytes).map_err(|_| Left::Encoding)
+}
+
+/// Whether a file that starts with these bytes is not a text.
+pub(super) fn is_binary_start(bytes: &[u8]) -> bool {
+    memchr::memchr(0, &bytes[..bytes.len().min(SNIFF)]).is_some()
 }
 
 /// Where the last match was, so a file's lines and columns are each
@@ -712,6 +886,7 @@ mod tests {
             Scope {
                 root: root.to_path_buf(),
                 show_hidden,
+                server: None,
             },
             &query("needle"),
             open,
@@ -787,7 +962,7 @@ mod tests {
                 unreadable: 1,
             }
         );
-        assert!(!progress.limited && progress.error.is_none());
+        assert!(progress.limited.is_none() && progress.error.is_none());
         let lines = progress.skipped.lines();
         assert!(
             lines.contains(&"Skipped 2 files: larger than 16 MiB".to_owned()),
@@ -858,7 +1033,7 @@ mod tests {
                 ..Limits::default()
             },
         );
-        assert!(limited.limited);
+        assert_eq!(limited.limited, Some(Limit::Walked));
         assert_eq!(limited.examined, 4);
         assert_eq!(limited.files.len(), 4);
     }
@@ -1014,7 +1189,10 @@ mod tests {
                 ..Limits::default()
             },
         );
-        assert!(!progress.limited, "four distinct files, limit five");
+        assert!(
+            progress.limited.is_none(),
+            "four distinct files, limit five"
+        );
         assert_eq!(
             labels(&progress),
             [("a/f0", 1), ("a/f1", 1), ("a/f2", 1), ("z.txt", 1)]

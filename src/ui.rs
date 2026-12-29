@@ -4958,7 +4958,7 @@ fn replace_all_scope(app: &AppState, request: &crate::editor::search::SearchRequ
     match app.screen.search.counted {
         Some((counted, counts)) if counted == token => {
             let matches = counts.tab_matches + counts.file_matches;
-            if !counts.complete {
+            let text = if !counts.complete {
                 "Counting stopped; search again before replacing".into()
             } else if matches == 0 {
                 "No matches to replace".into()
@@ -4972,15 +4972,24 @@ fn replace_all_scope(app: &AppState, request: &crate::editor::search::SearchRequ
                     grouped(counts.files),
                     plural(counts.files, "file", "files")
                 );
-                if counts.limited {
+                match counts.limited {
                     // Files past the limit are neither counted nor changed.
-                    format!(
-                        "{question}\n{}; later files are not changed.",
-                        crate::editor::search::limit_notice()
-                    )
-                } else {
-                    question
+                    Some(limit) => {
+                        format!(
+                            "{question}\n{}; later files are not changed.",
+                            limit.notice()
+                        )
+                    }
+                    None => question,
                 }
+            };
+            let server = request.folder.as_ref().and_then(|it| it.server.as_ref());
+            match server.filter(|_| counts.only_tabs && counts.complete) {
+                Some(server) => format!(
+                    "{text}\nNot connected to {}: files that are not open are not changed.",
+                    safe(&server.name)
+                ),
+                None => text,
             }
         }
         _ => format!(
@@ -7535,7 +7544,8 @@ mod coverage_tests {
             files: 1,
             file_matches: 1,
             complete: true,
-            limited: false,
+            limited: None,
+            only_tabs: false,
         };
         counted(
             &mut app,

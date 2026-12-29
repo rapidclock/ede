@@ -1811,6 +1811,7 @@ mod tests {
                 folder: Some(folder::Scope {
                     root: dir.path().to_path_buf(),
                     show_hidden: false,
+                    server: None,
                 }),
                 count: Some(3),
             }))
@@ -1851,7 +1852,8 @@ mod tests {
                     files: 1,
                     file_matches: 1,
                     complete: true,
-                    limited: false,
+                    limited: None,
+                    only_tabs: false,
                 }
             )),
             "{:?}",

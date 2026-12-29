@@ -421,9 +421,17 @@ mod tests {
         fs::write(tree.folder.join("full"), vec![b'x'; 16 << 20]).unwrap();
         let tools = tree.tools().unwrap();
         assert!(tools.has_null && tools.sees_loops);
-        assert_eq!(tree.shell.connection.commands().0.tools.get(), Some(&Some(tools)));
+        assert_eq!(
+            tree.shell.connection.commands().0.tools.get(),
+            Some(&Some(tools))
+        );
 
-        let of = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
+        let of = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>()
+        };
         let pick = |literal, match_case| tree.pick(tools, literal, match_case);
         assert_eq!(pick("needle", true), (of(&["a/one", "b\nc"]), ALL));
         assert_eq!(pick("NEEDLE", true), (vec![], ALL));
@@ -457,7 +465,10 @@ mod tests {
             names += 1;
             true
         };
-        assert_eq!(commands.pick(tools, &what, &mut count, &|| false).unwrap(), ALL);
+        assert_eq!(
+            commands.pick(tools, &what, &mut count, &|| false).unwrap(),
+            ALL
+        );
         assert_eq!(names, 3, "the hidden one, too");
         let enough = commands.pick(tools, &what, &mut |_| false, &|| false);
         assert_eq!(enough.unwrap(), Picked::Enough);
@@ -493,7 +504,9 @@ mod tests {
             let Some(tree) = Tree::new() else {
                 return;
             };
-            tree.shell.fixture.program(&format!("programs/{name}"), text);
+            tree.shell
+                .fixture
+                .program(&format!("programs/{name}"), text);
             assert_eq!(tree.tools(), None, "{name}");
         }
     }

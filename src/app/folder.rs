@@ -518,6 +518,11 @@ impl Panel {
         self.there.is_some()
     }
 
+    /// The server that has the folder.
+    pub(crate) fn server(&self) -> Option<&Server> {
+        Some(&self.there.as_ref()?.server)
+    }
+
     /// What says that the folder's server is not connected, when it is not.
     fn not_connected(&self) -> Option<String> {
         let there = self.there.as_ref()?;
@@ -7998,7 +8003,8 @@ mod tests {
                 files: 7,
                 file_matches: 38,
                 complete: true,
-                limited: false,
+                limited: None,
+                only_tabs: false,
             },
         ));
         screen.search = std::sync::Arc::new(status);
@@ -8022,7 +8028,8 @@ mod tests {
                 files: 7,
                 file_matches: 38,
                 complete: true,
-                limited: true,
+                limited: Some(crate::editor::search::folder::Limit::Walked),
+                only_tabs: false,
             },
         ));
         screen.search = std::sync::Arc::new(status);
