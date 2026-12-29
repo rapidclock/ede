@@ -279,6 +279,8 @@ impl Coordinator {
                 || state.screen.loading
                 || state.live.is_some()
                 || state.capability == crate::search::Capability::ReadOnly
+                // The user has yet to say what becomes of its kept edits.
+                || state.info.as_ref().is_some_and(|info| info.changed_meanwhile)
             {
                 return None;
             }

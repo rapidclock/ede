@@ -57,6 +57,8 @@ pub(crate) struct CloseSummary {
     pub(crate) unloadable: usize,
     /// Named files with unsaved edits in this window.
     pub(crate) files: usize,
+    /// Tabs with kept edits, unless they are among `files`.
+    pub(crate) kept: usize,
     /// Other windows that will switch to `default`.
     pub(crate) viewers: usize,
     /// Work that must be resolved before the session can close.
@@ -175,11 +177,18 @@ impl Coordinator {
         shared.closing = None;
         let mut blockers = survey.blockers.clone();
         let mut files = 0;
+        let mut kept: HashSet<_> = survey
+            .tabs
+            .iter()
+            .filter(|row| row.kind.kept().is_some())
+            .map(|row| row.id)
+            .collect();
         for tab in self.tabs.iter().filter(|tab| tab.scope == Some(id)) {
             let Some(state) = self.state_of(tab) else {
                 continue;
             };
             let label = &tab.label;
+            let before = files;
             // It can wait for ever. The user decides, as for unsaved changes.
             if self.waits_for_server(tab.id) {
                 files += usize::from(state.screen.path.is_some());
@@ -193,6 +202,10 @@ impl Coordinator {
                 blockers.push(format!("Resolve the conflict in {label} first."));
             } else if state.screen.path.is_some() && state.screen.modified {
                 files += 1;
+            }
+            let row = tab.shared.as_ref().map(|shared| shared.row().id);
+            if let Some(row) = row.filter(|_| files != before || state.kept_is_over) {
+                kept.remove(&row);
             }
         }
         let mut scratches = 0;
@@ -221,6 +234,7 @@ impl Coordinator {
             retained,
             unloadable,
             files,
+            kept: kept.len(),
             viewers: survey.viewers.len(),
             blockers,
         };

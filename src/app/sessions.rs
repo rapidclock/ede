@@ -1300,6 +1300,7 @@ mod tests {
             closing: Some(Box::new(super::super::closing::Dialog {
                 session: Id::fresh().unwrap(),
                 label: "Work".into(),
+                server: None,
                 summary: None,
                 stage: super::super::closing::Stage::Working,
                 note: None,

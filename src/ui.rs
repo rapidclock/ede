@@ -236,6 +236,12 @@ pub(crate) enum Control {
     SaveErrorAs,
     KeepEditing,
     OpenSavedVersion,
+    /// Put kept edits over the file that has changed on its server meanwhile.
+    Overwrite,
+    /// Keep the edits over a quit, as their server is not connected.
+    KeepEdits,
+    /// Write kept edits to a file on this computer before they are discarded.
+    SaveKeptCopy,
     KeepSeparateScratch,
     DiscardScratchEdits,
     /// The side panel header's **⚙** button: open Folder Options.
@@ -370,6 +376,8 @@ impl Control {
             | Self::DetailsCloseTab
             | Self::KeepEditing
             | Self::OpenSavedVersion
+            | Self::Overwrite
+            | Self::KeepEdits
             | Self::KeepSeparateScratch
             | Self::DiscardScratchEdits
             | Self::RecoveryErrorRetry => true,
@@ -514,6 +522,9 @@ impl Control {
             Self::SaveErrorAs => "Save As",
             Self::KeepEditing => "Keep Editing",
             Self::OpenSavedVersion => "Open Saved Version",
+            Self::Overwrite => "Overwrite",
+            Self::KeepEdits => "Keep Edits",
+            Self::SaveKeptCopy => "Save Copy to This Computer…",
             Self::KeepSeparateScratch => "Keep as Separate Scratch",
             Self::DiscardScratchEdits => "Discard",
             Self::ConfirmDiscard => "Discard",
@@ -839,7 +850,9 @@ impl LayoutSnapshot {
             }
             Some(Modal::Confirm(after, _)) => (
                 3,
-                after.target().map_or(0, |tab| tab.0) << 1 | u64::from(may_save(app, *after)),
+                after.target().map_or(0, |tab| tab.0) << 2
+                    | u64::from(app.may_keep(*after)) << 1
+                    | u64::from(may_save(app, *after)),
             ),
             // The buttons depend on the named tab's state, which can
             // arrive after the dialog opened.
@@ -873,7 +886,10 @@ impl LayoutSnapshot {
             ),
             Some(Modal::SettingsDiagnostic { .. }) => (17, 0),
             Some(Modal::SaveError(_)) => (5, 0),
-            Some(Modal::SaveConflict(conflict, _)) => (19, conflict.tab.0),
+            Some(Modal::SaveConflict(conflict, _, may_overwrite)) => {
+                (19, conflict.tab.0 << 1 | u64::from(*may_overwrite))
+            }
+            Some(Modal::DiscardKept(dialog)) => (31, dialog.tab.0),
             Some(Modal::ScratchConflict(conflict, _)) => (22, conflict.tab.0),
             Some(Modal::PersistenceError(_)) => (10, 0),
             Some(Modal::Open(dialog)) => (6, dialog.highlight as u64),
@@ -1675,19 +1691,59 @@ impl LayoutSnapshot {
                 }
             }
             Some(Modal::Confirm(after, _)) => {
-                if may_save(app, *after) {
+                let mut x = overlay.x + 9;
+                if app.may_keep(*after) {
+                    result.add(Control::KeepEdits, Rect::new(overlay.x + 1, y, 12, 1));
+                    x = overlay.x + 14;
+                } else if may_save(app, *after) {
                     result.add(Control::ConfirmSave, Rect::new(overlay.x + 1, y, 7, 1));
                 }
-                result.add(Control::ConfirmDiscard, Rect::new(overlay.x + 9, y, 10, 1));
-                result.add(Control::ConfirmCancel, Rect::new(overlay.x + 21, y, 10, 1));
+                result.add(Control::ConfirmDiscard, Rect::new(x, y, 10, 1));
+                result.add(Control::ConfirmCancel, Rect::new(x + 12, y, 10, 1));
+            }
+            Some(Modal::DiscardKept(_)) => {
+                // Beside each other where they fit, else the copy above.
+                let (_, copy) = button(Control::SaveKeptCopy);
+                let above = kept_buttons_wrap(overlay);
+                let x = overlay.x + 1;
+                result.add(
+                    Control::SaveKeptCopy,
+                    Rect::new(x, y - u16::from(above), copy, 1),
+                );
+                let x = if above { x } else { x + copy + 1 };
+                result.add(Control::ConfirmDiscard, Rect::new(x, y, 10, 1));
+                result.add(Control::ConfirmCancel, Rect::new(x + 12, y, 10, 1));
             }
             Some(Modal::SaveError(_)) => {
                 result.add(Control::SaveErrorAs, Rect::new(overlay.x + 1, y, 11, 1));
                 result.add(Control::PathCancel, Rect::new(overlay.x + 15, y, 10, 1));
             }
+            Some(Modal::SaveConflict(_, _, true)) => {
+                let x = overlay.x + 1;
+                let wide = !conflict_buttons_wrap(overlay, true);
+                let above = y - u16::from(!wide);
+                result.add(Control::KeepEditing, Rect::new(x, above, 14, 1));
+                let mut x = if wide { x + 15 } else { x };
+                // The smallest terminal has room for the short name only.
+                let (_, saved) = button(Control::OpenSavedVersion);
+                let is_short = overlay.right() < x + saved + 23;
+                let saved = if is_short {
+                    compact_width(Control::OpenSavedVersion, saved)
+                } else {
+                    saved
+                };
+                for (control, width) in [
+                    (Control::OpenSavedVersion, saved),
+                    button(Control::SaveErrorAs),
+                    button(Control::Overwrite),
+                ] {
+                    result.add(control, Rect::new(x, y, width, 1));
+                    x += width + 1;
+                }
+            }
             Some(Modal::SaveConflict(..)) => {
                 let x = overlay.x + 1;
-                let wide = overlay.width >= 48;
+                let wide = !conflict_buttons_wrap(overlay, false);
                 result.add(
                     Control::KeepEditing,
                     Rect::new(x, y - u16::from(!wide), 14, 1),
@@ -2493,6 +2549,7 @@ fn compact_label(control: Control) -> Option<&'static str> {
     match control {
         Control::PickerChange => Some("Back"),
         Control::SessionClose => Some("Close"),
+        Control::OpenSavedVersion => Some("Open Saved"),
         _ => None,
     }
 }
@@ -2626,6 +2683,22 @@ fn may_save(app: &AppState, after: After) -> bool {
     let tab = after.target().or(app.screen.tab);
     let quits = matches!(after, After::Quit | After::QuitTab(_));
     app.stream_confirmation.is_none() && !(quits && app.unconnected_server(tab).is_some())
+}
+
+/// Whether the buttons of a save conflict need two rows.
+fn conflict_buttons_wrap(overlay: Rect, may_overwrite: bool) -> bool {
+    overlay.width < if may_overwrite { 63 } else { 48 }
+}
+
+/// Whether the buttons of the question about kept edits need two rows.
+fn kept_buttons_wrap(overlay: Rect) -> bool {
+    overlay.width < button(Control::SaveKeptCopy).1 + 25
+}
+
+/// Lines from elsewhere as they can be shown.
+fn safe_lines<'a>(lines: impl Iterator<Item = &'a str>) -> String {
+    let lines: Vec<_> = lines.map(safe).collect();
+    lines.join("\n")
 }
 
 /// How many rows `text` takes when it wraps in `cells` cells.
@@ -3171,6 +3244,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 " Discard stream history "
             }
             Some(Modal::Confirm(..)) => " Unsaved changes ",
+            Some(Modal::DiscardKept(_)) => " Kept edits ",
             Some(Modal::Details(..)) => " Details ",
             Some(Modal::SearchDetails(_)) => " Search Details ",
             Some(Modal::TabDetails { .. }) => " Tab Details ",
@@ -3212,7 +3286,10 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             overlay.height
                 - 3
                 - u16::from(
-                    (matches!(app.surface(), Some(Modal::SaveConflict(..))) && overlay.width < 48)
+                    matches!(app.surface(), Some(Modal::SaveConflict(_, _, may_overwrite))
+                            if conflict_buttons_wrap(overlay, *may_overwrite))
+                        || (matches!(app.surface(), Some(Modal::DiscardKept(_)))
+                            && kept_buttons_wrap(overlay))
                         || (matches!(app.surface(), Some(Modal::ScratchConflict(..)))
                             && overlay.width < 64)
                         || matches!(app.surface(), Some(Modal::CloseSession(_))
@@ -3321,26 +3398,36 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                             )
                         }
                         Some(server) if !may_save(app, *after) => {
-                            format!("{server} is not connected, so this file cannot be saved now.")
+                            format!(
+                                "{server} is not connected, so this file cannot be saved now. Keep \
+                                 Edits stores your text on this computer until you reconnect the \
+                                 Session."
+                            )
                         }
                         Some(server) => {
                             format!("{server} is not connected, so Save waits until it is.")
                         }
                         None => "Save your changes before continuing?".into(),
                     };
-                    format!("{verb} — {label}\n{guidance}")
+                    let failed = app.keep_failed.as_ref().map_or_else(String::new, |reason| {
+                        format!("Could not keep the edits: {}\n", safe(reason))
+                    });
+                    format!("{failed}{verb} — {label}\n{guidance}")
                 }
+            }
+            Some(Modal::SaveConflict(_, text, _)) => safe_lines(text.split('\n')),
+            Some(Modal::DiscardKept(dialog)) => {
+                let lines = app.kept_question_text(dialog);
+                safe_lines(lines.iter().map(String::as_str))
             }
             Some(Modal::TabDetails { .. }) => app.tab_details(),
             Some(Modal::About { .. }) => app.about(),
             Some(Modal::SettingsDiagnostic { text, .. }) => {
-                let lines: Vec<_> = text.split('\n').map(safe).collect();
-                lines.join("\n")
+                safe_lines(text.split('\n'))
             }
             Some(
                 Modal::Details(text, _)
                 | Modal::SaveError(text)
-                | Modal::SaveConflict(_, text)
                 | Modal::ScratchConflict(_, text)
                 | Modal::PersistenceError(text),
             ) => safe(text),
@@ -4113,7 +4200,8 @@ fn button_color(app: &AppState, control: Control) -> Option<Color> {
         | Control::CloseDiscardAll
         | Control::CloseConfirm
         | Control::FolderDeleteConfirm
-        | Control::FolderDeleteAnyway => Color::Red,
+        | Control::FolderDeleteAnyway
+        | Control::Overwrite => Color::Red,
         Control::SessionNew | Control::MoveHere | Control::GroupAdd => Color::Green,
         Control::PathSubmit
             if matches!(

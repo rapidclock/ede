@@ -224,7 +224,7 @@ pub(crate) mod tests {
         };
         let changed: Ask = |app, tab| {
             let conflict = NamedConflict::sample(TabId(tab));
-            app.modal = Some(Modal::SaveConflict(conflict, "changed".into()));
+            app.modal = Some(Modal::SaveConflict(conflict, "changed".into(), false));
         };
         let scratch: Ask = |app, tab| {
             let conflict = NamedConflict::sample(TabId(tab));

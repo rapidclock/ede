@@ -53,6 +53,7 @@ pub(crate) use recovery::RecoveryRow;
 use recovery::{RetainedScratch, Retention};
 #[cfg(test)]
 pub(crate) use session::DocumentCounts;
+pub(crate) use kept::warning_lines;
 pub(crate) use session::absolute;
 pub(crate) use session::{GroupSummary, HiddenTab, LineEndingStatus, TabId, TabSummary};
 use session::{OpenJob, SaveIntent, Saving, TabState, Tabs, WaitingGuard};

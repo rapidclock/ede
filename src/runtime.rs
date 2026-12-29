@@ -661,7 +661,9 @@ fn effect(
                 let guard = match action {
                     Action::Guard(after)
                     | Action::Discard(after, _)
-                    | Action::SaveGuard(after, _) => Some(after),
+                    | Action::SaveGuard(after, _)
+                    | Action::KeepEdits(after)
+                    | Action::DiscardKept(after) => Some(after),
                     Action::GuardInSection(tab, ..) => Some(After::Close(tab)),
                     _ => None,
                 };

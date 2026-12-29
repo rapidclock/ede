@@ -30,6 +30,8 @@ pub(crate) enum Stage {
 pub(crate) struct Dialog {
     pub(crate) session: Id,
     pub(crate) label: String,
+    /// The name of its server, if it is on one.
+    pub(crate) server: Option<String>,
     pub(crate) summary: Option<Arc<CloseSummary>>,
     pub(crate) stage: Stage,
     /// Progress shown while working, such as a sync that is being retried.
@@ -72,6 +74,15 @@ impl Dialog {
                     text.push_str(&format!(
                         "{} will ask to save first. ",
                         count(summary.files, "unsaved file", "unsaved files")
+                    ));
+                }
+                // The dialog is about one session, so one server has them all.
+                if summary.kept > 0 {
+                    let have = if summary.kept == 1 { "has" } else { "have" };
+                    text.push_str(&format!(
+                        "{} {have} kept edits that are not on {}. Closing discards them. ",
+                        count(summary.kept, "Tab", "Tabs"),
+                        self.server.as_deref().unwrap_or("the server"),
                     ));
                 }
                 let mut details = Vec::new();
@@ -126,6 +137,7 @@ impl AppState {
         self.modal = Some(Modal::CloseSession(Box::new(Dialog {
             session: row.id,
             label: row.label.clone(),
+            server: row.server.as_ref().map(|server| server.name.clone()),
             summary: None,
             stage: Stage::Loading,
             note: None,
@@ -436,6 +448,7 @@ mod tests {
             retained: 1,
             unloadable: 1,
             files: 0,
+            kept: 0,
             viewers,
             blockers: Vec::new(),
         })
@@ -596,6 +609,7 @@ mod tests {
         app.modal = Some(Modal::CloseSession(Box::new(Dialog {
             session,
             label: "Work".into(),
+            server: None,
             summary: Some(summary(session, 2, 0)),
             stage: Stage::Review,
             note: None,
@@ -668,6 +682,7 @@ mod tests {
             app.modal = Some(Modal::CloseSession(Box::new(Dialog {
                 session,
                 label: "Work".into(),
+                server: None,
                 summary: Some(summary),
                 stage,
                 note: None,
@@ -768,6 +783,7 @@ mod tests {
         app.modal = Some(Modal::CloseSession(Box::new(Dialog {
             session,
             label: "Quarterly planning".into(),
+            server: None,
             summary: Some(Arc::new(CloseSummary {
                 plan: 9,
                 session,
@@ -776,6 +792,7 @@ mod tests {
                 retained: 1,
                 unloadable: 1,
                 files: 1,
+                kept: 0,
                 viewers: 2,
                 blockers: Vec::new(),
             })),

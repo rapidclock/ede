@@ -22,7 +22,7 @@ use super::{
     *,
 };
 use crate::{
-    document::Fetched,
+    document::{Fetched, There},
     recovery::{
         Id,
         catalog::{TabKind, folder},

@@ -31,6 +31,7 @@ use crate::{
 use std::{fs, os::unix::fs::PermissionsExt, sync::mpsc::Receiver};
 
 mod entries;
+mod kept;
 mod removals;
 
 /// A window of its own on a profile, and a server that it can use.
@@ -1800,7 +1801,7 @@ fn a_save_that_is_cut_off_can_be_a_conflict() {
         }
         let expected = [SaveResult::Saved, SaveResult::Saved];
         assert_eq!(
-            results.iter().map(|result| result.1).collect::<Vec<_>>(),
+            results.iter().map(|result| result.1.clone()).collect::<Vec<_>>(),
             expected
         );
         assert_eq!(fs::read_to_string(&notes).unwrap(), window.text());
