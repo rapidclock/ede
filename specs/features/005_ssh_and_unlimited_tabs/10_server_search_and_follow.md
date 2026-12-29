@@ -29,45 +29,90 @@ The same files are left out: anything named `.git`, files over 16 MiB,
 binary files, files that are not UTF-8 text and, while **Show hidden
 files** is off, hidden files.
 
-Two differences from a local folder search remain, and the README names
+Three differences from a local folder search remain, and the README names
 them:
 
 - **Links.** The server's `find` follows a chain of links of any length;
   the local walk stops after three. A file that can only be reached
   through a longer chain is found on a server and not locally.
+- **Hard links.** SFTP does not tell that two names are one file. It is
+  searched under both.
 - **Which files were read.** The Summary's counts of files left out cover
   the files ede read, not the files the server's `grep` passed over.
 
 ### How the files are picked
 
 1. **Capabilities.** Once per Connection ede runs one command that tells
-   it whether the login allows commands, whether `find` and `grep` exist
-   and do what the command below asks of them, whether `grep --null`
-   works, and whether `find` is that of BusyBox, which does not notice a
-   loop of links. A login without them uses [reading the
-   files](#reading-the-files), and so does a server with BusyBox when a
-   link in the folder leads to another folder.
+   it whether the login allows commands, and whether `sh`, `find` and
+   `grep` do what the command below asks of them. A login without them
+   uses [reading the files](#reading-the-files).
 2. **The command.** It runs in the form of [stage
    06](06_logging_in.md#commands-on-the-server), which is what lets
-   Cancel end it. The folder and the query are written into it inside
+   Cancel end it. The folders and the query are written into it inside
    single quotes by the one quoting function (`quoted` in
    `src/ssh/command.rs`, there since stage 06 and used by stage 07).
    `COMMAND` is:
 
    ```sh
-   ( LC_ALL=C; export LC_ALL
-     unset GREP_OPTIONS
+   ( LC_ALL=C; export LC_ALL; unset GREP_OPTIONS
      cd -- 'FOLDER' || exit 3
-     exec find -L . \( -name .git -o -name '.*' ! -name . \) -prune -o \
-       -type f ! -size +32768 \
-       -exec grep --null -l -F -e 'QUERY' -- {} + )
+     ede_grep='…'
+     ede_links='…'
+     export ede_grep ede_links
+     exec find 'ROOT/.' … \( -name .git -o -name '.*' ! -name . \) -prune -o \
+       -type l -exec sh -c 'eval "$ede_links"' sh {} + -o \
+       -type f ! -size +32768 -exec sh -c 'eval "$ede_grep"' f {} + )
+   ```
+
+   `ede_grep` looks into files and `ede_links` at links:
+
+   ```sh
+   unset ede_grep
+   printf '//%s\0' "$0"
+   grep -l -F -e 'QUERY' -- "$@"
+   [ $? -gt 2 ] || printf '//e\0'
+   ```
+
+   ```sh
+   unset ede_links
+   printf '//w\0'
+   ( for l do
+       [ -d "$l" ] || continue
+       if cd -P -- "$l"; then
+         c=$PWD
+         while c=${c%/*}; [ -n "$c" ] && [ -r "$c" ]; do :; done
+         printf '//d\0%s\0%s\0%s\0' "$l" "$PWD" "$c"
+       else
+         printf '//d\0%s\0\0\0' "$l"
+       fi
+     done ) 2>/dev/null
+   find -L "$@" -prune -type f ! -size +32768 \
+     -exec sh -c 'eval "$ede_grep"' l {} +
+   [ $? -gt 1 ] || printf '//e\0'
    ```
 
    - With **Show hidden files** on, the `-name '.*'` part is left out.
    - `-size +32768` leaves out files over 16 MiB.
-   - The command only names files. It prints each name followed by a NUL;
-     without `grep --null`, followed by a line break (a file whose name
-     holds a line break is then not found, and the README says so).
+   - **`find` follows no links.** One that does (`-L`) comes to a folder
+     once for each way that leads there. In a workspace whose packages
+     link to each other these ways are too many to count. `ede_links`
+     names each link that leads to a folder, the full path of that folder,
+     and the lowest folder above it that can not be listed.
+   - **Rounds.** The first round walks the opened folder. A folder that a
+     link leads to and that no walk comes to is walked in the next round,
+     by its full path, and so on until there is none. A walk does not come
+     to a folder outside of it, to one that it leaves out, or to one below
+     a folder that can not be listed.
+   - **Whole or not.** `//f`, `//l` and `//w` say that a program starts,
+     and `//e` that it did its work. One that was killed leaves its `//e`
+     out. A line of the error output of `find` or `grep` that names no
+     path (`grep: memory exhausted`) says the same.
+   - **Names with a line break.** `grep` ends each name with a line break.
+     No path has two slashes in a row, and only the root of a walk is
+     followed by `/./`. So the next name, or the next `//`, is told from
+     the rest of a name.
+   - The programs come in the environment, because `find` puts names in
+     the place of every `{}` in an argument, and a query can hold `{}`.
    - `grep` looks at one line at a time. Of a query with line breaks it
      gets the longest line.
 3. **Match case off.** `grep` gets `-i`, which in this setting folds the
@@ -80,14 +125,20 @@ them:
      query has its letter;
    - a query with any other character outside ASCII is not given to
      `grep`: ede [reads the files](#reading-the-files).
-4. **The list.** ede takes at most 100,000 names or 8 MiB of output and
-   then ends the command; the Summary says `Stopped after 100,000 files
-   with a possible match`. As stage 06 built them, commands keep 1 MiB
-   of output and hand it over when the command has ended; this stage
-   lets this command hand its output over while it runs, up to the 8
-   MiB. Names of files that are open as Tabs are
-   dropped. A file reached twice through a link is kept once (by the path
-   the server reports for it). Hidden names are judged by the names on
+4. **The list.** ede takes at most 100,000 files whose names have 8 MiB
+   together, 100,000 links to folders and 64 MiB of output, and then ends
+   the command; the Summary says `Stopped after 100,000 files with a
+   possible match`. As stage 06 built them, commands keep 1 MiB of output
+   and hand it over when the command has ended; this stage lets this
+   command hand its output over while it runs.
+
+   From the files and the links ede works out how a walk that follows
+   links comes to each file: in tree order, through each folder once, by
+   the first way that leads there. So a file has the same path in the
+   results as locally, and the results have the same order. A way of 4,096
+   bytes or more is not gone; what is only there is counted as unreadable.
+   Names of files that are open as Tabs are dropped. A file reached twice
+   through a link is kept once (by the path the server reports for it). Hidden names are judged by the names on
    the way from the opened folder, as `find` does and as the local walk
    does ([`search/folder.rs`](../../../src/editor/search/folder.rs)): a
    link with a plain name that leads into a hidden folder is searched in
@@ -97,8 +148,7 @@ them:
    dropped. `find` judges only the name of a link, and a link with a
    plain name can lead into Git's own files, which Replace All must never
    rewrite. When ede walks the tree itself (no commands), it makes the
-   same check with `REALPATH` for every link it follows. The list is put
-   in tree order.
+   same check with `REALPATH` for every link it follows.
 5. **Reading.** ede reads each listed file over SFTP, up to 4 at a time,
    and searches it with its own matcher, applying its own rules for
    binary and non-UTF-8 files. Results are added in tree order after the
@@ -107,10 +157,11 @@ them:
 - Status while the command runs: `Searching on web1…`; then `Searching N
   files…` as locally. **Cancel search** and Escape end the command and
   keep what was found.
-- When `find` ends by a signal or with another error than its own (the
-  server kills it, for example), the names that came are searched and the
-  Summary says `The search on web1 ended early: some files may be
-  missing`.
+- When a program ends by a signal or fails (the server kills it, for
+  example), the names that came are searched and the Summary says `The
+  search on web1 ended early: some files may be missing`. When the reason
+  is that the connection ended, the search ends as [not
+  connected](#not-connected).
 - What `find` and `grep` print as errors is counted, not shown line by
   line: the Summary gains `N folders or files could not be read on web1`.
 - The Summary's per-file counts cover the files ede read. It adds the
@@ -188,6 +239,9 @@ local ones), and **Export Retained Copy**.
   file is the same (seen in 7 of 300 rounds). A difference alone
   therefore proves nothing. ede decides as follows, and reports the
   boundary in Tab Details as the local follower does:
+  - **ede reads the open file to its end first**, and looks only then
+    what is at the path. What it finds there waits meanwhile, so that a
+    file is followed also when it is replaced again right away;
   - the open file is shorter than what ede has read: it was cut short;
     ede follows from its start;
   - the open file changed since the last look (in size, time or owner):
@@ -221,8 +275,7 @@ local ones), and **Export Retained Copy**.
 ## README
 
 "Find": a part on servers (how files are picked, the two cases that read
-every file, the Summary lines, the line-break limit without `grep
---null`, the two differences from a local search). "Streams": Follow Remote File, how replacement is noticed
+every file, the Summary lines, the three differences from a local search). "Streams": Follow Remote File, how replacement is noticed
 without a file identity, what happens during a drop.
 
 ## Acceptance and checks
@@ -242,10 +295,10 @@ file, and a matching file behind a chain of four links.
 | C2 | **Only candidates are read.** With commands, a search in a tree of 3,000 files of which 4 match sends read requests for at most the candidate files (counted by the fault hook); without commands every file that is not left out is read. |
 | C3 | **Folding.** With Match case off, `ks` finds a file that holds only `ſ` and the Kelvin sign forms; a unit test derives, from ede's matcher, every character outside ASCII that matches an ASCII letter and fails when the list in the code differs. A query with `é` and Match case off is not given to `grep` and still finds `É`. |
 | C4 | **Left out.** `.git`, hidden entries (per the option), the large file, the binary file and the non-UTF-8 file give no result in either mode. The file behind the link `vendor` gives no result in either mode, as locally: it lies in a `.git` folder. The file behind the link `conf` is found in both modes, as locally: hidden names are judged on the way from the opened folder. The Summary's skip counts for files ede read are right. |
-| C5 | **Links.** A file reached through a link and directly gives one result; the loop ends the walk of that branch in both modes. |
+| C5 | **Links.** A file reached through a link and directly gives one result; the loop ends the walk of that branch in both modes. Folders that all have links to each other are walked once, and give the local results. |
 | C6 | **Quoting.** The folder `it's $(touch /tmp/x) here` and the queries of C1 run nothing but the search (the marker file is never created) and find their matches. |
 | C7 | **Limits and cancel.** With the limit lowered in the test, the list stops with its Summary line; Cancel ends the server's command within 2 seconds (no `find` or `grep` of the test user is left, checked while a slow stand-in `grep` is in the middle of a batch) and keeps the results. Quitting ede, and `kill -9` of ede, during a search leave none either. |
-| C8 | **Without `grep --null`** (a stand-in `grep` in the server's `PATH` that refuses it): results are right except for the file with the line break, which is not found; no error is shown. |
+| C8 | **BusyBox.** A server with the `sh`, `find` and `grep` of BusyBox gives the results of C1, the file with the line break included. |
 | C9 | **Not Connected and dropped.** A search while cut searches the Tabs and adds the line; a cut during the search keeps the results and adds the line; nothing waits. |
 | C10 | **Replace All.** In a server's folder Session it counts Tabs and files, opens the affected files as unsaved Tabs with one Undo step each, and writes nothing to the server (the files' bytes and times are unchanged) until Save. |
 | C11 | **Follow.** Lines appended on the server appear within 2 seconds; the Tab opens at the tail; Follow Off keeps the view. A file of 64 MiB is followed from its start. |
@@ -286,9 +339,17 @@ something else. No approved rule and no decision of the user is changed.
   well (`STAT`, `REALPATH`), and ede can not count them without asking for
   each. So a chain of any length is followed on a server in both ways of
   searching.
-- **BusyBox.** Its `find -L` walks a loop of links for ever. ede asks it
-  first for links that lead to a folder, and reads the files itself when
-  there is one.
+- **Links between folders.** The first text used `find -L`. It walks a
+  folder again for every way that leads there: with 20 packages that link
+  to each other it did not end, and the limit cut off files that no local
+  search misses. `find` now follows no links, and ede works out the rest
+  ([`server/places.rs`](../../../src/editor/search/server/places.rs)).
+  BusyBox, whose `find -L` walks a loop for ever, is of use for the same
+  reason.
+- **`grep --null`** is not used any more. BusyBox does not have it, and a
+  file with a line break in its name was not found without it.
+- **`{}` in a query.** `find` puts names in its place, or refuses it, so
+  that such a query found nothing.
 - **A query with line breaks** can not be given to `grep` as it is, which
   would take it for several queries. It gets the longest line, and ede's
   matcher decides.
@@ -297,11 +358,20 @@ something else. No approved rule and no decision of the user is changed.
 - **A server that ends the programs** leaves a list that is not whole. The
   first text did not say what then. What came is searched, the Summary
   says `The search on web1 ended early: some files may be missing`, and
-  Replace All does not count as complete.
+  Replace All asks for a new search. `find` does not say when a `grep`
+  that it started was killed, so each one says itself that it did its
+  work.
+- **Files of an untrue size,** such as those in `/proc` (0 bytes) and
+  `/sys` (4,096), are read to their end, as locally.
+- **The end of a command** has to reach the programs that the programs of
+  the command have started. The script of stage 06 now goes down level by
+  level.
 - **Replace All.** Not connected at the start, it works on the Tabs, and
   the confirmation says that the files were not searched. When the
   connection drops during the count, it is refused as after a search that
-  was cancelled.
+  was cancelled. When it drops while the question is open, the Summary
+  says of each file that could not be opened `b.txt was not changed: Not
+  connected to web1`.
 - **The number in the limit's notice** is the one that was reached. 8 MiB
   of names can come before 100,000 files.
 - **`GREP_OPTIONS`** of the account is not used. It could colour the names.
@@ -333,7 +403,12 @@ something else. No approved rule and no decision of the user is changed.
   folder cannot be opened with piped input or --follow`.
 - **Export Retained Copy** in a server's Session starts in the folder of
   the followed file. As locally, it is offered once the capture has
-  stopped.
+  stopped, and refuses the path of the followed file and what it led to,
+  even while nothing is there. Save Copy to This Computer takes the same
+  path here.
+- **What can not be noticed.** A file that is at the path for less than the
+  second between two looks is not seen. Of a file that was empty when the
+  connection dropped, nothing tells whether it was replaced.
 
 ### Three tests that failed on the user's Mac
 

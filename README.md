@@ -319,19 +319,21 @@ differs, it reads that part again:
   it to its end, and stays with it until nothing has been added for a second (for at
   most five).
 
-**Tab Details** says what happened last, for example that the file was replaced. A
-file that is overwritten with a text that is just as long and ends the same way can
-go unnoticed.
+**Tab Details** says what happened last, for example that the file was replaced. Two
+things can go unnoticed: a file that is overwritten with a text that is just as long
+and ends the same way, and one that is replaced again within a second.
 
 **When the connection drops**, the tab keeps its text and shows `waiting for web1`.
 When ede is connected again it compares the last 4 KiB and goes on after them, so no
 line is missing and none comes twice. When the file was replaced in the meantime, ede
 follows the new one from its start and says
 `File replaced while not connected`: what was added to the old file during that time
-is not in the tab.
+is not in the tab. Of a file that was empty when the connection dropped, ede can not
+tell whether it was replaced.
 
-**Export Retained Copy** writes to the server in a session on a server. To write the
-text to a file on this computer, use **Save Copy to This Computer…**.
+**Export Retained Copy** writes to the server in a session on a server, but never to
+the path of the followed file, even while nothing is there. To write the text to a
+file on this computer, use **Save Copy to This Computer…**.
 
 #### Login and connection
 
@@ -807,29 +809,27 @@ file is read (`Searching N files on web1 (reading each file)…`), which can tak
 in a large folder, when
 
 - the login allows only file transfer, or the server has no `find` or no `grep` that
-  can do this. The `find` of BusyBox can do it only in a folder without links to other
-  folders,
+  can do this (those of GNU, BSD, macOS and BusyBox can),
 - **Match case** is off and the query has a letter outside ASCII, such as `é`, for
   which `grep` does not know the capital letter.
 
 **Summary** says whether the files were picked or all read, how many folders or files could not be read,
-and when the search is not complete: after 100,000 files with a possible match, or
-because the programs on the server were ended. **Cancel search**, Escape and leaving
+and when the search is not complete: after 100,000 files with a possible match (or as
+many links to folders), or because a program on the server was ended or failed. **Cancel search**, Escape and leaving
 ede end the programs on the server.
 
 ede needs the connection for this. Without it only the open tabs are searched, and
 **Summary** says `Files that are not open were not searched: not connected to web1`.
 When it drops during a search, what was found stays.
 
-There are two differences from a folder on this computer:
+There are three differences from a folder on this computer:
 
 - The server follows a chain of links of any length, and ede on this computer at most
   three. A file behind a longer chain is found only on a server.
+- A file with two names (hard links) is searched under both on a server, because the
+  server does not say that they are one file.
 - **Summary** counts the files that were left out only among those that ede has read,
   not among those that `grep` passed over.
-
-If the server's `grep` has no option `--null` (GNU, BSD and macOS have it), a file
-with a line break in its name is not found.
 
 Open and Follow File start in the active file's parent or the launch directory.
 In Open, **Open Folder** (compact **Folder** or **Dir**) opens the folder typed
