@@ -401,6 +401,72 @@ fn closing_a_tab_with_kept_edits_asks() {
     assert_eq!(desk.remote.server.logins(), logins);
 }
 
+/// C9: the File menu has the way to the stored text while the session is not
+/// connected, and only for a tab whose text is stored.
+#[test]
+fn the_file_menu_copies_what_is_stored() {
+    let Some(desk) = Desk::new() else { return };
+    desk.remote.write("plain.txt", b"plain\n");
+    desk.remote.write("app.conf", b"port = 1\n");
+    let mut ede = desk.start();
+    open(&mut ede, &desk, "plain.txt");
+    ede.command(Command::New);
+    ede.write("draft");
+    ede.address(&format!("ssh://web1{}/app.conf", desk.remote.home()));
+    ede.press(KeyCode::Enter);
+    ede.has_closed();
+    ede.sees("1 port");
+    ede.has_loaded();
+    ede.write("# mine ");
+    ede.lose(&desk);
+    ede.command(Command::Quit);
+    ede.sees_buttons(&[">Keep Edits< [Discard]   [Cancel]"]);
+    ede.ends_with(KeyCode::Enter);
+
+    let logins = desk.remote.server.logins();
+    let mut ede = desk.start();
+    ede.goes_to(SESSION);
+    let name = "Save Copy to This Computer";
+    // Select it in the menu, and say whether it is offered.
+    let select = |ede: &mut Program| {
+        ede.command(Command::Menu);
+        ede.press(KeyCode::Right);
+        for _ in 0..30 {
+            // The last line names the selected command.
+            let last = ede.dialog().iter().rev().nth(1).unwrap().clone();
+            if last.contains(name) {
+                return !last.contains("(disabled)");
+            }
+            ede.press(KeyCode::Down);
+        }
+        panic!("no {name}:\n{}", ede.screen());
+    };
+    for (shown, text) in [
+        ("This Tab has kept edits.", Some("# mine port = 1\n")),
+        ("Not connected to web1.", None),
+        ("Not connected to web1.", Some("draft")),
+    ] {
+        ede.sees(shown);
+        assert_eq!(select(&mut ede), text.is_some(), "{}", ede.screen());
+        if let Some(text) = text {
+            ede.press(KeyCode::Enter);
+            ede.sees("On this computer. The Tab stays where it is.");
+            let file = format!("{}.txt", text.len());
+            ede.write(&file);
+            ede.press(KeyCode::Enter);
+            ede.has_closed();
+            ede.sees("Saved a copy of ");
+            assert_eq!(fs::read_to_string(desk.here().join(file)).unwrap(), text);
+        } else {
+            ede.press(KeyCode::Esc);
+            ede.has_closed();
+        }
+        ede.command(Command::NextTab);
+    }
+    assert_eq!(desk.stored(), 3);
+    assert_eq!(desk.remote.server.logins(), logins);
+}
+
 /// C9: Close Session counts them, and discards them.
 #[test]
 fn a_session_is_closed_with_its_kept_edits() {

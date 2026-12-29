@@ -615,7 +615,12 @@ fn edits_that_can_not_be_stored_are_not_kept() {
         faults.set(None);
         assert!(window.is_modified());
     };
-    for point in [IoPoint::Write, IoPoint::Sync, IoPoint::JournalWrite] {
+    for point in [
+        IoPoint::Write,
+        IoPoint::Sync,
+        IoPoint::DirectorySync,
+        IoPoint::JournalWrite,
+    ] {
         fails(&mut window, point);
         assert_eq!(setup.stored(), [""; 0], "{point:?}");
         assert!(!window.has_kept(), "{point:?}");

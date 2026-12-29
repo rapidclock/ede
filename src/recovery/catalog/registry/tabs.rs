@@ -780,6 +780,8 @@ impl Registry {
 
     /// Make sure that the names in the recovery store survive a crash.
     pub(super) fn sync_objects(&self) -> io::Result<()> {
+        self.options
+            .check(crate::document::IoPoint::DirectorySync)?;
         File::open(self.options.root.join("objects"))?.sync_all()
     }
 

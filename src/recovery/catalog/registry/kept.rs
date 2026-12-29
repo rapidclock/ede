@@ -364,7 +364,10 @@ mod tests {
 
     impl FaultInjector for Steps {
         fn check(&self, point: IoPoint) -> io::Result<()> {
-            if matches!(point, IoPoint::Sync | IoPoint::JournalSync) {
+            if matches!(
+                point,
+                IoPoint::Sync | IoPoint::DirectorySync | IoPoint::JournalSync
+            ) {
                 self.0.lock().unwrap().push(point);
             }
             Ok(())
@@ -383,9 +386,15 @@ mod tests {
         work.registry = Registry::open(work.options.clone()).unwrap();
         steps.0.lock().unwrap().clear();
         let first = work.keep(edits("base", "text", Some("cut")), None).unwrap();
-        let order = [IoPoint::Sync, IoPoint::Sync, IoPoint::Sync];
-        let order = order.into_iter().chain([IoPoint::JournalSync]);
-        assert!(steps.0.lock().unwrap().iter().copied().eq(order));
+        let order = [
+            IoPoint::Sync,
+            IoPoint::Sync,
+            IoPoint::Sync,
+            // Their names in the folder.
+            IoPoint::DirectorySync,
+            IoPoint::JournalSync,
+        ];
+        assert_eq!(*steps.0.lock().unwrap(), order);
         assert_eq!(work.stored(), ["base", "cut", "text"]);
         assert_eq!(work.tab.membership, membership);
         assert_eq!(first.noted, noted());
