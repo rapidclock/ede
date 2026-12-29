@@ -277,11 +277,12 @@ impl Coordinator {
     ) -> Result<(JoinHandle<document::SaveReport>, Cancellation), Error> {
         let state = self.state(tab).ok_or(Error::Closed)?;
         let live = state.live.as_ref();
-        // Its own file, when that is on the same computer.
-        let is_there = server.is_none() && self.file_server(tab).is_none();
+        // Its own file, when the copy goes to the same computer.
+        let tab_server = self.tabs.with_id(tab).and_then(|tab| tab.server.as_deref());
+        let is_there = tab_server == server;
         let source = state.screen.path.clone().filter(|_| is_there);
         let protected_path = live.and_then(|live| live.protected_path.clone());
-        let protected_path = protected_path.filter(|_| server.is_none());
+        let protected_path = protected_path.filter(|_| is_there);
         let snapshot = match (live, state.screen.document) {
             (Some(live), _) => live
                 .snapshot

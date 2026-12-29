@@ -85,6 +85,8 @@ pub(crate) struct Outcome {
 /// What a search says of a tab that has no text to search: it is still
 /// loading, or its file cannot be opened.
 const UNAVAILABLE: &str = "loading, closed or unavailable";
+/// What comes before the reason why a tab was left out.
+const SKIPPED: &str = "Skipped: ";
 
 /// Why a Replace All that was confirmed is not done.
 const CHANGED: &str = "Results changed; press Replace All again";
@@ -1460,8 +1462,8 @@ impl State {
         if run.request.operation == Operation::ReplaceAll {
             let expect = std::mem::take(&mut self.expect);
             let outcomes = self.status.outcomes.iter().filter(|_| !expect.is_empty());
-            let counts: HashMap<TabId, u64> = outcomes
-                .map(|outcome| (outcome.tab, outcome.count))
+            let reached: HashMap<TabId, (u64, &str)> = outcomes
+                .map(|outcome| (outcome.tab, (outcome.count, &*outcome.message)))
                 .collect();
             for (tab, label, expected) in expect {
                 // A tab whose file cannot be opened was never searched.
@@ -1470,9 +1472,13 @@ impl State {
                         owner.state(*tab).is_some_and(|state| !state.open_failed)
                             && !self.unopenable.contains(tab)
                     })
-                    .and_then(|tab| counts.get(&tab).copied());
-                match replaced {
+                    .and_then(|tab| reached.get(&tab).copied());
+                let left = replaced.and_then(|(_, message)| message.strip_prefix(SKIPPED));
+                match replaced.map(|(count, _)| count) {
                     Some(count) if count == expected => {}
+                    _ if let Some(reason) = left => self
+                        .notices
+                        .push(format!("{label} was not changed: {reason}")),
                     // A run that was cancelled or stopped never reached
                     // the file: nothing says it changed.
                     Some(0) if !successful => self
@@ -2183,7 +2189,7 @@ impl State {
                                     tab: looked.tab,
                                     count: 0,
                                     revision: None,
-                                    message: format!("Skipped: {error}"),
+                                    message: format!("{SKIPPED}{error}"),
                                 });
                             }
                             Err(Unseen::Failed(error)) => {
@@ -2422,7 +2428,7 @@ impl State {
                 tab,
                 count: 0,
                 revision: None,
-                message: format!("Skipped: {}", unavailable.as_deref().unwrap_or(UNAVAILABLE)),
+                message: format!("{SKIPPED}{}", unavailable.as_deref().unwrap_or(UNAVAILABLE)),
             });
             self.run = Some(run);
             return Ok(true);
@@ -2807,7 +2813,7 @@ impl State {
                     tab,
                     count: 0,
                     revision: None,
-                    message: format!("Skipped: {error}"),
+                    message: format!("{SKIPPED}{error}"),
                 });
                 run.next += 1;
                 continue;

@@ -273,3 +273,69 @@ fn find_without_a_connection() {
     ede.click("[Replace All]");
     ede.sees("1 a pin");
 }
+
+/// The connection ends while the question is open: the files that Replace All
+/// can not open have not changed.
+#[test]
+fn replace_all_after_the_connection_ended() {
+    let Some(remote) = Remote::with_home("echo $$ >../served") else {
+        return;
+    };
+    let desk = Desk::with_site(remote, &SITE);
+    let mut ede = desk.start();
+    ede.open_site(&desk);
+    ede.sees_tree(&["> .git", "> logs", "- a.txt", "- b.txt", "- none"]);
+    ede.click_row("a.txt", 2);
+    ede.sees("1 a needle");
+    ede.look_for("needle");
+    ede.click("[Find]");
+    ede.sees("1 of 4 matches");
+    ede.command(Command::Replace);
+    ede.click("Replace: ");
+    ede.write("pin");
+    ede.sees("Replace: pin");
+    ede.click("[Replace All]");
+    ede.sees("Replace 4 matches in 1 tab and 2 unopened files?");
+    thread::sleep(crate::input::CLICK_INTERVAL);
+    ede.lose(&desk);
+    ede.click("[Replace All]");
+    ede.sees("1 a pin");
+    let summary = ede.summary();
+    for name in ["logs/c.txt", "b.txt"] {
+        let line = format!("{name} was not changed: Not connected to web1");
+        assert!(summary.contains(&line), "{summary:?}");
+    }
+}
+
+/// A server that ends its `grep` can leave files out. That is said, and Replace
+/// All does not claim to know all that it will change.
+#[test]
+fn a_search_that_the_server_ended_early() {
+    let Some(remote) = Remote::with_programs() else {
+        return;
+    };
+    let desk = Desk::with_site(remote, &SITE);
+    desk.remote.program(
+        "grep",
+        "case $* in *needle*) /usr/bin/grep \"$@\"; kill -9 $$;; esac\n\
+         exec /usr/bin/grep \"$@\"",
+    );
+    let mut ede = desk.start();
+    ede.open_site(&desk);
+    ede.sees_tree(&["> .git", "> logs", "- a.txt", "- b.txt", "- none"]);
+    ede.click_row("a.txt", 2);
+    ede.sees("1 a needle");
+    ede.look_for("needle");
+    ede.click("[Find]");
+    ede.sees("1 of 4 matches");
+    let summary = ede.summary();
+    let line = "The search on web1 ended early: some files may be missing";
+    assert!(summary.iter().any(|row| row == line), "{summary:?}");
+    ede.press(KeyCode::Esc);
+    ede.command(Command::Replace);
+    ede.click("Replace: ");
+    ede.write("pin");
+    ede.sees("Replace: pin");
+    ede.click("[Replace All]");
+    ede.sees("Counting stopped; search again before replacing");
+}

@@ -700,13 +700,17 @@ impl Far {
                 entry.target = Some(Err(()));
                 if let Ok(found) = found {
                     (entry.kind, entry.size) = (kind(&found), found.size);
+                    if entry.kind == Kind::Special {
+                        // Nobody reads it, so that is all there is to know.
+                        entry.target = None;
+                    }
                 }
             }
         };
         self.files.look_through_all(&paths, &mut found, stop)?;
         let mut resolved = |at: usize, real: Result<PathBuf, _>| {
             if let (Some(entry), Ok(real)) = (entry(&mut all, links[at]), real)
-                // Without a kind, nothing is there.
+                // Nothing is there, or nothing to read.
                 && entry.kind != Kind::Special
             {
                 entry.target = Some(Ok(real));
@@ -875,6 +879,7 @@ mod tests {
             ("../outside", "out"),
             (".config", "conf"),
             ("missing", "broken"),
+            ("/dev/null", "special"),
         ] {
             symlink(target, root.join(link)).unwrap();
         }

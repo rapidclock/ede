@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::command::Movement;
-use std::{io::Write, path::Path};
+use std::{io::Write, os::unix::fs::symlink, path::Path};
 
 fn append(path: &Path, text: &[u8]) {
     let mut file = fs::File::options().append(true).open(path).unwrap();
@@ -271,6 +271,43 @@ fn the_text_of_a_follower_is_exported_to_its_server() {
     assert_eq!(kept, b"one\ntwo\n");
     assert_eq!(fs::read(desk.remote.path("old.log")).unwrap(), b"old\n");
     assert_eq!(fs::read_dir(desk.here()).unwrap().count(), 1);
+}
+
+/// A program that writes a log can make a new file at any moment, so its name
+/// is not free while the file is missing. The same path on this computer is.
+#[test]
+fn a_copy_of_a_follower_takes_the_name_of_its_file_only_elsewhere() {
+    let Some(desk) = Desk::new() else { return };
+    fs::create_dir(desk.remote.path("logs")).unwrap();
+    let log = desk.remote.write("logs/app.log", b"one\n");
+    let link = desk.remote.path("current.log");
+    symlink("logs/app.log", &link).unwrap();
+    symlink("logs", desk.remote.path("other")).unwrap();
+    let mut ede = desk.start();
+    follow(&mut ede, &link);
+    ede.sees("1 one");
+    append(&log, b"\xff");
+    ede.sees("Incomplete capture");
+    fs::remove_file(&log).unwrap();
+    fs::remove_file(&link).unwrap();
+    for name in ["current.log", "logs/app.log", "other/app.log"] {
+        ede.command(Command::ExportRetained);
+        ede.sees("Export Retained Copy (new path)");
+        ede.until("no folder", |_| ede.row("Path") == "HOME/");
+        ede.replace(&desk.remote.path(name).display().to_string());
+        ede.press(KeyCode::Enter);
+        ede.sees("Export did not publish");
+        ede.press(KeyCode::Esc);
+        ede.has_closed();
+        assert!(!log.exists() && !link.exists(), "{name}");
+    }
+    // The server of this test is this computer.
+    ede.command(Command::SaveCopy);
+    ede.sees("Save Copy to This Computer");
+    ede.replace(&link.display().to_string());
+    ede.press(KeyCode::Enter);
+    ede.sees("Saved a copy of current.log to");
+    assert_eq!(fs::read(&link).unwrap(), b"one\n");
 }
 
 /// C14: `ede --follow ssh://…`.
