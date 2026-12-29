@@ -114,7 +114,8 @@ them:
    - The programs come in the environment, because `find` puts names in
      the place of every `{}` in an argument, and a query can hold `{}`.
    - `grep` looks at one line at a time. Of a query with line breaks it
-     gets the longest line.
+     gets the longest line, and of a long line the first 1,000 bytes: GNU
+     `grep` takes seconds to get ready for a longer one.
 3. **Match case off.** `grep` gets `-i`, which in this setting folds the
    letters A to Z only. ede's matcher folds by Unicode. So that no file is
    missed:
@@ -447,21 +448,21 @@ which run the whole program with a screen, and "terminal" is
 
 | Check | Tests |
 | --- | --- |
-| C1 | scan: `a_server_gives_the_results_of_this_computer`, `a_long_chain_of_links_is_followed_on_a_server`. |
+| C1 | scan: `a_server_gives_the_results_of_this_computer`, `any_tree_gives_the_results_of_this_computer` (30 trees with links between their folders), `a_long_chain_of_links_is_followed_on_a_server`, `files_of_an_untrue_size_are_read_to_their_end`. pick: `output_is_taken_apart_wherever_it_is_cut`. |
 | C2 | scan: `only_candidates_are_read`. |
 | C3 | pick: `every_other_form_of_a_letter_is_known`, `what_grep_looks_for_misses_nothing`, `files_are_picked_by_the_server`. scan: `a_server_gives_the_results_of_this_computer`. |
-| C4, C5 | scan: `a_server_gives_the_results_of_this_computer`, `what_can_not_be_read_is_counted` (not as root), `open_files_are_left_to_the_tabs`. pick: `busybox_is_kept_out_of_loops`. |
+| C4, C5 | scan: `a_server_gives_the_results_of_this_computer`, `folders_that_lead_to_each_other_are_searched_once`, `what_can_not_be_read_is_counted` (not as root), `open_files_are_left_to_the_tabs`. pick: `a_folder_below_one_that_can_not_be_listed_is_told` (not as root). |
 | C6 | pick: `files_are_picked_by_the_server`. scan: `a_server_gives_the_results_of_this_computer`. |
 | C7 | scan: `a_limit_ends_the_search`, `cancel_ends_the_search`. terminal: `ssh_search_on_a_server_ends_with_ede`. |
-| C8 | scan: `a_grep_without_null_misses_only_names_with_a_line_break`. |
-| C9 | scan: `a_cut_ends_the_search_and_keeps_the_results`, `an_early_end_is_said`. find window: `find_without_a_connection`. |
-| C10 | find window: `replace_all_in_the_folder_of_a_server`. |
+| C8 | pick: `busybox_picks_the_same_files`. All tests of "scan" that compare servers have one with the programs of BusyBox. |
+| C9 | scan: `a_cut_ends_the_search_and_keeps_the_results`, `a_server_that_goes_while_it_picks_is_not_a_part`, `an_early_end_is_said`. pick: `a_program_that_is_killed_or_fails_gives_a_part`, `a_program_that_did_not_end_its_work_is_noticed`. find window: `find_without_a_connection`, `a_search_that_the_server_ended_early`. |
+| C10 | find window: `replace_all_in_the_folder_of_a_server`, `replace_all_after_the_connection_ended`. |
 | C11 | follower: `a_growing_file_is_followed` (64 MiB). follow window: `a_file_of_a_server_is_followed`. |
-| C12 | follower: `a_new_file_is_followed_from_its_start`, `a_new_file_is_followed_after_a_while`, `a_busy_file_is_one_file`. The last one looks 300 times, once a millisecond and not once a second, and the file grows between the two questions of every look. |
-| C13 | follower: `a_dropped_connection_loses_no_line` (also cut at each of its requests). follow window: `a_follower_waits_for_its_server`. |
+| C12 | follower: `a_new_file_is_followed_from_its_start`, `a_new_file_is_followed_after_a_while`, `what_a_file_got_before_it_was_replaced_is_read`, `a_file_between_two_others_is_read`, `a_new_file_with_the_same_length_and_time_is_noticed`, `a_file_that_grows_while_it_is_compared_is_the_same`, `a_busy_file_is_one_file`. The last one looks 300 times, once a millisecond and not once a second, and the file grows between the two questions of every look. |
+| C13 | follower: `a_dropped_connection_loses_no_line` (also cut at each of its requests), `a_drop_is_told_from_an_older_error`. follow window: `a_follower_waits_for_its_server`. |
 | C14 | follow window: `a_file_of_a_server_is_followed`, `a_followed_file_stays_with_its_server`, `a_launch_follows_a_file_of_a_server`, `letters_after_the_name_of_a_file_to_follow_change_no_text`. |
 | C15 | follow window: `followers_share_four_places`. |
-| C16 | find window: `find_searches_the_folder_of_a_server`. follow window: `a_file_of_a_server_is_followed`, `the_text_of_a_follower_is_exported_to_its_server`. |
+| C16 | find window: `find_searches_the_folder_of_a_server`. follow window: `a_file_of_a_server_is_followed`, `the_text_of_a_follower_is_exported_to_its_server`, `a_copy_of_a_follower_takes_the_name_of_its_file_only_elsewhere`. |
 | C17 | terminal: `ssh_server_folder_is_searched_and_a_log_followed`. |
 
 ### Planted faults

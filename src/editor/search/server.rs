@@ -301,8 +301,6 @@ impl Far {
                     break;
                 }
                 Picked::Unable => return Ok(None),
-                // It was a folder a moment ago.
-                Picked::NoFolder => return Err(files::Error::Denied),
                 Picked::Stopped if stop() => return Err(files::Error::Stopped),
                 Picked::Stopped => return Err(files::Error::Gone),
             }
@@ -744,17 +742,23 @@ mod tests {
         let commands = Remote::with_programs()?;
         let transfer = Remote::with(|_| NO_COMMANDS.into())?;
         let mut servers = vec![(commands, Way::Picked), (transfer, Way::Every)];
-        let places = ["/bin/busybox", "/usr/bin/busybox"];
-        if let Some(program) = places.iter().find(|path| fs::exists(path).unwrap()) {
+        if let Some(busybox) = busybox() {
             let small = Remote::with_programs()?;
             for name in ["find", "grep", "sh"] {
-                small.program(name, &format!("exec {program} {name} \"$@\""));
+                small.program(name, &format!("exec {busybox} {name} \"$@\""));
             }
             servers.push((small, Way::Picked));
-        } else {
-            eprintln!("Skipped in part: busybox is missing");
         }
         Some(servers)
+    }
+
+    fn busybox() -> Option<&'static str> {
+        let places = ["/bin/busybox", "/usr/bin/busybox"];
+        let found = places.into_iter().find(|path| fs::exists(path).unwrap());
+        if found.is_none() {
+            eprintln!("Skipped in part: busybox is missing");
+        }
+        found
     }
 
     fn query(literal: &str) -> Query {
@@ -1364,6 +1368,7 @@ mod tests {
         }
     }
 
+    #[track_caller]
     fn wait_until(is_so: impl Fn() -> bool) {
         let until = deadline();
         while !is_so() {
@@ -1404,34 +1409,64 @@ mod tests {
 
         // While a `grep` is at work that takes long.
         let (remote, _) = &servers[0];
-        let folder = remote.fixture.root().join("running");
-        fs::create_dir(&folder).unwrap();
-        let started = folder.join("started");
-        remote.program(
-            "grep",
-            &format!(
-                "case $* in *f000*) echo $$ >'{}'; exec sleep 1000;; esac\n\
-                 exec /usr/bin/grep \"$@\"",
-                started.display()
-            ),
-        );
-        let scan = Wanted::all_in(&remote.path("")).start(&query("needle"), Some(remote));
-        assert_eq!(scan.read(|progress| progress.way), Way::Picking);
-        let pid = || {
-            fs::read_to_string(&started)
-                .ok()?
-                .trim()
-                .parse::<i32>()
-                .ok()
+        for listed_by in [["ps", "awk"].as_slice(), &[]] {
+            // By those of BusyBox, and by its own.
+            if let Some(busybox) = busybox() {
+                for name in listed_by {
+                    remote.program(name, &format!("exec {busybox} {name} \"$@\""));
+                }
+            }
+            let started = remote.fixture.root().join("started");
+            let _ = fs::remove_file(&started);
+            remote.program(
+                "grep",
+                &format!(
+                    "case $* in *f000*) echo $$ >'{}'; exec sleep 1000;; esac\n\
+                     exec /usr/bin/grep \"$@\"",
+                    started.display()
+                ),
+            );
+            let scan = Wanted::all_in(&remote.path("")).start(&query("needle"), Some(remote));
+            assert_eq!(scan.read(|progress| progress.way), Way::Picking);
+            let pid = || {
+                let text = fs::read_to_string(&started).ok()?;
+                text.trim().parse::<i32>().ok()
+            };
+            wait_until(|| pid().is_some());
+            let stopped = Instant::now();
+            scan.stop();
+            let there = finish(scan);
+            assert!(there.cancelled && there.files.is_empty());
+            let pid = nix::unistd::Pid::from_raw(pid().unwrap());
+            wait_until(|| nix::sys::signal::kill(pid, None).is_err());
+            assert!(stopped.elapsed() < Duration::from_secs(10));
+            for name in listed_by {
+                let programs = remote.fixture.root().join("programs");
+                let _ = fs::remove_file(programs.join(name));
+            }
+        }
+    }
+
+    /// The file transfer of some servers shows other paths than their programs
+    /// see.
+    #[test]
+    fn a_folder_that_the_programs_do_not_find_is_read() {
+        let Some(remote) = Remote::with_programs() else {
+            return;
         };
-        wait_until(|| pid().is_some());
-        let stopped = Instant::now();
-        scan.stop();
-        let there = finish(scan);
-        assert!(there.cancelled && there.files.is_empty());
-        let pid = nix::unistd::Pid::from_raw(pid().unwrap());
-        wait_until(|| nix::sys::signal::kill(pid, None).is_err());
-        assert!(stopped.elapsed() < Duration::from_secs(10));
+        remote.write("a", b"needle");
+        remote.write("b", b"nothing");
+        let wanted = Wanted::all_in(&remote.path(""));
+        // The folder is another one for `sh` once that has asked.
+        assert_eq!(wanted.on(&remote, &query("needle")).way, Way::Picked);
+        remote.program(
+            "sh",
+            "exec /bin/bash -c 'cd() { return 1; }; export -f cd; exec /bin/bash'",
+        );
+        let there = wanted.on(&remote, &query("needle"));
+        assert_eq!((there.way, there.examined), (Way::Every, 2));
+        assert_eq!(labels(&there), ["a"]);
+        assert!(there.complete && there.error.is_none() && !there.is_part);
     }
 
     /// C9: when the connection ends, what was found stays.

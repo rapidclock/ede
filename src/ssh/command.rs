@@ -67,10 +67,13 @@ fn script(mark: &str, command: &[u8]) -> Vec<u8> {
     // The braces make `sh` read all of it before it runs any of it. `cat`
     // waits until the input closes. `ps` names the programs that the command
     // started, and then those that these started, and so on. Each is stopped
-    // before that, so that it starts no other one meanwhile. `ps` gives the
-    // numbers in lines, and `echo` puts them in one.
-    // The command starts before there is a copy of the input:
-    // the `sh` of macOS, bash 3.2, crashes when it has to close such a copy.
+    // before that, so that it starts no other one meanwhile. The command itself
+    // goes on last: once it has ended, the script ends all of this, and what
+    // was still stopped would stay.
+    // `echo` puts the numbers from the lines of `ps` in one line. The `ps` of
+    // BusyBox knows no `-A`, and lists all programs without it.
+    // The command starts before there is a copy of the input: the `sh` of
+    // macOS, bash 3.2, crashes when it has to close such a copy.
     let start = format!("{{\nprintf '%s\\n' {mark}\n");
     let end = r#" </dev/null &
 p=$!
@@ -79,8 +82,8 @@ exec 3<&0
   a= n=$p
   while [ -n "$n" ]; do
     kill -s STOP $n
-    a="$a $n"
-    n=$(ps -A -o pid= -o ppid= |
+    a="$n $a"
+    n=$({ ps -A -o pid= -o ppid= || ps -o pid,ppid; } |
         awk -v p=" $n " 'index(p, " " $2 " ") { print $1 }')
     n=$(echo $n)
   done
@@ -752,6 +755,23 @@ pub(super) mod tests {
         assert!(!runs(&sleep));
         wait_until(|| !runs(&format!("/bin/sh {}", path("programs/late"))));
         assert!(!runs(&sleep));
+    }
+
+    /// However deep a program is that was started, it ends, and is not left
+    /// stopped.
+    #[test]
+    fn a_cancelled_command_ends_all_that_it_started() {
+        let Some(on) = Shell::new("", "") else {
+            return;
+        };
+        for _ in 0..15 {
+            let sleep = format!("sleep {}", seconds());
+            let inner = format!("sh -c {}; :", quoted(&format!("{sleep}; :")));
+            let command = format!("sh -c {}", quoted(&inner));
+            on.cancel(&command, CLOSING, || {
+                runs(&sleep) || runs(&format!("sh -c {sleep}; :"))
+            });
+        }
     }
 
     /// `sh` runs nothing before it has read the whole script, so that no part

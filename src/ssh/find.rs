@@ -34,6 +34,10 @@ const HIDDEN: &str = r"\( -name .git -o -name '.*' ! -name . \) -prune";
 /// that can have. No path is nearly as long.
 const OUTPUT: usize = 64 << 20;
 const PART: usize = 1 << 20;
+/// The most bytes of a text that `grep` looks for. That of GNU gets ready for a
+/// text of 40,000 bytes in five seconds, and for a longer one in the square of
+/// that.
+const TEXT: usize = 1000;
 
 /// Says what the programs of the server can do. Each line comes from what works.
 ///
@@ -75,9 +79,8 @@ pub(crate) enum Picked {
     /// The programs ended before that, or one did not do all it had to, for a
     /// reason that is not known.
     Part,
-    /// The opened folder can not be entered.
-    NoFolder,
-    /// The programs of this server can not do it. Nothing was handed over.
+    /// The programs of this server can not do it, or do not come to the opened
+    /// folder. Nothing was handed over.
     Unable,
     /// It was not wanted any more, or the connection ended.
     Stopped,
@@ -123,6 +126,8 @@ fn patterns(literal: &str, match_case: bool) -> Option<Vec<String>> {
         .split('\n')
         .max_by_key(|line| line.len())
         .expect("a text has at least one line");
+    // Nor without the start of it.
+    let line = &line[..line.floor_char_boundary(TEXT)];
     let mut patterns = vec![line.to_owned()];
     if !match_case {
         let lower = line.to_ascii_lowercase();
@@ -470,9 +475,8 @@ impl Picker {
             Heard::Done { status: 0 | 1, .. } if reader.is_whole() && !has_failed.get() => {
                 Picked::All
             }
-            Heard::Done { status: 3, .. } => Picked::NoFolder,
+            Heard::Done { status: 3, .. } | Heard::NoAnswer(_) => Picked::Unable,
             Heard::Done { .. } => Picked::Part,
-            Heard::NoAnswer(_) => Picked::Unable,
             Heard::Stopped => Picked::Stopped,
             Heard::Enough => Picked::Enough,
         })
@@ -544,6 +548,11 @@ mod tests {
         // Only one of its lines is in a line of the file.
         assert_eq!(patterns("s\nlonger\nx", false), some(&["longer"]));
         assert_eq!(patterns("\n", true), some(&[""]));
+        // Of a long one, the start, and only what that can be instead.
+        let long = format!("a{}s", "é".repeat(TEXT));
+        assert_eq!(patterns(&long, true), some(&[&long[..TEXT - 1]]));
+        let long = format!("{}s", "a".repeat(TEXT));
+        assert_eq!(patterns(&long, false), some(&[&long[..TEXT]]));
     }
 
     #[test]
@@ -810,7 +819,7 @@ mod tests {
         fs::remove_dir_all(&tree.folder).unwrap();
         let mut picker = tree.picker("needle", true, false).unwrap();
         let missing = picker.walk(&roots, &mut |_| true, &|| false);
-        assert_eq!(missing.unwrap(), Picked::NoFolder);
+        assert_eq!(missing.unwrap(), Picked::Unable);
     }
 
     #[test]
@@ -830,7 +839,7 @@ mod tests {
         let Some(tree) = Tree::new() else {
             return;
         };
-        let text = "long ".repeat(8000);
+        let text = "long ".repeat(TEXT);
         let names: Vec<_> = (0..3000)
             .map(|at| format!("{at:04}{}", "x".repeat(100)))
             .collect();
