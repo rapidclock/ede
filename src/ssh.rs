@@ -33,6 +33,8 @@
 //! - [`secret`]: the locked memory for what the user types, and what ede
 //!   remembers of it until it closes.
 //! - [`command`]: runs a command on the server over a connection.
+//! - [`find`]: picks the files that can hold a text, with the server's own
+//!   programs.
 //! - [`files`]: reads, writes and lists files of the server over a connection.
 //! - [`sftp`]: the packets of that.
 //! - [`loss`]: what a file would lose if a new one took its place.
@@ -52,6 +54,7 @@ pub(crate) mod command;
 pub(crate) mod connect;
 pub(crate) mod connections;
 pub(crate) mod files;
+pub(crate) mod find;
 pub(crate) mod folder;
 pub(crate) mod hosts;
 pub(crate) mod loss;
