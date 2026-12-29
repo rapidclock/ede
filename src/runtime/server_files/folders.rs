@@ -91,8 +91,11 @@ impl Program {
             self.click("[Change]");
             self.sees("Address");
         }
-        // The list would end a click that has begun.
+        // A list that arrives ends a click that has begun.
         self.sees("ede target");
+        self.until("still reading", |screen| {
+            !screen.contains("Reading ~/.ssh/config")
+        });
         self.write(text);
         assert_eq!(self.row("Address"), self.words(text));
     }
@@ -905,7 +908,7 @@ fn a_lost_rename_keeps_its_row_selected() {
         ede.sees(&format!("ede checks later whether {old} was"));
         let profile = desk.root.path().join("state");
         let lock = ServerSaves::try_hold(Some(&profile)).unwrap().unwrap();
-        ede.sees_after_tries(tree[2]);
+        ede.sees_after_tries(if is_done { "- z.txt" } else { "- x.txt" });
         ede.sees_tree(&tree);
         drop(lock);
         let (told, asked) = match is_done {
