@@ -294,6 +294,7 @@ impl ServerSave<'_> {
             resolved: seen.0,
             version: seen.1,
             place: Place::Server,
+            moved: false,
         }))
     }
 
@@ -323,7 +324,10 @@ impl ServerSave<'_> {
         let files = self.files;
         let server = files.server();
         files.step(Step::Same)?;
-        self.check_same(baseline, stop)?;
+        let mut baseline = baseline.clone();
+        baseline.locate(self.check_same(&baseline, stop)?);
+        let baseline = &baseline;
+        self.check_stays(&baseline.resolved)?;
         self.check_text(baseline, stop)?;
 
         let is_unclear = || {
@@ -422,6 +426,7 @@ impl ServerSave<'_> {
         let folder = path.parent().ok_or(Error::InvalidRange)?;
         let name = path.file_name().ok_or(Error::InvalidRange)?;
         let resolved = files.resolve(folder, stop)?.join(name);
+        self.check_stays(&resolved)?;
         self.check_free(&resolved)?;
         // Where every file is open to others, this one is too, as in a folder
         // of this computer.
@@ -480,6 +485,15 @@ impl ServerSave<'_> {
         )))
     }
 
+    /// A deletion that goes on would take this file with it, just after the save
+    /// has said that it is done.
+    fn check_stays(&self, resolved: &Path) -> Result<(), Error> {
+        if self.files.is_being_removed(resolved) {
+            return Err(Error::being_deleted());
+        }
+        Ok(())
+    }
+
     /// Nothing may have this name on the server.
     fn check_free(&self, path: &Path) -> Result<(), Error> {
         match self.files.look(path, &|| self.is_stopped()) {
@@ -490,14 +504,17 @@ impl ServerSave<'_> {
     }
 
     /// The path leads to the same file as it did, and that looks the same.
-    fn check_same(&self, baseline: &Baseline, stop: files::Stop) -> Result<(), Error> {
+    /// Returns where it is. After a rename in its path that can be another
+    /// place, and the text tells whether it is the same file.
+    fn check_same(&self, baseline: &Baseline, stop: files::Stop) -> Result<PathBuf, Error> {
         let (resolved, version) =
             observe(self.files, &baseline.supplied, stop).map_err(changed_when_missing)?;
         // Compared by bytes: `Path` takes some different texts for the same.
-        if resolved.as_os_str() != baseline.resolved.as_os_str() || version != baseline.version {
+        let is_there = baseline.moved || resolved.as_os_str() == baseline.resolved.as_os_str();
+        if !is_there || version != baseline.version {
             return Err(Error::SaveConflict);
         }
-        Ok(())
+        Ok(resolved)
     }
 
     /// The file has the text that it had. Its time does not tell, as it has
@@ -586,6 +603,7 @@ impl ServerSave<'_> {
             resolved: resolved.to_owned(),
             version,
             place: Place::Server,
+            moved: false,
         })
     }
 }
@@ -734,6 +752,11 @@ mod tests {
 
         fn save(&self, document: &mut Document) -> SaveReport {
             self.save_to(document, SaveTarget::Current)
+        }
+
+        fn observe(&self, path: &Path) -> crate::document::FileObservation {
+            let files = self.remote.files();
+            crate::document::observe_on(&files, path, &Cancellation::default()).unwrap()
         }
 
         /// What a save does that has to fail before the swap.
@@ -1613,10 +1636,11 @@ mod tests {
             for special in [0o4755, 0o2755, 0o6755] {
                 // A write by somebody else than the administrator takes it away.
                 fs::set_permissions(&path, fs::Permissions::from_mode(special)).unwrap();
-                let mut special = there.open("file");
-                write(&mut special, "new ");
+                assert_eq!(mode(&path), special);
+                let mut document = there.open("file");
+                write(&mut document, "new ");
                 assert_eq!(
-                    there.refused(&mut special),
+                    there.refused(&mut document),
                     "Save As required: special permissions or flags"
                 );
             }
@@ -2116,6 +2140,58 @@ mod tests {
             assert_eq!(there.remote.names().len(), 1);
             fs::remove_file(path).unwrap();
         }
+    }
+
+    /// A document follows a rename in its path, also when that goes through
+    /// links and only the server knows where the file is now. Another file in
+    /// its place, which looks the same but for its text, is never replaced.
+    #[test]
+    fn a_file_is_saved_after_a_rename_in_its_path() {
+        let Some(there) = There::new() else {
+            return;
+        };
+        let old = there.remote.path("real/old");
+        let new = there.remote.path("real/new");
+        fs::create_dir_all(&old).unwrap();
+        std::os::unix::fs::symlink("real", there.remote.path("link")).unwrap();
+        fs::write(old.join("file"), "text").unwrap();
+        for through in ["real", "link"] {
+            let path = |name: &str| there.remote.path(through).join(name);
+            let mut document = there.open_path(&path("old/file")).unwrap();
+            write(&mut document, "new ");
+            fs::rename(&old, &new).unwrap();
+            document.retarget(&path("old"), &path("new"));
+            let known = document.file_observation().unwrap();
+            let seen = there.observe(&path("new/file"));
+            assert!(known.has_moved_to(&seen));
+            saved(&there.save(&mut document));
+            assert_eq!(document.path(), Some(path("new/file").as_path()));
+            assert_eq!(
+                document.file_observation(),
+                Some(there.observe(&path("new/file")))
+            );
+            assert_eq!(fs::read(new.join("file")).unwrap(), b"new text");
+            assert!(!old.exists());
+            fs::rename(&new, &old).unwrap();
+            fs::write(old.join("file"), "text").unwrap();
+        }
+        let path = |name: &str| there.remote.path("link").join(name);
+        let mut document = there.open_path(&path("old/file")).unwrap();
+        write(&mut document, "new ");
+        let time = fs::metadata(old.join("file")).unwrap().modified().unwrap();
+        fs::rename(&old, &new).unwrap();
+        fs::write(new.join("file"), "TEXT").unwrap();
+        let file = File::options().write(true).open(new.join("file")).unwrap();
+        file.set_modified(time).unwrap();
+        document.retarget(&path("old"), &path("new"));
+        let known = document.file_observation().unwrap();
+        assert!(known.has_moved_to(&there.observe(&path("new/file"))));
+        assert!(there.refused(&mut document).contains("changed"));
+        assert_eq!(fs::read(new.join("file")).unwrap(), b"TEXT");
+        // Once the server has said where it is, the place counts again.
+        document.locate(there.remote.path("elsewhere"));
+        assert_ne!(document.file_observation(), Some(known));
+        assert!(there.refused(&mut document).contains("changed"));
     }
 
     /// A changed file gives its new text to a document without edits.

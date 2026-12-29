@@ -56,15 +56,15 @@ pub(super) const LEFT_BYTES: u64 = 64 << 20;
 /// of a service) is reached before the disk has taken enough. No other system
 /// needs the wait, and it is much slower on macOS, where a sync also empties
 /// the disk's own cache.
-#[derive(Default)]
-pub(super) struct Unsynced(u64);
+#[derive(Debug, Default)]
+pub(crate) struct Unsynced(u64);
 impl Unsynced {
     /// Count `bytes` that were written to `file`, and wait for the disk each
     /// time that [`UNSYNCED_BYTES`] have come together.
     ///
     /// An error is about all that was written to `file` until now, and is
     /// reported once: what the disk did not take reads as zeros later.
-    pub(super) fn wrote(
+    pub(crate) fn wrote(
         &mut self,
         bytes: u64,
         file: &File,

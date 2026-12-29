@@ -2,7 +2,7 @@
 
 mod field;
 mod path;
-mod place;
+pub(crate) mod place;
 
 use crate::{
     document::{Cancellation, Error},
@@ -13,7 +13,7 @@ use place::{At, Kind, NoConnection};
 use std::{
     collections::BTreeSet,
     ffi::{OsStr, OsString},
-    fs, io,
+    io,
     ops::Range,
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
@@ -134,12 +134,36 @@ pub(crate) enum Inspect {
     Submit,
 }
 
+/// What a login is for.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Goal {
+    /// The files of the server, which are listed next.
+    Files,
+    /// What this path names: a file, or a folder.
+    Open(PathBuf),
+    /// The folder that this path names. No path is the home folder.
+    Folder(PathBuf),
+}
+
+impl Goal {
+    /// The last part of the path that it is for, if there is one.
+    pub(crate) fn name(&self) -> Option<String> {
+        let (Self::Open(path) | Self::Folder(path)) = self else {
+            return None;
+        };
+        if path.as_os_str().is_empty() {
+            return Some("the home folder".into());
+        }
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        Some(safe(&name.to_string_lossy()))
+    }
+}
+
 /// A revocable operation on either native paths or editable text.
 #[derive(Clone, Debug)]
 pub(crate) enum Operation {
-    /// Wait for the login that the user began, and look for the file of an
-    /// address.
-    LogIn(Option<PathBuf>),
+    /// Wait for the login that the user began, and look for what it is for.
+    LogIn(Goal),
     Browse {
         /// No path stands for the home folder.
         directory: PathBuf,
@@ -264,10 +288,10 @@ impl Picker {
                         let reason = safe(&error.to_string());
                         let path = match &request.operation {
                             _ if NoConnection::is(&error) => return reason,
-                            Operation::LogIn(None) => return reason,
-                            Operation::LogIn(Some(path)) => {
-                                let name = path.file_name().unwrap_or(path.as_os_str());
-                                let name = safe(&name.to_string_lossy());
+                            Operation::LogIn(goal) => {
+                                let Some(name) = goal.name() else {
+                                    return reason;
+                                };
                                 let server = request.place.hold();
                                 let server = server.map_or("", |hold| &hold.server().name);
                                 return format!("Open {name} on {server}: {reason}");
@@ -365,7 +389,7 @@ pub(crate) fn read(request: &Request, cancel: &Cancellation) -> io::Result<Outco
 
 fn read_there(at: &At, request: &Request) -> io::Result<Outcome> {
     let opens = match &request.operation {
-        Operation::LogIn(path) => path.is_some(),
+        Operation::LogIn(_) => true,
         Operation::Activate(_, mode) | Operation::Inspect { mode, .. } => *mode == Mode::Open,
         _ => false,
     };
@@ -400,11 +424,23 @@ fn read_at(at: &At, request: &Request) -> io::Result<Outcome> {
         })
     };
     match &request.operation {
-        Operation::LogIn(None) => Ok(Outcome::LoggedIn),
-        Operation::LogIn(Some(path)) => match at.kind(path)? {
+        Operation::LogIn(Goal::Files) => Ok(Outcome::LoggedIn),
+        Operation::LogIn(Goal::Open(path)) => match at.kind(path)? {
             Kind::File => Ok(Outcome::File(path.clone())),
-            _ => Err(io::Error::other(Error::UnsupportedType.to_string())),
+            Kind::Folder => folder(at, path).map(Outcome::Folder),
+            Kind::Other => Err(io::Error::other(Error::UnsupportedType.to_string())),
         },
+        Operation::LogIn(Goal::Folder(path)) if path.as_os_str().is_empty() => {
+            folder(at, &at.home()?).map(Outcome::Folder)
+        }
+        Operation::LogIn(Goal::Folder(path)) => {
+            // The server's own reason, for a folder that is not there.
+            let path = crate::recovery::catalog::folder::normalize_root(path, Path::new("/"));
+            match at.kind(&path)? {
+                Kind::Folder => folder(at, &path).map(Outcome::Folder),
+                _ => Err(io::Error::other("Not a folder")),
+            }
+        }
         Operation::Browse {
             directory,
             page,
@@ -430,24 +466,7 @@ fn read_at(at: &At, request: &Request) -> io::Result<Outcome> {
             purpose,
         } => path::inspect(at, base, draft, *mode, *purpose),
         Operation::Parent(directory) => first(&at.parent(directory)?),
-        Operation::Folder(path) => {
-            // Check the folder the session will store: `.` and `..` resolved
-            // lexically, as `open_folder` does, so a `link/..` that means
-            // another folder on disk cannot pass here and fail later.
-            let path = &crate::recovery::catalog::folder::normalize_root(path, Path::new("/"));
-            let not_folder = || {
-                let name = path.file_name().unwrap_or(path.as_os_str());
-                io::Error::other(format!("{} is not a folder", name.to_string_lossy()))
-            };
-            match fs::metadata(path) {
-                Ok(metadata) if metadata.is_dir() => {}
-                Ok(_) => return Err(not_folder()),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(not_folder()),
-                Err(error) => return Err(error),
-            }
-            fs::read_dir(path)?;
-            Ok(Outcome::Folder(path.clone()))
-        }
+        Operation::Folder(path) => folder(at, path).map(Outcome::Folder),
         Operation::Activate(path, mode) => {
             let kind = at.kind(path).map_err(|error| {
                 if mode.destination() && at.find(path).is_ok() {
@@ -464,6 +483,27 @@ fn read_at(at: &At, request: &Request) -> io::Result<Outcome> {
             }
         }
     }
+}
+
+/// The folder that a session for `path` will have, which is one that can be
+/// listed.
+///
+/// `.` and `..` are resolved in the text, as the session stores it, so a
+/// `link/..` that means another folder there cannot pass here and fail later.
+fn folder(at: &At, path: &Path) -> io::Result<PathBuf> {
+    let path = crate::recovery::catalog::folder::normalize_root(path, Path::new("/"));
+    let not_folder = || {
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        io::Error::other(format!("{} is not a folder", name.to_string_lossy()))
+    };
+    match at.kind(&path) {
+        Ok(Kind::Folder) => {}
+        Ok(_) => return Err(not_folder()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(not_folder()),
+        Err(error) => return Err(error),
+    }
+    at.can_open(&path)?;
+    Ok(path)
 }
 
 const EXISTS: &str = "Destination exists. Enter a new name";
@@ -839,6 +879,7 @@ impl Dialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     /// The clock, hit row, and listing all have to agree before a second click opens anything.
     #[test]

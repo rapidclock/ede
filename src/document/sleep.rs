@@ -34,7 +34,7 @@ use super::{
 use std::{
     fs::{self, File},
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -279,6 +279,13 @@ impl Sleeping {
     pub(super) fn retarget(&mut self, from: &Path, to: &Path) {
         if let Some(baseline) = &mut self.baseline {
             baseline.retarget(from, to);
+        }
+    }
+
+    /// The same as [`Document::locate`](super::Document::locate).
+    pub(super) fn locate(&mut self, resolved: PathBuf) {
+        if let Some(baseline) = &mut self.baseline {
+            baseline.locate(resolved);
         }
     }
 }

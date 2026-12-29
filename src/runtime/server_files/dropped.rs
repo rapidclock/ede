@@ -7,32 +7,52 @@ use crate::ssh::{
     files::Step,
 };
 
-const SECOND: Duration = Duration::from_secs(1);
+pub(super) const SECOND: Duration = Duration::from_secs(1);
 
 fn web1() -> Server {
     Server::picked("web1", Kind::Target)
 }
 
 impl Program {
-    fn hold(&self) -> Hold {
+    pub(super) fn hold(&self) -> Hold {
         self.connections.hold(&web1())
     }
 
-    fn away(&self) -> Option<Away> {
+    pub(super) fn away(&self) -> Option<Away> {
         self.connections.away(&web1())
     }
 
     /// The server goes away. Time stands still from now on.
     #[track_caller]
-    fn lose(&self, desk: &Desk) {
+    pub(super) fn lose(&self, desk: &Desk) {
         self.connections.pass(Duration::ZERO);
         desk.remote.server.go();
         self.tries_later();
     }
 
+    /// The server is back: the next tries come at once, until this is there. One
+    /// that has begun before can fail or not.
+    #[track_caller]
+    pub(super) fn sees_after_tries(&self, text: &str) {
+        self.until(text, |_| {
+            self.tries_now();
+            self.screen().contains(text)
+        });
+    }
+
+    /// The time for the next try comes, if one is due.
+    pub(super) fn tries_now(&self) {
+        if let Some(Away::Reconnecting {
+            next: Some(next), ..
+        }) = self.away()
+        {
+            self.connections.pass(next);
+        }
+    }
+
     /// No try is on its way.
     #[track_caller]
-    fn tries_later(&self) {
+    pub(super) fn tries_later(&self) {
         self.until("not lost", |_| {
             matches!(self.away(), Some(Away::Reconnecting { next: Some(_), .. }))
         });
@@ -362,10 +382,7 @@ fn the_dialogs_wait_for_the_server() {
         ede.command(command);
         ede.sees("Waiting for web1…");
         desk.remote.server.come_back();
-        if let Away::Reconnecting { next, .. } = ede.hold().away() {
-            ede.connections.pass(next.unwrap());
-        }
-        ede.sees("other.txt");
+        ede.sees_after_tries("other.txt");
         ede.press(KeyCode::Esc);
         ede.has_closed();
         ede.connections.pass(60 * SECOND);
@@ -379,11 +396,8 @@ fn the_dialogs_wait_for_the_server() {
     ede.press(KeyCode::Enter);
     ede.sees("Waiting for web1…");
     desk.remote.server.come_back();
-    if let Away::Reconnecting { next, .. } = ede.hold().away() {
-        ede.connections.pass(next.unwrap());
-    }
+    ede.sees_after_tries("1 other");
     ede.has_closed();
-    ede.sees("1 other");
 
     // Only the user can go on: the dialog says so, and has the way.
     ede.connections.pass(60 * SECOND);
@@ -392,10 +406,7 @@ fn the_dialogs_wait_for_the_server() {
     ede.sees("Waiting for web1…");
     fs::write(desk.remote.fixture.home.join("known"), "").unwrap();
     desk.remote.server.come_back();
-    if let Away::Reconnecting { next, .. } = ede.hold().away() {
-        ede.connections.pass(next.unwrap());
-    }
-    ede.sees("Waiting for web1. Use Reconnect.");
+    ede.sees_after_tries("Waiting for web1. Use Reconnect.");
     ede.click("[Change]");
     ede.sees("ede target");
     ede.press(KeyCode::Enter);

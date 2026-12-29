@@ -392,10 +392,11 @@ impl Registry {
     pub(super) fn check_peer_retarget(
         &self,
         rows: &Records,
+        server: Option<&Server>,
         tabs: &[Id],
         from: &[PathBuf],
     ) -> io::Result<()> {
-        self.check_peer_claims(rows, |claim| {
+        self.check_peer_claims(rows, server, |claim| {
             let saving = claim.transition.is_some() && tabs.contains(&claim.at.id);
             let reserved = claim
                 .destination
@@ -420,7 +421,7 @@ impl Registry {
         rows: &Records,
         renamed: &super::Renamed,
     ) -> io::Result<()> {
-        self.check_peer_claims(rows, |claim| {
+        self.check_peer_claims(rows, renamed.server(), |claim| {
             if claim
                 .destination
                 .as_ref()
@@ -457,17 +458,22 @@ impl Registry {
         Ok(peers)
     }
 
-    /// Check the claims on this computer's files, and on tabs without one.
+    /// Check the claims on the files of `server`, or of this computer, and on
+    /// tabs there without a file.
     fn check_peer_claims(
         &self,
         rows: &Records,
+        server: Option<&Server>,
         check: impl Fn(Claim) -> io::Result<()>,
     ) -> io::Result<()> {
         self.scan_peers(
             |_| Ok(()),
-            |_, claim| match rows.server(claim.at.session) {
-                Some(_) => Ok(()),
-                None => check(claim),
+            |_, claim| {
+                if super::retarget::is_same_computer(rows.server(claim.at.session), server) {
+                    check(claim)
+                } else {
+                    Ok(())
+                }
             },
         )
     }

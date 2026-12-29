@@ -46,12 +46,20 @@ pub(crate) enum Source {
     Cached(PathBuf),
 }
 
-/// `ssh://` arguments: files of one server, in the order in which they came.
+/// `ssh://` arguments: files of one server, in the order in which they came, or
+/// one folder.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct OnServer {
     pub address: Address,
+    /// An address without a path has [`HOME`] here.
     pub paths: Vec<PathBuf>,
+    /// Why a path can not be a folder, which only the server knows about.
+    pub no_folder: Option<&'static str>,
 }
+
+/// The folder that a login starts in, as a path that a server takes. The path
+/// of an address is never this one, as it starts at the top.
+pub(crate) const HOME: &str = ".";
 
 #[derive(Default)]
 pub(crate) struct Startup {

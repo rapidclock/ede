@@ -133,6 +133,59 @@ nearest one that remains. If the opened folder disappears, the panel shows
 `Folder not found` with **Retry**; tabs and editing carry on, and the tree comes
 back with its expanded folders once the folder returns.
 
+#### A folder on a server
+
+**Menu → File → Open Remote…** also opens a folder of a server: pick the server,
+then select a folder or type its path and press **[Open Folder]**. Or type its
+address, such as `ssh://web1/home/rt/site`, there or when you start ede:
+`ede ssh://web1/home/rt/site`. `ssh://web1` alone is your home folder on `web1`,
+and `ssh://web1/` is the top of the server.
+
+A folder of a server always opens in a new session, which is named `site @ web1`.
+Its panel works like the one of a folder on this computer. Nothing is installed on
+the server and no command runs there for the panel, so a login that allows only
+file transfer is enough. What is different:
+
+| | On a server |
+| --- | --- |
+| Heading | It ends with the state of the connection when ede is not connected, such as `(reconnecting)`. Where the panel is narrow, the name in front of it is shortened. |
+| Links | The server follows them, however long the chain is. For a broken link the status line shows what the server says. |
+| Changes made outside ede | Folders on screen are checked every 5 seconds, at most 64 at a time. |
+| Large folders | ede reads at most 50,000 entries of a folder. When there are more, the last row says `or more not shown`. |
+| No connection | The tree stays as it was. A folder that was not listed yet shows `Waiting for web1…` while ede tries to connect, and `Not connected to web1` when it does not. Every expanded folder is listed again when ede is connected. When the folder of the session itself was not listed yet, **[Retry]** below that text connects. |
+
+**New File**, **New Folder**, **Rename** and **Delete** need the connection. Without
+one they are refused with `Not connected to web1`, and nothing is done later by
+itself. You can go on working while the server carries them out. When a new entry
+or a rename takes longer than half a second, the status line says
+`Waiting for web1…`. **Enter** sends the name to the server. After that **Escape**
+only closes the field, and the status line tells you when it is done. A new file
+opens in a tab when you have not gone on to something else in the meantime. A
+save to the same server waits while a rename there is running.
+
+- A **Rename** never replaces another entry. On a server that takes `readme.md` and
+  `README.md` for the same name, you can still change only the capitals, if the
+  server can swap files (`posix-rename@openssh.com`).
+- When the connection drops before the server has answered, ede can not know
+  whether **New File**, **New Folder** or **Rename** was done. It looks as soon as it
+  is connected again and tells you, for example `Renamed old to new on web1` or
+  `old was not renamed`. Your tabs follow only a rename that was done.
+- **Delete** counts first, without a limit, and remembers every entry that it
+  counted. It removes those and nothing else. When something new has appeared in a
+  folder, that stays, its folder with it, and the deletion stops there. When the
+  entry changed after ede asked you, nothing is deleted.
+- Before ede removes anything in a folder, it checks that this is still the same
+  folder and not a link to another one. Someone who can change that folder on the
+  server at the very moment of the deletion could still redirect a removal. That is
+  so for every program that deletes over SFTP.
+- After you press **[Delete]** ede looks at the entry on the server once more. Until
+  the deletion starts, **[Cancel]** or Escape gives it up.
+- When the connection drops during a deletion, the rest stays on the server, and the
+  status line says how much was deleted.
+- This ede saves no file into a folder while it deletes that. Another ede, or any
+  other program, can. Such a file is deleted too when ede had counted one of that
+  name. A tab that has it open keeps its text.
+
 Start with `--safe-config` to use bundled configuration for that run. The
 option comes before file arguments, `--`, or `--follow`. Safe mode skips local
 highlighting overrides and query files and disables Reload Highlighting. Press
@@ -159,14 +212,14 @@ text, and cannot close it while the window that reads it is running.
 
 ### Files on a server
 
-**Menu → File → Open Remote…** opens a file on a server over SSH, or an HTTP(S)
-address (see [Files over HTTP(S)](#files-over-https)). The first step lists the
-targets of **Settings → SSH** and the hosts of your ssh config. Enter or a
-double click logs in with your `ssh` (see [SSH](#ssh) for its questions) and
-shows the files in your home folder there. **Path** takes a full path, a name in
-the folder shown, or `~/…`. **[Change]** goes back to the list of servers. A
-folder with more than 50,000 entries is listed in part; type a name to open any
-other file in it.
+**Menu → File → Open Remote…** opens a file or a folder on a server over SSH, or
+an HTTP(S) address (see [Files over HTTP(S)](#files-over-https)). The first step
+lists the targets of **Settings → SSH** and the hosts of your ssh config. Enter
+or a double click logs in with your `ssh` (see [SSH](#ssh) for its questions)
+and shows the files in your home folder there. **Path** takes a full path, a
+name in the folder shown, or `~/…`. **[Change]** goes back to the list of
+servers. A folder with more than 50,000 entries is listed in part; type a name
+to open any other file in it.
 
 In place of picking a server you can type an address, also when you start ede:
 
@@ -179,7 +232,8 @@ In place of picking a server you can type an address, also when you start ede:
 The path starts at the top of the server and is taken as it is typed: `%20` is
 those three characters. `ede ssh://web1/a ssh://web1/b` opens both files in one
 new session. Files that are named together must be on one computer, and HTTP(S)
-addresses can join them. A folder can not be opened by its address yet.
+addresses can join them. The address of a folder opens the folder (see
+[A folder on a server](#a-folder-on-a-server)).
 
 **Where things open.** A session has the files of one computer: this one, or one
 server. The name of a server's session ends with ` @ ` and the server's name.
@@ -189,6 +243,7 @@ server. The name of a server's session ends with ` @ ` and the server's name.
 | A file on this computer (**Open**) | A tab there | A new local session |
 | A file on `web1` (**Open Remote**) | A new session on `web1` | A tab there |
 | A file on another server (**Open Remote**) | A new session on that server | A new session on that server |
+| A folder on a server (**Open Remote**) | A new session on that server | A new session on that server |
 | An HTTP(S) address (**Open Remote**) | A tab there | A tab there |
 
 **Follow File** also means a file on this computer. From a server's session it
@@ -655,7 +710,8 @@ while **Show hidden files** is off, hidden files are skipped, and the walk
 stops after 100,000 files. Results appear as they are found; the status shows
 `Searching N files…`, and **Cancel search** or Escape stops the walk and keeps
 what it found. Selecting a result from an unopened file opens it in the session
-at the match. Queries are literal, with optional Unicode case
+at the match. The files of a server's folder are searched only where they are open in
+tabs; **Summary** says so. Queries are literal, with optional Unicode case
 folding. Fields accept up to 4096 UTF-8 bytes, including pasted Tab, LF and CRLF.
 The expanded options also insert those characters directly. Portable Backspace
 uses DEL (`0x7f`). In every text field, Backspace removes one whole displayed
@@ -699,16 +755,17 @@ range.
 
 Open and Follow File start in the active file's parent or the launch directory.
 In Open, **Open Folder** (compact **Folder** or **Dir**) opens the folder typed
-in Path, else the highlighted folder, else the folder being browsed.
-Save As starts in the opened folder in a folder session (unless that folder
-is missing) and in the launch directory otherwise; Export Retained Copy
-starts in the launch directory. Arrows, the
-wheel, and clicks select a row and fill the Path field. Enter or double-click a
-directory to browse it. **Up** at the bottom left opens the parent directory,
-and the primary button and **Cancel** sit at the bottom right. A directory with
-more than 128 entries shows **‹ Prev** and **Next ›** on the line above the
-Path field (compact **‹** and **›** buttons at the smallest size). The top row
-of the dialog shows errors on a red bar and notes such as Export's extent.
+in Path, else the highlighted folder, else the folder being browsed. Save As
+starts in the opened folder in a folder session (unless that folder is missing),
+in the folder of the tab's file in another session on a server, and in the
+launch directory otherwise; Export Retained Copy starts in the launch directory.
+Arrows, the wheel, and clicks select a row and fill the Path field. Enter or
+double-click a directory to browse it. **Up** at the bottom left opens the
+parent directory, and the primary button and **Cancel** sit at the bottom right.
+A directory with more than 128 entries shows **‹ Prev** and **Next ›** on the
+line above the Path field (compact **‹** and **›** buttons at the smallest
+size). The top row of the dialog shows errors on a red bar and notes such as
+Export's extent.
 
 The Path field colors what each part names: `/` separators are orange,
 existing directories blue, and an existing file green in Open and Follow.
@@ -1301,7 +1358,7 @@ drop it tries at 20, 30, 40, 50 and 60 minutes, and then it stops. It tries at
 once, and the times start over, when
 
 - the computer wakes up,
-- you switch to a session on that server,
+- you switch to a session on that server, or expand a folder in its panel,
 - you save a file of it, or type in one (for this at most once in 30 seconds),
 - you press **[Reconnect]**.
 
@@ -1320,7 +1377,7 @@ the **Sessions** pane, next to **[Reconnect]**:
 | `(disconnected)` | You have disconnected. |
 
 With `(needs you)` and `(disconnected)` nothing happens until you press
-**[Reconnect]** or pick the server in **Open Remote**. With `(paused)` each of the four causes above makes ede try again.
+**[Reconnect]** or pick the server in **Open Remote**. With `(paused)` each of the causes above makes ede try again.
 In a window that is too narrow for the word, only the **Sessions** pane shows it.
 
 ede asks you nothing while it tries, so no dialog comes between you and your text.

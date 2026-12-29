@@ -33,6 +33,8 @@ const SMALL: (u16, u16) = (40, 8);
 struct Shown {
     buffer: Buffer,
     overlay: Option<Rect>,
+    /// Whether the document can not take keys yet.
+    is_loading: bool,
     /// How many inputs were taken.
     taken: usize,
     /// How many of them are done and on screen.
@@ -85,6 +87,7 @@ impl Host for Window {
         let mut shown = lock(&self.shown);
         shown.buffer = terminal.backend().buffer().clone();
         shown.overlay = layout.overlay;
+        shown.is_loading = app.screen.loading;
         Ok(())
     }
 
@@ -262,8 +265,9 @@ impl Desk {
                 ),
             ],
         };
-        // The settings are read, and an editor is there.
+        // The settings are read, and an editor is there that takes commands.
         program.sees("User config");
+        program.has_loaded();
         program
     }
 }
@@ -469,9 +473,16 @@ impl Program {
     fn has_closed(&self) {
         self.until("the dialog stayed", |_| !self.has_dialog());
     }
+
+    /// Wait until the document takes keys. Its text is there a moment before.
+    #[track_caller]
+    fn has_loaded(&self) {
+        self.until("still loading", |_| !lock(&self.shown).is_loading);
+    }
 }
 
 mod dropped;
+mod folders;
 
 /// C18: step 1, as it is drawn, and what the keys do in it.
 #[test]
@@ -499,7 +510,7 @@ fn open_remote_lists_the_servers() {
         .chain([
             "──────────────────────────────────────────────────────────────────────",
             " Address",
-            "                                                      [Open] [Cancel]",
+            "                                        [Open] [Open Folder] [Cancel]",
             "──────────────────────────────────────────────────────────────────────",
         ])
         .collect::<Vec<_>>()
@@ -538,7 +549,7 @@ fn open_remote_lists_the_servers() {
         assert!(
             ede.lines()
                 .iter()
-                .any(|line| line.contains("[Open] [Cancel]"))
+                .any(|line| line.contains("[Open] [Open Folder] [Cancel]"))
         );
         assert_eq!(ede.row("Address"), "");
         ede.press(KeyCode::Esc);
@@ -573,10 +584,6 @@ fn open_remote_takes_an_address() {
     ede.sees("web1");
     for (text, expected) in [
         (
-            "ssh://web1",
-            "No path given. Opening a server folder comes in a later version.",
-        ),
-        (
             "ssh://web1/~/notes.txt",
             "An address needs the full path from the top of the server, not ~.",
         ),
@@ -594,8 +601,11 @@ fn open_remote_takes_an_address() {
         assert_eq!(ede.first_line(), expected, "{text}");
         assert_eq!(ede.row("Address"), text);
     }
+    ede.replace("ssh://nobody");
+    let expected = "No path given: opens your home folder on nobody.";
+    assert_eq!(ede.first_line(), expected);
     // The next letter takes the error away.
-    ede.write("https://example.com/notes.md");
+    ede.replace("https://example.com/notes.md");
     assert!(ede.first_line().starts_with("Pick an SSH server"));
     ede.sees("Opens read-only.");
     ede.replace(&format!("ssh://web1{}", notes.display()));
@@ -655,7 +665,7 @@ fn open_remote_opens_a_file_that_is_saved_there() {
             "──────────────────────────────────────────────────────────────────────",
             " Server web1  ACCOUNT                                        [Change]",
             " Path   HOME/",
-            " [Up]                                                 [Open] [Cancel]",
+            " [Up]                                   [Open] [Open Folder] [Cancel]",
         ]
     );
     ede.press(KeyCode::Down);
@@ -866,7 +876,7 @@ fn a_login_for_the_dialog() {
 fn an_address_whose_file_is_looked_for() {
     let Some(desk) = Desk::new() else { return };
     let notes = desk.remote.write("notes.txt", b"one\n");
-    fs::create_dir(desk.remote.path("site")).unwrap();
+    nix::unistd::mkfifo(&desk.remote.path("pipe"), nix::sys::stat::Mode::S_IRWXU).unwrap();
     let address = |name: &str| format!("ssh://web1{}", desk.remote.path(name).display());
     let own = desk.remote.server.connections();
     let mut ede = desk.start();
@@ -874,7 +884,7 @@ fn an_address_whose_file_is_looked_for() {
     ede.sees("web1");
     for (name, expected) in [
         ("missing.txt", "Open missing.txt on web1: No such file"),
-        ("site", "Open site on web1: Cannot open this file type"),
+        ("pipe", "Open pipe on web1: Cannot open this file type"),
     ] {
         ede.replace(&address(name));
         ede.press(KeyCode::Enter);
@@ -917,7 +927,9 @@ fn a_connection_of_the_dialog_that_is_lost() {
     ede.sees("web1");
     ede.write(&format!("ssh://web1{}", notes.display()));
     ede.press(KeyCode::Enter);
-    ede.sees("1 one");
+    // This text would take the place of the one about the loss.
+    ede.sees("Opened notes.txt in a new Session on web1");
+    ede.has_loaded();
     // It stays away, as the message about the way back takes this one's place.
     desk.remote.server.go();
     ede.sees("Connection to web1 lost");
@@ -1019,6 +1031,7 @@ fn open(ede: &mut Program, desk: &Desk, name: &str) {
     ede.press(KeyCode::Enter);
     ede.has_closed();
     ede.sees(&format!("Opened {name} in a new Session on web1"));
+    ede.has_loaded();
 }
 
 /// C18: Save As in a server's session writes on that server.
@@ -1131,17 +1144,12 @@ fn a_file_of_another_session_is_saved_on_its_computer() {
     );
 
     // The file on this computer, from the session on the server, which came on
-    // screen with the conflict. The first file keeps its edits.
+    // screen with the conflict. The edits of the first file are in the new one.
     ede.sees("@ web1]");
+    ede.sees("Copy saved; original reloaded");
+    ede.has_loaded();
     ede.command(Command::Quit);
     ede.sees("Unsaved changes");
-    assert!(
-        ede.first_line().ends_with("far.txt on web1"),
-        "{}",
-        ede.screen()
-    );
-    ede.click("[Discard]");
-    ede.until("not the next", |_| !ede.first_line().contains("far.txt"));
     assert!(ede.first_line().ends_with("/near.txt"), "{}", ede.screen());
     ede.click("[Save]");
     ede.sees("Save conflict");
@@ -1239,7 +1247,12 @@ fn the_files_of_a_server_in_a_small_window() {
     open(&mut ede, &desk, "notes.txt");
     ede.resize(NARROW);
     for (command, title, server, buttons) in [
-        (Command::OpenUrl, "Open Remote", true, "[Open] [Cancel]"),
+        (
+            Command::OpenUrl,
+            "Open Remote",
+            true,
+            "[Open] [Open Folder] [Cancel]",
+        ),
         (
             Command::SaveAs,
             "Save As (new path)",
@@ -1278,10 +1291,10 @@ fn the_files_of_a_server_in_a_small_window() {
         "",
         "> notes.txt",
         "Path   HOME/",
-        "[Up]      [Change] [Open] [Cancel]",
+        "[Up]  [Back] [Open] [Dir] [Cancel]",
     ];
     assert_eq!(ede.dialog()[1..5], expected);
-    ede.click("[Change]");
+    ede.click("[Back]");
     ede.sees("ede target");
     ede.press(KeyCode::Esc);
     ede.command(Command::SaveAs);
@@ -1297,6 +1310,22 @@ fn the_files_of_a_server_in_a_small_window() {
     ede.command(Command::SaveCopy);
     ede.sees("[Save]");
     assert_eq!(ede.first_line(), "On this computer. The Tab stays w…");
+    ede.press(KeyCode::Esc);
+
+    // The buttons for the pages need their place too.
+    for number in 0..300 {
+        desk.remote.write(format!("page{number:03}"), b"");
+    }
+    ede.command(Command::OpenUrl);
+    ede.sees("[›]");
+    assert_eq!(ede.dialog()[3], "Path   HOME/");
+    assert_eq!(ede.dialog()[4], "[Up]    [Back] [›] [Open] [Cancel]");
+    ede.click("[›]");
+    ede.sees("[‹]");
+    // The field shows the end of a long path.
+    let path = ede.row("Path");
+    assert!(path.ends_with("/page127"), "{path}");
+    assert_eq!(ede.dialog()[4], "    [Back] [‹] >›< [Open] [Cancel]");
 }
 
 /// C18: a folder of more than one page, and names that are not text.
@@ -1329,6 +1358,7 @@ fn a_folder_of_a_server_in_pages() {
     ede.press(KeyCode::Enter);
     ede.has_closed();
     ede.sees("1 strange");
+    ede.has_loaded();
     ede.write("very ");
     ede.command(Command::Save);
     ede.sees("Saved ");
@@ -1356,6 +1386,7 @@ fn a_tab_that_is_not_connected() {
     ede.sees(note);
     ede.press(KeyCode::Enter);
     ede.sees("1 one");
+    ede.has_loaded();
     assert!(!ede.screen().contains(note));
     ede.write("more ");
     ede.command(Command::Save);
@@ -1579,6 +1610,7 @@ fn a_launch_with_the_files_of_a_server() {
         startup.on_server = Some(crate::stream::OnServer {
             address: first.clone(),
             paths: paths.to_vec(),
+            no_folder: None,
         });
         vec![address.clone()]
     });

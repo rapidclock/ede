@@ -220,6 +220,15 @@ pub enum Error {
     /// Underlying filesystem failure.
     Io(io::Error),
 }
+impl Error {
+    /// The refusal of a save or copy into a folder that is being deleted.
+    pub(crate) fn being_deleted() -> Self {
+        Self::Io(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "Wait for the delete to finish.",
+        ))
+    }
+}
 impl fmt::Display for Error {
     /// Render a concise diagnostic; preserve OS detail on I/O failures.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

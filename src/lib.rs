@@ -158,7 +158,7 @@ pub fn run_launch_with_config(
             code: 2,
         });
     }
-    let startup = split_startup(&paths, follow.as_deref())?;
+    let startup = split_startup(&paths, follow.as_deref(), terminal_input)?;
     let folder = startup_folder(&paths, follow.as_deref(), terminal_input)?;
     terminal::validate_output()?;
     let (terminal, source) = if terminal_input {
@@ -219,7 +219,7 @@ fn startup_folder(
             && !address::is_address(path.as_os_str())
             && std::fs::metadata(path).is_ok_and(|m| m.is_dir())
     };
-    let folder_usage = || usage("a folder cannot be opened with piped input or --follow");
+    let folder_usage = || usage(FOLDER_AND_INPUT);
     if follow.is_some_and(is_folder) {
         return Err(folder_usage());
     }
@@ -228,10 +228,10 @@ fn startup_folder(
         return Ok(None);
     }
     if folders > 1 {
-        return Err(usage("open one folder at a time"));
+        return Err(usage(ONE_FOLDER));
     }
     if paths.len() > 1 {
-        return Err(usage("a folder cannot be opened together with files"));
+        return Err(usage(FOLDER_AND_FILES));
     }
     if follow.is_some() || !terminal_input {
         return Err(folder_usage());
@@ -258,7 +258,15 @@ fn is_url_argument(argument: &std::ffi::OsStr) -> bool {
 
 /// Separate HTTP(S) addresses, files of a server and files of this computer,
 /// each in the order in which they came. The files have to be on one computer.
-fn split_startup(arguments: &[PathBuf], follow: Option<&Path>) -> Result<stream::Startup, Failure> {
+///
+/// A folder of a server has to be the only argument, without piped input. An
+/// address that says that it is one, as it has no path or ends with `/`, is
+/// refused here. For the others the server has to be asked.
+fn split_startup(
+    arguments: &[PathBuf],
+    follow: Option<&Path>,
+    terminal_input: bool,
+) -> Result<stream::Startup, Failure> {
     let refuse = |message: String| Failure { message, code: 2 };
     if follow.is_some_and(|path| address::is_address(path.as_os_str())) {
         let message = "following a file on a server comes in a later version";
@@ -276,12 +284,13 @@ fn split_startup(arguments: &[PathBuf], follow: Option<&Path>) -> Result<stream:
         }
         let mut address = address::parse(argument.as_os_str()).map_err(refuse)?;
         let path = address.path.take();
-        let path = path.ok_or_else(|| refuse(address::NO_PATH.into()))?;
+        let path = path.unwrap_or_else(|| stream::HOME.into());
         match &mut startup.on_server {
             None => {
                 startup.on_server = Some(stream::OnServer {
                     address,
                     paths: vec![path],
+                    no_folder: None,
                 });
             }
             Some(on_server) if on_server.address == address => on_server.paths.push(path),
@@ -303,7 +312,32 @@ fn split_startup(arguments: &[PathBuf], follow: Option<&Path>) -> Result<stream:
             on_server.address
         )));
     }
+    if let Some(on_server) = &mut startup.on_server {
+        let folders = on_server.paths.iter().filter(|path| is_folder_path(path));
+        let folders = folders.count();
+        on_server.no_folder = if folders > 1 {
+            Some(ONE_FOLDER)
+        } else if arguments.len() > 1 {
+            Some(FOLDER_AND_FILES)
+        } else if !terminal_input {
+            Some(FOLDER_AND_INPUT)
+        } else {
+            None
+        };
+        if let Some(reason) = on_server.no_folder.filter(|_| folders > 0) {
+            return Err(refuse(reason.into()));
+        }
+    }
     Ok(startup)
+}
+
+const ONE_FOLDER: &str = "open one folder at a time";
+const FOLDER_AND_FILES: &str = "a folder cannot be opened together with files";
+const FOLDER_AND_INPUT: &str = "a folder cannot be opened with piped input or --follow";
+
+/// Whether the path of a server is meant to be a folder, whatever is there.
+fn is_folder_path(path: &Path) -> bool {
+    path.as_os_str().as_encoded_bytes().ends_with(b"/") || path == Path::new(stream::HOME)
 }
 
 /// Raise the process's soft limit toward [`DESCRIPTOR_TARGET`], when permitted,
@@ -434,7 +468,7 @@ mod tests {
             "http://h/",
             "ftp://f",
         ];
-        let startup = split_startup(&arguments.map(PathBuf::from), None).unwrap();
+        let startup = split_startup(&arguments.map(PathBuf::from), None, true).unwrap();
         assert_eq!(
             startup.paths,
             ["a.txt", "./http://not-a-url", "ftp://f"].map(PathBuf::from)
@@ -448,12 +482,13 @@ mod tests {
     fn startup_takes_the_files_of_one_server() {
         let split = |arguments: &[&str]| {
             let arguments: Vec<_> = arguments.iter().map(PathBuf::from).collect();
-            split_startup(&arguments, None)
+            split_startup(&arguments, None, true)
         };
         let startup = split(&["ssh://rt@web1/a", "https://h/", "SSH://rt@web1/b c"]).unwrap();
         let on_server = startup.on_server.unwrap();
         assert_eq!(on_server.address.to_string(), "rt@web1");
         assert_eq!(on_server.paths, ["/a", "/b c"].map(PathBuf::from));
+        assert_eq!(on_server.no_folder, Some(FOLDER_AND_FILES));
         assert_eq!(startup.urls, ["https://h/"]);
         let together = "cannot be opened together; start ede once for each";
         for (arguments, expected) in [
@@ -473,12 +508,46 @@ mod tests {
                 &["ssh://web1:0/a"],
                 "Not an ssh:// address: the port must be 1 to 65535".into(),
             ),
-            (&["ssh://web1"], address::NO_PATH.into()),
+            (
+                &["ssh://web1", "ssh://web1/a"],
+                "a folder cannot be opened together with files".into(),
+            ),
+            (
+                &["https://h/", "ssh://web1/srv/"],
+                "a folder cannot be opened together with files".into(),
+            ),
+            (
+                &["ssh://web1/a/", "ssh://web1", "ssh://web1/b"],
+                "open one folder at a time".into(),
+            ),
         ] {
             let refused = split(arguments).err().unwrap();
             assert_eq!((refused.message, refused.code), (expected, 2));
         }
-        let follow = split_startup(&[], Some(Path::new("ssh://web1/log"))).err();
+        // C1: a folder is the only argument, and nothing is piped in.
+        for (argument, path) in [
+            ("ssh://web1", "."),
+            ("ssh://web1/", "/"),
+            ("ssh://web1/srv/", "/srv/"),
+            ("ssh://web1/srv", "/srv"),
+        ] {
+            let on_server = split(&[argument]).unwrap().on_server.unwrap();
+            assert_eq!(on_server.paths, [PathBuf::from(path)]);
+            assert_eq!(on_server.no_folder, None);
+            let piped = split_startup(&[argument.into()], None, false);
+            let expected = "a folder cannot be opened with piped input or --follow";
+            match piped {
+                // It can be a file.
+                Ok(startup) => {
+                    assert_eq!(argument, "ssh://web1/srv");
+                    assert_eq!(startup.on_server.unwrap().no_folder, Some(expected));
+                }
+                Err(refused) => {
+                    assert_eq!((&*refused.message, refused.code), (expected, 2));
+                }
+            }
+        }
+        let follow = split_startup(&[], Some(Path::new("ssh://web1/log")), true).err();
         let expected = "following a file on a server comes in a later version";
         assert_eq!(follow.unwrap().message, expected);
     }

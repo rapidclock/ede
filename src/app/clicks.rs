@@ -94,11 +94,13 @@ impl AppState {
             // The wheel or another button.
             _ => {
                 self.last_press = None;
+                self.folder_forget_first_press();
                 return false;
             }
         }
         let mut press = self.press(mouse, layout, now);
         let row = self.tabs_second_click(mouse);
+        let row = row.or_else(|| self.folder_second_click(mouse, layout));
         if row.is_some() {
             press.around[1][1] = row;
         }
@@ -148,6 +150,7 @@ impl AppState {
         };
         if !by_itself {
             self.last_press = None;
+            self.folder_forget_first_press();
         }
     }
 

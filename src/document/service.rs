@@ -152,13 +152,21 @@ pub enum Request {
         /// Its new absolute path.
         to: PathBuf,
     },
+    /// The file of a server was found again after a rename, unchanged: its path
+    /// leads to `resolved` now. Answers with the new [`Response::Info`].
+    Locate {
+        /// Document whose file it is.
+        document: DocumentId,
+        /// Where the path leads to, with every link in it followed.
+        resolved: PathBuf,
+    },
     /// Close the document's files until [`Request::Wake`], when nothing uses
     /// it. Its text, undo steps and save point stay, and so does `view`.
     ///
     /// Refused with [`Error::Busy`] while there is a snapshot, a staged
     /// transaction, or work that holds one. A document that sleeps answers
-    /// only [`Request::Info`], [`Request::Retarget`], [`Request::ClosedText`],
-    /// [`Request::Wake`] and [`StorageService::close`]; everything else gets
+    /// only [`Request::Info`], [`Request::Retarget`], [`Request::Locate`],
+    /// [`Request::ClosedText`], [`Request::Wake`] and [`StorageService::close`]; everything else gets
     /// [`Error::Asleep`].
     Sleep {
         /// Document whose files are closed.
@@ -226,7 +234,8 @@ impl Request {
             | Self::Refresh { document, .. }
             | Self::FinishEdit { document, .. }
             | Self::Sleep { document, .. }
-            | Self::Retarget { document, .. } => Some(*document),
+            | Self::Retarget { document, .. }
+            | Self::Locate { document, .. } => Some(*document),
         }
     }
     /// Conservative owned payload charge. Staged file contents do not reside in memory.
@@ -497,6 +506,16 @@ impl Documents {
         match self.held.get_mut(&id) {
             Some(Held::Open(owned)) => owned.document.retarget(from, to),
             Some(Held::Asleep { document, .. }) => document.retarget(from, to),
+            None => return Err(Error::Closed),
+        }
+        Ok(())
+    }
+
+    /// The file of the document `id` is at `resolved` since a rename.
+    fn locate(&mut self, id: DocumentId, resolved: PathBuf) -> Result<(), Error> {
+        match self.held.get_mut(&id) {
+            Some(Held::Open(owned)) => owned.document.locate(resolved),
+            Some(Held::Asleep { document, .. }) => document.locate(resolved),
             None => return Err(Error::Closed),
         }
         Ok(())
@@ -1552,6 +1571,10 @@ fn execute(
             documents.retarget(document, &from, &to)?;
             Ok(Response::Info(documents.info(document)?))
         }
+        Request::Locate { document, resolved } => {
+            documents.locate(document, resolved)?;
+            Ok(Response::Info(documents.info(document)?))
+        }
         Request::Sleep { document, view } => {
             documents.sleep(document, &view)?;
             Ok(Response::Asleep)
@@ -1642,6 +1665,7 @@ fn execute(
                 | Request::New
                 | Request::Info(_)
                 | Request::Retarget { .. }
+                | Request::Locate { .. }
                 | Request::Sleep { .. }
                 | Request::ClosedText(_)
                 | Request::Wake(_) => unreachable!("routed before executing a document mutation"),

@@ -144,6 +144,9 @@ pub(crate) struct Status {
     pub notices: Vec<String>,
     /// Files of tabs that are not loaded and could not be read.
     skipped: folder::Skipped,
+    /// The server whose folder has files that were not searched, as they are
+    /// not open.
+    unsearched: Option<String>,
 }
 
 /// Progress of the folder scan, for the status line and Search Details.
@@ -264,6 +267,11 @@ impl Status {
             skipped.add_all(&folder.skipped);
         }
         notices.extend(skipped.lines());
+        if let Some(server) = &self.unsearched {
+            notices.push(format!(
+                "Files that are not open were not searched on {server}"
+            ));
+        }
         Summary {
             files,
             headline: self.message.clone(),
@@ -384,7 +392,7 @@ struct FolderSearch {
 struct OpenFiles {
     paths: HashSet<PathBuf>,
     /// The device and inode of each.
-    identities: HashSet<crate::app::folder::tree::Identity>,
+    identities: HashSet<folder::FileIdentity>,
 }
 
 impl OpenFiles {
@@ -888,6 +896,7 @@ impl State {
             self.notices.clear();
             self.status.counted = None;
             self.status.notices.clear();
+            self.status.unsearched = None;
             self.status.rows.error = None;
             self.status.rows.feedback_incomplete = false;
             self.results.reset_page(&mut self.status.rows);
@@ -1172,6 +1181,9 @@ impl State {
                 replacing,
                 message: "Searching".into(),
                 rows,
+                unsearched: (run.request.all)
+                    .then(|| owner.server_of_folder())
+                    .flatten(),
                 ..Status::default()
             };
         }

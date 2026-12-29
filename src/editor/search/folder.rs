@@ -118,7 +118,7 @@ pub(crate) struct FileMatches {
     pub(crate) label: Arc<str>,
     /// The file's device and inode when it was read, so a tab opened on it
     /// later through another path (a link) is recognized as the same file.
-    pub(crate) identity: Option<Identity>,
+    pub(crate) identity: Option<FileIdentity>,
     /// Every match in the file.
     pub(crate) count: u64,
     /// The first matches, within the scan's row budget.
@@ -342,7 +342,10 @@ struct Walk {
 
 /// Files already searched, by device and inode: a file reached again
 /// through a link is not searched (or replaced) twice.
-type Searched = HashSet<Identity>;
+type Searched = HashSet<FileIdentity>;
+
+/// The device and inode of a file.
+pub(crate) type FileIdentity = (u64, u64);
 
 /// What reading one file found.
 enum Outcome {
@@ -394,7 +397,7 @@ impl Walk {
         // Files open in tabs are recognized by path and by identity, so a
         // file reached through a link is not searched twice either.
         let open = std::mem::take(&mut self.open);
-        let open_files: HashSet<Identity> = open
+        let open_files: HashSet<FileIdentity> = open
             .iter()
             .filter_map(|path| std::fs::metadata(path).ok())
             .map(|metadata| (metadata.dev(), metadata.ino()))
@@ -406,7 +409,7 @@ impl Walk {
         // would only find files that were searched at their first path, so
         // neither is listed again. Without this, a folder linked from many
         // places is walked once for every path that leads to it.
-        let mut walked: HashSet<Identity> = root.stamp.iter().map(|s| s.identity).collect();
+        let mut walked: HashSet<Identity> = root.stamp.into_iter().map(|s| s.identity).collect();
         let mut stack = vec![Level {
             path: self.scope.root.clone(),
             relative: PathBuf::new(),
@@ -508,7 +511,7 @@ impl Walk {
         &mut self,
         path: &Path,
         relative: &Path,
-        open: &HashSet<Identity>,
+        open: &HashSet<FileIdentity>,
         searched: &mut Searched,
     ) -> Outcome {
         // Non-blocking, so a FIFO that replaced a listed file cannot hang

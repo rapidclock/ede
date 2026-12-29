@@ -824,6 +824,29 @@ impl Drop for Lock<'_> {
     }
 }
 
+/// The lock for the last steps of saves on servers, for work that goes on over
+/// many calls. Without a profile there is nobody to keep out.
+pub(crate) struct ServerSaves(Option<File>);
+
+impl ServerSaves {
+    /// Take the lock of this `profile` if nobody holds it. Never waits.
+    pub(crate) fn try_hold(profile: Option<&Path>) -> io::Result<Option<Self>> {
+        let Some(profile) = profile else {
+            return Ok(Some(Self(None)));
+        };
+        let file = open_server_save_lock(profile)?;
+        Ok(try_lock(&file)?.then_some(Self(Some(file))))
+    }
+}
+
+impl Drop for ServerSaves {
+    fn drop(&mut self) {
+        if let Some(file) = &self.0 {
+            unlock(file);
+        }
+    }
+}
+
 /// Release the lock on the open file description, including any inherited copies.
 fn unlock(file: &File) {
     // SAFETY: flock accepts a live descriptor and no pointers.

@@ -480,6 +480,8 @@ pub(crate) struct AppState {
     /// The connections to servers, shared with the editor. `None` in tests that
     /// use no servers.
     pub(crate) connections: Option<crate::ssh::connections::Connections>,
+    /// Where a long list of what a server has goes, once the profile is open.
+    pub(crate) working_folder: Option<crate::working_folder::WorkingFolder>,
     /// The settings that the connections have, by their generation.
     configured: Option<u64>,
     /// The last change of the connections that was drawn.
@@ -615,6 +617,7 @@ impl AppState {
             settings_ui: None,
             ssh: None,
             connections: None,
+            working_folder: None,
             configured: None,
             connections_seen: 0,
             rows_away: Vec::new(),
@@ -1040,6 +1043,11 @@ impl AppState {
                     !geometry.collapsed && panel.edit_in_view(usize::from(geometry.tree.height))
                 })
             });
+        if self.focus != Some(Control::FolderTree)
+            && let Some(panel) = &mut self.folder
+        {
+            panel.name_is_gone = false;
+        }
         if !naming && !self.focus.is_some_and(|focus| layout.contains(focus)) {
             if layout.search_bounds().is_some()
                 && matches!(
@@ -1048,6 +1056,14 @@ impl AppState {
                 )
             {
                 self.search_focus(0);
+            } else if self.focus == Some(Control::FolderName)
+                && layout.contains(Control::FolderTree)
+                && let Some(panel) = &mut self.folder
+            {
+                // The name field is gone: what it was for is, or a dialog closed
+                // it. The rest of the name may not go into the document.
+                panel.name_is_gone = true;
+                self.focus = Some(Control::FolderTree);
             } else {
                 self.focus = if layout.contains(Control::Content) {
                     Some(Control::Content)
@@ -1255,6 +1271,9 @@ impl AppState {
         }
         match event {
             Event::ProfileUnavailable(message) | Event::Notice(message) => self.message(&message),
+            Event::Outcome(message) => {
+                self.show_outcome(StatusMessage::new(Severity::Info, &message));
+            }
             Event::MoveWaiting(gate, error) => {
                 if let Some(Modal::Sessions(dialog)) = &mut self.modal
                     && dialog
@@ -1277,6 +1296,8 @@ impl AppState {
             Event::Closed(plan, result) => self.close_reply(plan, result),
             Event::Sessions(rows, next) => return self.sessions_reply(rows, next),
             Event::FolderEntry(id, result) => return self.folder_entry_done(id, result),
+            Event::FolderEntryOnServer(answer) => return self.folder_server_answer(answer),
+            Event::FolderEntryLost(id, message) => self.folder_entry_lost(id, &message),
             Event::FolderDelete(id, reply) => self.folder_delete_reply(id, reply),
             Event::FolderPanelUnsaved(id) => self.folder_unsaved(id),
             Event::ScratchConflict(conflict, message) => {
@@ -2267,6 +2288,12 @@ impl AppState {
                     } else if self.focus_tabs_filter() {
                         self.edit_field(FieldEdit::Text(text));
                     }
+                    return None;
+                }
+                if text == " "
+                    && self.focus == Some(Control::FolderTree)
+                    && self.folder.as_ref().is_some_and(|panel| panel.name_is_gone)
+                {
                     return None;
                 }
                 // Space activates a focused workspace control, like Enter.
@@ -3646,7 +3673,9 @@ impl AppState {
         }) {
             Some(Control::PaneOutside)
         } else {
-            self.tabs_second_click(&mouse).or_else(|| {
+            let second = self.tabs_second_click(&mouse);
+            let second = second.or_else(|| self.folder_second_click(&mouse, layout));
+            second.or_else(|| {
                 layout
                     .hit(mouse.column, mouse.row)
                     .filter(|control| !matches!(control, Control::TabDivider | Control::PinDivider))
@@ -4228,12 +4257,7 @@ impl AppState {
                 | Modal::FolderOptions
                 | Modal::FolderMenu(_),
             ) => layout.overlay,
-            // A confirmed delete being checked waits for its answer.
-            Some(Modal::FolderDelete(dialog))
-                if dialog.stage != folder::delete::Stage::Checking =>
-            {
-                layout.overlay
-            }
+            Some(Modal::FolderDelete(dialog)) if dialog.can_cancel() => layout.overlay,
             Some(Modal::Settings)
                 if layout.contains(Control::SettingsButton(settings_ui::Button::Exit)) =>
             {
@@ -4254,6 +4278,8 @@ impl AppState {
             None
         } else if self.modal.is_none() && !self.help && self.search.open {
             Some(Intent::DismissSearch)
+        } else if self.folder_delete_give_up() {
+            None
         } else {
             self.close_tabs(layout)
         }

@@ -34,6 +34,10 @@ const PLACED_LAYOUT: u8 = 1;
 /// Layout of the record of a session on a server (kind 7), introduced in 0.5.0.
 /// Older versions refuse a catalog that has one.
 const SERVER_LAYOUT: u8 = 1;
+/// Layout of the record of a folder session on a server (kind 8), introduced in
+/// 0.5.0: the fields of kind 4 as its layout 2 writes them, then those of kind
+/// 7. Older versions refuse a catalog that has one.
+const SERVER_FOLDER_LAYOUT: u8 = 1;
 
 /// The error for a catalog that ends too early, or whose bytes are not what was
 /// written. It is refused and left as it is: only a whole, synchronized base
@@ -167,13 +171,13 @@ pub(super) fn write_record(output: &mut impl Write, record: Record) -> io::Resul
         Record::Session(session) => {
             // Ordinary sessions keep kind 1 so 0.2.x can still read a profile
             // without folder sessions. Kind 4 (introduced in 0.3.0) adds a
-            // layout version and the folder fields after the common ones, and
-            // kind 7 those of a server.
+            // layout version and the folder fields after the common ones, kind
+            // 7 those of a server, and kind 8 has both.
             match (&session.folder, &session.server) {
                 (None, None) => bytes.byte(1),
                 (Some(_), None) => bytes.0.extend([4, FOLDER_LAYOUT]),
                 (None, Some(_)) => bytes.0.extend([7, SERVER_LAYOUT]),
-                (Some(_), Some(_)) => return Err(invalid("A folder session is on this computer")),
+                (Some(_), Some(_)) => bytes.0.extend([8, SERVER_FOLDER_LAYOUT]),
             }
             bytes.id(session.id);
             bytes.word(session.ordinal);
@@ -249,13 +253,19 @@ pub(super) fn write_record(output: &mut impl Write, record: Record) -> io::Resul
 
 fn decode(mut data: &[u8]) -> io::Result<Record> {
     let record = match data.byte()? {
-        kind @ (1 | 4 | 7) => {
+        kind @ (1 | 4 | 7 | 8) => {
             let layout = if kind == 1 { 0 } else { data.byte()? };
-            if kind == 4 && !(1..=FOLDER_LAYOUT).contains(&layout) {
-                return Err(invalid("Unknown folder session layout"));
-            }
-            if kind == 7 && layout != SERVER_LAYOUT {
-                return Err(invalid("Unknown server session layout"));
+            match kind {
+                4 if !(1..=FOLDER_LAYOUT).contains(&layout) => {
+                    return Err(invalid("Unknown folder session layout"));
+                }
+                7 if layout != SERVER_LAYOUT => {
+                    return Err(invalid("Unknown server session layout"));
+                }
+                8 if layout != SERVER_FOLDER_LAYOUT => {
+                    return Err(invalid("Unknown server folder session layout"));
+                }
+                _ => (),
             }
             let mut session = Session {
                 id: data.id()?,
@@ -267,24 +277,25 @@ fn decode(mut data: &[u8]) -> io::Result<Record> {
                 folder: None,
                 server: None,
             };
-            if kind == 7 {
+            if matches!(kind, 4 | 8) {
+                let root = PathBuf::from(std::ffi::OsString::from_vec(data.field()?.to_vec()));
+                if !root.is_absolute() || session.ordinal == 0 {
+                    return Err(invalid("Invalid folder session"));
+                }
+                // Only the first layout of kind 4 has no panel.
+                let panel = if kind == 4 && layout == 1 {
+                    FolderPanel::default()
+                } else {
+                    decode_panel(&mut data)?
+                };
+                session.folder = Some(Folder { root, panel });
+            }
+            if matches!(kind, 7 | 8) {
                 let server = decode_server(&mut data)?;
                 if !server.is_valid() || session.ordinal == 0 {
                     return Err(invalid("Invalid server session"));
                 }
                 session.server = Some(server);
-            }
-            if kind == 4 {
-                let root = PathBuf::from(std::ffi::OsString::from_vec(data.field()?.to_vec()));
-                if !root.is_absolute() || session.ordinal == 0 {
-                    return Err(invalid("Invalid folder session"));
-                }
-                let panel = if layout >= 2 {
-                    decode_panel(&mut data)?
-                } else {
-                    FolderPanel::default()
-                };
-                session.folder = Some(Folder { root, panel });
             }
             Record::Session(session)
         }
@@ -822,9 +833,59 @@ mod tests {
             assert_eq!(bytes[4..6], [7, SERVER_LAYOUT]);
             assert_eq!(decode(&bytes[4..]).unwrap(), Record::Session(row));
         }
-        let mut both = session(Some(Folder::default()));
-        both.server = Some(Server::picked("web1", Kind::Target));
-        assert!(write_record(&mut Vec::new(), Record::Session(both)).is_err());
+    }
+
+    /// A folder session on a server keeps the folder, the panel's state and the
+    /// server. A record that lacks one of them, or has a newer layout, is
+    /// refused.
+    #[test]
+    fn server_folder_sessions_round_trip() {
+        let folder = |root: &str| {
+            Some(Folder {
+                root: root.into(),
+                panel: FolderPanel {
+                    width: 41,
+                    expanded: vec![PathBuf::from(std::ffi::OsString::from_vec(
+                        b"caf\xe9".to_vec(),
+                    ))],
+                    ..FolderPanel::default()
+                },
+            })
+        };
+        let row = Session {
+            server: Some(Server {
+                name: "web1".into(),
+                user: Some("rt@corp".into()),
+                port: Some(2222),
+                kind: Kind::Target,
+            }),
+            ..session(folder("/srv/site"))
+        };
+        let bytes = encode(row.clone());
+        assert_eq!(bytes[4..6], [8, SERVER_FOLDER_LAYOUT]);
+        assert_eq!(decode(&bytes[4..]).unwrap(), Record::Session(row.clone()));
+
+        let refused = |bytes: &[u8]| decode(bytes).unwrap_err().to_string();
+        let mut future = bytes.clone();
+        future[5] += 1;
+        assert_eq!(
+            refused(&future[4..]),
+            "Unknown server folder session layout"
+        );
+        let mut nowhere = bytes.clone();
+        *nowhere.last_mut().unwrap() = 0;
+        assert_eq!(refused(&nowhere[4..]), "Invalid server session");
+        let relative = Session {
+            folder: folder("srv/site"),
+            ..row.clone()
+        };
+        assert_eq!(refused(&encode(relative)[4..]), "Invalid folder session");
+        let ordinary = Session { ordinal: 0, ..row };
+        assert_eq!(refused(&encode(ordinary)[4..]), "Invalid folder session");
+        // Kind 4 with the same fields has bytes after its end.
+        let mut local = bytes;
+        local[4..6].copy_from_slice(&[4, FOLDER_LAYOUT]);
+        assert!(decode(&local[4..]).is_err());
     }
 
     /// What the audit refuses about a server's session.

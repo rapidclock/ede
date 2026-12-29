@@ -27,12 +27,27 @@ use std::{
 pub struct FileObservation {
     resolved: PathBuf,
     version: Version,
+    /// Whether something in the path was renamed since, on a server. Then the
+    /// file can be somewhere else than `resolved`.
+    moved: bool,
 }
 
 impl FileObservation {
     /// The file `resolved` in the state `version`.
     pub(super) fn new(resolved: PathBuf, version: Version) -> Self {
-        Self { resolved, version }
+        Self {
+            resolved,
+            version,
+            moved: false,
+        }
+    }
+    pub(super) fn with_moved(self, moved: bool) -> Self {
+        Self { moved, ..self }
+    }
+    /// Whether this is the same file as `seen`, which was looked at after
+    /// something in its path was renamed.
+    pub(crate) fn has_moved_to(&self, seen: &Self) -> bool {
+        self.moved && self.version == seen.version
     }
     /// The file that the path leads to.
     pub(crate) fn leads_to(&self) -> &Path {
@@ -59,7 +74,7 @@ impl FileObservation {
 /// Observe regular-file identity on a background worker without reading contents.
 pub(crate) fn observe(path: &Path) -> Result<FileObservation, Error> {
     let (_, resolved, version) = platform::open(path)?;
-    Ok(FileObservation { resolved, version })
+    Ok(FileObservation::new(resolved, version))
 }
 
 /// The same for a file of a server.
@@ -69,14 +84,14 @@ pub(crate) fn observe_on(
     cancel: &Cancellation,
 ) -> Result<FileObservation, Error> {
     let (resolved, version) = super::server::observe(files, path, &|| cancel.is_cancelled())?;
-    Ok(FileObservation { resolved, version })
+    Ok(FileObservation::new(resolved, version))
 }
 
 /// Open a file to read it, with the observation that a document loaded from it
 /// now would have (see [`DocumentInfo::file_observation`]).
 pub(crate) fn open_observed(path: &Path) -> Result<(std::fs::File, FileObservation), Error> {
     let (file, resolved, version) = platform::open(path)?;
-    Ok((file, FileObservation { resolved, version }))
+    Ok((file, FileObservation::new(resolved, version)))
 }
 
 /// Immutable input captured by the owner; expensive preparation is independent of it.

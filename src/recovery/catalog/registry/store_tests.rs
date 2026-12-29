@@ -240,6 +240,7 @@ fn history(rounds: usize) -> (Fixture, Vec<u8>, Vec<Step>) {
         change(|work, _| {
             let retarget = Change::RetargetPaths {
                 spellings: vec![("/x".into(), "/y".into())],
+                server: None,
             };
             work.change(retarget).unwrap();
         });
@@ -841,11 +842,12 @@ fn a_rename_that_stands_is_told_again() {
         let spellings = vec![(from.clone(), to.clone())];
         let rename = Change::RetargetPaths {
             spellings: spellings.clone(),
+            server: None,
         };
         let request = Id::fresh().unwrap();
         one.change(request, rename).unwrap();
         assert_eq!(one.pending(), Some(request));
-        one.stand_by_rename(spellings);
+        one.stand_by_rename(spellings, None);
         let file = fs::OpenOptions::new()
             .write(true)
             .open(catalog(&options))

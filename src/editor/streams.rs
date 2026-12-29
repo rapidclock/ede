@@ -221,11 +221,11 @@ impl Coordinator {
         let server = tab_server.filter(|_| replace.is_some());
         // A copy into a folder that is being deleted could be removed right
         // after it reports success.
-        if server.is_none() && self.deleting(&path) {
+        if self.deleting(server.as_deref(), &path) {
             if let Some(copy) = replace {
                 self.abandon_remote_copy(copy);
             }
-            return Err(shared::wait_for_delete());
+            return Err(Error::being_deleted());
         }
         let written = path.clone();
         match self.spawn_export(tab, path, server.as_deref()) {

@@ -7,6 +7,10 @@
 //! are written back debounced ([`SAVE_DELAY`]), when the window switches
 //! session, and at Quit. The last write wins.
 //!
+//! The folder can be on a server. Its panel is the same, and lists the server
+//! over the connection of the session ([`There`]). This thread asks a server
+//! nothing: what the panel knows of it comes from the listings.
+//!
 //! Geometry lives in the layout ([`geometry`]); the panel only records what
 //! the user chose (width, collapsed, options, expanded folders) and the
 //! window-local selection and scroll position.
@@ -14,13 +18,22 @@
 use super::{AppState, Intent, Modal};
 use crate::{
     command::{Command, Movement},
+    document::Cancellation,
     editor::{
-        Action,
-        shared::{DeleteReply, DeleteRequest, EntryKind, EntryRequest, SessionRow, holds_root},
+        Action, TabId, refused_without_connection,
+        shared::{
+            DeleteReply, DeleteRequest, EntryKind, EntryRequest, MOVED, ROOT_NOT_DELETED,
+            ServerAnswer, SessionRow, deleted_message, holds_root,
+        },
     },
     recovery::{
         Id,
         catalog::{FolderPanel, folder},
+    },
+    ssh::{
+        address::Server,
+        connections::{Away, Connections, Hold, State},
+        schedule::Cause,
     },
     status::{Severity, StatusMessage},
     ui::{Control, LayoutSnapshot},
@@ -32,9 +45,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Where `entry` really is when a followed link puts it outside `root`:
-/// its folder with links resolved, joined with its name. `None` inside the
-/// root, or when it cannot be resolved. A link itself is not followed.
+/// Where `entry` of this computer really is when a followed link puts it
+/// outside `root`: its folder with links resolved, joined with its name.
+/// `None` inside the root, or when it cannot be resolved. A link itself is not
+/// followed.
 pub(crate) fn outside_root(entry: &Path, root: &Path) -> Option<PathBuf> {
     let real = std::fs::canonicalize(entry.parent()?)
         .ok()?
@@ -57,6 +71,7 @@ fn outside_warning(verb: &str, root: &Path, real: &Path) -> StatusMessage {
 
 pub(crate) mod delete;
 pub(crate) mod name;
+mod remote;
 pub(crate) mod tree;
 use name::NameField;
 use tree::{Draft, Kind, Lister, Mark, Reply, RowKind, Tree};
@@ -100,6 +115,13 @@ pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(2);
 pub(crate) const SEEN_WINDOW: Duration = Duration::from_secs(60);
 /// The most folders one check reads.
 pub(crate) const POLL_LIMIT: usize = 200;
+/// The same for folders of a server: how often, and how many. Only those on
+/// screen are checked there.
+const POLL_INTERVAL_THERE: Duration = Duration::from_secs(5);
+const POLL_LIMIT_THERE: usize = 64;
+/// How long the user waits for a server's answer to something new or a rename
+/// before ede says that it waits.
+const WAIT_TOLD: Duration = Duration::from_millis(500);
 /// The most finished listings one tick applies (see [`Panel::poll`]).
 pub(crate) const REPLY_LIMIT: usize = 64;
 
@@ -207,11 +229,6 @@ pub(crate) struct Edit {
     location: Option<PathBuf>,
 }
 
-/// Where `folder` (absolute) resolves now, links followed.
-fn location(folder: &Path) -> Option<PathBuf> {
-    std::fs::canonicalize(folder).ok()
-}
-
 /// What a sent create or rename request does to the tree when it succeeds.
 #[derive(Clone, Debug)]
 enum Sent {
@@ -239,13 +256,64 @@ pub(crate) struct PartingSaves {
     offered_attached: bool,
 }
 
+/// A press on a row of the tree, which can be the first of a double-click.
+struct Press {
+    index: usize,
+    /// What the row showed: a tree change that moves another entry under the
+    /// pointer does not complete a double-click.
+    entry: Option<PathBuf>,
+    /// The line on screen.
+    line: u16,
+    at: Instant,
+    /// It also closed the name field, and the rows can have moved.
+    ends_name: bool,
+}
+
+/// The server that has the opened folder of a panel.
+struct There {
+    server: Server,
+    /// `None` when the window can use no servers.
+    hold: Option<Hold>,
+    standing: Standing,
+}
+
+fn waiting_for(server: &str) -> String {
+    format!("Waiting for {server}…")
+}
+
+impl There {
+    /// What stands in a folder that can be listed once the server is there.
+    fn waiting(&self) -> Option<String> {
+        let name = &self.server.name;
+        match self.standing {
+            Standing::Connected => None,
+            Standing::Waiting => Some(waiting_for(name)),
+            Standing::NotConnected => Some(refused_without_connection(name)),
+        }
+    }
+}
+
+/// How the panel's server stands.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Standing {
+    Connected,
+    /// A login goes on, or the connection was lost and ede tries to have it back.
+    Waiting,
+    /// Nobody has connected it, the login failed, or ede waits for the user
+    /// before it tries again.
+    NotConnected,
+}
+
 /// One window's side panel for the folder session it is attached to.
 pub(crate) struct Panel {
     /// The folder session this panel belongs to.
     pub(crate) session: Id,
     /// The opened folder.
     pub(crate) root: PathBuf,
-    /// The header label: the folder's name.
+    /// The server that has it, when it is not on this computer.
+    there: Option<There>,
+    /// The header label: the folder's name. A server's folder is headed by
+    /// the name of the session.
     pub(crate) name: String,
     pub(crate) tree: Tree,
     /// The chosen width, or 0 for the default.
@@ -271,20 +339,27 @@ pub(crate) struct Panel {
     changed_at: Option<Duration>,
     /// The state differs from what was last saved.
     unsaved: bool,
-    /// The last row press, for double-click: row, the entry it showed (so
-    /// a tree change that moves another entry under the pointer does not
-    /// complete it), terminal row and time.
-    click: Option<(usize, Option<PathBuf>, u16, Instant)>,
+    /// The last row press, for double-click.
+    click: Option<Press>,
     /// A divider drag is in progress.
     pub(crate) dragging: bool,
     /// The inline name field, while one is open.
     pub(crate) edit: Option<Edit>,
+    /// The field went away under the user, and the tree has the keyboard now.
+    /// Until the user does something in the tree, Space and the next Enter are
+    /// the rest of the name.
+    pub(crate) name_is_gone: bool,
     /// The last request id used, and the outstanding request. Ids go on
     /// from the window's previous panel (`AppState::folder_requests`), so
     /// a late answer to that panel's request never matches one of this
     /// panel's.
     requests: u64,
     sent: Option<(u64, Sent)>,
+    /// When a tick first saw that request, as long as the user has not been
+    /// told that ede waits for the server.
+    sent_at: Option<Duration>,
+    /// Whether the user has been told.
+    is_wait_told: bool,
     /// Shift+F10 arrived while `sent` was outstanding: open the menu for the
     /// selection once the answer lands, instead of dropping the key.
     menu_after_entry: bool,
@@ -320,6 +395,10 @@ pub(crate) struct Panel {
     /// The number of the last listing request sent before the latest
     /// create or rename here: only a later one can show its result.
     changed_after: u64,
+    /// The number of the request that each folder's listing answered. The
+    /// folders of a server are listed side by side, so an older answer can
+    /// come after a newer one.
+    answered: HashMap<PathBuf, u64>,
 }
 
 /// The rows before listings were applied, to keep the selection and the
@@ -337,16 +416,26 @@ struct Before {
 
 impl Panel {
     /// A panel for `row` if it is a folder session, starting from its saved
-    /// state, with the root listing requested.
-    pub(crate) fn new(row: &SessionRow) -> Option<Self> {
+    /// state, with the root listing requested. A folder of a server is listed
+    /// over one of the `connections`, as soon as that is there.
+    pub(crate) fn new(row: &SessionRow, connections: Option<&Connections>) -> Option<Self> {
         let root = row.folder.clone()?;
+        let there = row.server.clone().map(|server| There {
+            hold: connections.map(|connections| connections.hold(&server)),
+            server,
+            standing: Standing::NotConnected,
+        });
         let saved = row.panel.clone().unwrap_or_default();
         let mut panel = Self {
             session: row.id,
             name: folder::base_name(&root),
             tree: Tree::new(&saved.expanded, saved.show_hidden),
-            lister: Lister::new(root.clone()),
+            lister: match &there {
+                Some(_) => Lister::on_server(root.clone()),
+                None => Lister::new(root.clone()),
+            },
             root,
+            there,
             width: saved.width,
             collapsed: saved.collapsed,
             show_buttons: saved.show_buttons,
@@ -361,8 +450,11 @@ impl Panel {
             click: None,
             dragging: false,
             edit: None,
+            name_is_gone: false,
             requests: 0,
             sent: None,
+            sent_at: None,
+            is_wait_told: false,
             menu_after_entry: false,
             counter: None,
             deleting: None,
@@ -376,9 +468,110 @@ impl Panel {
             announced: None,
             stale: HashMap::new(),
             changed_after: 0,
+            answered: HashMap::new(),
         };
+        let waiting = panel.there.as_ref().and_then(There::waiting);
+        panel.tree.set_waiting(waiting);
+        panel.follow();
         panel.request_wanted();
         Some(panel)
+    }
+
+    /// Take in how the server of the folder stands. After every login all that
+    /// is expanded is listed again. Returns whether anything is to be drawn.
+    fn follow(&mut self) -> bool {
+        let Some(there) = &mut self.there else {
+            return false;
+        };
+        let state = there.hold.as_ref().map_or(State::New, Hold::state);
+        let (standing, files) = match state {
+            State::LoggedIn(files, _) => (Standing::Connected, Some(files)),
+            State::LoggingIn | State::Away(Away::Reconnecting { .. }) => (Standing::Waiting, None),
+            State::New | State::Down(_) | State::Away(_) => (Standing::NotConnected, None),
+        };
+        let changed = there.standing != standing;
+        there.standing = standing;
+        if changed {
+            self.tree.set_waiting(there.waiting());
+            // Where the user has scrolled to stays, also when the selected row
+            // is not there.
+            let top = self.top;
+            self.reselect();
+            self.top = top;
+            self.clamp_top();
+        }
+        if self.lister.connect(files) {
+            // The connection before took their answers with it.
+            self.checking = false;
+            self.root_listing = false;
+            self.last_check = None;
+            self.tree.forget_unanswered();
+            for folder in self.tree.asked() {
+                self.request(folder);
+            }
+        }
+        changed
+    }
+
+    /// Whether the folder is on a server.
+    pub(crate) fn is_on_server(&self) -> bool {
+        self.there.is_some()
+    }
+
+    /// What says that the folder's server is not connected, when it is not.
+    fn not_connected(&self) -> Option<String> {
+        let there = self.there.as_ref()?;
+        (there.standing != Standing::Connected)
+            .then(|| refused_without_connection(&there.server.name))
+    }
+
+    /// The server to connect before the panel can show anything.
+    fn unconnected_server(&self) -> Option<&Server> {
+        let there = self.there.as_ref()?;
+        let is_empty = !self.tree.listed(Path::new(""));
+        (there.standing == Standing::NotConnected && is_empty).then_some(&there.server)
+    }
+
+    /// Where `entry` (root-relative) really is when a followed link puts it
+    /// outside the opened folder. A link itself is not followed.
+    fn outside(&self, entry: &Path) -> Option<PathBuf> {
+        if self.there.is_none() {
+            return outside_root(&self.root.join(entry), &self.root);
+        }
+        let real = self.tree.real_path(entry, true)?;
+        let root = self.tree.real_path(Path::new(""), false)?;
+        (!real.starts_with(root)).then_some(real)
+    }
+
+    /// What opens the file `path` (root-relative).
+    fn open(&self, path: &Path) -> Option<Action> {
+        let full = self.root.join(path);
+        let Some(there) = &self.there else {
+            return Some(Action::Open(full));
+        };
+        let leads_to = self.tree.real_path(path, false);
+        let leads_to = leads_to.unwrap_or_else(|| full.clone());
+        Some(Action::OpenOnServer(there.hold.clone()?, full, leads_to))
+    }
+
+    /// Where `folder` (root-relative) leads now, links followed.
+    fn location(&self, folder: &Path) -> Option<PathBuf> {
+        if self.there.is_none() {
+            return std::fs::canonicalize(self.root.join(folder)).ok();
+        }
+        self.tree.real_path(folder, false)
+    }
+
+    /// Whether `entry` (root-relative) is the opened folder or one that holds
+    /// it, under any spelling.
+    fn holds_root(&self, entry: &Path) -> bool {
+        if self.there.is_none() {
+            return holds_root(&self.root.join(entry), &self.root);
+        }
+        let real = self.tree.real_path(entry, true);
+        let root = self.tree.real_path(Path::new(""), false);
+        entry.as_os_str().is_empty()
+            || root.is_some_and(|root| real.is_some_and(|real| root.starts_with(real)))
     }
 
     /// The state to save.
@@ -400,12 +593,17 @@ impl Panel {
 
     fn request_wanted(&mut self) {
         for folder in self.tree.wanted() {
-            if let Err(folder) = self.lister.request(folder) {
-                self.tree
-                    .apply_listing(folder, Err("Folder listing stopped".into()));
-            }
+            self.request(folder);
         }
         self.reselect();
+    }
+
+    /// Have `folder` (root-relative) listed.
+    fn request(&mut self, folder: PathBuf) {
+        if let Err(folder) = self.lister.request(folder) {
+            self.tree
+                .apply_listing(folder, Err("Folder listing stopped".into()));
+        }
     }
 
     /// Apply finished listings. Returns whether the rows changed.
@@ -443,6 +641,11 @@ impl Panel {
                         }
                         self.stale.remove(&folder);
                     }
+                    let newest = self.answered.entry(folder.clone()).or_default();
+                    if request < *newest {
+                        continue;
+                    }
+                    *newest = request;
                     awaited |= request > self.changed_after
                         && self.wanted.as_deref().and_then(Path::parent) == Some(&*folder);
                     // A restored or shown folder that vanished leaves the
@@ -546,6 +749,7 @@ impl Panel {
             && self.wanted.is_none()
             && let Some(selected) = self.selected.clone()
             && self.tree.index_of(&selected).is_none()
+            && !self.is_moving(&selected)
         {
             let present: HashSet<&Path> =
                 self.tree.rows().iter().filter_map(|r| r.path()).collect();
@@ -587,10 +791,36 @@ impl Panel {
         }
     }
 
+    /// Whether the answer to this request is still to come.
+    fn awaits(&self, id: u64) -> bool {
+        self.sent.as_ref().is_some_and(|(sent, _)| *sent == id)
+    }
+
+    /// Whether `path` is, or is in, an entry that is being renamed. Its row can be
+    /// gone before the answer is there: another listing came first.
+    fn is_moving(&self, path: &Path) -> bool {
+        matches!(&self.sent, Some((_, Sent::Rename { from })) if path.starts_with(from))
+    }
+
+    /// What the user is told once, when a server takes its time with something
+    /// new or a rename.
+    fn wait(&mut self, now: Duration) -> Option<String> {
+        let there = self.there.as_ref()?;
+        if self.sent.is_none() || self.is_wait_told {
+            return None;
+        }
+        let since = *self.sent_at.get_or_insert(now);
+        self.is_wait_told = now.saturating_sub(since) >= WAIT_TOLD;
+        self.is_wait_told.then(|| waiting_for(&there.server.name))
+    }
+
     /// Record which folders are on screen and, every [`POLL_INTERVAL`],
     /// send the lister a check of up to [`POLL_LIMIT`] listed, expanded
     /// folders seen within [`SEEN_WINDOW`] (see [`Panel::checks_due`] for
     /// the order). While the root is missing, list it again instead.
+    ///
+    /// A check of a server takes its time and costs others something, so
+    /// there it is less often, and about what is on screen now.
     pub(crate) fn schedule(&mut self, now: Duration) {
         self.visible_links.clear();
         if !self.collapsed {
@@ -620,11 +850,20 @@ impl Panel {
                 }
             }
         }
-        // The root is always watched, so a vanished root is noticed.
-        self.seen.insert(PathBuf::new(), now);
+        let interval = match &self.there {
+            // The root is always watched, so a vanished root is noticed.
+            None => {
+                self.seen.insert(PathBuf::new(), now);
+                POLL_INTERVAL
+            }
+            Some(there) if there.standing == Standing::Connected && !self.collapsed => {
+                POLL_INTERVAL_THERE
+            }
+            Some(_) => return,
+        };
         if self
             .last_check
-            .is_some_and(|at| now.saturating_sub(at) < POLL_INTERVAL)
+            .is_some_and(|at| now.saturating_sub(at) < interval)
         {
             return;
         }
@@ -647,15 +886,19 @@ impl Panel {
 
     /// The folders the next check reads: listed (or failed), expanded
     /// folders seen within [`SEEN_WINDOW`] of `now`, at most [`POLL_LIMIT`],
-    /// with the stamps of their listings. The root comes first; the rest go
+    /// (on a server [`POLL_LIMIT_THERE`], seen at `now`), with the stamps of
+    /// their listings. The root comes first; the rest go
     /// least recently checked first (never checked before all), then most
     /// recently seen, then by path. Each folder returned is recorded as
     /// checked at `now`, so with more folders than one check takes,
     /// successive checks rotate through all of them. Forgets folders not
     /// seen for longer.
     fn checks_due(&mut self, now: Duration) -> Vec<tree::Check> {
-        self.seen
-            .retain(|_, at| now.saturating_sub(*at) <= SEEN_WINDOW);
+        let (window, limit) = match &self.there {
+            None => (SEEN_WINDOW, POLL_LIMIT),
+            Some(_) => (Duration::ZERO, POLL_LIMIT_THERE),
+        };
+        self.seen.retain(|_, at| now.saturating_sub(*at) <= window);
         let seen = &self.seen;
         self.checked.retain(|folder, _| seen.contains_key(folder));
         // A listed folder is checked by its stamp; one that failed (for
@@ -666,7 +909,7 @@ impl Panel {
             .filter(|(folder, _)| self.tree.is_expanded(folder))
             .filter_map(|(folder, at)| {
                 let stamp = match self.tree.stamp(folder) {
-                    Some(stamp) => Some(stamp),
+                    Some(stamp) => Some(stamp.clone()),
                     None if self.tree.failed(folder) => None,
                     None => return None,
                 };
@@ -688,7 +931,7 @@ impl Panel {
                 .then_with(|| b.seen.cmp(&a.seen))
                 .then_with(|| a.folder.cmp(&b.folder))
         });
-        due.truncate(POLL_LIMIT);
+        due.truncate(limit);
         due.into_iter()
             .map(|Due { folder, stamp, .. }| {
                 self.checked.insert(folder.clone(), now);
@@ -721,16 +964,16 @@ impl Panel {
             return;
         }
         for folder in self.tree.refreshable() {
-            if let Err(folder) = self.lister.request(folder) {
-                self.tree
-                    .apply_listing(folder, Err("Folder listing stopped".into()));
-            }
+            self.request(folder);
         }
     }
 
     /// The red message shown instead of the tree while the root cannot be
     /// listed.
     pub(crate) fn root_message(&self) -> Option<String> {
+        if self.unconnected_server().is_some() {
+            return self.not_connected();
+        }
         let error = self.tree.root_error()?;
         let root = crate::text::safe(&self.root.to_string_lossy());
         Some(if error == tree::NOT_FOUND {
@@ -758,15 +1001,24 @@ impl Panel {
             self.cursor = index;
         } else {
             self.cursor = self.cursor.min(rows.len().saturating_sub(1));
-            self.selected = rows
-                .get(self.cursor)
-                .and_then(|row| row.path().map(Path::to_path_buf));
+            // What is being renamed is found again when the new name is known.
+            if !self.selected.as_deref().is_some_and(|p| self.is_moving(p)) {
+                self.selected = rows
+                    .get(self.cursor)
+                    .and_then(|row| row.path().map(Path::to_path_buf));
+            }
         }
         self.keep_visible();
     }
 
+    /// Whether an Enter is that of a name whose field is gone. It is so once.
+    fn takes_end_of_name(&mut self) -> bool {
+        std::mem::take(&mut self.name_is_gone)
+    }
+
     /// Select row `index` and scroll it into view.
     pub(crate) fn select(&mut self, index: usize) {
+        self.name_is_gone = false;
         self.wanted = None;
         let rows = self.tree.rows();
         let index = index.min(rows.len().saturating_sub(1));
@@ -842,10 +1094,7 @@ impl Panel {
     /// folder already shown keeps its rows until the new listing arrives.
     fn relist(&mut self, folder: &Path) {
         if self.tree.listed(folder) {
-            if let Err(folder) = self.lister.request(folder.to_path_buf()) {
-                self.tree
-                    .apply_listing(folder, Err("Folder listing stopped".into()));
-            }
+            self.request(folder.to_path_buf());
         } else {
             self.request_wanted();
         }
@@ -934,6 +1183,13 @@ impl Panel {
                 self.relist(folder);
             }
             self.request_wanted();
+            if expand
+                && self.not_connected().is_some()
+                && let Some(hold) = self.there.as_ref().and_then(|there| there.hold.as_ref())
+            {
+                // The user waits for it now.
+                hold.restart(Cause::Session);
+            }
         }
     }
 
@@ -1027,6 +1283,7 @@ impl AppState {
         let moved = self.folder.as_ref().is_some_and(|panel| {
             session.and_then(|row| row.folder.as_deref()) != Some(panel.root.as_path())
         });
+        let connections = self.connections.as_ref();
         if session.map(|row| row.id) != self.folder_attached
             || current.is_some_and(|current| Some(current) != self.folder_attached)
             || moved
@@ -1043,7 +1300,7 @@ impl AppState {
                     parting.due = now;
                 }
             }
-            self.folder = session.and_then(Panel::new);
+            self.folder = session.and_then(|row| Panel::new(row, connections));
             if let Some(panel) = &mut self.folder {
                 panel.requests = self.folder_requests;
             }
@@ -1062,15 +1319,9 @@ impl AppState {
             self.refresh_status();
         }
         // Focus leaving the name field (to the document, a dialog, another
-        // control) cancels it, unless its request is already on its way.
-        if self.folder.as_ref().is_some_and(|panel| {
-            panel
-                .edit
-                .as_ref()
-                .is_some_and(|edit| edit.request.is_none())
-        }) && !self.folder_naming()
-        {
-            self.folder_cancel_edit();
+        // control) ends it.
+        if !self.folder_naming() {
+            self.folder_leave_name();
         }
         self.folder_delete_tick();
         if self.modal.is_some() || self.help {
@@ -1079,7 +1330,9 @@ impl AppState {
         let focused = self.folder_focused();
         let mut revoke_paste = false;
         if let Some(panel) = &mut self.folder {
+            self.dirty |= panel.follow();
             panel.schedule(now);
+            let wait = panel.wait(now);
             if panel.poll() {
                 self.dirty = true;
             }
@@ -1100,7 +1353,7 @@ impl AppState {
             if self.focus == Some(Control::FolderName) && notice.is_some() {
                 self.focus = Some(Control::FolderTree);
             }
-            if let Some(message) = notice.or(problem) {
+            if let Some(message) = notice.or(problem).or(wait) {
                 self.message(&message);
             }
         }
@@ -1223,6 +1476,16 @@ impl AppState {
                 .is_some_and(|panel| panel.edit.is_some())
     }
 
+    /// Say that nothing in the folder can be changed while its server is not
+    /// connected. Returns whether that is so.
+    fn folder_not_connected(&mut self) -> bool {
+        let Some(message) = self.folder.as_ref().and_then(Panel::not_connected) else {
+            return false;
+        };
+        self.show_notice(StatusMessage::new(Severity::Warning, &message));
+        true
+    }
+
     /// Report why the tree cannot be changed while the root is missing.
     /// Returns whether it is missing.
     fn folder_root_missing(&mut self) -> bool {
@@ -1236,7 +1499,7 @@ impl AppState {
     /// Start New File or New Folder for `target` (the menu's), or for the
     /// selected row: inside a folder, next to a file, or in the root.
     fn folder_begin_new(&mut self, target: Option<Option<(PathBuf, Kind)>>, directory: bool) {
-        if self.folder_root_missing() {
+        if self.folder_not_connected() || self.folder_root_missing() {
             return;
         }
         let Some(panel) = self.folder.as_mut() else {
@@ -1244,6 +1507,7 @@ impl AppState {
             return;
         };
         if panel.sent.is_some() {
+            self.folder_waits();
             return;
         }
         if panel.deleting.is_some() {
@@ -1281,10 +1545,11 @@ impl AppState {
         };
         panel.set_collapsed(false);
         // A placeholder name: the check is on where the folder really is.
-        let outside = outside_root(&panel.root.join(&folder).join("new"), &panel.root)
+        let outside = panel
+            .outside(&folder.join("new"))
             .and_then(|real| Some(outside_warning("Creating", &panel.root, real.parent()?)));
         let kind = if directory { Kind::Folder } else { Kind::File };
-        let location = location(&panel.root.join(&folder));
+        let location = panel.location(&folder);
         panel.edit = Some(Edit {
             draft: Draft::New { folder, kind },
             field: NameField::new("", 0..0),
@@ -1335,7 +1600,7 @@ impl AppState {
     /// Start Rename for `target` (the menu's), or for the selected row. The
     /// root cannot be renamed, under any spelling.
     fn folder_begin_rename(&mut self, target: Option<Option<(PathBuf, Kind)>>) {
-        if self.folder_root_missing() {
+        if self.folder_not_connected() || self.folder_root_missing() {
             return;
         }
         let Some(panel) = self.folder.as_mut() else {
@@ -1343,6 +1608,7 @@ impl AppState {
             return;
         };
         if panel.sent.is_some() {
+            self.folder_waits();
             return;
         }
         if panel.deleting.is_some() {
@@ -1352,7 +1618,7 @@ impl AppState {
         let Some((path, kind)) = panel.target_or_selected(target) else {
             return;
         };
-        if holds_root(&panel.root.join(&path), &panel.root) {
+        if panel.holds_root(&path) {
             self.message("The folder root cannot be renamed.");
             return;
         }
@@ -1363,9 +1629,10 @@ impl AppState {
             .to_string_lossy()
             .into_owned();
         let selected = name::stem(&shown, kind == Kind::Folder);
-        let outside = outside_root(&panel.root.join(&path), &panel.root)
+        let outside = panel
+            .outside(&path)
             .map(|real| outside_warning("Renaming", &panel.root, &real));
-        let location = panel.root.join(&path).parent().and_then(location);
+        let location = path.parent().and_then(|folder| panel.location(folder));
         panel.edit = Some(Edit {
             draft: Draft::Rename(path),
             field: NameField::new(&shown, selected),
@@ -1388,7 +1655,7 @@ impl AppState {
     /// the confirmation and start surveying the entry. The root cannot be
     /// deleted, under any spelling.
     fn folder_begin_delete(&mut self, target: Option<Option<(PathBuf, Kind)>>) {
-        if self.folder_root_missing() {
+        if self.folder_not_connected() || self.folder_root_missing() {
             return;
         }
         let Some(panel) = self.folder.as_mut() else {
@@ -1396,6 +1663,7 @@ impl AppState {
             return;
         };
         if panel.sent.is_some() {
+            self.folder_waits();
             return;
         }
         if panel.deleting.is_some() {
@@ -1409,20 +1677,35 @@ impl AppState {
             return;
         }
         let path = panel.root.join(&relative);
-        if holds_root(&path, &panel.root) {
-            self.message("The folder root cannot be deleted.");
+        if panel.holds_root(&relative) {
+            self.message(ROOT_NOT_DELETED);
             return;
         }
-        panel.requests += 1;
-        let id = panel.requests;
-        panel.counter = Some(delete::Counter::start(id, path.clone()));
+        let id = panel.requests + 1;
+        let (counter, server) = match &panel.there {
+            None => (delete::Counter::start(id, path.clone()), None),
+            Some(there) => {
+                // It was there a moment ago.
+                let Some(State::LoggedIn(files, _)) = there.hold.as_ref().map(Hold::state) else {
+                    let text = refused_without_connection(&there.server.name);
+                    self.show_notice(StatusMessage::new(Severity::Warning, &text));
+                    return;
+                };
+                let (root, work) = (panel.root.clone(), self.working_folder.clone());
+                let counter = delete::Counter::start_there(id, path.clone(), root, files, work);
+                (counter, Some(there.server.clone()))
+            }
+        };
+        panel.requests = id;
+        panel.counter = Some(counter);
         let name = tree::display_name(relative.file_name().unwrap_or_default());
-        let outside = outside_root(&path, &panel.root).map(|real| delete::Outside {
+        let outside = panel.outside(&relative).map(|real| delete::Outside {
             root: folder::base_name(&panel.root),
             real,
         });
         self.modal = Some(Modal::FolderDelete(Box::new(delete::Dialog {
             id,
+            server,
             outside,
             path,
             relative,
@@ -1431,6 +1714,7 @@ impl AppState {
             stage: delete::Stage::Confirm,
             survey: delete::Survey::default(),
             slow: false,
+            cancel: Cancellation::default(),
         })));
         self.opener = Some(Control::FolderTree);
         self.focus = Some(Control::FolderDeleteCancel);
@@ -1459,6 +1743,13 @@ impl AppState {
         let survey = counter.snapshot();
         let slow = counter.slow();
         if dialog.survey != survey || dialog.slow != slow {
+            // The server knows better than what was listed.
+            if let Some(counted) = &survey.there {
+                dialog.outside = counted.is_outside.then(|| delete::Outside {
+                    root: folder::base_name(&panel.root),
+                    real: counted.noted.real().to_owned(),
+                });
+            }
             dialog.survey = survey;
             dialog.slow = slow;
             self.dirty = true;
@@ -1480,8 +1771,11 @@ impl AppState {
         };
         let checking = dialog.stage == delete::Stage::Checking;
         match command {
-            // A confirmed delete is being checked: wait for the answer.
-            Command::Cancel if checking => Some(None),
+            // A confirmed delete is being checked.
+            Command::Cancel if checking => {
+                self.folder_delete_give_up();
+                Some(None)
+            }
             Command::Cancel => None,
             Command::Tab | Command::FocusNext | Command::FocusPrevious | Command::Move(..) => {
                 self.focus = layout.next(
@@ -1500,13 +1794,16 @@ impl AppState {
                     Some(Control::FolderDeleteConfirm | Control::FolderDeleteAnyway)
                 ) && self.focus.is_some_and(|focus| layout.contains(focus));
                 if checking {
+                    if self.focus == Some(Control::FolderDeleteCancel) {
+                        self.folder_delete_give_up();
+                    }
                     return Some(None);
                 }
                 if !confirm {
                     self.folder_delete_close();
                     return Some(None);
                 }
-                let identity = dialog.ready()?;
+                let entry = dialog.ready()?;
                 // Without its panel nothing can be sent, and a dialog left
                 // waiting for an answer could never be dismissed.
                 let Some(root) = self.folder.as_ref().map(|panel| panel.root.clone()) else {
@@ -1524,16 +1821,33 @@ impl AppState {
                     id: dialog.id,
                     path: dialog.path.clone(),
                     root,
-                    identity,
+                    entry,
                     confirmed,
+                    cancel: dialog.cancel.clone(),
                 };
-                self.focus = None;
+                self.focus = dialog.can_cancel().then_some(Control::FolderDeleteCancel);
                 self.capture = None;
                 self.dirty = true;
                 Some(Some(Intent::Editor(Action::FolderDelete(request))))
             }
             _ => Some(None),
         }
+    }
+
+    /// The user does not want what they have confirmed, as long as the editor
+    /// asks the server about it. Returns whether there is such a dialog, which is
+    /// closed. What the server was asked for by then is still done, and the
+    /// editor's answer says so.
+    pub(super) fn folder_delete_give_up(&mut self) -> bool {
+        let Some(Modal::FolderDelete(dialog)) = &self.modal else {
+            return false;
+        };
+        let is_asked = dialog.stage == delete::Stage::Checking && dialog.can_cancel();
+        if is_asked {
+            dialog.cancel.cancel();
+            self.folder_delete_close();
+        }
+        is_asked
     }
 
     /// Close the Delete confirmation and return focus to the tree.
@@ -1614,7 +1928,9 @@ impl AppState {
                         } else {
                             panel.reselect();
                         }
-                        self.message(&format!("Deleted {name}."));
+                        let server = panel.there.as_ref().map(|there| &there.server);
+                        let text = deleted_message(&name, server);
+                        self.message(&text);
                     }
                     Err(reason) => {
                         // Some of it may be gone: list what remains.
@@ -1629,7 +1945,13 @@ impl AppState {
                         for folder in listed {
                             panel.relist(&folder);
                         }
-                        self.show_notice(StatusMessage::new(Severity::Warning, &reason));
+                        let is_on_server = panel.is_on_server();
+                        let notice = StatusMessage::new(Severity::Warning, &reason);
+                        if is_on_server {
+                            self.show_outcome(notice);
+                        } else {
+                            self.show_notice(notice);
+                        }
                     }
                 }
             }
@@ -1675,10 +1997,27 @@ impl AppState {
         }
     }
 
+    /// The user leaves the name field. A name that was not sent is dropped. A
+    /// server can take long to answer, so the field closes and the status row
+    /// tells later what became of it. The answer of this computer comes at once,
+    /// and the field waits for it.
+    fn folder_leave_name(&mut self) {
+        let ends = self.folder.as_ref().is_some_and(|panel| {
+            let edit = panel.edit.as_ref();
+            edit.is_some_and(|edit| edit.request.is_none() || panel.is_on_server())
+        });
+        if ends {
+            self.folder_cancel_edit();
+        }
+    }
+
     /// Enter: validate the name and send the request, or show why not.
     pub(super) fn folder_commit(&mut self) -> Option<Intent> {
+        self.folder_waits();
         let panel = self.folder.as_mut()?;
         let root = panel.root.clone();
+        let server = panel.there.as_ref().map(|there| there.server.clone());
+        let not_connected = panel.not_connected();
         let edit = panel.edit.as_mut()?;
         if edit.request.is_some() {
             return None;
@@ -1705,26 +2044,27 @@ impl AppState {
                 return None;
             }
         };
+        if not_connected.is_some() {
+            edit.error = not_connected;
+            panel.sync_draft();
+            self.dirty = true;
+            return None;
+        }
         // A link in the folder's path changed while the name was edited:
         // show where the action would now happen, and act only on the next
         // Enter.
-        let (folder, verb) = match &edit.draft {
-            Draft::New { folder, .. } => (root.join(folder), "Creating"),
-            Draft::Rename(path) => (
-                root.join(path)
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_default(),
-                "Renaming",
-            ),
+        let (folder, entry, verb) = match &edit.draft {
+            Draft::New { folder, .. } => (folder.clone(), folder.join("new"), "Creating"),
+            Draft::Rename(path) => {
+                let folder = path.parent().map(Path::to_path_buf);
+                (folder.unwrap_or_default(), path.clone(), "Renaming")
+            }
         };
-        let now = location(&folder);
-        if now != edit.location {
-            let entry = match &edit.draft {
-                Draft::New { .. } => folder.join("new"),
-                Draft::Rename(path) => root.join(path),
-            };
-            let real = outside_root(&entry, &root);
+        let now = panel.location(&folder);
+        let changed = panel.edit.as_ref()?.location != now;
+        let real = changed.then(|| panel.outside(&entry)).flatten();
+        let edit = panel.edit.as_mut()?;
+        if changed {
             let shown = match (&edit.draft, &real) {
                 (Draft::New { .. }, Some(real)) => real.parent().map(Path::to_path_buf),
                 (_, real) => real.clone(),
@@ -1789,12 +2129,14 @@ impl AppState {
         edit.request = Some(id);
         edit.error = None;
         panel.sent = Some((id, sent));
+        (panel.sent_at, panel.is_wait_told) = (None, false);
         panel.sync_draft();
         self.dirty = true;
         self.folder_revoke_field_paste();
         Some(Intent::Editor(Action::FolderEntry(EntryRequest {
             id,
             kind,
+            server,
             location,
         })))
     }
@@ -1808,14 +2150,7 @@ impl AppState {
         if valid {
             self.folder_commit()
         } else {
-            if self
-                .folder
-                .as_ref()
-                .and_then(|panel| panel.edit.as_ref())
-                .is_some_and(|edit| edit.request.is_none())
-            {
-                self.folder_cancel_edit();
-            }
+            self.folder_leave_name();
             None
         }
     }
@@ -1846,12 +2181,55 @@ impl AppState {
         (intent, Some(hit))
     }
 
+    /// The connection ended before the server said whether it has done what the
+    /// panel asked for. The name field goes, as it could no longer be right,
+    /// and the panel waits for the answer, which comes after the reconnect.
+    pub(super) fn folder_entry_lost(&mut self, id: u64, message: &str) {
+        self.show_outcome(StatusMessage::new(Severity::Info, message));
+        self.dirty = true;
+        let Some(panel) = self.folder.as_mut().filter(|panel| panel.awaits(id)) else {
+            return;
+        };
+        panel.menu_after_entry = false;
+        // This message says it too.
+        panel.is_wait_told = true;
+        let edit = panel.edit.take_if(|edit| edit.request == Some(id));
+        panel.sync_draft();
+        if edit.is_some() && self.focus == Some(Control::FolderName) {
+            self.focus = Some(Control::FolderTree);
+        }
+    }
+
+    /// The answer to a create or rename request for a server. The panel that
+    /// asked can be gone by now: the user has been in another session, and the
+    /// one on screen has a new panel. The status row tells it then.
+    pub(super) fn folder_server_answer(&mut self, answer: ServerAnswer) -> Option<Intent> {
+        // On the way to another session the panel is still there, but not for
+        // long enough to show anything.
+        let session = self.screen.session.as_ref().map(|session| session.id);
+        let is_awaited = self.switching.is_none()
+            && self
+                .folder
+                .as_ref()
+                .is_some_and(|panel| Some(panel.session) == session && panel.awaits(answer.id));
+        let intent = self.folder_entry_done(answer.id, answer.result);
+        if !is_awaited || answer.was_lost {
+            self.show_outcome(StatusMessage::new(Severity::Info, &answer.told));
+        }
+        intent
+    }
+
     /// The editor's answer to a create or rename request.
+    ///
+    /// The answer of a server can take a while. When the user has gone on to
+    /// something else by then, that keeps the keyboard, and the document on
+    /// screen stays.
     pub(super) fn folder_entry_done(
         &mut self,
         id: u64,
         result: Result<PathBuf, String>,
     ) -> Option<Intent> {
+        let naming = self.folder_naming();
         let panel = self.folder.as_mut()?;
         let sent = match panel.sent.take() {
             Some((sent_id, sent)) if sent_id == id => sent,
@@ -1861,6 +2239,12 @@ impl AppState {
             }
         };
         panel.tree.set_renaming(None);
+        // Only a new listing tells where the folder is now.
+        if panel.is_on_server() && matches!(&result, Err(error) if error == MOVED) {
+            for folder in panel.tree.asked() {
+                panel.request(folder);
+            }
+        }
         // A deferred Shift+F10 survives only a successful answer that arrives
         // while nothing else has taken over; every other path drops it.
         let deferred_menu = std::mem::take(&mut panel.menu_after_entry);
@@ -1868,12 +2252,22 @@ impl AppState {
             .edit
             .as_ref()
             .is_some_and(|edit| edit.request == Some(id));
+        let server = panel.there.as_ref().map(|there| there.server.name.clone());
+        let attends = open && (server.is_none() || naming);
+        if let Some(server) = &server {
+            self.withdraw_notice(&waiting_for(server));
+        }
         self.dirty = true;
         let path = match result {
             Ok(path) => path,
             Err(error) => {
                 let naming = self.focus == Some(Control::FolderName) && self.modal.is_none();
                 let panel = self.folder.as_mut()?;
+                let selected = panel.selected.as_deref();
+                if selected.is_some_and(|selected| panel.tree.index_of(selected).is_none()) {
+                    // It was kept as long as the entry could have a new name.
+                    panel.reselect();
+                }
                 if open
                     && naming
                     && let Some(edit) = panel.edit.as_mut()
@@ -1891,7 +2285,7 @@ impl AppState {
                 return None;
             }
         };
-        if open {
+        if open && let Some(panel) = &mut self.folder {
             panel.edit = None;
             panel.sync_draft();
             self.refresh_status();
@@ -1901,6 +2295,7 @@ impl AppState {
             return None;
         };
         let parent = relative.parent().map(Path::to_path_buf).unwrap_or_default();
+        let (mut intent, mut message) = (None, None);
         match sent {
             Sent::New { directory, .. } => {
                 panel.tree.reveal(&relative);
@@ -1908,8 +2303,10 @@ impl AppState {
                 if directory {
                     panel.set_expanded(&relative, true);
                 }
-                panel.select_path(&relative);
-                if open {
+                if attends || server.is_none() {
+                    panel.select_path(&relative);
+                }
+                if attends {
                     // A new file opens in a focused tab; a new folder keeps
                     // the panel focused.
                     self.focus = Some(if directory {
@@ -1918,8 +2315,26 @@ impl AppState {
                         Control::Content
                     });
                 }
+                // The editor has opened a file of this computer already.
+                if let Some(server) = server {
+                    if !attends {
+                        let name = tree::display_name(relative.file_name().unwrap_or_default());
+                        message = Some(format!("Created {name} on {server}"));
+                    } else if !directory {
+                        intent = panel.open(&relative).map(Intent::Editor);
+                    }
+                }
             }
             Sent::Rename { from } => {
+                // The user can have gone to another row meanwhile, also to one in
+                // the renamed folder. That row is gone after the next steps.
+                let selected = match attends || server.is_none() {
+                    true => Some(relative.clone()),
+                    false => panel
+                        .selected
+                        .as_deref()
+                        .and_then(|selected| tree::rebased(selected, &from, &relative)),
+                };
                 panel.tree.renamed(&from, &relative);
                 panel.tree.reveal(&relative);
                 panel.touch();
@@ -1927,9 +2342,15 @@ impl AppState {
                 // A folder still being listed under its old name is asked
                 // for again under the new one.
                 panel.request_wanted();
-                panel.select_path(&relative);
-                if open {
+                if let Some(selected) = selected {
+                    panel.select_path(&selected);
+                }
+                if attends {
                     self.focus = Some(Control::FolderTree);
+                } else if let Some(server) = server {
+                    let [old, new] = [&from, &relative]
+                        .map(|path| tree::display_name(path.file_name().unwrap_or_default()));
+                    message = Some(format!("Renamed {old} to {new} on {server}"));
                 }
             }
         }
@@ -1937,7 +2358,24 @@ impl AppState {
             // `sync_layout` opens it once the renamed or new row is laid out.
             panel.menu_after_entry = true;
         }
-        None
+        if let Some(message) = message {
+            self.message(&message);
+        }
+        intent
+    }
+
+    /// Say what keeps the panel from doing something, when that is a request
+    /// that a server has not answered.
+    fn folder_waits(&mut self) {
+        let waits = self.folder.as_ref().filter(|panel| panel.sent.is_some());
+        let text = waits.and_then(|panel| {
+            let there = panel.there.as_ref()?;
+            let waiting = || waiting_for(&there.server.name);
+            Some(panel.not_connected().unwrap_or_else(waiting))
+        });
+        if let Some(text) = text {
+            self.message(&text);
+        }
     }
 
     /// Open the context menu for `target` with its corner at `anchor`.
@@ -1950,12 +2388,13 @@ impl AppState {
             .as_ref()
             .is_none_or(|panel| panel.sent.is_some())
         {
+            self.folder_waits();
             return;
         }
         let holds_root = self.folder.as_ref().is_some_and(|panel| {
             target
                 .as_ref()
-                .is_some_and(|(path, _)| holds_root(&panel.root.join(path), &panel.root))
+                .is_some_and(|(path, _)| panel.holds_root(path))
         });
         self.opener = Some(Control::FolderTree);
         self.modal = Some(Modal::FolderMenu(Menu {
@@ -2012,11 +2451,23 @@ impl AppState {
         }
     }
 
-    /// Where Save As starts in a folder session: the opened folder, unless
-    /// it is missing, when the caller falls back to the launch directory.
-    pub(crate) fn folder_save_root(&self) -> Option<PathBuf> {
+    /// Where Save As starts for `tab` in a folder session: the opened folder,
+    /// unless it is missing, when the caller falls back to the launch directory.
+    /// A folder of a server is only for the tabs of its own session. Others can
+    /// be on another computer, and so can the tab for a folder of this one.
+    pub(crate) fn folder_save_root(&self, tab: Option<TabId>) -> Option<PathBuf> {
         let panel = self.folder.as_ref()?;
-        (panel.root_message().is_none() && panel.root.is_dir()).then(|| panel.root.clone())
+        let is_here = |tab: TabId| self.screen.tabs.iter().any(|shown| shown.id == tab);
+        let fits = match panel.is_on_server() {
+            true => tab.is_some_and(is_here),
+            false => self.tab_server(tab).is_none(),
+        };
+        if !fits {
+            return None;
+        }
+        // The dialog says it of a server's folder that is not there.
+        let is_there = panel.there.is_some() || panel.root.is_dir();
+        (panel.root_message().is_none() && is_there).then(|| panel.root.clone())
     }
 
     /// Shift+F10: the menu for the selected row, just below it.
@@ -2027,8 +2478,10 @@ impl AppState {
         };
         panel.set_collapsed(false);
         if panel.sent.is_some() {
-            // Ordinary typing speed can beat the rename or create reply.
-            panel.menu_after_entry = true;
+            // Ordinary typing speed can beat the rename or create reply. One
+            // that comes after a reconnect is too late.
+            panel.menu_after_entry = panel.not_connected().is_none();
+            self.folder_waits();
             return;
         }
         panel.menu_after_entry = false;
@@ -2096,7 +2549,7 @@ impl AppState {
                     1 => self.folder_begin_new(target, true),
                     2 => self.folder_begin_rename(target),
                     3 => self.folder_begin_delete(target),
-                    _ => self.folder_refresh(),
+                    _ => return self.folder_refresh(),
                 }
             }
             Command::Cancel => {
@@ -2133,14 +2586,9 @@ impl AppState {
                 return Some(self.folder_commit());
             }
             Some(Command::Cancel) => {
-                if self
-                    .folder
-                    .as_ref()
-                    .and_then(|panel| panel.edit.as_ref())
-                    .is_some_and(|edit| edit.request.is_none())
-                {
-                    self.folder_cancel_edit();
-                }
+                self.folder_leave_name();
+                // What a server was asked for can not be taken back.
+                self.folder_waits();
                 return Some(None);
             }
             Some(Command::Move(Movement::Left, _)) => Edit::Left,
@@ -2150,16 +2598,15 @@ impl AppState {
             Some(Command::Backspace | Command::FieldBackspace) => Edit::Backspace,
             Some(Command::Delete) => Edit::Delete,
             Some(Command::SelectAll) => Edit::SelectAll,
-            Some(_) => {
+            Some(command) => {
                 // Any other command leaves the field, as focus leaving the
-                // panel does; a name already sent keeps waiting for its answer.
-                if self
-                    .folder
-                    .as_ref()
-                    .and_then(|panel| panel.edit.as_ref())
-                    .is_some_and(|edit| edit.request.is_none())
+                // panel does. A name already sent keeps waiting for its answer,
+                // unless the user goes to another row.
+                let edit = self.folder.as_ref().and_then(|panel| panel.edit.as_ref());
+                if matches!(command, Command::Move(..))
+                    || edit.is_some_and(|edit| edit.request.is_none())
                 {
-                    self.folder_cancel_edit();
+                    self.folder_leave_name();
                 }
                 return None;
             }
@@ -2178,6 +2625,7 @@ impl AppState {
             .and_then(|panel| panel.edit.as_mut())
             .filter(|edit| edit.request.is_none())
         else {
+            self.folder_waits();
             return false;
         };
         match field.field.edit(edit) {
@@ -2257,7 +2705,7 @@ impl AppState {
                 Command::NewFolderDirectory => self.folder_begin_new(None, true),
                 Command::RenameFolderEntry => self.folder_begin_rename(None),
                 Command::DeleteFolderEntry => self.folder_begin_delete(None),
-                Command::RefreshFolderPanel => self.folder_refresh(),
+                Command::RefreshFolderPanel => return Some(self.folder_refresh()),
                 Command::WidenFolderPanel | Command::NarrowFolderPanel => {
                     if let Some(width) = panel.effective_width(columns) {
                         let width = if command == Command::WidenFolderPanel {
@@ -2293,15 +2741,16 @@ impl AppState {
                 Some(None)
             }
             Command::Activate | Command::Newline => Some(match self.focus {
-                Some(Control::FolderTree | Control::FolderRow(_)) => self.folder_activate(),
+                Some(Control::FolderTree | Control::FolderRow(_)) => {
+                    // The one that was to end the name opens nothing.
+                    let ends_name = self.folder.as_mut().is_some_and(Panel::takes_end_of_name);
+                    (!ends_name).then(|| self.folder_activate()).flatten()
+                }
                 Some(Control::FolderOptions) => {
                     self.open_folder_options();
                     None
                 }
-                Some(Control::FolderRetry) => {
-                    self.folder_refresh();
-                    None
-                }
+                Some(Control::FolderRetry) => self.folder_refresh(),
                 Some(Control::FolderCollapse) => {
                     if let Some(panel) = &mut self.folder {
                         panel.set_collapsed(true);
@@ -2419,7 +2868,7 @@ impl AppState {
                 panel.set_expanded(&path, !expanded);
                 None
             }
-            Kind::File => Some(Intent::Editor(Action::Open(panel.root.join(path)))),
+            Kind::File => Some(Intent::Editor(panel.open(&path)?)),
             Kind::Special => {
                 self.message(&format!("{name} is not a regular file."));
                 None
@@ -2427,14 +2876,23 @@ impl AppState {
         }
     }
 
-    /// Refresh: list the tree again, or retry a missing root.
-    fn folder_refresh(&mut self) {
+    /// Refresh: list the tree again, or retry a missing root. A panel that
+    /// shows nothing because its server is not connected connects it.
+    fn folder_refresh(&mut self) -> Option<Intent> {
         let Some(panel) = self.folder.as_mut() else {
             self.message(NOT_FOLDER);
-            return;
+            return None;
         };
-        panel.refresh();
         self.dirty = true;
+        if let Some(server) = panel.unconnected_server() {
+            return Some(Intent::Editor(Action::Reconnect(server.clone())));
+        }
+        if let Some(message) = panel.not_connected() {
+            self.message(&message);
+            return None;
+        }
+        panel.refresh();
+        None
     }
 
     fn open_folder_options(&mut self) {
@@ -2491,7 +2949,7 @@ impl AppState {
                         panel.set_show_buttons(show);
                     }
                 }
-                Control::FolderOptionsRefresh => self.folder_refresh(),
+                Control::FolderOptionsRefresh => return self.folder_refresh(),
                 _ => self.close_folder_options(),
             },
             Command::Cancel => self.close_folder_options(),
@@ -2505,6 +2963,36 @@ impl AppState {
         self.focus = self.opener.take().or(Some(Control::Content));
         self.capture = None;
         self.dirty = true;
+    }
+
+    /// The row that the second press of a double-click is on, when the first one
+    /// closed the name field and moved the rows: that of the same entry, though
+    /// another one is under the pointer now.
+    pub(super) fn folder_second_click(
+        &self,
+        mouse: &MouseEvent,
+        layout: &LayoutSnapshot,
+    ) -> Option<Control> {
+        let panel = self.folder.as_ref()?;
+        let press = panel.click.as_ref().filter(|press| press.ends_name)?;
+        let is_second = mouse.kind == MouseEventKind::Down(MouseButton::Left)
+            && self.modal.is_none()
+            && !self.help
+            && press.line == mouse.row
+            && press.at.elapsed() <= self.click_interval
+            && matches!(
+                layout.hit(mouse.column, mouse.row),
+                Some(Control::FolderRow(_) | Control::FolderTree)
+            );
+        let entry = press.entry.as_deref().filter(|_| is_second)?;
+        panel.tree.index_of(entry).map(Control::FolderRow)
+    }
+
+    /// Something came after that press, and the next one stands for itself.
+    pub(super) fn folder_forget_first_press(&mut self) {
+        if let Some(press) = self.folder.as_mut().and_then(|panel| panel.click.as_mut()) {
+            press.ends_name = false;
+        }
     }
 
     /// Pointer input over the panel: rows, the divider and the wheel.
@@ -2527,6 +3015,7 @@ impl AppState {
             .folder
             .as_mut()
             .is_some_and(|panel| std::mem::take(&mut panel.dragging));
+        let mut ends_name = false;
         let geometry = layout.folder.as_ref()?;
         if ended && mouse.kind == MouseEventKind::Up(MouseButton::Left) {
             self.dirty = true;
@@ -2616,6 +3105,7 @@ impl AppState {
                     self.dirty = true;
                     return Some(intent);
                 }
+                ends_name = true;
                 hit = moved;
             }
             _ => {}
@@ -2702,20 +3192,23 @@ impl AppState {
                 }
                 let now = Instant::now();
                 let entry = row.path().map(Path::to_path_buf);
-                let double = panel
-                    .click
-                    .as_ref()
-                    .is_some_and(|(previous, shown, y, at)| {
-                        *previous == index
-                            && *shown == entry
-                            && *y == mouse.row
-                            && now.duration_since(*at) <= interval
-                    });
+                let double = panel.click.as_ref().is_some_and(|press| {
+                    press.index == index
+                        && press.entry == entry
+                        && press.line == mouse.row
+                        && now.duration_since(press.at) <= interval
+                });
                 if double {
                     panel.click = None;
                     return Some(self.folder_activate());
                 }
-                panel.click = Some((index, entry, mouse.row, now));
+                panel.click = Some(Press {
+                    index,
+                    entry,
+                    line: mouse.row,
+                    at: now,
+                    ends_name,
+                });
                 Some(None)
             }
             _ => None,
@@ -2727,7 +3220,10 @@ impl AppState {
 mod tests {
     use super::*;
     use crate::{
-        editor::{TabId, TabSummary},
+        editor::{
+            TabSummary,
+            shared::{Confirmed, Identity},
+        },
         input::Input,
         settings::Context,
     };
@@ -2888,6 +3384,15 @@ mod tests {
         app.folder_tick(Duration::ZERO);
         assert!(app.folder.is_some());
         assert!(app.dirty);
+    }
+
+    /// For a panel whose lister stays the one for this computer.
+    fn there() -> There {
+        There {
+            server: Server::picked("web1", crate::ssh::address::Kind::Target),
+            hold: None,
+            standing: Standing::Connected,
+        }
     }
 
     /// A window attached to a folder session for `root`, with one open tab,
@@ -3298,6 +3803,111 @@ mod tests {
         ));
         assert!(draft(&app).is_none());
         assert_eq!(selected(&app), "b.txt", "after a refused request");
+    }
+
+    /// The panel waits for the answer of a server. On the way to another session
+    /// it is still there, but only for a moment: then the answer stands in the
+    /// status row, too.
+    #[test]
+    fn an_answer_on_the_way_to_another_session_is_told() {
+        let root = fixture();
+        let told = "Renamed b.txt to c.txt on web1";
+        for (switches, is_other, is_told) in [
+            (false, false, false),
+            (true, false, true),
+            (false, true, true),
+        ] {
+            let mut app = folder_app(root.path(), None);
+            app.folder.as_mut().unwrap().there = Some(there());
+            select_entry(&mut app, "b.txt");
+            let (layout, _) = frame(&mut app, 80, 24);
+            app.input(Input::Command(Command::RenameFolderEntry), &layout);
+            let (layout, _) = frame(&mut app, 80, 24);
+            type_text(&mut app, &layout, "2");
+            let intent = key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+            let Some(Intent::Editor(Action::FolderEntry(request))) = intent else {
+                panic!("expected a rename request: {intent:?}");
+            };
+            assert_eq!(app.focus, Some(Control::FolderName));
+            app.switching = switches.then_some(u64::MAX);
+            if is_other {
+                app.screen.session.as_mut().unwrap().id = Id::fresh().unwrap();
+            }
+            let answer = ServerAnswer {
+                id: request.id,
+                result: Ok(root.path().join("c.txt")),
+                told: told.into(),
+                was_lost: false,
+            };
+            app.event(crate::editor::Event::FolderEntryOnServer(answer));
+            assert_eq!(app.status.text() == told, is_told, "{switches} {is_other}");
+        }
+    }
+
+    /// The answer to a rename is out, and the panel says why it does nothing. It
+    /// waits for the server only when ede tries to reach it.
+    #[test]
+    fn the_panel_says_what_it_waits_for() {
+        let root = fixture();
+        for (standing, text) in [
+            (Standing::Connected, "Waiting for web1…"),
+            (Standing::NotConnected, "Not connected to web1"),
+        ] {
+            for command in [
+                Command::NewFolderFile,
+                Command::DeleteFolderEntry,
+                Command::FolderContextMenu,
+            ] {
+                let mut app = folder_app(root.path(), None);
+                let panel = app.folder.as_mut().unwrap();
+                let there = there();
+                panel.there = Some(There { standing, ..there });
+                let from = "b.txt".into();
+                panel.sent = Some((7, Sent::Rename { from }));
+                select_entry(&mut app, "b.txt");
+                let (layout, _) = frame(&mut app, 80, 24);
+                app.input(Input::Command(command), &layout);
+                assert_eq!(app.status.text(), text, "{command:?}");
+                assert!(app.modal.is_none());
+                let comes_later = app.folder.as_ref().unwrap().menu_after_entry;
+                let is_menu = command == Command::FolderContextMenu;
+                assert_eq!(comes_later, is_menu && standing == Standing::Connected);
+            }
+        }
+    }
+
+    /// Why a server refuses a name stands below the field as long as the user is
+    /// there, and only there.
+    #[test]
+    fn a_refused_name_is_told_once() {
+        let root = fixture();
+        let taken = "new.txt already exists.";
+        for is_there in [true, false] {
+            let mut app = folder_app(root.path(), None);
+            app.folder.as_mut().unwrap().there = Some(there());
+            let (layout, _) = frame(&mut app, 80, 24);
+            app.input(Input::Command(Command::NewFolderFile), &layout);
+            let (layout, _) = frame(&mut app, 80, 24);
+            type_text(&mut app, &layout, "new.txt");
+            let intent = key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+            let Some(Intent::Editor(Action::FolderEntry(request))) = intent else {
+                panic!("expected a create request: {intent:?}");
+            };
+            if !is_there {
+                app.focus = Some(Control::Content);
+            }
+            let answer = ServerAnswer {
+                id: request.id,
+                result: Err(taken.into()),
+                told: taken.into(),
+                was_lost: false,
+            };
+            app.event(crate::editor::Event::FolderEntryOnServer(answer));
+            let edit = app.folder.as_ref().unwrap().edit.as_ref();
+            let below = edit.and_then(|edit| edit.error.as_deref());
+            assert_eq!(below, is_there.then_some(taken));
+            assert_eq!(app.status.text() == taken, !is_there);
+        }
     }
 
     /// The folder session is closed by another window while the context
@@ -3815,6 +4425,77 @@ mod tests {
         );
     }
 
+    /// The first press of a double-click closes the name field, and the rows
+    /// move. The second one is for the same entry, unless a key or the wheel came
+    /// between them: then it is for what is under the pointer.
+    #[test]
+    fn the_second_press_after_a_name_is_for_the_same_entry() {
+        let root = tempfile::tempdir().unwrap();
+        for at in 0..30 {
+            fs::write(root.path().join(format!("f{at:02}")), "x").unwrap();
+        }
+        let opened = |intent: Option<Intent>| match intent {
+            Some(Intent::Editor(Action::Open(path))) => {
+                Some(path.file_name().unwrap().to_str().unwrap().to_owned())
+            }
+            _ => None,
+        };
+        for (between, expected) in [
+            ("nothing", (Some("f02"), "f02")),
+            ("a key", (None, "f03")),
+            ("the wheel", (None, "f06")),
+        ] {
+            let mut app = folder_app(root.path(), None);
+            select_entry(&mut app, "f00");
+            let (layout, _) = frame(&mut app, 80, 12);
+            app.input(Input::Command(Command::NewFolderFile), &layout);
+            let (layout, _) = frame(&mut app, 80, 12);
+            let y = row_y(&layout, 3);
+            assert!(press(&mut app, &layout, 4, y).is_none());
+            assert_eq!(selected(&app), "f02");
+            let (layout, _) = frame(&mut app, 80, 12);
+            match between {
+                "a key" => drop(key(&mut app, &layout, KeyCode::Down, KeyModifiers::NONE)),
+                "the wheel" => drop(mouse(&mut app, &layout, MouseEventKind::ScrollDown, 4, y)),
+                _ => {}
+            }
+            let (layout, _) = frame(&mut app, 80, 12);
+            let second = opened(press(&mut app, &layout, 4, y));
+            let (opens, selects) = expected;
+            assert_eq!(second.as_deref(), opens, "{between}");
+            assert_eq!(selected(&app), selects, "{between}");
+        }
+
+        // The tree is at its end, and the field below the press: the rows above
+        // it move down.
+        fs::create_dir(root.path().join("z")).unwrap();
+        for at in 0..30 {
+            fs::create_dir(root.path().join(format!("d{at:02}"))).unwrap();
+            fs::remove_file(root.path().join(format!("f{at:02}"))).unwrap();
+        }
+        let mut app = folder_app(root.path(), None);
+        select_entry(&mut app, "z");
+        let (layout, _) = frame(&mut app, 80, 12);
+        app.input(Input::Command(Command::NewFolderFile), &layout);
+        settle(&mut app);
+        let _ = frame(&mut app, 80, 12);
+        app.folder.as_mut().unwrap().scroll(true, 40);
+        let (layout, _) = frame(&mut app, 80, 12);
+        let y = row_y(&layout, 27);
+        let is_open = |app: &AppState| {
+            let row = &app.folder.as_ref().unwrap().tree.rows()[27];
+            assert_eq!(row.label(), "d27");
+            matches!(row.kind, RowKind::Entry { expanded, .. } if expanded)
+        };
+        let x = layout.folder.unwrap().tree.x + 4;
+        assert!(press(&mut app, &layout, x, y).is_none());
+        let (layout, _) = frame(&mut app, 80, 12);
+        assert_ne!(row_y(&layout, 27), y);
+        assert!(!is_open(&app));
+        press(&mut app, &layout, x, y);
+        assert!(is_open(&app));
+    }
+
     /// A press that the terminal left out is known only when the button is up
     /// again. It completes a double-click all the same.
     #[test]
@@ -3830,7 +4511,7 @@ mod tests {
             let y = row_y(&layout, 3);
             assert!(press(&mut app, &layout, 4, y).is_none());
             let click = app.folder.as_mut().unwrap().click.as_mut().unwrap();
-            click.3 -= CLICK_INTERVAL + std::time::Duration::from_millis(1);
+            click.at -= CLICK_INTERVAL + std::time::Duration::from_millis(1);
             let down = MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
                 column: 4,
@@ -5423,6 +6104,13 @@ mod tests {
         app.focus = Some(Control::FolderTree);
     }
 
+    fn confirmed(request: &DeleteRequest) -> Identity {
+        match request.entry {
+            Confirmed::Here(identity) => identity,
+            ref other => panic!("{other:?}"),
+        }
+    }
+
     fn sent_delete(intent: Option<Intent>) -> DeleteRequest {
         match intent {
             Some(Intent::Editor(Action::FolderDelete(request))) => request,
@@ -5444,7 +6132,7 @@ mod tests {
                 request.path.file_name().unwrap().to_string_lossy()
             )
         );
-        if request.identity.folder {
+        if confirmed(request).folder {
             fs::remove_dir_all(&request.path).unwrap();
         } else {
             fs::remove_file(&request.path).unwrap();
@@ -5595,7 +6283,8 @@ mod tests {
         let confirm = layout.target_area(Control::FolderDeleteConfirm).unwrap();
         let request = sent_delete(press(&mut app, &layout, confirm.x + 1, confirm.y));
         assert_eq!(request.path, root.path().join("src"));
-        assert!(request.identity.folder && !request.identity.link);
+        let entry = confirmed(&request);
+        assert!(entry.folder && !entry.link);
         assert_eq!(request.confirmed, None);
         // Waiting for the editor: Escape and outside clicks wait too.
         let (layout, _) = frame(&mut app, 120, 24);
@@ -7123,6 +7812,119 @@ mod tests {
         assert!(draft(&app).is_none());
         assert!(app.status.text().starts_with("Folder not found: "));
         assert_eq!(app.focus, Some(Control::FolderTree));
+    }
+
+    /// A check of a server's folder costs others something: what is not on
+    /// screen is left alone, and so is everything while the panel is closed.
+    #[test]
+    fn only_folders_on_screen_are_checked_on_a_server() {
+        let root = tempfile::tempdir().unwrap();
+        let names: Vec<PathBuf> = (0..60).map(|n| format!("d{n:02}").into()).collect();
+        for name in &names {
+            fs::create_dir(root.path().join(name)).unwrap();
+        }
+        let saved = FolderPanel {
+            expanded: names.clone(),
+            ..FolderPanel::default()
+        };
+        let mut app = folder_app(root.path(), Some(saved));
+        let _ = frame(&mut app, 80, 24);
+        let panel = app.folder.as_mut().unwrap();
+        panel.there = Some(there());
+        let folders = |due: Vec<tree::Check>| -> HashSet<PathBuf> {
+            due.into_iter().map(|check| check.folder).collect()
+        };
+        let mut now = POLL_INTERVAL_THERE;
+        panel.schedule(now);
+        assert_eq!(panel.last_check, Some(now));
+        let first = folders(panel.checks_due(now));
+        assert!(first.contains(&names[0]) && first.len() < 30, "{first:?}");
+
+        panel.top = 40;
+        now += Duration::from_secs(1);
+        panel.schedule(now);
+        assert_eq!(panel.last_check, Some(now - Duration::from_secs(1)));
+        let second = folders(panel.checks_due(now));
+        assert!(second.contains(&names[40]) && !second.contains(&names[0]));
+
+        panel.checking = false;
+        panel.last_check = None;
+        panel.set_collapsed(true);
+        panel.schedule(now + POLL_INTERVAL_THERE);
+        assert_eq!(panel.last_check, None);
+    }
+
+    /// The workers for a server answer in any order. What was asked for
+    /// first does not replace what was asked for later.
+    #[test]
+    fn an_older_listing_does_not_replace_a_newer_one() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = folder_app(root.path(), None);
+        let (answers, results) = std::sync::mpsc::channel();
+        let panel = app.folder.as_mut().unwrap();
+        panel.lister = tree::Lister::answered_by(results);
+        for (request, name) in [(12, "new"), (11, "old"), (13, "newest")] {
+            let entry = tree::Entry {
+                name: name.into(),
+                kind: Kind::File,
+                link: None,
+            };
+            let listed = Ok(vec![entry].into());
+            let reply = tree::Reply::Listed(request, PathBuf::new(), listed);
+            answers.send(reply).unwrap();
+            app.folder_tick(Duration::ZERO);
+            let shown = if name == "old" { "new" } else { name };
+            assert!(has(&app, shown), "{:?}", labels(&app));
+            assert_eq!(labels(&app).len(), 1);
+        }
+    }
+
+    /// The row of an entry is gone while the entry is being renamed. The
+    /// selection waits for the new name, and for no longer than the answer.
+    #[test]
+    fn the_selection_waits_for_the_answer_of_a_rename() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = folder_app(root.path(), None);
+        let (answers, results) = std::sync::mpsc::channel();
+        let panel = app.folder.as_mut().unwrap();
+        panel.there = Some(there());
+        panel.lister = tree::Lister::answered_by(results);
+        for (request, names) in [(11, ["b", "c"]), (12, ["c", "z"])] {
+            let entry = |name: &str| tree::Entry {
+                name: name.into(),
+                kind: Kind::File,
+                link: None,
+            };
+            let listed = Ok(vec![entry(names[0]), entry(names[1])].into());
+            let reply = tree::Reply::Listed(request, PathBuf::new(), listed);
+            answers.send(reply).unwrap();
+            app.folder_tick(Duration::ZERO);
+            let panel = app.folder.as_mut().unwrap();
+            if request == 11 {
+                panel.select(0);
+                let from = "b".into();
+                panel.sent = Some((7, Sent::Rename { from }));
+            }
+            assert_eq!(panel.selected, Some("b".into()));
+        }
+        app.folder_entry_done(7, Err("Not known.".into()));
+        assert_eq!(app.folder.as_ref().unwrap().selected, Some("c".into()));
+        assert_eq!(selected(&app), "c");
+    }
+
+    /// Save As starts in the folder of a server only for the tabs of its
+    /// session. Another tab can be of another computer.
+    #[test]
+    fn a_folder_of_a_server_is_for_the_tabs_of_its_session() {
+        let root = fixture();
+        let mut app = folder_app(root.path(), None);
+        let elsewhere = Some(TabId(2));
+        assert_eq!(app.folder_save_root(elsewhere), Some(root.path().into()));
+        app.folder.as_mut().unwrap().there = Some(there());
+        assert_eq!(app.folder_save_root(elsewhere), None);
+        assert_eq!(app.folder_save_root(None), None);
+        let own = app.folder_save_root(Some(TabId(1)));
+        assert_eq!(own, Some(root.path().into()));
     }
 
     /// Review: a folder whose listing failed is listed again by polling.
