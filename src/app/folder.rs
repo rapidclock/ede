@@ -733,6 +733,7 @@ impl Panel {
             && self.wanted.is_none()
             && let Some(selected) = self.selected.clone()
             && self.tree.index_of(&selected).is_none()
+            && !self.is_moving(&selected)
         {
             let present: HashSet<&Path> =
                 self.tree.rows().iter().filter_map(|r| r.path()).collect();
@@ -777,6 +778,12 @@ impl Panel {
     /// Whether the answer to this request is still to come.
     fn awaits(&self, id: u64) -> bool {
         self.sent.as_ref().is_some_and(|(sent, _)| *sent == id)
+    }
+
+    /// Whether `path` is, or is in, an entry that is being renamed. Its row can be
+    /// gone before the answer is there: another listing came first.
+    fn is_moving(&self, path: &Path) -> bool {
+        matches!(&self.sent, Some((_, Sent::Rename { from })) if path.starts_with(from))
     }
 
     /// What the user is told once, when a server takes its time with something
@@ -978,9 +985,12 @@ impl Panel {
             self.cursor = index;
         } else {
             self.cursor = self.cursor.min(rows.len().saturating_sub(1));
-            self.selected = rows
-                .get(self.cursor)
-                .and_then(|row| row.path().map(Path::to_path_buf));
+            // What is being renamed is found again when the new name is known.
+            if !self.selected.as_deref().is_some_and(|p| self.is_moving(p)) {
+                self.selected = rows
+                    .get(self.cursor)
+                    .and_then(|row| row.path().map(Path::to_path_buf));
+            }
         }
         self.keep_visible();
     }
@@ -1287,15 +1297,9 @@ impl AppState {
             self.refresh_status();
         }
         // Focus leaving the name field (to the document, a dialog, another
-        // control) cancels it, unless its request is already on its way.
-        if self.folder.as_ref().is_some_and(|panel| {
-            panel
-                .edit
-                .as_ref()
-                .is_some_and(|edit| edit.request.is_none())
-        }) && !self.folder_naming()
-        {
-            self.folder_cancel_edit();
+        // control) ends it.
+        if !self.folder_naming() {
+            self.folder_leave_name();
         }
         self.folder_delete_tick();
         if self.modal.is_some() || self.help {
@@ -1971,6 +1975,20 @@ impl AppState {
         }
     }
 
+    /// The user leaves the name field. A name that was not sent is dropped. A
+    /// server can take long to answer, so the field closes and the status row
+    /// tells later what became of it. The answer of this computer comes at once,
+    /// and the field waits for it.
+    fn folder_leave_name(&mut self) {
+        let ends = self.folder.as_ref().is_some_and(|panel| {
+            let edit = panel.edit.as_ref();
+            edit.is_some_and(|edit| edit.request.is_none() || panel.is_on_server())
+        });
+        if ends {
+            self.folder_cancel_edit();
+        }
+    }
+
     /// Enter: validate the name and send the request, or show why not.
     pub(super) fn folder_commit(&mut self) -> Option<Intent> {
         let panel = self.folder.as_mut()?;
@@ -2109,14 +2127,7 @@ impl AppState {
         if valid {
             self.folder_commit()
         } else {
-            if self
-                .folder
-                .as_ref()
-                .and_then(|panel| panel.edit.as_ref())
-                .is_some_and(|edit| edit.request.is_none())
-            {
-                self.folder_cancel_edit();
-            }
+            self.folder_leave_name();
             None
         }
     }
@@ -2170,10 +2181,14 @@ impl AppState {
     /// asked can be gone by now: the user has been in another session, and the
     /// one on screen has a new panel. The status row tells it then.
     pub(super) fn folder_server_answer(&mut self, answer: ServerAnswer) -> Option<Intent> {
-        let is_awaited = self
-            .folder
-            .as_ref()
-            .is_some_and(|panel| panel.awaits(answer.id));
+        // On the way to another session the panel is still there, but not for
+        // long enough to show anything.
+        let session = self.screen.session.as_ref().map(|session| session.id);
+        let is_awaited = self.switching.is_none()
+            && self
+                .folder
+                .as_ref()
+                .is_some_and(|panel| Some(panel.session) == session && panel.awaits(answer.id));
         let intent = self.folder_entry_done(answer.id, answer.result);
         if !is_awaited || answer.was_lost {
             self.show_outcome(StatusMessage::new(Severity::Info, &answer.told));
@@ -2225,6 +2240,11 @@ impl AppState {
             Err(error) => {
                 let naming = self.focus == Some(Control::FolderName) && self.modal.is_none();
                 let panel = self.folder.as_mut()?;
+                let selected = panel.selected.as_deref();
+                if selected.is_some_and(|selected| panel.tree.index_of(selected).is_none()) {
+                    // It was kept as long as the entry could have a new name.
+                    panel.reselect();
+                }
                 if open
                     && naming
                     && let Some(edit) = panel.edit.as_mut()
@@ -2283,8 +2303,15 @@ impl AppState {
                 }
             }
             Sent::Rename { from } => {
-                // The row of the old name is gone after the next steps.
-                let was_selected = panel.selected.as_deref() == Some(&*from);
+                // The user can have gone to another row meanwhile, also to one in
+                // the renamed folder. That row is gone after the next steps.
+                let selected = match attends || server.is_none() {
+                    true => Some(relative.clone()),
+                    false => panel
+                        .selected
+                        .as_deref()
+                        .and_then(|selected| tree::rebased(selected, &from, &relative)),
+                };
                 panel.tree.renamed(&from, &relative);
                 panel.tree.reveal(&relative);
                 panel.touch();
@@ -2292,8 +2319,8 @@ impl AppState {
                 // A folder still being listed under its old name is asked
                 // for again under the new one.
                 panel.request_wanted();
-                if attends || was_selected || server.is_none() {
-                    panel.select_path(&relative);
+                if let Some(selected) = selected {
+                    panel.select_path(&selected);
                 }
                 if attends {
                     self.focus = Some(Control::FolderTree);
@@ -2310,10 +2337,11 @@ impl AppState {
         intent
     }
 
-    /// The user asks for a change while the one before has no answer. That of a
-    /// server can take long.
+    /// Say what keeps the panel from doing something, when that is a request
+    /// that a server has not answered.
     fn folder_waits(&mut self) {
-        let there = self.folder.as_ref().and_then(|panel| panel.there.as_ref());
+        let waits = self.folder.as_ref().filter(|panel| panel.sent.is_some());
+        let there = waits.and_then(|panel| panel.there.as_ref());
         if let Some(server) = there.map(|there| there.server.name.clone()) {
             self.message(&waiting_for(&server));
         }
@@ -2329,6 +2357,7 @@ impl AppState {
             .as_ref()
             .is_none_or(|panel| panel.sent.is_some())
         {
+            self.folder_waits();
             return;
         }
         let holds_root = self.folder.as_ref().is_some_and(|panel| {
@@ -2524,14 +2553,9 @@ impl AppState {
                 return Some(self.folder_commit());
             }
             Some(Command::Cancel) => {
-                if self
-                    .folder
-                    .as_ref()
-                    .and_then(|panel| panel.edit.as_ref())
-                    .is_some_and(|edit| edit.request.is_none())
-                {
-                    self.folder_cancel_edit();
-                }
+                self.folder_leave_name();
+                // What a server was asked for can not be taken back.
+                self.folder_waits();
                 return Some(None);
             }
             Some(Command::Move(Movement::Left, _)) => Edit::Left,
@@ -2569,6 +2593,7 @@ impl AppState {
             .and_then(|panel| panel.edit.as_mut())
             .filter(|edit| edit.request.is_none())
         else {
+            self.folder_waits();
             return false;
         };
         match field.field.edit(edit) {
@@ -3707,6 +3732,72 @@ mod tests {
         ));
         assert!(draft(&app).is_none());
         assert_eq!(selected(&app), "b.txt", "after a refused request");
+    }
+
+    /// The panel waits for the answer of a server. On the way to another session
+    /// it is still there, but only for a moment: then the answer stands in the
+    /// status row, too.
+    #[test]
+    fn an_answer_on_the_way_to_another_session_is_told() {
+        let root = fixture();
+        let told = "Renamed b.txt to c.txt on web1";
+        for (switches, is_other, is_told) in [
+            (false, false, false),
+            (true, false, true),
+            (false, true, true),
+        ] {
+            let mut app = folder_app(root.path(), None);
+            let panel = app.folder.as_mut().unwrap();
+            panel.there = Some(there());
+            let from = "b.txt".into();
+            panel.sent = Some((7, Sent::Rename { from }));
+            app.switching = switches.then_some(u64::MAX);
+            if is_other {
+                app.screen.session.as_mut().unwrap().id = Id::fresh().unwrap();
+            }
+            let answer = ServerAnswer {
+                id: 7,
+                result: Ok(root.path().join("c.txt")),
+                told: told.into(),
+                was_lost: false,
+            };
+            app.event(crate::editor::Event::FolderEntryOnServer(answer));
+            assert_eq!(app.status.text() == told, is_told, "{switches} {is_other}");
+        }
+    }
+
+    /// Why a server refuses a name stands below the field as long as the user is
+    /// there, and only there.
+    #[test]
+    fn a_refused_name_is_told_once() {
+        let root = fixture();
+        let taken = "new.txt already exists.";
+        for is_there in [true, false] {
+            let mut app = folder_app(root.path(), None);
+            app.folder.as_mut().unwrap().there = Some(there());
+            let (layout, _) = frame(&mut app, 80, 24);
+            app.input(Input::Command(Command::NewFolderFile), &layout);
+            let (layout, _) = frame(&mut app, 80, 24);
+            type_text(&mut app, &layout, "new.txt");
+            let intent = key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+            let Some(Intent::Editor(Action::FolderEntry(request))) = intent else {
+                panic!("expected a create request: {intent:?}");
+            };
+            if !is_there {
+                app.focus = Some(Control::Content);
+            }
+            let answer = ServerAnswer {
+                id: request.id,
+                result: Err(taken.into()),
+                told: taken.into(),
+                was_lost: false,
+            };
+            app.event(crate::editor::Event::FolderEntryOnServer(answer));
+            let edit = app.folder.as_ref().unwrap().edit.as_ref();
+            let below = edit.and_then(|edit| edit.error.as_deref());
+            assert_eq!(below, is_there.then_some(taken));
+            assert_eq!(app.status.text() == taken, !is_there);
+        }
     }
 
     /// The folder session is closed by another window while the context

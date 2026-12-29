@@ -831,15 +831,7 @@ impl Tree {
     /// [`Tree::wanted`] asks for it again under its new name; the caller
     /// requests what it returns.
     pub(crate) fn renamed(&mut self, from: &Path, to: &Path) {
-        let rebase = |path: &PathBuf| {
-            path.strip_prefix(from).ok().map(|rest| {
-                if rest.as_os_str().is_empty() {
-                    to.to_path_buf()
-                } else {
-                    to.join(rest)
-                }
-            })
-        };
+        let rebase = |path: &PathBuf| rebased(path, from, to);
         let move_set = |set: &mut BTreeSet<PathBuf>| {
             *set = set
                 .iter()
@@ -1194,6 +1186,16 @@ pub(crate) fn list_contents(folder: &Path) -> Result<Contents, String> {
         entries,
         stamp: Some(stamp),
         is_cut: false,
+    })
+}
+
+/// Where `path` is after `from` got the name `to`. `None` when it is not
+/// `from` and not in it.
+pub(super) fn rebased(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(from).ok()?;
+    Some(match rest.as_os_str().is_empty() {
+        true => to.to_path_buf(),
+        false => to.join(rest),
     })
 }
 

@@ -1,7 +1,7 @@
 //! Folders of a server: how they are opened, and the panel that shows them.
 
 use super::{dropped::SECOND, *};
-use crate::ssh::files::Step;
+use crate::{recovery::ServerSaves, ssh::files::Step};
 use std::{
     io::{Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
@@ -838,6 +838,134 @@ fn a_late_rename_keeps_its_row_selected() {
     assert_eq!(ede.head().1, "Delete the file z.txt?");
 }
 
+/// A folder is being renamed, and the user has gone to an entry in it.
+#[test]
+fn an_entry_in_a_renamed_folder_stays_selected() {
+    let Some(desk) = Desk::new() else { return };
+    for name in ["docs", "logs"] {
+        fs::create_dir_all(desk.remote.path("site").join(name)).unwrap();
+    }
+    for name in ["logs/one", "logs/two", "notes.txt"] {
+        desk.remote.write(format!("site/{name}"), b"");
+    }
+    let mut ede = desk.start();
+    ede.open_site(&desk);
+    ede.sees_tree(&["> docs", "> logs", "- notes.txt"]);
+    ede.click_row("logs", 2);
+    ede.sees_tree(&["> docs", "v logs", "  - one", "  - two", "- notes.txt"]);
+    ede.click_row("logs", 1);
+    desk.signal(Signal::SIGSTOP);
+    ede.command(Command::RenameFolderEntry);
+    ede.name_it("archive");
+    ede.sees("Waiting for web1…");
+    ede.click_row("two", 1);
+    desk.signal(Signal::SIGCONT);
+    ede.sees_tree(&["v archive", "  - one", "  - two", "> docs", "- notes.txt"]);
+    ede.command(Command::DeleteFolderEntry);
+    ede.sees("[Delete]");
+    assert_eq!(ede.head().1, "Delete the file two?");
+}
+
+/// The answer to a rename is lost, and the folder is listed before ede can ask
+/// what became of it: another ede has the lock for that.
+#[test]
+fn a_lost_rename_keeps_its_row_selected() {
+    let Some(desk) = Desk::new() else { return };
+    let site = desk.remote.path("site");
+    fs::create_dir(&site).unwrap();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        desk.remote.write(format!("site/{name}"), b"");
+    }
+    let mut ede = desk.start();
+    ede.open_site(&desk);
+    ede.sees_tree(&["- a.txt", "- b.txt", "- c.txt"]);
+    // Done by the server, and then not.
+    for (old, new, is_done, tree) in [
+        ("a.txt", "z.txt", true, ["- b.txt", "- c.txt", "- z.txt"]),
+        ("b.txt", "y.txt", false, ["- c.txt", "- x.txt", "- z.txt"]),
+    ] {
+        let files = ede.hold().files().unwrap();
+        let (cut, from) = (files.clone(), site.join(old));
+        let to = site.join(if is_done { new } else { "x.txt" });
+        files.at_each_step(move |step| {
+            if step == Step::Change {
+                fs::rename(&from, &to).unwrap();
+                cut.cut();
+            }
+            Ok(())
+        });
+        ede.connections.pass(Duration::ZERO);
+        ede.click_row(old, 1);
+        ede.command(Command::RenameFolderEntry);
+        ede.name_it(new);
+        ede.sees(&format!("ede checks later whether {old} was"));
+        let profile = desk.root.path().join("state");
+        let lock = ServerSaves::try_hold(Some(&profile)).unwrap().unwrap();
+        ede.sees_after_tries(tree[2]);
+        ede.sees_tree(&tree);
+        drop(lock);
+        let (told, asked) = match is_done {
+            true => ("Renamed a.txt to z.txt on web1", "z.txt"),
+            false => ("neither b.txt nor y.txt exists.", "c.txt"),
+        };
+        ede.sees(told);
+        ede.command(Command::DeleteFolderEntry);
+        ede.sees("[Delete]");
+        assert_eq!(ede.head().1, format!("Delete the file {asked}?"));
+        ede.press(KeyCode::Esc);
+        ede.has_closed();
+        ede.until("not back", |_| ede.away().is_none());
+    }
+}
+
+/// As long as the server does not answer, the panel takes no other change and
+/// says why. All else in it works.
+#[test]
+fn the_panel_can_be_used_while_it_waits() {
+    let Some(desk) = Desk::new() else { return };
+    fs::create_dir_all(desk.remote.path("site/logs")).unwrap();
+    for name in ["a.txt", "notes.txt"] {
+        desk.remote.write(format!("site/{name}"), b"");
+    }
+    let mut ede = desk.start();
+    ede.open_site(&desk);
+    let tree = ["> logs", "- a.txt", "- notes.txt"];
+    ede.sees_tree(&tree);
+    let waits = "Waiting for web1…";
+    let goes_on = |ede: &mut Program| {
+        ede.command(Command::FocusFolderPanel);
+        ede.until("the text stayed", |screen| !screen.contains(waits));
+    };
+    ede.click_row("a.txt", 1);
+    desk.signal(Signal::SIGSTOP);
+    ede.command(Command::NewFolderDirectory);
+    ede.name_it("new");
+    ede.sees(waits);
+    // Nothing can be changed about the name, and what is asked for is asked for.
+    ede.press(KeyCode::Char('x'));
+    assert!(ede.screen().contains(waits), "{}", ede.screen());
+    ede.press(KeyCode::Esc);
+    assert!(ede.screen().contains(waits), "{}", ede.screen());
+    ede.sees_tree(&tree);
+    for button in ["[+File]", "[+Dir]", "[Ren]"] {
+        goes_on(&mut ede);
+        ede.click(button);
+        ede.sees(waits);
+        ede.sees_tree(&tree);
+    }
+    goes_on(&mut ede);
+    let place = ede.place("a.txt");
+    ede.mouse(MouseEventKind::Down(MouseButton::Right), place);
+    ede.sees(waits);
+    assert!(!ede.has_dialog());
+    ede.click_row("notes.txt", 2);
+    ede.until("no tab", |_| ede.lines()[0].contains("notes.txt ×"));
+    desk.signal(Signal::SIGCONT);
+    ede.sees_tree(&["> logs", "v new", "- a.txt", "- notes.txt"]);
+    ede.has_loaded();
+    assert!(!ede.screen().contains(waits), "{}", ede.screen());
+}
+
 /// The server renames an entry, and the connection ends with its answer. What
 /// became of it is told after the reconnect, longer than the news of that.
 #[test]
@@ -916,6 +1044,33 @@ fn an_answer_is_told_after_the_user_was_elsewhere() {
         ede.command(Command::RefreshFolderPanel);
         ede.sees(name);
     }
+
+    // The connection ends while the user is elsewhere.
+    let files = ede.hold().files().unwrap();
+    let cut = files.clone();
+    let (go, going) = mpsc::channel::<()>();
+    let going = Mutex::new(going);
+    files.at_each_step(move |step| {
+        if step == Step::Change {
+            let _ = going.lock().unwrap().recv();
+            cut.cut();
+        }
+        Ok(())
+    });
+    ede.click_row("other.txt", 1);
+    ede.command(Command::RenameFolderEntry);
+    ede.name_it("third.txt");
+    ede.command(Command::Sessions);
+    ede.sees("default");
+    ede.sees(there);
+    ede.press(KeyCode::Up);
+    ede.press(KeyCode::Enter);
+    ede.has_closed();
+    ede.until("not gone", |_| !ede.lines()[0].contains(there));
+    ede.connections.pass(Duration::ZERO);
+    go.send(()).unwrap();
+    ede.sees("Connection to web1 lost. ede checks later whether other.txt was");
+    ede.sees_after_tries("other.txt was not renamed");
 }
 
 /// The server does not answer to a confirmed Delete: the user can leave the
