@@ -28,12 +28,15 @@ const LATE: u8 = 5;
 /// text now.
 const REPLACED: &str = "File replaced while not connected";
 
-/// A file that took the place of the one that is being read.
+/// What is at the path now, which can be another file than the one that is
+/// being read.
 struct Next {
     file: Opened,
-    /// How often the old one has grown since.
+    /// How often the one that is being read has grown since.
     late: u8,
-    /// Whether the old one is read to its end now.
+    /// Whether the two have to be compared, once that one is read to its end.
+    is_doubted: bool,
+    /// Whether this is what is read then.
     is_due: bool,
 }
 
@@ -140,13 +143,17 @@ impl Follower {
                 Ok(None) => {}
                 Err(files::Error::Stopped) => return Err(Error::Cancelled),
                 Err(files::Error::Gone) => {
+                    // Without an open file, the reason was told already.
+                    if had_file {
+                        self.gap = REPLACED;
+                    }
                     self.leave();
                     let name = &self.hold.server().name;
                     return Ok(Read::Away(format!("waiting for {name}")));
                 }
                 // Such as a file system of the server that went away.
                 Err(error) => {
-                    if had_file {
+                    if had_file && self.file.is_none() {
                         self.gap = GAP;
                     }
                     self.next = None;
@@ -184,21 +191,18 @@ impl Follower {
                 None
             }
         };
-        let Some(file) = self.file.take() else {
-            return Ok(None);
-        };
         let reason = match reason {
-            None => self.read_on(&file, stop)?,
+            None => self.read_on(stop)?,
             reason => reason,
         };
-        if let Some(reason) = reason {
+        if reason.is_some() {
             // What is there now is read from its start.
             let next = self.next.take().map(|next| next.file);
-            self.begin(next.unwrap_or(file));
-            return Ok(Some(reason));
+            if let Some(file) = next.or_else(|| self.file.take()) {
+                self.begin(file);
+            }
         }
-        self.file = Some(file);
-        Ok(None)
+        Ok(reason)
     }
 
     /// Open what is at the path now, after there was no open file. The text is
@@ -232,15 +236,17 @@ impl Follower {
         }
         let has_changed = differ(&seen, &self.seen);
         // The times of a server are in whole seconds: a change can come after
-        // the look at a file and have the same time. So it is compared once more
-        // when it stands still.
-        self.is_doubted |= has_changed || self.has_changed;
+        // the look at a file and have the same time. So everything is compared
+        // once more when it stands still.
+        let is_still = self.has_changed && !has_changed;
+        self.is_doubted |= has_changed || is_still;
         self.has_changed = has_changed;
         self.seen = seen;
         self.end = end;
         if let Some(next) = &mut self.next {
             // Whoever writes the file goes over to the new one a little later.
             next.late += u8::from(has_changed);
+            next.is_doubted = true;
             next.is_due = !has_changed || next.late >= LATE;
             return Ok(None);
         }
@@ -254,53 +260,74 @@ impl Follower {
         };
         self.warning = None;
         // On a file that is being written, the two differ now and then.
-        if !differ(&seen, &there) {
+        if !differ(&seen, &there) && !is_still {
             return Ok(None);
         }
-        let opened = match files.open(&self.path, stop) {
+        // They are not compared yet. The open one can have text that ede has not
+        // read, which would be lost with it. And of an empty one there is
+        // nothing to compare.
+        match files.open(&self.path, stop) {
             Err(error @ (files::Error::Gone | files::Error::Stopped)) => return Err(error),
-            Err(error) => {
-                self.warning = Some(unavailable(&error));
-                return Ok(None);
+            Err(error) => self.warning = Some(unavailable(&error)),
+            Ok(file) => {
+                self.next = Some(Next {
+                    file,
+                    late: 0,
+                    is_doubted: false,
+                    is_due: false,
+                });
             }
-            Ok(opened) => opened,
-        };
-        let seen = opened.attributes(stop)?;
-        if continues(&opened, self.place, &self.witness, stop)? {
-            self.go_over(opened, seen);
-        } else {
-            self.next = Some(Next {
-                file: opened,
-                late: 0,
-                is_due: false,
-            });
         }
         Ok(None)
     }
 
     /// Read the next round. The text is why the file has to be read from its
     /// start.
-    fn read_on(&mut self, file: &Opened, stop: Stop) -> Result<Option<&'static str>, files::Error> {
+    fn read_on(&mut self, stop: Stop) -> Result<Option<&'static str>, files::Error> {
+        // An error drops this one, too.
+        let Some(file) = self.file.take() else {
+            return Ok(None);
+        };
         let length = (self.end - self.place).min(ROUND);
-        if length > 0 || self.is_doubted {
+        let is_read = length == 0 && !self.is_doubted;
+        let mut is_same = true;
+        if !is_read {
             let before = self.witness.bytes();
             let (data, witness) = file.read(self.place, length as usize, before.len(), stop)?;
-            if witness != before {
-                return Ok(Some(TRUNCATED));
+            is_same = witness == before;
+            if is_same {
+                self.is_doubted = false;
+                if data.is_empty() {
+                    // It has become shorter. The next look tells more.
+                    self.end = self.place;
+                }
+                self.place += data.len() as u64;
+                self.witness.add(&data);
+                self.read = data;
+                self.taken = 0;
             }
-            self.is_doubted = false;
-            if data.is_empty() {
-                // It has become shorter. The next look tells more.
-                self.end = self.place;
-            }
-            self.place += data.len() as u64;
-            self.witness.add(&data);
-            self.read = data;
-            self.taken = 0;
-        } else if self.next.as_ref().is_some_and(|next| next.is_due) {
-            return Ok(Some(ROTATED));
         }
-        Ok(None)
+        self.file = Some(file);
+        if !is_same {
+            return Ok(Some(TRUNCATED));
+        }
+        if !is_read {
+            return Ok(None);
+        }
+        // Now the open one has nothing that the other one would not have, if
+        // they are the same.
+        let Some(mut next) = self.next.take_if(|next| next.is_doubted) else {
+            return Ok(None);
+        };
+        let seen = next.file.attributes(stop)?;
+        if continues(&next.file, self.place, &self.witness, stop)? {
+            self.go_over(next.file, seen);
+            return Ok(None);
+        }
+        let is_due = next.is_due;
+        next.is_doubted = is_due;
+        self.next = Some(next);
+        Ok(is_due.then_some(ROTATED))
     }
 
     /// Read `file` from its start.
@@ -318,7 +345,8 @@ impl Follower {
 
     /// Go on in `file`, which has what was read so far.
     fn go_over(&mut self, file: Opened, seen: Attributes) {
-        self.end = seen.size.unwrap_or(self.place);
+        // It can have been written after it was asked for its size.
+        self.end = seen.size.unwrap_or(0).max(self.place);
         self.file = Some(file);
         self.seen = seen;
         self.next = None;
@@ -326,10 +354,7 @@ impl Follower {
 
     /// The connection to the server is gone, and the open files with it.
     fn leave(&mut self) {
-        // Without an open file, the reason was told already.
-        if self.file.take().is_some() {
-            self.gap = REPLACED;
-        }
+        self.file = None;
         self.next = None;
         self.look_at = Instant::now();
     }
@@ -600,6 +625,80 @@ mod tests {
         assert_eq!(log.said, Some(Read::Idle(Some(warning.into()))));
     }
 
+    /// Reads until there was nothing more for some looks.
+    fn all_of(log: &mut Log) -> String {
+        let end = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < end {
+            log.connections.poll();
+            log.read();
+            thread::sleep(Duration::from_millis(1));
+        }
+        String::from_utf8_lossy(&log.text).into_owned()
+    }
+
+    /// What comes between two looks: the file gets more, and another one takes
+    /// its place. Nothing of the first is lost, however little ede knew of it.
+    #[test]
+    fn what_a_file_got_before_it_was_replaced_is_read() {
+        let head = "time,level,text\n";
+        for (known, more, new) in [
+            ("", "old 1\nold 2\n", "new\n"),
+            (head, "1,old\n", "time,level,text\n2,newer\n"),
+            (head, "1,old\n", head),
+        ] {
+            let Some(mut log) = Log::new(known.as_bytes()) else {
+                return;
+            };
+            assert_eq!(all_of(&mut log), known);
+            log.follower.look_at += Duration::from_secs(1000);
+            let (path, old) = (log.remote.path("app.log"), log.remote.path("app.log.1"));
+            log.append(more);
+            fs::rename(&path, &old).unwrap();
+            log.remote.write("app.log", new.as_bytes());
+            log.follower.look_at = Instant::now();
+            assert_eq!(all_of(&mut log), [known, more, new].concat());
+            assert_eq!(log.reasons, [ROTATED], "{known:?}");
+        }
+    }
+
+    /// The new file has its turn, too, when the next one is there before ede has
+    /// left the old one.
+    #[test]
+    fn a_file_between_two_others_is_read() {
+        let Some(mut log) = Log::new(b"a\n") else {
+            return;
+        };
+        assert_eq!(all_of(&mut log), "a\n");
+        let path = log.remote.path("app.log");
+        fs::rename(&path, log.remote.path("app.log.1")).unwrap();
+        log.remote.write("app.log", b"b 1\n");
+        log.until("no next", |log| log.follower.next.is_some());
+        log.append("b 2\n");
+        fs::rename(&path, log.remote.path("app.log.2")).unwrap();
+        log.remote.write("app.log", b"c\n");
+        assert_eq!(all_of(&mut log), "a\nb 1\nb 2\nc\n");
+        assert_eq!(log.reasons, [ROTATED; 2]);
+    }
+
+    /// The server tells whole seconds. A file of the same length can take the
+    /// place in the second in which ede has looked.
+    #[test]
+    fn a_new_file_with_the_same_length_and_time_is_noticed() {
+        let Some(mut log) = Log::new(b"state: one\n") else {
+            return;
+        };
+        log.follower.interval = INTERVAL;
+        log.until("not read", |log| log.text == b"state: one\n");
+        let path = log.remote.path("app.log");
+        let changed = fs::metadata(&path).unwrap().modified().unwrap();
+        let new = log.remote.write("new", b"state: two\n");
+        let file = File::options().write(true).open(&new).unwrap();
+        file.set_modified(changed).unwrap();
+        fs::rename(&new, &path).unwrap();
+        log.until("not noticed", |log| log.text == b"state: one\nstate: two\n");
+        assert_eq!(log.reasons, [ROTATED]);
+    }
+
     /// Whoever never goes over to the new file does not hold ede at the old one.
     #[test]
     fn a_new_file_is_followed_after_a_while() {
@@ -733,6 +832,62 @@ mod tests {
         log.until("not all of it", |log| log.text.len() >= text.len());
         assert!(log.text == text.as_bytes());
         assert_eq!(log.reasons[2..], [TRUNCATED]);
+    }
+
+    /// An error of the server that was long ago says nothing about a drop, which
+    /// can come in the middle of a request.
+    #[test]
+    fn a_drop_is_told_from_an_older_error() {
+        let Some(mut log) = Log::new(b"one\n") else {
+            return;
+        };
+        log.gives("one\n");
+        let looks = AtomicUsize::new(0);
+        log.files().at_each_step(move |step| {
+            match step == Step::LookAgain && looks.fetch_add(1, Ordering::AcqRel) == 0 {
+                true => Err(files::Error::Refused("Failure".into())),
+                false => Ok(()),
+            }
+        });
+        log.until("no error", |log| {
+            matches!(log.said, Some(Read::Idle(Some(_))))
+        });
+        log.append("two\n");
+        log.gives("one\ntwo\n");
+        let files = log.files();
+        log.files().at_each_step(move |step| {
+            if step == Step::LookAgain {
+                files.cut();
+            }
+            Ok(())
+        });
+        log.until("not lost", |log| log.said == Some(waits()));
+        fs::remove_file(log.remote.path("app.log")).unwrap();
+        log.remote.write("app.log", b"a new file\n");
+        log.come_back();
+        log.gives("one\ntwo\na new file\n");
+        assert_eq!(log.reasons, [REPLACED]);
+    }
+
+    /// The file is written between the question for its size and the comparison.
+    #[test]
+    fn a_file_that_grows_while_it_is_compared_is_the_same() {
+        let Some(mut log) = Log::new(b"one\n") else {
+            return;
+        };
+        log.gives("one\n");
+        log.lose();
+        let path = log.remote.path("app.log");
+        fs::write(&path, "").unwrap();
+        log.come_back();
+        log.files().at_each_step(move |step| {
+            if step == Step::Read {
+                fs::write(&path, "one\ntwo\n").unwrap();
+            }
+            Ok(())
+        });
+        log.gives("one\ntwo\n");
+        assert_eq!(log.reasons, [""; 0]);
     }
 
     /// What can not be followed is said at once, and without a connection it is
