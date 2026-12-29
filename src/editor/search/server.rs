@@ -54,6 +54,10 @@ const COLLECT: Duration = Duration::from_millis(250);
 const FOLDERS: usize = 16;
 /// The most that the names of the picked files can have together.
 const NAME_BYTES: usize = 8 << 20;
+
+/// The files that the server picked, in tree order, and the limit that ended
+/// the list.
+type Names = (Vec<PathBuf>, Option<Limit>);
 /// A longer path is not followed: no server opens it.
 const PATH_BYTES: usize = 4096;
 /// How often a file is read that changes meanwhile.
@@ -238,10 +242,7 @@ impl Far {
     }
 
     /// Have the server pick the files, in tree order. Nothing when it can not.
-    fn pick(
-        &mut self,
-        stop: files::Stop,
-    ) -> Result<Option<(Vec<PathBuf>, Option<Limit>)>, files::Error> {
+    fn pick(&mut self, stop: files::Stop) -> Result<Option<Names>, files::Error> {
         let commands = self.files.commands();
         let Some(tools) = commands.tools(stop)? else {
             return Ok(None);
@@ -480,7 +481,7 @@ impl Far {
     /// Walk the folder in tree order and search every file.
     fn walk(&mut self, stop: files::Stop) -> Result<(), files::Error> {
         let root = (PathBuf::new(), self.root.clone());
-        let mut listed = self.list(&[root.1.clone()], stop)?;
+        let mut listed = self.list(std::slice::from_ref(&root.1), stop)?;
         let listed = listed.remove(0)?;
         let mut walked = HashSet::from([root.1.clone()]);
         let mut stack = vec![Level::new(root, listed)];
@@ -493,10 +494,10 @@ impl Far {
                 return Err(files::Error::Stopped);
             }
             let is_long = since.elapsed() >= COLLECT && !waiting.is_empty();
-            if waiting.len() >= TOGETHER || is_long {
-                if !self.examine(std::mem::take(&mut waiting), stop)? {
-                    return Ok(());
-                }
+            if (waiting.len() >= TOGETHER || is_long)
+                && !self.examine(std::mem::take(&mut waiting), stop)?
+            {
+                return Ok(());
             }
             if waiting.is_empty() {
                 since = Instant::now();
