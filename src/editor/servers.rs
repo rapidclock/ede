@@ -787,13 +787,7 @@ impl Coordinator {
             return Err(error);
         }
         let made = self.session_scope().map(|session| Made { session, before });
-        self.follow_in(source, made)?;
-        self.event(Event::Notice(format!(
-            "Following {} in a new Session on {}",
-            session::path_label(path),
-            server.name
-        )));
-        Ok(())
+        self.follow_in(source, made)
     }
 
     /// Follow a file in the session on screen, which was `made` for it, or was

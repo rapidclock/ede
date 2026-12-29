@@ -483,6 +483,7 @@ impl Program {
 
 mod dropped;
 mod folders;
+mod following;
 mod search;
 
 /// C18: step 1, as it is drawn, and what the keys do in it.
