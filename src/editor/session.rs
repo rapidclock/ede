@@ -208,6 +208,9 @@ pub(super) struct TabState {
     /// The kept edits that this window has in its own text: it has brought them
     /// back, or has stored them. The row of the tab has one of them at most.
     pub(super) own_kept: Vec<KeptId>,
+    /// The kept edits on the row that this window could not read. They stay there
+    /// until the user keeps newer ones.
+    pub(super) unreadable_kept: Option<KeptId>,
     /// Those are saved or discarded, and the row may still have them.
     pub(super) kept_is_over: bool,
     /// While no tab is shown, the status text that says so. Any other message

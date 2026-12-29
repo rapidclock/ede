@@ -660,6 +660,15 @@ fn damaged_edits_stay_in_the_profile() {
         assert_eq!(setup.stored(), stored);
         window.close();
     }
+
+    // Newer ones are worth more than what nobody can read.
+    let mut window = setup.next_window();
+    window.connect();
+    window.lose(&setup);
+    window.insert("newer ");
+    assert_eq!(window.keep(), Ok(()));
+    assert_eq!(setup.stored(), ["newer one\n", "one\n"]);
+    window.close();
 }
 
 /// C15: two windows bring the same edits back. The first save ends them, and

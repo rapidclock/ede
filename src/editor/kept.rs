@@ -222,7 +222,9 @@ impl Coordinator {
     fn publish_kept(&mut self, id: TabId, edits: KeptCheckpoint) -> io::Result<()> {
         let closed = || io::Error::other("the tab is closed");
         let at = self.kept_authority(id).ok_or_else(closed)?;
-        let own = self.state(id).ok_or_else(closed)?.own_kept.clone();
+        let state = self.state(id).ok_or_else(closed)?;
+        let own = state.own_kept.iter().chain(&state.unreadable_kept);
+        let own = own.copied().collect();
         let profile = self.shared.as_ref().ok_or_else(closed)?.profile();
         let kept = edits.id();
         let change = TabChange::Keep {
@@ -235,6 +237,7 @@ impl Coordinator {
         if let Some(state) = self.state_mut(id) {
             if made.is_ok() {
                 state.own_kept.clear();
+                state.unreadable_kept = None;
             }
             state.own_kept.push(kept);
             state.kept_is_over = false;
@@ -362,6 +365,7 @@ impl Coordinator {
         };
         state.loaded_message = Some(text);
         if *outcome == Restored::Damaged {
+            state.unreadable_kept = kept;
             return;
         }
         state.own_kept = kept.into_iter().collect();
