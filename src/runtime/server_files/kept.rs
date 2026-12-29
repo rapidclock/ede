@@ -698,7 +698,7 @@ fn a_warning_without_overwrite() {
             "app.conf on web1 could not be read: ",
             Some(|conf, _| {
                 fs::write(conf, "closed\n").unwrap();
-                fs::set_permissions(conf, fs::Permissions::from_mode(0)).unwrap();
+                fs::set_permissions(conf, fs::Permissions::from_mode(0o0)).unwrap();
             }),
         ));
     }

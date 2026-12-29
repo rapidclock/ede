@@ -173,7 +173,6 @@ impl Coordinator {
     }
 
     /// Write the texts of tab `id` on a thread of its own.
-    #[expect(clippy::type_complexity, reason = "taken apart at once")]
     fn spawn_keeping(
         &mut self,
         id: TabId,

@@ -202,6 +202,10 @@ pub(super) enum NewMembership {
 /// that ede saves without a word, like where the carets are.
 const NOT_KEPT: &str = "The disk did not keep the last change to tabs or sessions";
 
+/// The sessions that are on servers, and the generation of the catalog that says
+/// so.
+type OnServers = (Vec<(Id, Server)>, Option<u64>);
+
 /// One background refresh of the catalog.
 struct Observation {
     /// The viewed session when the catalog changed since the last observation.
@@ -209,10 +213,9 @@ struct Observation {
     /// Parked sessions that no longer exist, and the current rows of their
     /// local tabs. Only checked when the catalog changed.
     departed: (Vec<Id>, Vec<CatalogTab>),
-    /// The sessions that are on servers, and the generation of the catalog that
-    /// says so. Only read when that is another one than the last time, and
-    /// this window uses a server.
-    servers: Option<(Vec<(Id, Server)>, Option<u64>)>,
+    /// Only read when the catalog is another one than the last time, and this
+    /// window uses a server.
+    servers: Option<OnServers>,
 }
 
 /// The startup refusal for a recovery profile. It names the root, since
