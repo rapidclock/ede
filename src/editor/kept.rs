@@ -182,17 +182,10 @@ impl Coordinator {
 
     pub(super) fn start_keeping(&mut self, after: After, id: TabId, sequence: u64) {
         self.stop_keeping();
-        match self.spawn_keeping(id) {
-            Ok((text, cancel, worker)) => {
-                self.keeping = Some(Keeping {
-                    after,
-                    sequence,
-                    tab: id,
-                    text,
-                    waited: self.take_waiting_saves(id),
-                    cancel,
-                    worker: Some(worker),
-                });
+        match self.store_edits(after, id, sequence) {
+            Ok(mut keeping) => {
+                keeping.waited = self.take_waiting_saves(id);
+                self.keeping = Some(keeping);
             }
             Err(error) => self.event(Event::NotKept(sequence, after, error.to_string())),
         }
@@ -214,17 +207,7 @@ impl Coordinator {
     }
 
     /// Write the texts of tab `id` on a thread of its own.
-    fn spawn_keeping(
-        &mut self,
-        id: TabId,
-    ) -> Result<
-        (
-            (DocumentId, document::Revision),
-            Cancellation,
-            JoinHandle<io::Result<KeptCheckpoint>>,
-        ),
-        Error,
-    > {
+    fn store_edits(&mut self, after: After, id: TabId, sequence: u64) -> Result<Keeping, Error> {
         let document = self.state(id).and_then(|state| state.screen.document);
         let document = document.ok_or(Error::Busy)?;
         self.need_document(document)?;
@@ -242,7 +225,15 @@ impl Coordinator {
         let token = cancel.clone();
         let thread = thread::Builder::new().name("ede-keep".into());
         let worker = thread.spawn(move || writer.prepare_kept(*edits, &token))?;
-        Ok((text, cancel, worker))
+        Ok(Keeping {
+            after,
+            sequence,
+            tab: id,
+            text,
+            waited: Vec::new(),
+            cancel,
+            worker: Some(worker),
+        })
     }
 
     /// Put texts that are stored on their row, and go on with the quit.
