@@ -521,5 +521,10 @@ mod tests {
         tree.shell.fixture.program("programs/find", find);
         let part = Picked::Part { unread: 1 };
         assert_eq!(tree.pick(tools, "x", true), (vec!["a".into()], part));
+        // One that has only met something that it may not read goes on.
+        let find = find.replace("kill $$", "exit 1");
+        tree.shell.fixture.program("programs/find", &find);
+        let all = Picked::All { unread: 1 };
+        assert_eq!(tree.pick(tools, "x", true), (vec!["a".into()], all));
     }
 }

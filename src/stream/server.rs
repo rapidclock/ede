@@ -24,7 +24,8 @@ const ROUND: u64 = 1 << 20;
 /// How often a file that got another name may still have grown, until ede goes
 /// over to the new one.
 const LATE: u8 = 5;
-/// What a file is not, whose path leads to something else now.
+/// Why a file is read from its start after a drop: its path leads to another
+/// text now.
 const REPLACED: &str = "File replaced while not connected";
 
 /// A file that took the place of the one that is being read.
@@ -79,18 +80,14 @@ fn size(attributes: &Attributes) -> Result<u64, files::Error> {
     attributes.size.ok_or_else(unknown)
 }
 
-/// Whether `file`, of which the server says `seen`, has `witness` in front of
-/// `place`.
+/// Whether `file` has `witness` in front of `place`, which one that is shorter
+/// has not.
 fn continues(
     file: &Opened,
-    seen: &Attributes,
     place: u64,
     witness: &Witness,
     stop: Stop,
 ) -> Result<bool, files::Error> {
-    if size(seen)? < place {
-        return Ok(false);
-    }
     let witness = witness.bytes();
     Ok(witness.is_empty() || file.read(place, 0, witness.len(), stop)?.1 == witness)
 }
@@ -171,12 +168,10 @@ impl Follower {
     /// next is another file.
     fn go_on(&mut self, stop: Stop) -> Result<Option<&'static str>, files::Error> {
         let files = self.hold.files().ok_or(files::Error::Gone)?;
-        if let Some(file) = &self.file
-            && !file.files().is_same(&files)
-        {
-            self.leave();
-        }
-        let is_time = Instant::now() >= self.look_at;
+        // What the old one still gets once ede is about to leave it is not
+        // looked for. It could go on growing.
+        let is_leaving = self.next.as_ref().is_some_and(|next| next.is_due);
+        let is_time = !is_leaving && Instant::now() >= self.look_at;
         if is_time {
             self.look_at = Instant::now() + self.interval;
         }
@@ -216,7 +211,7 @@ impl Follower {
         let file = files.open(&self.path, stop)?;
         let seen = file.attributes(stop)?;
         self.warning = None;
-        let is_same = continues(&file, &seen, self.place, &self.witness, stop)?;
+        let is_same = continues(&file, self.place, &self.witness, stop)?;
         self.go_over(file, seen);
         Ok((!is_same).then_some(self.gap))
     }
@@ -271,7 +266,7 @@ impl Follower {
             Ok(opened) => opened,
         };
         let seen = opened.attributes(stop)?;
-        if continues(&opened, &seen, self.place, &self.witness, stop)? {
+        if continues(&opened, self.place, &self.witness, stop)? {
             self.go_over(opened, seen);
         } else {
             self.next = Some(Next {
@@ -615,17 +610,24 @@ mod tests {
         let (path, old) = (log.remote.path("app.log"), log.remote.path("app.log.1"));
         fs::rename(&path, &old).unwrap();
         log.remote.write("app.log", b"new\n");
-        // Each look finds more.
+        let looks = Arc::new(AtomicUsize::new(0));
+        let counted = looks.clone();
         log.files().at_each_step(move |step| {
-            if step == Step::LookAgain {
-                append(&old, "more\n");
-            }
+            counted.fetch_add(usize::from(step == Step::LookAgain), Ordering::AcqRel);
             Ok(())
         });
-        log.until("still at the old one", |log| log.text.ends_with(b"new\n"));
+        // There is a look at each round, and it finds more than the one before.
+        log.follower.interval = Duration::ZERO;
+        let until = deadline();
+        while log.reasons.is_empty() {
+            assert!(Instant::now() < until, "still at the old one");
+            append(&old, "more\n");
+            log.read();
+        }
         assert_eq!(log.reasons, [ROTATED]);
-        let lines = log.text.split(|byte| *byte == b'\n').count();
-        assert!((6..12).contains(&lines), "{lines}");
+        let looks = looks.load(Ordering::Acquire);
+        assert_eq!(looks, 1 + usize::from(LATE), "looks at the old one");
+        log.until("not the new one", |log| log.text.ends_with(b"more\nnew\n"));
     }
 
     /// C12: a file that is being written differs from one question to the next,

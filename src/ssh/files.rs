@@ -1001,11 +1001,6 @@ impl Files {
 }
 
 impl Opened {
-    /// The files that this one is of.
-    pub(crate) fn files(&self) -> &Files {
-        &self.files
-    }
-
     /// Where the path led to when the file was opened.
     pub(crate) fn real(&self) -> &Path {
         &self.real
