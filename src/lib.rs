@@ -162,6 +162,8 @@ pub fn run_launch_with_config(
     let folder = startup_folder(&paths, follow.as_deref(), terminal_input)?;
     terminal::validate_output()?;
     let (terminal, source) = if terminal_input {
+        // One on a server is among the files of that server.
+        let follow = follow.filter(|_| startup.on_server.is_none());
         (UnixTerminal::default(), follow.map(stream::Source::Follow))
     } else {
         let kind = SFlag::from_bits_truncate(fstat(&stdin).map_err(io::Error::from)?.st_mode)
@@ -268,18 +270,19 @@ fn split_startup(
     terminal_input: bool,
 ) -> Result<stream::Startup, Failure> {
     let refuse = |message: String| Failure { message, code: 2 };
-    if follow.is_some_and(|path| address::is_address(path.as_os_str())) {
-        let message = "following a file on a server comes in a later version";
-        return Err(refuse(message.into()));
-    }
     let mut startup = stream::Startup::default();
-    for argument in arguments {
+    let followed = follow.filter(|path| address::is_address(path.as_os_str()));
+    let follows = followed.is_some();
+    for argument in followed
+        .into_iter()
+        .chain(arguments.iter().map(|path| &**path))
+    {
         if is_url_argument(argument.as_os_str()) {
             startup.urls.push(argument.to_string_lossy().into_owned());
             continue;
         }
         if !address::is_address(argument.as_os_str()) {
-            startup.paths.push(argument.clone());
+            startup.paths.push(argument.to_owned());
             continue;
         }
         let mut address = address::parse(argument.as_os_str()).map_err(refuse)?;
@@ -291,6 +294,7 @@ fn split_startup(
                     address,
                     paths: vec![path],
                     no_folder: None,
+                    follows,
                 });
             }
             Some(on_server) if on_server.address == address => on_server.paths.push(path),
@@ -319,7 +323,7 @@ fn split_startup(
             Some(ONE_FOLDER)
         } else if arguments.len() > 1 {
             Some(FOLDER_AND_FILES)
-        } else if !terminal_input {
+        } else if follows || !terminal_input {
             Some(FOLDER_AND_INPUT)
         } else {
             None
@@ -547,9 +551,24 @@ mod tests {
                 }
             }
         }
-        let follow = split_startup(&[], Some(Path::new("ssh://web1/log")), true).err();
-        let expected = "following a file on a server comes in a later version";
-        assert_eq!(follow.unwrap().message, expected);
+        // Following takes one file, which only the server can tell from a folder.
+        let follow = |address: &str| split_startup(&[], Some(Path::new(address)), true);
+        let on_server = follow("ssh://web1/log").unwrap().on_server.unwrap();
+        assert_eq!(on_server.paths, [PathBuf::from("/log")]);
+        assert_eq!(on_server.no_folder, Some(FOLDER_AND_INPUT));
+        assert!(on_server.follows);
+        assert!(
+            !split(&["ssh://web1/log"])
+                .unwrap()
+                .on_server
+                .unwrap()
+                .follows
+        );
+        for folder in ["ssh://web1", "ssh://web1/log/"] {
+            let refused = follow(folder).err().unwrap();
+            assert_eq!((&*refused.message, refused.code), (FOLDER_AND_INPUT, 2));
+        }
+        assert!(follow("app.log").unwrap().on_server.is_none());
     }
 
     /// Force restoration failures to verify diagnostics preserve the primary cause and exit code.

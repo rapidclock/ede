@@ -244,6 +244,7 @@ impl SaveTask {
                 cancel,
                 profile,
                 was_cut: self.was_cut,
+                excluded: &self.excluded,
             }
             .run(target, expected, committed);
         }

@@ -208,6 +208,7 @@ impl Window {
             address: address::parse("ssh://web1/x".as_ref()).unwrap(),
             paths: paths.iter().map(|path| path.to_path_buf()).collect(),
             no_folder: (paths.len() > 1).then_some("not with files"),
+            follows: false,
         };
         self.local.start_on_server(files).unwrap();
     }

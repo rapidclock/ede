@@ -17,7 +17,7 @@ use super::{
 };
 use nix::poll::PollFlags;
 use std::{
-    io::{self, Read},
+    io,
     os::fd::AsFd,
     process::Stdio,
     sync::Arc,
@@ -36,6 +36,8 @@ const SEND: Duration = Duration::from_secs(10);
 const TICK: Duration = Duration::from_millis(20);
 /// The most that is kept of a command's output.
 const OUTPUT: usize = 1024 * 1024;
+/// The most that is kept of a line of the error output.
+const LINE: usize = 8 * 1024;
 
 /// `text` as one word for `sh`, whatever it holds.
 pub(crate) fn quoted(text: &str) -> String {
@@ -64,19 +66,29 @@ pub(crate) fn quoted_bytes(text: &[u8]) -> Vec<u8> {
 fn script(mark: &str, command: &[u8]) -> Vec<u8> {
     // The braces make `sh` read all of it before it runs any of it. `cat`
     // waits until the input closes. `ps` names the programs that the command
-    // started itself, which is stopped so that it starts no other one
-    // meanwhile. The command starts before there is a copy of the input:
-    // the `sh` of macOS, bash 3.2, crashes when it has to close such a copy.
+    // started, and then those that these started, and so on. Each is stopped
+    // before that, so that it starts no other one meanwhile. The command itself
+    // goes on last: once it has ended, the script ends all of this, and what
+    // was still stopped would stay.
+    // `echo` puts the numbers from the lines of `ps` in one line. The `ps` of
+    // BusyBox knows no `-A`, and lists all programs without it.
+    // The command starts before there is a copy of the input: the `sh` of
+    // macOS, bash 3.2, crashes when it has to close such a copy.
     let start = format!("{{\nprintf '%s\\n' {mark}\n");
     let end = r#" </dev/null &
 p=$!
 exec 3<&0
 ( cat <&3 >/dev/null 2>&1
-  kill -s STOP "$p" 2>/dev/null
-  c=$(ps -A -o pid= -o ppid= 2>/dev/null |
-      awk -v p="$p" '$2 == p { print $1 }')
-  kill "$p" $c 2>/dev/null
-  kill -s CONT "$p" 2>/dev/null ) &
+  a= n=$p
+  while [ -n "$n" ]; do
+    kill -s STOP $n
+    a="$n $a"
+    n=$({ ps -A -o pid= -o ppid= || ps -o pid,ppid; } |
+        awk -v p=" $n " 'index(p, " " $2 " ") { print $1 }')
+    n=$(echo $n)
+  done
+  kill $a
+  kill -s CONT $a ) 2>/dev/null &
 w=$!
 wait "$p"; s=$?
 kill "$w" 2>/dev/null
@@ -96,6 +108,29 @@ pub(crate) enum Ran {
     NoAnswer(Option<i32>),
     /// It was not wanted any more, or the connection ended.
     Stopped,
+}
+
+/// How a command ended whose output was taken while it ran.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Heard {
+    /// By itself, with this exit status. `complaints` is how many lines of
+    /// its error output the caller counts.
+    Done { status: i32, complaints: u64 },
+    /// As [`Ran::NoAnswer`].
+    NoAnswer(Option<i32>),
+    /// As [`Ran::Stopped`].
+    Stopped,
+    /// The caller had enough of the output, and the command was ended.
+    Enough,
+}
+
+/// Whoever takes the output of a command while it runs.
+pub(crate) struct Listener<'a> {
+    /// Gets each piece of the output. False ends the command.
+    pub(crate) take: &'a mut dyn FnMut(&[u8]) -> bool,
+    /// Whether a line of the error output counts as a complaint. Other lines
+    /// there can be those of `ssh` or of the user's shell.
+    pub(crate) is_complaint: &'a dyn Fn(&[u8]) -> bool,
 }
 
 /// Whether a login allows commands.
@@ -127,9 +162,14 @@ impl Commands {
     /// the connection, and answers at once afterwards. Nothing when the
     /// connection ended before that.
     pub(crate) fn are_allowed(&self) -> Option<Allowed> {
+        self.are_allowed_until(&|| false)
+    }
+
+    /// The same for somebody who can stop waiting, and gets nothing then.
+    pub(super) fn are_allowed_until(&self, stop: &dyn Fn() -> bool) -> Option<Allowed> {
         let known = &self.0.allowed;
         if known.get().is_none() {
-            let allowed = match self.run_shortly("echo", SHORTLY, &|| false) {
+            let allowed = match self.run_shortly("echo", SHORTLY, stop) {
                 Ok(Ran::Done { status: 0, .. }) => Allowed::Yes,
                 // A shell that can not even do this is of no use.
                 Ok(Ran::Done { .. }) => Allowed::NoAnswer,
@@ -151,70 +191,108 @@ impl Commands {
         command: impl AsRef<[u8]>,
         stop: &dyn Fn() -> bool,
     ) -> io::Result<Ran> {
+        let mut output = Vec::new();
+        let mut listener = Listener {
+            take: &mut |bytes| {
+                let room = OUTPUT.saturating_sub(output.len());
+                output.extend_from_slice(&bytes[..bytes.len().min(room)]);
+                true
+            },
+            is_complaint: &|_| false,
+        };
+        Ok(match self.listen(command, &mut listener, stop)? {
+            Heard::Done { status, .. } => Ran::Done { status, output },
+            Heard::NoAnswer(status) => Ran::NoAnswer(status),
+            // It never has enough.
+            Heard::Stopped | Heard::Enough => Ran::Stopped,
+        })
+    }
+
+    /// The same, with the output handed over while the command runs.
+    pub(crate) fn listen(
+        &self,
+        command: impl AsRef<[u8]>,
+        listener: &mut Listener,
+        stop: &dyn Fn() -> bool,
+    ) -> io::Result<Heard> {
         let shared = &*self.0;
         let stop = || shared.is_ending() || stop();
         let Some(_slot) = self.slot(&stop) else {
-            return Ok(Ran::Stopped);
+            return Ok(Heard::Stopped);
         };
         let Some(mut ssh) = shared.command() else {
             // Without its socket, `ssh` would log in once more.
-            return Ok(Ran::Stopped);
+            return Ok(Heard::Stopped);
         };
         let mark = random()?;
         ssh.args(["-T", &shared.name, "sh"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         let mut process = Process::start(&mut ssh)?;
         let input = process.child.stdin.take().expect("a pipe");
         let mut output = process.child.stdout.take().expect("a pipe");
+        let mut errors = process.child.stderr.take().expect("a pipe");
         never_wait(&input)?;
         never_wait(&output)?;
+        never_wait(&errors)?;
         // An `ssh` that has ended can not take it. Its status says so below.
         let _ = send(&input, &script(&mark, command.as_ref()), SEND);
 
         let late = Instant::now() + START;
-        let mark = format!("{mark}\n");
-        let mut received = Vec::new();
-        // Where the command's own output starts.
-        let mut start = None;
-        let mut is_open = true;
-        loop {
+        let mut heard = Heading::new(&mark);
+        let mut complaints = Complaints::default();
+        let (mut output_is_open, mut errors_are_open) = (true, true);
+        let ended = loop {
             // Asked before reading: what an ended process wrote is there.
             let status = process.status();
-            is_open = is_open && read(&mut output, &mut received)?;
-            if start.is_none() {
-                start = after_mark(&received, mark.as_bytes());
+            let mut has_enough = false;
+            output_is_open = output_is_open
+                && pipe::read(&mut output, |bytes| {
+                    has_enough = has_enough || !heard.hand_over(bytes, listener.take);
+                })?;
+            errors_are_open = errors_are_open
+                && pipe::read(&mut errors, |bytes| {
+                    complaints.read(bytes, listener.is_complaint);
+                })?;
+            if has_enough {
+                break Heard::Enough;
             }
             if let Some(status) = status {
                 let status = status.unwrap_or(255);
-                return Ok(match start {
-                    Some(start) => Ran::Done {
-                        status,
-                        output: received.split_off(start),
-                    },
-                    None => Ran::NoAnswer(Some(status)),
-                });
-            }
-            let is_late = start.is_none() && Instant::now() >= late;
-            if is_late || stop() {
-                drop(input);
-                process.end(CLOSING, || {
-                    // `ssh` does not end before its output was taken.
-                    let _ = pipe::read(&mut output, |_| {});
-                });
-                return Ok(if is_late {
-                    Ran::NoAnswer(None)
+                return Ok(if heard.is_over {
+                    let complaints = complaints.count(listener.is_complaint);
+                    Heard::Done { status, complaints }
                 } else {
-                    Ran::Stopped
+                    Heard::NoAnswer(Some(status))
                 });
             }
-            if is_open {
-                pipe::wait(&[(output.as_fd(), PollFlags::POLLIN)], Some(TICK));
+            if stop() {
+                break Heard::Stopped;
+            }
+            if !heard.is_over && Instant::now() >= late {
+                break Heard::NoAnswer(None);
+            }
+            let pipes: Vec<_> = [
+                output_is_open.then(|| (output.as_fd(), PollFlags::POLLIN)),
+                errors_are_open.then(|| (errors.as_fd(), PollFlags::POLLIN)),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if output_is_open {
+                pipe::wait(&pipes, Some(TICK));
             } else {
                 std::thread::sleep(TICK / 4);
             }
-        }
+        };
+        drop(input);
+        process.end(CLOSING, || {
+            // `ssh` does not end before its output was taken.
+            let _ = pipe::read(&mut output, |_| {});
+            let _ = pipe::read(&mut errors, |_| {});
+        });
+        Ok(ended)
     }
 
     /// The same for a command that ends soon. When it is not over after
@@ -252,19 +330,82 @@ impl Commands {
     }
 }
 
+/// What a server prints before the line with the mark, which is not for the
+/// one who takes the output.
+struct Heading {
+    mark: Vec<u8>,
+    text: Vec<u8>,
+    /// Whether the mark was there.
+    is_over: bool,
+}
+
+impl Heading {
+    fn new(mark: &str) -> Self {
+        Self {
+            mark: format!("{mark}\n").into_bytes(),
+            text: Vec::new(),
+            is_over: false,
+        }
+    }
+
+    /// Hand over what comes after the mark. False when `take` has enough.
+    fn hand_over(&mut self, bytes: &[u8], take: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+        if self.is_over {
+            return take(bytes);
+        }
+        // A mark that comes later than that is not looked for.
+        let room = OUTPUT.saturating_sub(self.text.len());
+        self.text.extend_from_slice(&bytes[..bytes.len().min(room)]);
+        let Some(start) = after_mark(&self.text, &self.mark) else {
+            return true;
+        };
+        self.is_over = true;
+        let text = std::mem::take(&mut self.text);
+        // What did not fit any more belongs to the output as well.
+        let rest = &bytes[bytes.len().min(room)..];
+        (start == text.len() || take(&text[start..])) && (rest.is_empty() || take(rest))
+    }
+}
+
+/// Counts lines of a command's error output.
+#[derive(Default)]
+struct Complaints {
+    /// The start of the line that has not ended yet.
+    line: Vec<u8>,
+    count: u64,
+}
+
+impl Complaints {
+    fn read(&mut self, bytes: &[u8], is_complaint: &dyn Fn(&[u8]) -> bool) {
+        for piece in bytes.split_inclusive(|byte| *byte == b'\n') {
+            let text = piece.strip_suffix(b"\n").unwrap_or(piece);
+            let room = LINE.saturating_sub(self.line.len());
+            self.line.extend_from_slice(&text[..text.len().min(room)]);
+            if text.len() < piece.len() {
+                self.end_line(is_complaint);
+            }
+        }
+    }
+
+    fn end_line(&mut self, is_complaint: &dyn Fn(&[u8]) -> bool) {
+        self.count += u64::from(is_complaint(&self.line));
+        self.line.clear();
+    }
+
+    /// How many there were, once nothing more comes.
+    fn count(mut self, is_complaint: &dyn Fn(&[u8]) -> bool) -> u64 {
+        if !self.line.is_empty() {
+            self.end_line(is_complaint);
+        }
+        self.count
+    }
+}
+
 /// Where the output starts that comes after the line `mark`.
 fn after_mark(received: &[u8], mark: &[u8]) -> Option<usize> {
     memchr::memmem::find_iter(received, mark)
         .find(|at| *at == 0 || received[at - 1] == b'\n')
         .map(|at| at + mark.len())
-}
-
-/// Read what is there. False at the end. What is over the limit is dropped.
-fn read(output: &mut impl Read, received: &mut Vec<u8>) -> io::Result<bool> {
-    pipe::read(output, |bytes| {
-        let room = OUTPUT.saturating_sub(received.len());
-        received.extend_from_slice(&bytes[..bytes.len().min(room)]);
-    })
 }
 
 #[cfg(test)]
@@ -284,6 +425,7 @@ pub(super) mod tests {
     use crate::test_support::deadline;
     use std::{
         fs,
+        io::Read,
         path::PathBuf,
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
         thread,
@@ -291,18 +433,18 @@ pub(super) mod tests {
 
     /// A connection to a server where `sh` and other programs are looked up in
     /// a folder of the test first.
-    struct Shell {
-        fixture: Fixture,
+    pub(in crate::ssh) struct Shell {
+        pub(in crate::ssh) fixture: Fixture,
         ssh: Ssh,
         server: Server,
-        programs: PathBuf,
-        connection: Connection,
+        pub(in crate::ssh) programs: PathBuf,
+        pub(in crate::ssh) connection: Connection,
     }
 
     impl Shell {
         /// `greeting` is printed at every start of a command, as a start-up file
         /// can do.
-        fn new(options: &str, greeting: &str) -> Option<Self> {
+        pub(in crate::ssh) fn new(options: &str, greeting: &str) -> Option<Self> {
             let fixture = Fixture::real()?;
             let programs = fixture.root().join("programs");
             fs::create_dir(&programs).unwrap();
@@ -520,6 +662,72 @@ pub(super) mod tests {
         }
     }
 
+    #[test]
+    fn output_is_taken_while_the_command_runs() {
+        let Some(on) = Shell::new("", "Welcome\n") else {
+            return;
+        };
+        let commands = on.connection.commands();
+        let listen = |command: &str, take: &mut dyn FnMut(&[u8]) -> bool| {
+            let mut listener = Listener {
+                take,
+                is_complaint: &|line| line.starts_with(b"find: ") && line != b"find: x",
+            };
+            commands.listen(command, &mut listener, &|| false).unwrap()
+        };
+
+        // The command ends after its first output was taken.
+        let go = on.fixture.root().join("go");
+        let mut taken = Vec::new();
+        let command = format!(
+            "( echo first; while [ ! -e {} ]; do sleep 0.02; done; exec echo second )",
+            go.display()
+        );
+        let heard = listen(&command, &mut |bytes| {
+            if taken.is_empty() {
+                assert_eq!(bytes, b"first\n");
+                fs::write(&go, "").unwrap();
+            }
+            taken.extend_from_slice(bytes);
+            true
+        });
+        let quiet = Heard::Done {
+            status: 0,
+            complaints: 0,
+        };
+        assert_eq!((heard, &*taken), (quiet, &b"first\nsecond\n"[..]));
+
+        // More than `run` keeps.
+        let mut length = 0;
+        let command = "head -c 3000000 /dev/zero";
+        let heard = listen(command, &mut |bytes| {
+            length += bytes.len();
+            true
+        });
+        assert_eq!((heard, length), (quiet, 3_000_000));
+
+        // Of the lines of the error output, those that count.
+        let command = "( { echo find: a; echo find: x; echo other: b; seq 100000; \
+                       printf 'find: c' ; } >&2; exec sh -c 'exit 1' )";
+        assert_eq!(
+            listen(command, &mut |_| true),
+            Heard::Done {
+                status: 1,
+                complaints: 2
+            }
+        );
+
+        // Enough of it ends the command.
+        let endless = format!("cat /dev/zero /{}", seconds());
+        let mut calls = 0;
+        let heard = listen(&endless, &mut |_| {
+            calls += 1;
+            false
+        });
+        assert_eq!((heard, calls), (Heard::Enough, 1));
+        wait_until(|| !runs(&endless));
+    }
+
     /// A command that is about to start a program when it is cancelled.
     #[test]
     fn a_cancelled_command_starts_nothing_more() {
@@ -547,6 +755,23 @@ pub(super) mod tests {
         assert!(!runs(&sleep));
         wait_until(|| !runs(&format!("/bin/sh {}", path("programs/late"))));
         assert!(!runs(&sleep));
+    }
+
+    /// However deep a program is that was started, it ends, and is not left
+    /// stopped.
+    #[test]
+    fn a_cancelled_command_ends_all_that_it_started() {
+        let Some(on) = Shell::new("", "") else {
+            return;
+        };
+        for _ in 0..15 {
+            let sleep = format!("sleep {}", seconds());
+            let inner = format!("sh -c {}; :", quoted(&format!("{sleep}; :")));
+            let command = format!("sh -c {}", quoted(&inner));
+            on.cancel(&command, CLOSING, || {
+                runs(&sleep) || runs(&format!("sh -c {sleep}; :"))
+            });
+        }
     }
 
     /// `sh` runs nothing before it has read the whole script, so that no part
@@ -737,6 +962,28 @@ pub(super) mod tests {
         assert_eq!(after_mark(b"no MARK\nMARK\n", b"MARK\n"), Some(13));
         assert_eq!(after_mark(b"no MARK\n", b"MARK\n"), None);
         assert_eq!(after_mark(b"MARK", b"MARK\n"), None);
+    }
+
+    #[test]
+    fn a_heading_in_pieces_is_not_handed_over() {
+        let whole = b"Welcome\nMARK\none two";
+        for size in [1, 3, 9, 100] {
+            let mut heading = Heading::new("MARK");
+            let mut taken = Vec::new();
+            for piece in whole.chunks(size) {
+                assert!(heading.hand_over(piece, &mut |bytes| {
+                    taken.extend_from_slice(bytes);
+                    true
+                }));
+            }
+            assert_eq!((heading.is_over, &*taken), (true, &b"one two"[..]));
+        }
+        // A heading without an end does not grow forever.
+        let mut heading = Heading::new("MARK");
+        for _ in 0..3 {
+            assert!(heading.hand_over(&vec![b'x'; OUTPUT], &mut |_| panic!()));
+        }
+        assert_eq!((heading.is_over, heading.text.len()), (false, OUTPUT));
     }
 
     #[test]

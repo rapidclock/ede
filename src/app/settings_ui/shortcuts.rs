@@ -71,6 +71,7 @@ impl Category {
                     Self::Highlighting
                 }
                 C::FollowFile
+                | C::FollowRemoteFile
                 | C::ToggleFollow
                 | C::TogglePoll
                 | C::RefreshRemote

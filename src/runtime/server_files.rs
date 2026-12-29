@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::{
+    app::Modal,
     command::Command,
     ssh::{connections::Connections, files::tests::Remote},
     stream::Startup,
@@ -35,6 +36,8 @@ struct Shown {
     overlay: Option<Rect>,
     /// Whether the document can not take keys yet.
     is_loading: bool,
+    /// Whether the servers of the ssh config are still to come in Open Remote.
+    is_listing: bool,
     /// How many inputs were taken.
     taken: usize,
     /// How many of them are done and on screen.
@@ -88,6 +91,10 @@ impl Host for Window {
         shown.buffer = terminal.backend().buffer().clone();
         shown.overlay = layout.overlay;
         shown.is_loading = app.screen.loading;
+        shown.is_listing = match &app.modal {
+            Some(Modal::OpenRemote(dialog)) => !dialog.is_read,
+            _ => false,
+        };
         Ok(())
     }
 
@@ -483,6 +490,8 @@ impl Program {
 
 mod dropped;
 mod folders;
+mod following;
+mod search;
 
 /// C18: step 1, as it is drawn, and what the keys do in it.
 #[test]
@@ -1611,6 +1620,7 @@ fn a_launch_with_the_files_of_a_server() {
             address: first.clone(),
             paths: paths.to_vec(),
             no_folder: None,
+            follows: false,
         });
         vec![address.clone()]
     });

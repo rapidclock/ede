@@ -1201,13 +1201,13 @@ pub(super) fn rebased(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
 
 /// Folders first, then by lowercase name, then by native bytes.
 pub(super) fn sort(entries: &mut [Entry]) {
-    entries.sort_by_cached_key(|entry| {
-        (
-            entry.kind != Kind::Folder,
-            entry.name.to_string_lossy().to_lowercase(),
-            entry.name.as_bytes().to_vec(),
-        )
-    });
+    entries.sort_by_cached_key(|entry| sort_key(entry.kind == Kind::Folder, &entry.name));
+}
+
+/// What the entries of a folder are sorted by.
+pub(crate) fn sort_key(is_folder: bool, name: &OsStr) -> (bool, String, Vec<u8>) {
+    let shown = name.to_string_lossy().to_lowercase();
+    (!is_folder, shown, name.as_bytes().to_vec())
 }
 
 /// Work for the [`Lister`]'s worker.

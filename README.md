@@ -30,6 +30,7 @@ cargo run --locked < path/to/input.txt
 cargo run --locked -- --follow path/to/current.log
 cargo run --locked -- https://example.com/notes.md
 cargo run --locked -- ssh://web1/etc/hosts
+cargo run --locked -- --follow ssh://web1/var/log/syslog
 cargo run --locked -- --safe-config path/to/file.txt
 cargo run --locked -- path/to/project
 ```
@@ -194,8 +195,11 @@ F1 to see the expected config path. Editing and scratch recovery work as usual.
 Pipe, FIFO, and regular-file stdin open a read-only **Stdin** tab ahead of any
 named files. Use a foreground controlling terminal and leave stdout attached to
 a terminal. A clean text EOF converts the same tab into an editable, recoverable
-scratch. `--follow FILE` requires terminal stdin and accepts exactly one path.
-**Menu → Streams → Follow File** opens the same kind of read-only follower from the picker.
+scratch. `--follow FILE` requires terminal stdin and accepts exactly one path,
+which can be an address such as `ssh://web1/var/log/syslog`.
+**Menu → Streams → Follow File…** opens the same kind of read-only follower from the
+picker, and **Follow Remote File…** below it one for a file on a server (see
+[Following a file on a server](#following-a-file-on-a-server)).
 
 Live tabs open at the tail. The **[Follow: On]** button at the top right of the
 editor, on the line under the tabs, switches to **Follow: Off** to keep the
@@ -243,6 +247,7 @@ server. The name of a server's session ends with ` @ ` and the server's name.
 | A file on this computer (**Open**) | A tab there | A new local session |
 | A file on `web1` (**Open Remote**) | A new session on `web1` | A tab there |
 | A file on another server (**Open Remote**) | A new session on that server | A new session on that server |
+| A file on a server to follow (**Follow Remote File**) | A new session on that server | A tab there for a file on `web1`, else a new session on that server |
 | A folder on a server (**Open Remote**) | A new session on that server | A new session on that server |
 | An HTTP(S) address (**Open Remote**) | A tab there | A tab there |
 
@@ -294,6 +299,43 @@ that folder, it can be deleted.
 **Save Copy to This Computer…** writes the text of a tab in a server's session,
 with its unsaved changes, to a new file on this computer. The tab stays what it
 is.
+
+#### Following a file on a server
+
+**Menu → Streams → Follow Remote File…** follows a file that grows on a server, such
+as a log. Pick the server and then the file, or type its address. The tab works like
+that of a followed file on this computer: it is read-only, opens at its end, counts
+as one of the four live sources, and is not restored after a restart. ede asks the
+server for new text once a second. A pipe, a device or a folder can not be followed.
+
+**When the file is replaced.** Over SFTP a server does not tell which file a path
+leads to, only its size, its times and its owner, and those of a busy log change all
+the time. So ede also remembers the last 4 KiB that it has read. When something
+differs, it reads that part again:
+
+- It is still the same: ede goes on where it was.
+- It is not, or the file is shorter now: this is a new text, which ede follows from
+  its start. When the old file was only renamed, as in log rotation, ede first reads
+  it to its end, and stays with it until nothing has been added for a second (for at
+  most five).
+
+**Tab Details** says what happened last, for example that the file was replaced. Two
+things can go unnoticed: a file that is overwritten with a text that is just as long
+and ends the same way, and one that is replaced again within a second.
+
+**When the connection drops**, the tab keeps its text and shows `waiting for web1`.
+When ede is connected again it compares the last 4 KiB and goes on after them, so no
+line is missing and none comes twice. When the file was replaced in the meantime, ede
+follows the new one from its start and says
+`File replaced while not connected`: what was added to the old file during that time
+is not in the tab. Of a file that was empty when the connection dropped, ede can not
+tell whether it was replaced.
+
+**Export Retained Copy** writes to the server in a session on a server, but never to
+the path of the followed file, even while nothing is there. To write the text to a
+file on this computer, use **Save Copy to This Computer…**.
+
+#### Login and connection
 
 **The connection.** Everything that this ede has open on a server uses one login.
 It ends with the last session on that server. When the connection is lost, your
@@ -710,9 +752,9 @@ while **Show hidden files** is off, hidden files are skipped, and the walk
 stops after 100,000 files. Results appear as they are found; the status shows
 `Searching N files…`, and **Cancel search** or Escape stops the walk and keeps
 what it found. Selecting a result from an unopened file opens it in the session
-at the match. The files of a server's folder are searched only where they are open in
-tabs; **Summary** says so. Queries are literal, with optional Unicode case
-folding. Fields accept up to 4096 UTF-8 bytes, including pasted Tab, LF and CRLF.
+at the match. A folder on a server is searched as well (see
+[Searching a folder on a server](#searching-a-folder-on-a-server)). Queries are
+literal, with optional Unicode case folding. Fields accept up to 4096 UTF-8 bytes, including pasted Tab, LF and CRLF.
 The expanded options also insert those characters directly. Portable Backspace
 uses DEL (`0x7f`). In every text field, Backspace removes one whole displayed
 character, such as a letter with its combining accent.
@@ -753,12 +795,50 @@ Search navigation clears ordinary selection and keeps the
 caret on a grapheme boundary. The exact-match highlight shows the replacement
 range.
 
+#### Searching a folder on a server
+
+In the session of a server's folder, **Current session** searches the open tabs and
+then the files of that folder that are not open. The same files are left out as on
+this computer, and **Replace All** works in the same way: it opens the affected files
+as tabs with the change unsaved, and writes nothing to the server until you save.
+
+So that not every file has to come over the connection, the server's own `find` and
+`grep` first pick the files that can have a match (`Searching on web1…`). ede reads
+only those and searches them itself, so a match is the same thing everywhere. Every
+file is read (`Searching N files on web1 (reading each file)…`), which can take long
+in a large folder, when
+
+- the login allows only file transfer, or the server has no `find` or no `grep` that
+  can do this in the opened folder (those of GNU, BSD, macOS and BusyBox can),
+- **Match case** is off and the query has a letter outside ASCII, such as `é`, for
+  which `grep` does not know the capital letter.
+
+**Summary** says whether the files were picked or all read, how many folders or files could not be read,
+and when the search is not complete: after 100,000 files with a possible match (or as
+many links to folders), or because a program on the server was ended or failed. **Cancel search**, Escape and leaving
+ede end the programs on the server.
+
+ede needs the connection for this. Without it only the open tabs are searched, and
+**Summary** says `Files that are not open were not searched: not connected to web1`.
+When it drops during a search, what was found stays.
+
+There are three differences from a folder on this computer:
+
+- The server follows a chain of links of any length, and ede on this computer at most
+  three. A file behind a longer chain is found only on a server.
+- A file with two names (hard links) is searched under both on a server, because the
+  server does not say that they are one file.
+- **Summary** counts the files that were left out only among those that ede has read,
+  not among those that `grep` passed over.
+
 Open and Follow File start in the active file's parent or the launch directory.
 In Open, **Open Folder** (compact **Folder** or **Dir**) opens the folder typed
 in Path, else the highlighted folder, else the folder being browsed. Save As
 starts in the opened folder in a folder session (unless that folder is missing),
 in the folder of the tab's file in another session on a server, and in the
-launch directory otherwise; Export Retained Copy starts in the launch directory.
+launch directory otherwise. Export Retained Copy starts in the launch directory, and
+in a session on a server in the folder of the followed file. Follow Remote File
+starts like Open Remote.
 Arrows, the wheel, and clicks select a row and fill the Path field. Enter or
 double-click a directory to browse it. **Up** at the bottom left opens the
 parent directory, and the primary button and **Cancel** sit at the bottom right.
@@ -1339,6 +1419,7 @@ What needs the server waits meanwhile and goes on when it is back:
   (`Waiting for web1…`). Closing the tab or the dialog cancels that.
 - the check whether the file on screen changed on the server. It is done at once
   when the connection is back.
+- a followed file (`waiting for web1`). It goes on where it was.
 
 A search over all tabs leaves out those that have not loaded and says so.
 
@@ -1424,6 +1505,7 @@ that a command starts unbound and is available when its surface permits it.
 | `global` | `focus_folder_panel` | Ctrl+T |
 | `global` | `folder_options` | — |
 | `global` | `follow_file` | — |
+| `global` | `follow_remote_file` | — |
 | `global` | `go_to` | Ctrl+G |
 | `global` | `help` | F1 |
 | `global` | `language` | — |

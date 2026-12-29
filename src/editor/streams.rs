@@ -18,6 +18,9 @@ pub(crate) struct StreamStatus {
     pub generations: u64,
     pub boundary: Option<&'static str>,
     pub phase: &'static str,
+    /// What stands in the place of the phase while the server of a followed file
+    /// is not connected.
+    pub away: Option<Arc<str>>,
     pub detail: Option<String>,
     pub stopped: bool,
     pub retry: bool,
@@ -28,6 +31,11 @@ pub(crate) struct StreamStatus {
 }
 
 impl StreamStatus {
+    /// What goes on with the source.
+    pub(crate) fn state(&self) -> &str {
+        self.away.as_deref().unwrap_or(self.phase)
+    }
+
     /// Why the source, or the latest check of a remote tab, failed.
     pub(super) fn failure(&self) -> Option<&str> {
         let last = self.poll.as_ref().and_then(|poll| poll.last.as_ref());
@@ -48,6 +56,7 @@ impl Default for StreamStatus {
             generations: 1,
             boundary: None,
             phase: "Opening stream",
+            away: None,
             detail: None,
             stopped: false,
             retry: false,
@@ -218,7 +227,8 @@ impl Coordinator {
             return Err(Error::Busy);
         }
         let tab_server = self.tabs.with_id(tab).and_then(|tab| tab.server.clone());
-        let server = tab_server.filter(|_| replace.is_some());
+        // Only a copy that the user wants here leaves the server.
+        let server = tab_server.filter(|_| copied.is_none());
         // A copy into a folder that is being deleted could be removed right
         // after it reports success.
         if self.deleting(server.as_deref(), &path) {
@@ -267,11 +277,12 @@ impl Coordinator {
     ) -> Result<(JoinHandle<document::SaveReport>, Cancellation), Error> {
         let state = self.state(tab).ok_or(Error::Closed)?;
         let live = state.live.as_ref();
-        // Its own file, when that is on the same computer.
-        let is_there = server.is_none() && self.file_server(tab).is_none();
+        // Its own file, when the copy goes to the same computer.
+        let tab_server = self.tabs.with_id(tab).and_then(|tab| tab.server.as_deref());
+        let is_there = tab_server == server;
         let source = state.screen.path.clone().filter(|_| is_there);
         let protected_path = live.and_then(|live| live.protected_path.clone());
-        let protected_path = protected_path.filter(|_| server.is_none());
+        let protected_path = protected_path.filter(|_| is_there);
         let snapshot = match (live, state.screen.document) {
             (Some(live), _) => live
                 .snapshot
@@ -363,20 +374,36 @@ impl Coordinator {
     }
     /// Source admission uses the same tab budget, with a separate limit on actual readers.
     pub(super) fn add_stream(&mut self, source: Source, focus: bool) -> Result<(), Error> {
+        let (scope, server) = (self.session_scope(), self.session_server());
+        let id = self.add_stream_in(source, scope, server)?;
+        if focus {
+            self.switch_tab(id)?;
+        }
+        Ok(())
+    }
+
+    /// Add a tab for `source` to the session `scope`, which is on `server`.
+    pub(super) fn add_stream_in(
+        &mut self,
+        source: Source,
+        scope: Option<crate::recovery::Id>,
+        server: Option<Arc<Server>>,
+    ) -> Result<TabId, Error> {
         let path = match &source {
             Source::Stdin(_) | Source::Remote(_) => None,
             Source::Follow(path) => Some(absolute(&self.launch_directory, path)),
+            Source::FollowOnServer(_, path) => Some(path.clone()),
             Source::Check(_) | Source::Cached(_) => return Err(Error::InvalidRange),
         };
         let remote = match &source {
             Source::Remote(request) => Some((request.url.clone(), request.env_proxy)),
             _ => None,
         };
-        let source = match path.as_ref() {
-            Some(path) => Source::Follow(path.clone()),
-            None => source,
+        let source = match (source, &path) {
+            (Source::Follow(_), Some(path)) => Source::Follow(path.clone()),
+            (source, _) => source,
         };
-        let id = self.admit_tab(path.clone())?;
+        let id = self.admit_awake_tab(path.clone(), scope, server)?;
         let kind = if let Some((url, _)) = &remote {
             super::shared::NewMembership::Remote(url.label(), url.to_string())
         } else if let Some(path) = path.as_ref() {
@@ -440,10 +467,7 @@ impl Coordinator {
         state.describe_stream();
         state.live = Some(LiveTab::new(reader, poll));
         self.publish_poll(id);
-        if focus {
-            self.switch_tab(id)?;
-        }
-        Ok(())
+        Ok(id)
     }
 
     /// Consume at most the newest prepared revision of each source once per frame interval.
@@ -503,6 +527,13 @@ impl Coordinator {
                 && let Phase::OpenFailed(reason) = phase
             {
                 let startup = self.startup_tab(id);
+                let path = self
+                    .state(id)
+                    .and_then(|state| state.screen.path.as_deref());
+                let server = self.tabs.with_id(id).and_then(|tab| tab.server.as_deref());
+                let there = server.zip(path).map(|(server, path)| {
+                    super::servers::server_error_message(server, path, reason)
+                });
                 let label = self.state(id).map_or_else(
                     || "Stdin".into(),
                     |state| match (&state.screen.path, &state.screen.stream) {
@@ -518,7 +549,8 @@ impl Coordinator {
                 );
                 self.retire_shared_tab(id)?;
                 self.remove_tab(id)?;
-                self.event(Event::OpenFailed(format!("{label}: {reason}")));
+                let text = there.unwrap_or_else(|| format!("{label}: {reason}"));
+                self.event(Event::OpenFailed(text));
                 if startup {
                     self.restore_startup()?;
                 }
@@ -560,6 +592,7 @@ impl Coordinator {
                 downloaded = matches!(phase, Phase::Downloaded);
                 let status = state.screen.stream.as_mut().unwrap();
                 status.detail = None;
+                status.away = None;
                 match phase {
                     Phase::Reading(warning) => {
                         status.phase = if status.remote.is_some() {
@@ -572,6 +605,10 @@ impl Coordinator {
                     Phase::Waiting(warning) => {
                         status.phase = "Waiting for more";
                         status.detail = warning;
+                    }
+                    Phase::Away(text) => {
+                        status.phase = "Waiting for more";
+                        status.away = Some(text.into());
                     }
                     Phase::Finishing => status.phase = "Finishing stdin",
                     Phase::Downloaded => {
@@ -882,12 +919,13 @@ impl TabState {
             } else {
                 "Paused"
             };
-            let mut message = if status.phase == "Receiving" {
+            let mut message = if status.state() == "Receiving" {
                 format!("{view} | {} bytes · read-only", status.retained)
             } else {
                 format!(
                     "{view} | {} · {} bytes · read-only",
-                    status.phase, status.retained
+                    status.state(),
+                    status.retained
                 )
             };
             if let Some(detail) = &status.detail {

@@ -227,6 +227,9 @@ pub(super) struct ServerSave<'a> {
     /// Whether an earlier try had no answer to its swap, so that the text can
     /// be there already.
     pub was_cut: bool,
+    /// The paths of files that it must not take the names of, even while
+    /// nothing is there.
+    pub excluded: &'a [Option<PathBuf>],
 }
 
 impl ServerSave<'_> {
@@ -426,6 +429,22 @@ impl ServerSave<'_> {
         let folder = path.parent().ok_or(Error::InvalidRange)?;
         let name = path.file_name().ok_or(Error::InvalidRange)?;
         let resolved = files.resolve(folder, stop)?.join(name);
+        for excluded in self.excluded.iter().flatten() {
+            let own = |path: &Path| Some((path.parent()?.to_owned(), path.file_name()?.to_owned()));
+            // A link there can lead to a name that nothing has yet.
+            let is_same = excluded == path
+                || *excluded == resolved
+                || files
+                    .resolve(excluded, stop)
+                    .is_ok_and(|real| real == resolved)
+                || own(excluded).is_some_and(|(folder, name)| {
+                    let folder = files.resolve(&folder, stop);
+                    folder.is_ok_and(|folder| folder.join(name) == resolved)
+                });
+            if is_same {
+                return Err(Error::SaveConflict);
+            }
+        }
         self.check_stays(&resolved)?;
         self.check_free(&resolved)?;
         // Where every file is open to others, this one is too, as in a folder

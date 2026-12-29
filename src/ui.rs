@@ -1587,7 +1587,7 @@ impl LayoutSnapshot {
                 // border. A box too short for one list row beside the rule
                 // drops it, and one that is shorter still drops the server.
                 let is_remote = dialog.remote().is_some();
-                let changes = is_remote && dialog.mode == picker::Mode::Open;
+                let changes = is_remote && !dialog.mode.destination();
                 let server = u16::from(is_remote);
                 let ruled = overlay.height >= PICKER_RULED_HEIGHT + server;
                 let server = server * u16::from(overlay.height >= PICKER_RULED_HEIGHT);
@@ -2611,6 +2611,7 @@ fn fit_rows(text: &str, cells: u16, rows: u16) -> String {
 
 /// Open mode's folder button label, then its compact forms for narrow dialogs.
 const PICKER_OPEN_FOLDER_LABELS: [&str; 3] = ["Open Folder", "Folder", "Dir"];
+const FOLLOW_REMOTE_TITLE: &str = " Follow Remote File ";
 const PICKER_OPEN_FOLDER: &str = PICKER_OPEN_FOLDER_LABELS[0];
 
 /// Button width for a label: the text plus its two bracket cells.
@@ -3092,6 +3093,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Some(Modal::Open(dialog)) => match dialog.mode {
                 Mode::Open if dialog.remote().is_some() => " Open Remote ",
                 Mode::Open => " Open file ",
+                Mode::Follow if dialog.remote().is_some() => FOLLOW_REMOTE_TITLE,
                 Mode::Follow => " Follow file ",
                 Mode::Save => " Save As (new path) ",
                 Mode::Export => " Export Retained Copy (new path) ",
@@ -3125,6 +3127,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             ) => {
                 unreachable!("draws its own box")
             }
+            Some(Modal::OpenRemote(dialog)) if dialog.follows() => FOLLOW_REMOTE_TITLE,
             Some(Modal::OpenRemote(_)) => " Open Remote ",
             Some(Modal::Confirm(_, Some(_))) => " Destination may have changed ",
             Some(Modal::Confirm(..)) if app.stream_confirmation.is_some() => {
@@ -3527,8 +3530,12 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 };
                 Some((text, focused))
             }
-            (Control::PickerOpen, Some(Modal::Open(dialog))) => {
-                let label = dialog.mode.label();
+            (Control::PickerOpen, Some(modal @ (Modal::Open(_) | Modal::OpenRemote(_)))) => {
+                let label = match modal {
+                    Modal::Open(dialog) => dialog.mode.label(),
+                    Modal::OpenRemote(dialog) => dialog.mode.label(),
+                    _ => unreachable!("only these two"),
+                };
                 let focused = app.focus == Some(Control::PickerOpen);
                 let text = if focused {
                     format!(">{label}<")
@@ -4423,9 +4430,11 @@ fn render_picker_body(
     }
 }
 
-/// Blank cells inside the edges of the box: Open and Open Remote have them.
+/// Blank cells inside the edges of the box: Open, Open Remote and Follow Remote
+/// File have them.
 fn picker_padding(dialog: &picker::Dialog, overlay: Rect) -> u16 {
-    if dialog.mode == Mode::Open {
+    let follows_there = dialog.mode == Mode::Follow && dialog.remote().is_some();
+    if dialog.mode == Mode::Open || follows_there {
         open_remote::padding(overlay)
     } else {
         0
@@ -4958,7 +4967,7 @@ fn replace_all_scope(app: &AppState, request: &crate::editor::search::SearchRequ
     match app.screen.search.counted {
         Some((counted, counts)) if counted == token => {
             let matches = counts.tab_matches + counts.file_matches;
-            if !counts.complete {
+            let text = if !counts.complete {
                 "Counting stopped; search again before replacing".into()
             } else if matches == 0 {
                 "No matches to replace".into()
@@ -4972,15 +4981,24 @@ fn replace_all_scope(app: &AppState, request: &crate::editor::search::SearchRequ
                     grouped(counts.files),
                     plural(counts.files, "file", "files")
                 );
-                if counts.limited {
+                match counts.limited {
                     // Files past the limit are neither counted nor changed.
-                    format!(
-                        "{question}\n{}; later files are not changed.",
-                        crate::editor::search::limit_notice()
-                    )
-                } else {
-                    question
+                    Some(limit) => {
+                        format!(
+                            "{question}\n{}; later files are not changed.",
+                            limit.notice()
+                        )
+                    }
+                    None => question,
                 }
+            };
+            let server = request.folder.as_ref().and_then(|it| it.server.as_ref());
+            match server.filter(|_| counts.only_tabs && counts.complete) {
+                Some(server) => format!(
+                    "{text}\nNot connected to {}: files that are not open are not changed.",
+                    safe(&server.name)
+                ),
+                None => text,
             }
         }
         _ => format!(
@@ -7535,7 +7553,8 @@ mod coverage_tests {
             files: 1,
             file_matches: 1,
             complete: true,
-            limited: false,
+            limited: None,
+            only_tabs: false,
         };
         counted(
             &mut app,

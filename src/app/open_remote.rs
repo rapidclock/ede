@@ -39,9 +39,11 @@ struct Login {
     result: Option<Result<picker::Outcome, String>>,
 }
 
-/// Step 1 of Open Remote.
+/// Step 1 of Open Remote, and of Follow Remote File.
 #[derive(Clone, Debug)]
 pub(crate) struct Dialog {
+    /// Whether it opens what is picked, or follows it.
+    pub(crate) mode: picker::Mode,
     pub(crate) rows: Vec<Row>,
     pub(crate) highlight: usize,
     pub(crate) top: usize,
@@ -65,6 +67,11 @@ pub(crate) struct Dialog {
 }
 
 impl Dialog {
+    /// Whether it is about a file to follow.
+    pub(crate) fn follows(&self) -> bool {
+        self.mode == picker::Mode::Follow
+    }
+
     /// What the dialog waits for.
     pub(crate) fn waits_for(&self) -> Option<String> {
         let login = self.login.as_ref()?;
@@ -86,7 +93,8 @@ impl Dialog {
         let address = address::parse(text).ok()?;
         let opens = || {
             let server = &address.name;
-            format!("No path given: opens your home folder on {server}.")
+            let does = if self.follows() { "lists" } else { "opens" };
+            format!("No path given: {does} your home folder on {server}.")
         };
         address.path.is_none().then(opens)
     }
@@ -147,6 +155,10 @@ pub(crate) const NO_ADDRESS: &str = "Must be ssh://, http:// or https://.";
 /// What it is told when it is to name a folder and is a web address.
 const NO_FOLDER: &str = "Only an ssh:// address can name a folder.";
 
+/// What it is told when a file is to be followed and it is a web address.
+const NO_FOLLOWING: &str = "Follow needs an ssh:// address. For HTTP(S), open the address and use \
+                            Poll Remote Tab.";
+
 /// Whether a text is an address that ede fetches over HTTP(S).
 pub(crate) fn is_http(text: &str) -> bool {
     let starts = |scheme: &str| {
@@ -177,16 +189,17 @@ impl AppState {
         self.place_on(self.tab_server(tab)?)
     }
 
-    /// Open Remote. A session on a server shows its files at once.
-    pub(super) fn open_remote(&mut self) -> Option<Intent> {
+    /// Open Remote, or Follow Remote File. A session on a server shows its files
+    /// at once.
+    pub(super) fn open_remote(&mut self, mode: picker::Mode) -> Option<Intent> {
         if self.modal.is_none() {
             self.opener = self.focus;
         }
         if let Some(place) = self.place_of(self.screen.tab) {
             let folder = self.remote_folder(self.screen.tab);
-            return self.open_files_of(place, folder);
+            return self.open_files_of(place, folder, mode);
         }
-        self.pick_server(None);
+        self.pick_server(None, mode);
         None
     }
 
@@ -206,7 +219,7 @@ impl AppState {
     }
 
     /// Step 1, with the server of this name selected.
-    fn pick_server(&mut self, wanted: Option<String>) {
+    fn pick_server(&mut self, wanted: Option<String>, mode: picker::Mode) {
         self.reset_path_field();
         let hosts = Arc::<OnceLock<Vec<Host>>>::default();
         if let Some(ssh) = self.ssh.clone() {
@@ -222,6 +235,7 @@ impl AppState {
             let _ = hosts.set(Vec::new());
         }
         let mut dialog = Dialog {
+            mode,
             rows: Vec::new(),
             highlight: 0,
             top: 0,
@@ -310,12 +324,17 @@ impl AppState {
     }
 
     /// Step 2: the files of this server, from this folder on.
-    fn open_files_of(&mut self, place: Place, folder: PathBuf) -> Option<Intent> {
+    fn open_files_of(
+        &mut self,
+        place: Place,
+        folder: PathBuf,
+        mode: picker::Mode,
+    ) -> Option<Intent> {
         self.reset_path_field();
         self.conflict_copy = None;
         self.path_tab = None;
         self.guarded_path = None;
-        let dialog = picker::Dialog::on(place, folder.clone(), picker::Mode::Open);
+        let dialog = picker::Dialog::on(place, folder.clone(), mode);
         self.modal = Some(Modal::Open(Box::new(dialog)));
         self.focus = Some(Control::PickerList);
         self.request_picker(picker::Operation::Browse {
@@ -331,9 +350,9 @@ impl AppState {
         let Some(Modal::Open(dialog)) = &self.modal else {
             return None;
         };
-        let name = dialog.remote()?.name().to_owned();
+        let (name, mode) = (dialog.remote()?.name().to_owned(), dialog.mode);
         self.revoke_picker();
-        self.pick_server(Some(name));
+        self.pick_server(Some(name), mode);
         Some(Intent::CancelPicker)
     }
 
@@ -400,13 +419,18 @@ impl AppState {
         if std::mem::take(&mut dialog.gave_up) {
             return Some(Intent::CancelPicker);
         }
+        let mode = dialog.mode;
         let login = dialog.login.take_if(|login| login.result.is_some())?;
         match login.result? {
             Ok(picker::Outcome::Remote(path, leads_to)) => {
-                self.open_on(login.place.hold()?.clone(), path, leads_to)
+                self.open_on(login.place.hold()?.clone(), path, leads_to, mode)
+            }
+            // Only a file can be followed. One in the folder can be meant.
+            Ok(picker::Outcome::Folder(path)) if mode == picker::Mode::Follow => {
+                self.open_files_of(login.place, path, mode)
             }
             Ok(picker::Outcome::Folder(path)) => self.open_folder(&login.place, path),
-            Ok(_) => self.open_files_of(login.place, PathBuf::new()),
+            Ok(_) => self.open_files_of(login.place, PathBuf::new(), mode),
             Err(error) => {
                 self.field_message(&error);
                 None
@@ -414,18 +438,23 @@ impl AppState {
         }
     }
 
-    /// Close the dialog and open a file of a server, whose path leads to
-    /// `leads_to` there.
+    /// Close the dialog and open or follow a file of a server, whose path leads
+    /// to `leads_to` there.
     pub(super) fn open_on(
         &mut self,
         hold: Hold,
         path: PathBuf,
         leads_to: PathBuf,
+        mode: picker::Mode,
     ) -> Option<Intent> {
         self.modal = None;
         self.field_paste = None;
         self.field_submit = None;
-        self.tab_change(Action::OpenOnServer(hold, path, leads_to))
+        self.tab_change(if mode == picker::Mode::Follow {
+            Action::FollowOnServer(hold, path)
+        } else {
+            Action::OpenOnServer(hold, path, leads_to)
+        })
     }
 
     /// Close the dialog and open a folder of the place that it lists, in a new
@@ -486,8 +515,9 @@ impl AppState {
             return None;
         }
         let text = dialog.address.text.trim().to_owned();
-        if is_http(&text) && is_folder {
-            self.field_message(NO_FOLDER);
+        let follows = dialog.follows();
+        if is_http(&text) && (is_folder || follows) {
+            self.field_message(if follows { NO_FOLLOWING } else { NO_FOLDER });
             return None;
         }
         if is_http(&text) {
@@ -517,6 +547,7 @@ impl AppState {
         };
         let goal = match address.path.clone() {
             Some(path) if !is_folder => Goal::Open(path),
+            None if follows => Goal::Files,
             path => Goal::Folder(path.unwrap_or_default()),
         };
         let listed = dialog.rows.iter().find(|row| row.name == address.name);

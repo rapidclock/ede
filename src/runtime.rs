@@ -675,6 +675,7 @@ fn effect(
                         | Action::OpenFolder(_)
                         | Action::OpenFolderOnServer(..)
                         | Action::Follow(_)
+                        | Action::FollowOnServer(..)
                         | Action::OpenUrl(_)
                         | Action::Switch(_)
                         | Action::CycleTab(_)

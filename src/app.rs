@@ -890,7 +890,9 @@ impl AppState {
             };
             label.push_str(&format!(
                 "\nRead-only retained history — {} bytes; {following}\n{}; generation {}",
-                stream.retained, stream.phase, stream.generations
+                stream.retained,
+                stream.state(),
+                stream.generations
             ));
             if let Some(boundary) = stream.boundary {
                 label.push_str(&format!("\nLatest boundary: {boundary}"));
@@ -3279,6 +3281,7 @@ impl AppState {
                     | Command::Open
                     | Command::OpenUrl
                     | Command::FollowFile
+                    | Command::FollowRemoteFile
                     | Command::Recovery
                     | Command::GoTo
                     | Command::SaveAs
@@ -3475,7 +3478,10 @@ impl AppState {
                 self.open_go_to();
                 None
             }
-            Command::OpenUrl if self.switching.is_none() => self.open_remote(),
+            Command::OpenUrl if self.switching.is_none() => self.open_remote(picker::Mode::Open),
+            Command::FollowRemoteFile if self.switching.is_none() => {
+                self.open_remote(picker::Mode::Follow)
+            }
             Command::SaveCopy if self.session_server().is_none() => {
                 self.message(NOT_ON_SERVER);
                 None
@@ -3494,7 +3500,8 @@ impl AppState {
             | Command::GoTo
             | Command::SaveAs
             | Command::SaveCopy
-            | Command::OpenUrl => None,
+            | Command::OpenUrl
+            | Command::FollowRemoteFile => None,
             Command::Suspend => Some(Intent::Suspend),
             Command::ToggleLineNumbers => {
                 self.toggle_line_numbers();
@@ -5983,7 +5990,7 @@ mod coverage_tests {
                         "confirm"
                     }
                     _ => {
-                        app.open_remote();
+                        app.open_remote(picker::Mode::Open);
                         app.edit_field(FieldEdit::Text("https://example.com/a".into()));
                         "open remote"
                     }
@@ -6037,7 +6044,7 @@ mod coverage_tests {
     #[test]
     fn field_paste_for_a_closed_dialog_is_dropped() {
         let mut app = two_tabs();
-        app.open_remote();
+        app.open_remote(picker::Mode::Open);
         let wide = layout(&mut app, WIDE);
         app.input(Input::PasteStarted(Cancellation::default()), &wide);
         assert!(matches!(app.paste, Some((_, PasteTarget::Field(_)))));
@@ -6229,7 +6236,7 @@ mod coverage_tests {
             let mut app = two_tabs();
             match setup {
                 0 => app.open_go_to(),
-                1 => assert!(app.open_remote().is_none()),
+                1 => assert!(app.open_remote(picker::Mode::Open).is_none()),
                 _ => {
                     app.modal = Some(Modal::SessionName {
                         session: None,

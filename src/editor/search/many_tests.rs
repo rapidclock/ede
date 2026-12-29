@@ -479,6 +479,7 @@ impl Many {
         let folder = Scope {
             root: self.root.path().join("files"),
             show_hidden: false,
+            server: None,
         };
         for (operation, count) in [(Operation::List, Some(1)), (Operation::ReplaceAll, None)] {
             let request = SearchRequest {

@@ -319,6 +319,8 @@ pub(crate) enum Action {
     /// End the connection to a server, until the user wants it again.
     Disconnect(Server),
     Follow(PathBuf),
+    /// Follow a file of a server. It comes where one that is opened comes.
+    FollowOnServer(Hold, PathBuf),
     /// Open a read-only remote tab; the request carries the policy in force.
     OpenUrl(Box<crate::remote::Request>),
     ToggleFollow(TabId),
@@ -502,6 +504,8 @@ impl Action {
                             | Self::CollapseGroup { .. }
                             | Self::New
                             | Self::Open(_)
+                            | Self::OpenOnServer(..)
+                            | Self::OpenUrl(_)
                             | Self::OpenSavedVersion(_)
                             | Self::MoveTabs(_)
                             | Self::CloseSession(_)
@@ -511,6 +515,7 @@ impl Action {
                             | Self::OpenFolderOnServer(..)
                             | Self::FocusConflictTab(_)
                             | Self::Follow(_)
+                            | Self::FollowOnServer(..)
                             | Self::CancelActiveOpen(_)
                             | Self::CancelOpen(_)
                             | Self::OpenRetained { .. }
@@ -540,6 +545,7 @@ impl Action {
             Self::Open(path)
             | Self::OpenFolder(path)
             | Self::OpenFolderOnServer(_, path)
+            | Self::FollowOnServer(_, path)
             | Self::Save(Some(path))
             | Self::SaveConflictCopy(_, path)
             | Self::SaveGuard(_, Some(path)) => path.capacity(),
@@ -2810,6 +2816,7 @@ impl Coordinator {
             }
             Action::FocusConflictTab(tab) => self.focus_conflict_tab(tab)?,
             Action::Follow(path) => self.follow(&path)?,
+            Action::FollowOnServer(hold, path) => self.follow_there(hold, &path)?,
             Action::OpenUrl(request) => {
                 self.add_stream(crate::stream::Source::Remote(request), true)?
             }

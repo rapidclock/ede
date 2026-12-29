@@ -62,6 +62,7 @@ pub(crate) const GROUPS: &[(&str, &[Command])] = &[
         "Streams",
         &[
             Command::FollowFile,
+            Command::FollowRemoteFile,
             Command::ToggleFollow,
             Command::TogglePoll,
             Command::RefreshRemote,
