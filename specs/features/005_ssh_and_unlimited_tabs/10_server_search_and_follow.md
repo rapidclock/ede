@@ -64,7 +64,8 @@ them:
      ede_links='…'
      export ede_grep ede_links
      exec find 'ROOT/.' … \( -name .git -o -name '.*' ! -name . \) -prune -o \
-       -size 0 \( -name kmsg -o -name pagemap -o -name 'trace_pipe*' \) -o \
+       -size 0 \( -name kmsg -o -name pagemap -o -name revision \
+         -o -name 'trace_pipe*' \) -exec sh -c '…' sh {} + -o \
        -type l -exec sh -c 'eval "$ede_links"' sh {} + -o \
        -type f ! -size +32768 -exec sh -c 'eval "$ede_grep"' f {} + )
    ```
@@ -102,11 +103,12 @@ them:
      transfer lists in the opened folder. When it can not be entered, or
      more than half of them are not there, its path is another folder for
      the programs. The command ends with 3, and ede [reads the
-     files](#reading-the-files).
-   - **Files without an end.** `/proc/kmsg`, `/proc/N/pagemap` and
-     `trace_pipe` give text for ever or wait for more. They say that they
-     have 0 bytes, and an ordinary file of 0 bytes has no match, so those
-     names are left out when they are that short.
+     files](#reading-the-files). Only the first round looks at the names.
+   - **Files without an end.** `/proc/kmsg`, `/proc/N/pagemap`,
+     `trace_pipe` and AppArmor's `revision` give text for ever or wait for
+     more. They say that they have 0 bytes, and an ordinary file of 0 bytes
+     has no match, so files of these names are not read when they are that
+     short. They are counted as unreadable.
    - **Too many names.** The `find` of BusyBox gives a program so many
      names at once that nothing starts when the environment is large
      (`sh: Argument list too long`). ede then reads the files.
@@ -264,7 +266,8 @@ local ones), and **Export Retained Copy**.
     what is at the path. What it finds there waits meanwhile, so that a
     file is followed also when it is replaced again right away;
   - the open file is shorter than what ede has read: it was cut short;
-    ede follows from its start;
+    ede follows from its start. A file that was found at the path waits
+    until that is read, as it does for the last lines of an old file;
   - the open file changed since the last look (in size, time or owner):
     ede reads the 4 KiB before its position again together with the new
     text. When they are not what it has, the file was cut short and
@@ -393,7 +396,7 @@ something else. No approved rule and no decision of the user is changed.
   there for `sh`, or has other names in it, ede reads the files itself.
 - **`/proc/kmsg`** is not read over file transfer either. `sftp-server`
   answers nothing else while it waits there. It is counted as unreadable, as
-  locally. A link to such a file is still given to `grep`, which then waits
+  locally, and so are the other files that wait. A link to such a file is still given to `grep`, which then waits
   until **Cancel search**.
 - **Replace All.** Not connected at the start, it works on the Tabs, and
   the confirmation says that the files were not searched. When the
@@ -438,7 +441,9 @@ something else. No approved rule and no decision of the user is changed.
   path here.
 - **What can not be noticed.** A file that is at the path for less than the
   second between two looks is not seen. Of a file that was empty when the
-  connection dropped, nothing tells whether it was replaced.
+  connection dropped, nothing tells whether it was replaced. What was cut
+  short and written again just before the connection dropped, and then
+  replaced, is lost; Tab Details say `File truncated or rewritten`.
 
 ### After the reviews
 
@@ -479,6 +484,11 @@ now are fixed with tests:
   looks. Now it comes, and then the new file.
 - Export could take the name that a link leads to now. The limit was told for
   a list that was whole. A killed loop over the links went unnoticed.
+
+A fourth one looked at what had changed since. The fix for the log that is
+written anew gave up the file that waits: that one was lost when it was
+replaced as well, and never came when the old one was written anew for ever.
+Now it waits on, for the five looks at most.
 
 ### Three tests that failed on the user's Mac
 
@@ -527,7 +537,7 @@ which run the whole program with a screen, and "terminal" is
 | C9 | scan: `a_cut_ends_the_search_and_keeps_the_results`, `a_server_that_goes_while_it_picks_is_not_a_part`, `an_early_end_is_said`. pick: `a_program_that_is_killed_or_fails_gives_a_part`, `a_program_that_did_not_end_its_work_is_noticed`. find window: `find_without_a_connection`, `a_search_that_the_server_ended_early`. |
 | C10 | find window: `replace_all_in_the_folder_of_a_server`, `replace_all_after_the_connection_ended`. |
 | C11 | follower: `a_growing_file_is_followed` (64 MiB). follow window: `a_file_of_a_server_is_followed`. |
-| C12 | follower: `a_new_file_is_followed_from_its_start`, `a_new_file_is_followed_after_a_while`, `what_a_file_got_before_it_was_replaced_is_read`, `a_file_between_two_others_is_read`, `a_file_written_anew_and_then_replaced_is_read_before_the_next`, `a_new_file_with_the_same_length_and_time_is_noticed`, `a_file_that_grows_while_it_is_compared_is_the_same`, `a_busy_file_is_one_file`. The last one looks 300 times, once a millisecond and not once a second, and the file grows between the two questions of every look. |
+| C12 | follower: `a_new_file_is_followed_from_its_start`, `a_new_file_is_followed_after_a_while`, `what_a_file_got_before_it_was_replaced_is_read`, `a_file_between_two_others_is_read`, `a_file_written_anew_and_then_replaced_is_read_before_the_next`, `a_file_that_waits_stays_when_the_open_one_is_written_anew`, `a_file_that_is_written_anew_for_ever_is_left`, `a_new_file_with_the_same_length_and_time_is_noticed`, `a_file_that_grows_while_it_is_compared_is_the_same`, `a_busy_file_is_one_file`. The last one looks 300 times, once a millisecond and not once a second, and the file grows between the two questions of every look. |
 | C13 | follower: `a_dropped_connection_loses_no_line` (also cut at each of its requests), `a_drop_is_told_from_an_older_error`. follow window: `a_follower_waits_for_its_server`. |
 | C14 | follow window: `a_file_of_a_server_is_followed`, `a_followed_file_stays_with_its_server`, `a_launch_follows_a_file_of_a_server`, `letters_after_the_name_of_a_file_to_follow_change_no_text`. |
 | C15 | follow window: `followers_share_four_places`. |
@@ -592,6 +602,8 @@ For following:
 | Nothing is compared when the times are the same | `a_new_file_with_the_same_length_and_time_is_noticed` |
 | A file that grew while it was compared counts as shorter | `a_file_that_grows_while_it_is_compared_is_the_same` |
 | A file written anew is given up for the one at its path | `a_file_written_anew_and_then_replaced_is_read_before_the_next` |
+| The one at its path is given up for a file written anew | `a_file_that_waits_stays_when_the_open_one_is_written_anew` |
+| It waits as long as the other one is written anew | `a_file_that_is_written_anew_for_ever_is_left` |
 | A replacement during a drop is not named as such, or an older error is named | `a_drop_is_told_from_an_older_error`, `a_dropped_connection_loses_no_line` |
 | Export Retained Copy goes to this computer, takes the name of the log, or the name that a link leads to; Save Copy may not take the same path here | `a_copy_of_a_follower_takes_the_name_of_its_file_only_elsewhere` |
 | Letters go on into the Tab before while the new one comes | `letters_after_the_name_of_a_file_to_follow_change_no_text` |
