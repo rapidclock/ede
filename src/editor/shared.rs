@@ -7,8 +7,8 @@ use crate::recovery::{
         Binding, FolderPanel, Placement, SavedView as BoundView, Session, StreamSource,
         Tab as CatalogTab, TabKind, folder,
         registry::{
-            CatalogView, Change, CloseBatch, FileBatch, KeptId, NewTab, TabAuthority, TabChange, ViewBatch,
-            Work,
+            CatalogView, Change, CloseBatch, FileBatch, KeptId, NewTab, TabAuthority, TabChange,
+            ViewBatch, Work,
         },
     },
     profile::{

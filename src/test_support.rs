@@ -85,6 +85,31 @@ pub(crate) fn unsynced(file: &fs::File) -> Option<u64> {
     (result == 0).then(|| (pages[1] + pages[2]) * page as u64)
 }
 
+/// Fails at one point of storing something in the profile, until told otherwise.
+#[derive(Debug, Default)]
+pub(crate) struct FailsAt(Mutex<Option<IoPoint>>);
+
+impl FailsAt {
+    pub(crate) fn set(&self, point: Option<IoPoint>) {
+        *self.0.lock().unwrap() = point;
+    }
+}
+
+impl FaultInjector for FailsAt {
+    fn check(&self, point: IoPoint) -> io::Result<()> {
+        let mut at = self.0.lock().unwrap();
+        // The catalog is written, and nothing works any more after that.
+        let is_over = *at == Some(IoPoint::JournalCut)
+            && matches!(point, IoPoint::JournalSync | IoPoint::Publish);
+        if *at == Some(IoPoint::JournalSync) && point == IoPoint::JournalWrite {
+            *at = Some(IoPoint::JournalCut);
+        } else if *at == Some(point) || is_over {
+            return Err(io::Error::other("No space left on device"));
+        }
+        Ok(())
+    }
+}
+
 /// A disk that does not keep one change of the saved Tab list.
 ///
 /// The change gets into the file, but the disk confirms neither it nor a new

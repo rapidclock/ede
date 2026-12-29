@@ -22,14 +22,14 @@ fn more_targets(desk: &Desk) {
 impl Program {
     /// Quit, when nothing is unsaved.
     #[track_caller]
-    fn quits(self) {
+    pub(super) fn quits(self) {
         self.keys.send(Input::Command(Command::Quit)).unwrap();
         self.has_ended();
     }
 
     /// Whether the text at the first place that has `text` is dimmed.
     #[track_caller]
-    fn is_dim(&self, text: &str) -> bool {
+    pub(super) fn is_dim(&self, text: &str) -> bool {
         let (x, y) = self.place(text);
         let shown = lock(&self.shown);
         shown.buffer[(x, y)].modifier.contains(Modifier::DIM)
@@ -37,7 +37,7 @@ impl Program {
 
     /// Select the session with this name in the Sessions pane, and show it.
     #[track_caller]
-    fn goes_to(&mut self, session: &str) {
+    pub(super) fn goes_to(&mut self, session: &str) {
         self.command(Command::Sessions);
         self.until(session, |_| {
             self.has_dialog() && self.dialog().iter().any(|line| line.contains(session))
@@ -50,7 +50,7 @@ impl Program {
 
     /// What the window shows between the first two lines and the last one, without
     /// its blank lines.
-    fn page(&self) -> Vec<String> {
+    pub(super) fn page(&self) -> Vec<String> {
         let lines = self.lines();
         let end = lines.len() - 2;
         let lines = lines[2..end].iter().map(|line| {
@@ -61,7 +61,7 @@ impl Program {
     }
 
     /// The rows of the Sessions pane.
-    fn sessions(&self) -> Vec<String> {
+    pub(super) fn sessions(&self) -> Vec<String> {
         let dialog = self.dialog();
         let rows = dialog[1..].iter().take_while(|line| !line.is_empty());
         rows.cloned().collect()

@@ -1,7 +1,7 @@
 //! Edits that are kept when ede is quit, and what becomes of them.
 
 use super::*;
-use crate::document::Found;
+use crate::{document::Found, test_support::FailsAt};
 
 /// How a file of a server is changed by somebody else.
 type Change = fn(&Path);
@@ -45,13 +45,15 @@ impl Window {
         self.act(Action::KeepEdits(after));
         let mut result = None;
         self.until("no answer", |window| {
-            result = result.take().or(window.inbox.try_iter().fold(None, |found, event| {
-                match event {
-                    Event::Proceed(_, about) if about == after => Some(Ok(())),
-                    Event::NotKept(_, about, reason) if about == after => Some(Err(reason)),
-                    _ => found,
-                }
-            }));
+            result =
+                result.take().or(window
+                    .inbox
+                    .try_iter()
+                    .fold(None, |found, event| match event {
+                        Event::Proceed(_, about) if about == after => Some(Ok(())),
+                        Event::NotKept(_, about, reason) if about == after => Some(Err(reason)),
+                        _ => found,
+                    }));
             result.is_some()
         });
         result.unwrap()
@@ -60,7 +62,14 @@ impl Window {
     /// Whether the row of the tab on screen has kept edits.
     fn has_kept(&self) -> bool {
         let tab = self.local.tab.screen.tab.unwrap();
-        let row = self.local.tabs.with_id(tab).unwrap().shared.as_ref().unwrap();
+        let row = self
+            .local
+            .tabs
+            .with_id(tab)
+            .unwrap()
+            .shared
+            .as_ref()
+            .unwrap();
         row.row().kind.kept().is_some()
     }
 
@@ -136,15 +145,15 @@ fn edits_are_kept_and_come_back() {
     let page = window.local.unconnected().unwrap();
     assert!(page.has_kept);
     window.connect();
-    for (name, base, path) in [
-        ("one.txt", "one\r\n", &one),
-        ("two.txt", "two\n", &two),
-    ] {
+    for (name, base, path) in [("one.txt", "one\r\n", &one), ("two.txt", "two\n", &two)] {
         window.act(Action::Switch(window.tab(name)));
         window.settled();
         let edit = if name == "one.txt" { "1 " } else { "2 " };
         assert_eq!(window.text(), format!("{edit}{base}"));
-        assert_eq!(window.message(), format!("Restored your kept edits to {name}"));
+        assert_eq!(
+            window.message(),
+            format!("Restored your kept edits to {name}")
+        );
         assert!(window.is_modified() && window.has_kept());
         window.undo();
         assert_eq!(window.text(), base);
@@ -175,24 +184,49 @@ fn the_file_can_have_changed_meanwhile() {
         format!("The file on web1 could not be compared ({reason}), so Save will not replace it.")
     };
     let cases: [(&str, Change, String); 6] = [
-        ("touch", |path| {
-            let later = std::time::SystemTime::now() + Duration::from_secs(90);
-            fs::File::options().write(true).open(path).unwrap().set_modified(later).unwrap();
-        }, String::new()),
-        ("changed", |path| fs::write(path, "theirs\n").unwrap(), changed.into()),
+        (
+            "touch",
+            |path| {
+                let later = std::time::SystemTime::now() + Duration::from_secs(90);
+                fs::File::options()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_modified(later)
+                    .unwrap();
+            },
+            String::new(),
+        ),
+        (
+            "changed",
+            |path| fs::write(path, "theirs\n").unwrap(),
+            changed.into(),
+        ),
         ("gone", |path| fs::remove_file(path).unwrap(), gone.into()),
-        ("folder", |path| {
-            fs::remove_file(path).unwrap();
-            fs::create_dir(path).unwrap();
-        }, unclear("not a regular file")),
-        ("link", |path| {
-            fs::write(path.with_file_name("other"), "one\n").unwrap();
-            fs::remove_file(path).unwrap();
-            std::os::unix::fs::symlink("other", path).unwrap();
-        }, unclear("its link leads elsewhere")),
-        ("unreadable", |path| {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
-        }, unclear("Permission denied")),
+        (
+            "folder",
+            |path| {
+                fs::remove_file(path).unwrap();
+                fs::create_dir(path).unwrap();
+            },
+            unclear("not a regular file"),
+        ),
+        (
+            "link",
+            |path| {
+                fs::write(path.with_file_name("other"), "one\n").unwrap();
+                fs::remove_file(path).unwrap();
+                std::os::unix::fs::symlink("other", path).unwrap();
+            },
+            unclear("its link leads elsewhere"),
+        ),
+        (
+            "unreadable",
+            |path| {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+            },
+            unclear("Permission denied"),
+        ),
     ];
     for (name, change, expected) in cases {
         if name == "unreadable" && nix::unistd::geteuid().is_root() {
@@ -200,14 +234,25 @@ fn the_file_can_have_changed_meanwhile() {
         }
         let Some(setup) = Setup::new() else { return };
         let notes = kept(&setup, change);
-        let look = || (fs::symlink_metadata(&notes).ok().map(|it| (it.len(), it.file_type())), fs::read(&notes).ok());
+        let look = || {
+            (
+                fs::symlink_metadata(&notes)
+                    .ok()
+                    .map(|it| (it.len(), it.file_type())),
+                fs::read(&notes).ok(),
+            )
+        };
         let before = look();
         let mut window = setup.next_window();
         window.connect();
         assert_eq!(window.text(), "mine one\n", "{name}");
         assert!(window.is_modified(), "{name}");
         let done = "Restored your kept edits to notes.txt";
-        let message = if expected.is_empty() { done.into() } else { format!("{done}. {expected}") };
+        let message = if expected.is_empty() {
+            done.into()
+        } else {
+            format!("{done}. {expected}")
+        };
         assert_eq!(window.message(), message, "{name}");
         let result = window.save_result();
         if name == "touch" {
@@ -479,7 +524,9 @@ fn a_session_goes_with_its_kept_edits() {
 #[test]
 fn kept_text_can_be_copied_without_the_server() {
     let Some(setup) = Setup::new() else { return };
-    let notes = setup.remote.write("notes.txt", "\u{feff}one\r\n".as_bytes());
+    let notes = setup
+        .remote
+        .write("notes.txt", "\u{feff}one\r\n".as_bytes());
     let mut window = setup.window();
     window.open(&[&notes]);
     window.lose(&setup);
@@ -489,7 +536,12 @@ fn kept_text_can_be_copied_without_the_server() {
     window.settled();
     window.insert("draft");
     window.until("not stored", |window| {
-        window.local.tab.screen.message.contains("checkpoint retained")
+        window
+            .local
+            .tab
+            .screen
+            .message
+            .contains("checkpoint retained")
     });
     window.close();
     let stored = setup.stored();
@@ -517,10 +569,12 @@ fn kept_text_can_be_copied_without_the_server() {
         window.act(Action::SaveKeptCopy(tab, path));
         let mut said = None;
         window.until("not copied", |window| {
-            said = said.take().or(window.inbox.try_iter().find_map(|event| match event {
-                Event::KeptCopied(about, text) if about == tab => Some(text),
-                _ => None,
-            }));
+            said = said
+                .take()
+                .or(window.inbox.try_iter().find_map(|event| match event {
+                    Event::KeptCopied(about, text) if about == tab => Some(text),
+                    _ => None,
+                }));
             said.is_some()
         });
         said.unwrap()
@@ -537,27 +591,13 @@ fn kept_text_can_be_copied_without_the_server() {
     window.close();
 }
 
-/// Fails at these points of storing something in the profile, until told otherwise.
-#[derive(Debug, Default)]
-struct Fails(std::sync::Mutex<Vec<document::IoPoint>>);
-
-impl document::FaultInjector for Fails {
-    fn check(&self, point: document::IoPoint) -> io::Result<()> {
-        if self.0.lock().unwrap().contains(&point) {
-            return Err(io::Error::other("No space left on device"));
-        }
-        Ok(())
-    }
-}
-
-/// C12: when the edits can not be stored, or nobody knows whether they are, the
-/// user is told why and can try again.
+/// C12: when the edits can not be stored, the user is told why and can try again.
 #[test]
 fn edits_that_can_not_be_stored_are_not_kept() {
     use document::IoPoint;
     let Some(setup) = Setup::new() else { return };
     let notes = setup.remote.write("notes.txt", b"one\n");
-    let faults = Arc::new(Fails::default());
+    let faults = Arc::new(FailsAt::default());
     let mut window = setup.window_of(Options {
         faults: Some(faults.clone()),
         ..setup.options()
@@ -565,23 +605,27 @@ fn edits_that_can_not_be_stored_are_not_kept() {
     window.open(&[&notes]);
     window.lose(&setup);
     window.insert("mine ");
-    window.local.poll_background();
-    for (point, is_there) in [
-        (vec![IoPoint::Write], false),
-        (vec![IoPoint::Sync], false),
-        (vec![IoPoint::JournalWrite], false),
-        // The disk may have the row, and may lose it.
-        (vec![IoPoint::JournalSync, IoPoint::Publish], true),
-    ] {
-        faults.0.lock().unwrap().clone_from(&point);
+    let fails = |window: &mut Window, point| {
+        faults.set(Some(point));
         let refused = window.keep().expect_err(&format!("{point:?}"));
-        assert!(refused.contains("No space left on device"), "{point:?}: {refused}");
-        faults.0.lock().unwrap().clear();
-        assert_eq!(!setup.stored().is_empty(), is_there, "{point:?}");
-        // The window hears of it from the profile then.
-        window.until("not told", |window| window.has_kept() == is_there);
+        assert!(
+            refused.contains("No space left on device"),
+            "{point:?}: {refused}"
+        );
+        faults.set(None);
         assert!(window.is_modified());
+    };
+    for point in [IoPoint::Write, IoPoint::Sync, IoPoint::JournalWrite] {
+        fails(&mut window, point);
+        assert_eq!(setup.stored(), [""; 0], "{point:?}");
+        assert!(!window.has_kept(), "{point:?}");
     }
+    // The profile has them, but a crash of the computer could undo that. So this
+    // is no success either. Another change of the profile can come first.
+    while setup.stored().is_empty() {
+        fails(&mut window, IoPoint::JournalSync);
+    }
+    window.until("not told", |window| window.has_kept());
     window.insert("more ");
     assert_eq!(window.keep(), Ok(()));
     assert_eq!(setup.stored(), ["mine more one\n", "one\n"]);
@@ -606,8 +650,7 @@ fn damaged_edits_stay_in_the_profile() {
         window.connect();
         assert_eq!(window.text(), "one\n");
         assert!(!window.is_modified() && window.has_kept());
-        let expected =
-            "The kept edits to notes.txt could not be read and were left in the profile";
+        let expected = "The kept edits to notes.txt could not be read and were left in the profile";
         assert_eq!(window.message(), expected);
         // Its own edits are saved, and leave them where they are.
         window.insert("x ");
@@ -629,7 +672,10 @@ fn two_windows_bring_the_same_edits_back() {
     one.connect();
     assert!(two.local.unconnected().is_some());
     two.connect();
-    assert_eq!((one.text(), two.text()), ("mine one\n".into(), "mine one\n".into()));
+    assert_eq!(
+        (one.text(), two.text()),
+        ("mine one\n".into(), "mine one\n".into())
+    );
     one.insert("1 ");
     two.insert("2 ");
     assert_eq!(one.save_result(), SaveResult::Saved);
@@ -688,7 +734,10 @@ fn a_window_without_the_edits_does_not_end_them() {
     assert_eq!(one.text(), "mine one\n");
     assert!(one.message().contains("changed on web1 meanwhile"));
     let (conflict, _) = one.warned();
-    assert_eq!(one.result_of(Action::Overwrite(conflict)), SaveResult::Saved);
+    assert_eq!(
+        one.result_of(Action::Overwrite(conflict)),
+        SaveResult::Saved
+    );
     assert_eq!(fs::read(&notes).unwrap(), b"mine one\n");
     assert_eq!(setup.stored(), [""; 0]);
     one.close();
@@ -736,7 +785,11 @@ fn a_tab_in_a_waiting_session_takes_no_letters() {
     assert_ne!(there, waits);
     window.insert("more ");
     assert_eq!(window.move_to(waits, &["two.txt"]), "");
-    let tab = window.local.tabs.iter().find(|tab| &*tab.label == "two.txt");
+    let tab = window
+        .local
+        .tabs
+        .iter()
+        .find(|tab| &*tab.label == "two.txt");
     let tab = tab.unwrap().id;
     window.act(Action::SelectSession(waits));
     window.act(Action::Switch(tab));
@@ -858,8 +911,14 @@ fn an_overwrite_replaces_the_changed_file() {
     assert_eq!(window.message(), expected);
     // The user goes on typing first.
     window.insert("more ");
-    let conflict = NamedConflict { revision: window.warned().0.revision, ..conflict };
-    assert_eq!(window.result_of(Action::Overwrite(conflict)), SaveResult::Saved);
+    let conflict = NamedConflict {
+        revision: window.warned().0.revision,
+        ..conflict
+    };
+    assert_eq!(
+        window.result_of(Action::Overwrite(conflict)),
+        SaveResult::Saved
+    );
     let expected = "Saved notes.txt to web1 over the changed file";
     assert_eq!(window.message(), expected);
     let text = window.text();
@@ -896,7 +955,10 @@ fn an_overwrite_asks_again_about_another_file() {
     fs::write(&notes, "second\n").unwrap();
     let (conflict, warning) = window.warned();
     assert!(warning.again);
-    assert_eq!(window.message(), "notes.txt changed again on web1. Your edits are still in this tab.");
+    assert_eq!(
+        window.message(),
+        "notes.txt changed again on web1. Your edits are still in this tab."
+    );
     fs::write(&notes, "the third\n").unwrap();
     let result = window.result_of(Action::Overwrite(conflict));
     let SaveResult::ChangedMeanwhile(conflict, warning) = result else {
@@ -915,7 +977,10 @@ fn an_overwrite_asks_again_about_another_file() {
     fs::write(&notes, "back\n").unwrap();
     let (conflict, warning) = window.warned();
     assert!(matches!(warning.found, Found::File { len: 5, .. }));
-    assert_eq!(window.result_of(Action::Overwrite(conflict)), SaveResult::Saved);
+    assert_eq!(
+        window.result_of(Action::Overwrite(conflict)),
+        SaveResult::Saved
+    );
     assert_eq!(fs::read(&notes).unwrap(), b"mine one\n");
     window.close();
 }
@@ -926,7 +991,12 @@ fn an_overwrite_asks_again_about_another_file() {
 fn an_overwrite_does_not_wait() {
     let did_not = "Overwrite of notes.txt did not happen: web1 is not connected. Save again when \
                    it is back.";
-    for at in [None, Some(Step::Same), Some(Step::Write), Some(Step::SameAgain)] {
+    for at in [
+        None,
+        Some(Step::Same),
+        Some(Step::Write),
+        Some(Step::SameAgain),
+    ] {
         let Some(setup) = Setup::new() else { return };
         let notes = kept(&setup, theirs);
         let mut window = setup.next_window();
@@ -957,7 +1027,10 @@ fn an_overwrite_does_not_wait() {
         // A plain save waits, and then asks.
         let (conflict, warning) = window.warned();
         assert!(!warning.again, "{at:?}");
-        assert_eq!(window.result_of(Action::Overwrite(conflict)), SaveResult::Saved);
+        assert_eq!(
+            window.result_of(Action::Overwrite(conflict)),
+            SaveResult::Saved
+        );
         window.close();
     }
 }
@@ -995,7 +1068,10 @@ fn an_overwrite_that_was_cut_off_is_checked() {
                 let happened = at == Step::Confirm;
                 assert_eq!(window.is_modified(), !happened, "{what}");
                 assert_eq!(setup.stored().is_empty(), happened, "{what}");
-                assert!(happened || window.message().contains("Save asks before"), "{what}");
+                assert!(
+                    happened || window.message().contains("Save asks before"),
+                    "{what}"
+                );
                 window.close();
                 continue;
             }
@@ -1021,7 +1097,10 @@ fn an_overwrite_that_was_cut_off_is_checked() {
                     assert_eq!(there, "theirs\n");
                 }
                 (_, true) => {
-                    assert!(matches!(result, SaveResult::ChangedMeanwhile(..)), "{result:?}");
+                    assert!(
+                        matches!(result, SaveResult::ChangedMeanwhile(..)),
+                        "{result:?}"
+                    );
                     assert_eq!(there, "other\n");
                 }
             }
@@ -1039,13 +1118,22 @@ fn the_mark_is_each_windows_own() {
     one.connect();
     two.connect();
     let (conflict, _) = one.warned();
-    assert_eq!(one.result_of(Action::Overwrite(conflict)), SaveResult::Saved);
+    assert_eq!(
+        one.result_of(Action::Overwrite(conflict)),
+        SaveResult::Saved
+    );
     assert_eq!(setup.stored(), [""; 0]);
     let (conflict, warning) = two.warned();
     assert!(warning.again && matches!(warning.found, Found::File { len: 9, .. }));
     two.insert("2 ");
-    let conflict = NamedConflict { revision: two.warned().0.revision, ..conflict };
-    assert_eq!(two.result_of(Action::Overwrite(conflict)), SaveResult::Saved);
+    let conflict = NamedConflict {
+        revision: two.warned().0.revision,
+        ..conflict
+    };
+    assert_eq!(
+        two.result_of(Action::Overwrite(conflict)),
+        SaveResult::Saved
+    );
     assert_eq!(fs::read_to_string(&notes).unwrap(), two.text());
     one.close();
     two.close();
@@ -1069,7 +1157,10 @@ fn a_marked_tab_is_not_refreshed() {
     assert_eq!(window.text(), "mine one\n");
     // Its copy under another name ends the mark and the kept edits.
     let named = setup.remote.path("named.txt");
-    assert_eq!(window.result_of(Action::Save(Some(named.clone()))), SaveResult::Saved);
+    assert_eq!(
+        window.result_of(Action::Save(Some(named.clone()))),
+        SaveResult::Saved
+    );
     let _ = conflict;
     assert_eq!(setup.stored(), [""; 0]);
     assert_eq!(fs::read(&notes).unwrap(), b"theirs\n");

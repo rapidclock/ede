@@ -27,10 +27,16 @@ impl AppState {
     /// without a file anyway.
     pub(crate) fn may_keep(&self, after: After) -> bool {
         let tab = after.target().or(self.screen.tab);
+        self.could_keep(after) && self.unconnected_server(tab).is_some()
+    }
+
+    /// Whether the question offers that as soon as the connection is gone.
+    pub(crate) fn could_keep(&self, after: After) -> bool {
+        let tab = after.target().or(self.screen.tab);
         let quits = matches!(after, After::Quit | After::QuitTab(_));
         quits
             && self.stream_confirmation.is_none()
-            && self.unconnected_server(tab).is_some()
+            && self.tab_server(tab).is_some()
             && !self.is_untitled(tab)
     }
 

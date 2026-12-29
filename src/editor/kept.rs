@@ -80,9 +80,8 @@ pub(crate) fn warning_lines(warning: &Warning, name: &str, server: &str) -> Vec<
         ),
     };
     let Found::File { len, modified } = warning.found else {
-        let rest = format!(
-            "Your edits are still in this tab. Save As writes them to a file on {server}."
-        );
+        let rest =
+            format!("Your edits are still in this tab. Save As writes them to a file on {server}.");
         return vec![first, rest];
     };
     let unit = if len == 1 { "byte" } else { "bytes" };
@@ -314,9 +313,7 @@ impl Coordinator {
         if self.awaits_kept(id) {
             let at = self.kept_authority(id).ok_or(Error::Closed)?;
             let shared = self.shared.as_ref().ok_or(Error::Closed)?;
-            let pinned = shared
-                .profile()
-                .call(move |registry| registry.pin_kept(at));
+            let pinned = shared.profile().call(move |registry| registry.pin_kept(at));
             match pinned {
                 Ok(pinned) => {
                     let row = self.tabs.with_id(id).and_then(|tab| tab.shared.as_ref());

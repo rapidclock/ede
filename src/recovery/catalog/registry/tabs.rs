@@ -717,11 +717,7 @@ impl Registry {
                     }),
                 )
             }
-            TabChange::Keep {
-                at,
-                edits,
-                own,
-            } => {
+            TabChange::Keep { at, edits, own } => {
                 let tab = self.with_kept(rows, at, *edits, &own)?;
                 (
                     None,

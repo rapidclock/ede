@@ -32,10 +32,10 @@ use std::{
 };
 mod carets;
 mod clipboard;
+mod kept;
 pub(crate) mod polling;
 mod recovery;
 mod refresh;
-mod kept;
 pub(crate) mod remote_copy;
 use refresh::{Monitor, Watch};
 pub(crate) mod search;
@@ -47,13 +47,13 @@ mod streams;
 pub(crate) use streams::{INCOMPLETE_DOWNLOAD, StreamStatus};
 #[path = "editor/syntax.rs"]
 mod syntax_state;
+pub(crate) use kept::warning_lines;
 pub(crate) use recovery::RecoveryPage;
 #[cfg(test)]
 pub(crate) use recovery::RecoveryRow;
 use recovery::{RetainedScratch, Retention};
 #[cfg(test)]
 pub(crate) use session::DocumentCounts;
-pub(crate) use kept::warning_lines;
 pub(crate) use session::absolute;
 pub(crate) use session::{GroupSummary, HiddenTab, LineEndingStatus, TabId, TabSummary};
 use session::{OpenJob, SaveIntent, Saving, TabState, Tabs, WaitingGuard};

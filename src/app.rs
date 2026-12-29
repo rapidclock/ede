@@ -2359,7 +2359,9 @@ impl AppState {
                 {
                     return self.command(Command::Activate, layout);
                 }
-                if text == " " && matches!(self.modal, Some(Modal::FolderOptions)) {
+                let presses = matches!(self.modal, Some(Modal::FolderOptions))
+                    || self.focus == Some(Control::Overwrite) && layout.overlay.is_some();
+                if text == " " && presses {
                     return self.command(Command::Activate, layout);
                 }
                 if self.search_field_focused() {
@@ -2777,9 +2779,7 @@ impl AppState {
             let target = match (&self.modal, command) {
                 (Some(Modal::Confirm(..)), Command::DialogSave) => Control::ConfirmSave,
                 (
-                    Some(
-                        Modal::Confirm(..) | Modal::DiscardRecovery(..) | Modal::DiscardKept(_),
-                    ),
+                    Some(Modal::Confirm(..) | Modal::DiscardRecovery(..) | Modal::DiscardKept(_)),
                     Command::DialogDiscard,
                 ) => Control::ConfirmDiscard,
                 (Some(Modal::PersistenceError(_)), Command::DialogRetry) => {

@@ -7,7 +7,7 @@ use crate::{
     command::Command,
     ssh::{connections::Connections, files::tests::Remote},
     stream::Startup,
-    test_support::deadline,
+    test_support::{FailsAt, deadline},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use nix::{
@@ -127,6 +127,8 @@ impl Host for Window {
 struct Desk {
     remote: Remote,
     root: tempfile::TempDir,
+    /// What goes wrong with ede's profile.
+    faults: Arc<FailsAt>,
 }
 
 impl Desk {
@@ -149,6 +151,7 @@ impl Desk {
             // The path of a Mac's own folder for this is longer than the field
             // that shows it.
             root: tempfile::tempdir_in("/tmp").unwrap(),
+            faults: Arc::default(),
         };
         for folder in ["config", "here"] {
             fs::create_dir(desk.root.path().join(folder)).unwrap();
@@ -211,6 +214,7 @@ impl Desk {
         let mut startup = Startup::default();
         let urls = change(&mut startup);
         let root = self.root.path().to_owned();
+        let faults = self.faults.clone();
         let ssh = self.remote.ssh.clone();
         let connections = Connections::new(ssh.clone());
         let seen = connections.clone();
@@ -222,6 +226,7 @@ impl Desk {
             let recovery = crate::recovery::Options {
                 root: root.join("state"),
                 reserve_bytes: 0,
+                faults: Some(faults),
                 ..Default::default()
             };
             let folder = WorkingFolder::default();
@@ -332,6 +337,10 @@ impl Program {
                 .collect::<String>()
         });
         inside.map(|line| self.words(line.trim_end())).collect()
+    }
+
+    fn dialog_or_none(&self) -> Option<Vec<String>> {
+        self.has_dialog().then(|| self.dialog())
     }
 
     fn words(&self, line: &str) -> String {
@@ -491,6 +500,7 @@ impl Program {
 mod dropped;
 mod folders;
 mod following;
+mod kept;
 mod reopened;
 mod search;
 

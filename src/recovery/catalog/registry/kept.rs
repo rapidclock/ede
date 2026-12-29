@@ -172,9 +172,7 @@ impl Registry {
         let mut tab = tabs::require_tab(rows, at)?.clone();
         match &mut tab.kind {
             TabKind::Named { kept, .. }
-                if kept
-                    .as_ref()
-                    .is_some_and(|kept| ended.contains(&kept.id())) =>
+                if kept.as_ref().is_some_and(|kept| ended.contains(&kept.id())) =>
             {
                 *kept = None;
                 Ok(tab)

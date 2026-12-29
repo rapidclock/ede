@@ -1691,10 +1691,12 @@ impl LayoutSnapshot {
                 }
             }
             Some(Modal::Confirm(after, _)) => {
-                let mut x = overlay.x + 9;
+                // Save and Keep Edits can change places while the question is
+                // open. A click on them must not meet Discard then.
+                let could_keep = app.could_keep(*after);
+                let x = overlay.x + if could_keep { 14 } else { 9 };
                 if app.may_keep(*after) {
                     result.add(Control::KeepEdits, Rect::new(overlay.x + 1, y, 12, 1));
-                    x = overlay.x + 14;
                 } else if may_save(app, *after) {
                     result.add(Control::ConfirmSave, Rect::new(overlay.x + 1, y, 7, 1));
                 }
@@ -3422,9 +3424,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             }
             Some(Modal::TabDetails { .. }) => app.tab_details(),
             Some(Modal::About { .. }) => app.about(),
-            Some(Modal::SettingsDiagnostic { text, .. }) => {
-                safe_lines(text.split('\n'))
-            }
+            Some(Modal::SettingsDiagnostic { text, .. }) => safe_lines(text.split('\n')),
             Some(
                 Modal::Details(text, _)
                 | Modal::SaveError(text)
