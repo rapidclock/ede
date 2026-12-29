@@ -289,8 +289,15 @@ fn a_copy_of_a_follower_takes_the_name_of_its_file_only_elsewhere() {
     append(&log, b"\xff");
     ede.sees("Incomplete capture");
     fs::remove_file(&log).unwrap();
+    // It leads to the next log, which is not there yet.
     fs::remove_file(&link).unwrap();
-    for name in ["current.log", "logs/app.log", "other/app.log"] {
+    symlink("logs/next.log", &link).unwrap();
+    for name in [
+        "logs/next.log",
+        "current.log",
+        "logs/app.log",
+        "other/app.log",
+    ] {
         ede.command(Command::ExportRetained);
         ede.sees("Export Retained Copy (new path)");
         ede.until("no folder", |_| ede.row("Path") == "HOME/");
@@ -300,6 +307,8 @@ fn a_copy_of_a_follower_takes_the_name_of_its_file_only_elsewhere() {
         ede.press(KeyCode::Esc);
         ede.has_closed();
         assert!(!log.exists() && !link.exists(), "{name}");
+        // From now on nothing is there.
+        let _ = fs::remove_file(&link);
     }
     // The server of this test is this computer.
     ede.command(Command::SaveCopy);

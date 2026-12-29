@@ -27,7 +27,7 @@ use crate::{
     document::Error,
     search::Query,
     ssh::{
-        files::{self, Attributes, Files, Step},
+        files::{self, Attributes, Files, Name, Step},
         find::{Found, Pick, Picked},
     },
 };
@@ -60,6 +60,9 @@ const PICKED_BYTES: usize = 8 << 20;
 /// No program goes a way that is as long as this. A search does not either,
 /// because the ways through links to folders have no end.
 const PATH_BYTES: usize = 4096;
+/// How many names in the opened folder have to show whether it is the same one
+/// for the programs of the server.
+const NAMES: usize = 50;
 /// How often a file is read that changes meanwhile.
 const TRIES: usize = 3;
 /// How much is read at a time of a file whose size is not known.
@@ -191,10 +194,18 @@ impl Level {
 
 /// A file of this size, if the server says how large it is.
 fn file(real: PathBuf, size: Option<u64>) -> What {
-    size.map_or(What::Left(Left::Unreadable), |size| What::File {
-        real,
-        size,
-    })
+    match size {
+        Some(size) if !gives_no_answer(&real) => What::File { real, size },
+        _ => What::Left(Left::Unreadable),
+    }
+}
+
+/// Whether whoever reads this file waits until something happens in the system.
+/// The file transfer would answer nothing else meanwhile.
+fn gives_no_answer(real: &Path) -> bool {
+    let name = real.file_name().unwrap_or_default().as_bytes();
+    (real.starts_with("/proc") || real.starts_with("/sys"))
+        && (name == b"kmsg" || name.starts_with(b"trace_pipe"))
 }
 
 fn reason(error: &files::Error) -> String {
@@ -252,8 +263,22 @@ impl Far {
     /// Have the server pick the files, up to a limit. Nothing when it can not.
     fn pick(&self, stop: files::Stop) -> Result<Option<(Places, Option<Limit>)>, files::Error> {
         let commands = self.files.commands();
+        if !commands.can_pick(stop)? {
+            return Ok(None);
+        }
+        let mut names = Vec::new();
+        let mut take = |name: Name| {
+            names.push(name.name);
+            names.len() < NAMES
+        };
+        match self.files.list(&self.root, &mut take, stop) {
+            // It is told below.
+            Err(error) if is_about_one(&error) => {}
+            listed => listed?,
+        }
         let picker = commands.picker(&Pick {
             folder: &self.root,
+            names: &names,
             show_hidden: self.scope.show_hidden,
             largest: self.search.limits.size,
             literal: &self.query.literal,
@@ -262,9 +287,6 @@ impl Far {
         let Some(mut picker) = picker else {
             return Ok(None);
         };
-        if !commands.can_pick(stop)? {
-            return Ok(None);
-        }
         let most = self.search.limits.files;
         let mut places = Places::new(&self.root, self.scope.show_hidden);
         let (mut files, mut links, mut bytes) = (0, 0, 0);
@@ -277,7 +299,9 @@ impl Far {
             }
             let mut take = |found: Found| {
                 match found {
-                    Found::File(_) if files == most || bytes > PICKED_BYTES => return false,
+                    Found::File(spot) if files == most || bytes > PICKED_BYTES => {
+                        return places.has_file(spot);
+                    }
                     Found::File(spot) => {
                         if places.add_file(spot) {
                             files += 1;
@@ -1201,28 +1225,36 @@ mod tests {
         assert_eq!((labels(&there), there.unread), (vec!["link"], 0));
     }
 
-    /// Before the first name came, nothing else says that the connection ended.
+    /// While the server picks, before the first name came and after it, nothing
+    /// else says that the connection ended.
     #[test]
     fn a_server_that_goes_while_it_picks_is_not_a_part() {
-        let Some(remote) = Remote::with_programs() else {
-            return;
-        };
-        remote.write("a", b"needle");
-        let started = remote.fixture.root().join("started");
-        remote.program(
-            "grep",
-            &format!(
-                "case $* in *needle*) : >'{}'; exec sleep 1000;; esac\n\
-                 exec /usr/bin/grep \"$@\"",
-                started.display()
-            ),
-        );
-        let scan = Wanted::all_in(&remote.path("")).start(&query("needle"), Some(&remote));
-        wait_until(|| started.exists());
-        remote.server.go();
-        let there = finish(scan);
-        assert_eq!(there.cut, Some(Cut::During), "{there:?}");
-        assert!(!there.is_part && !there.complete && there.error.is_none());
+        for waits_for in ["a", "b"] {
+            let Some(remote) = Remote::with_programs() else {
+                return;
+            };
+            for name in ["a", "b"] {
+                fs::create_dir(remote.path(name)).unwrap();
+                remote.write(format!("{name}/file"), b"needle");
+            }
+            // The second one is walked when the first one is done.
+            symlink("../b", remote.path("a/next")).unwrap();
+            let started = remote.fixture.root().join("started");
+            remote.program(
+                "grep",
+                &format!(
+                    "case $* in *needle*/{waits_for}/*) : >'{}'; exec sleep 1000;; esac\n\
+                     exec /usr/bin/grep \"$@\"",
+                    started.display()
+                ),
+            );
+            let scan = Wanted::all_in(&remote.path("a")).start(&query("needle"), Some(&remote));
+            wait_until(|| started.exists());
+            remote.server.go();
+            let there = finish(scan);
+            assert_eq!(there.cut, Some(Cut::During), "{there:?}");
+            assert!(!there.is_part && !there.complete && there.error.is_none());
+        }
     }
 
     /// Each folder is walked once, however many ways lead to it.
@@ -1463,10 +1495,84 @@ mod tests {
             "sh",
             "exec /bin/bash -c 'cd() { return 1; }; export -f cd; exec /bin/bash'",
         );
+        let is_read = || {
+            let there = wanted.on(&remote, &query("needle"));
+            assert_eq!((there.way, there.examined), (Way::Every, 2));
+            assert_eq!(labels(&there), ["a"]);
+            assert!(there.complete && there.error.is_none() && !there.is_part);
+        };
+        is_read();
+        // Another folder has this path there.
+        remote.program(
+            "sh",
+            "exec /bin/bash -c 'cd() { command cd /; }; export -f cd; exec /bin/bash'",
+        );
+        is_read();
+    }
+
+    /// The `find` of BusyBox gives a program so many names that nothing starts
+    /// when the environment is large. Every file is read then.
+    #[test]
+    fn a_server_that_can_not_start_grep_is_read() {
+        let Some(program) = busybox() else {
+            return;
+        };
+        let Some(remote) = Remote::with_programs() else {
+            return;
+        };
+        // A small stack allows only the 128 KiB that every system has to allow.
+        remote.program(
+            "find",
+            &format!("ulimit -s 256; PAD=$(printf %03000d 0) exec {program} find \"$@\""),
+        );
+        let count = 1000;
+        for at in 0..count {
+            remote.write(format!("{at:04}{}", "x".repeat(120)), b"needle");
+        }
+        let wanted = Wanted::all_in(&remote.path(""));
         let there = wanted.on(&remote, &query("needle"));
-        assert_eq!((there.way, there.examined), (Way::Every, 2));
-        assert_eq!(labels(&there), ["a"]);
-        assert!(there.complete && there.error.is_none() && !there.is_part);
+        assert_eq!((there.way, there.files.len()), (Way::Every, count));
+        assert!(there.complete && !there.is_part && there.unread == 0);
+    }
+
+    /// `/proc/kmsg` waits for the next message of the system. The file transfer
+    /// answers nothing else until then.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_file_that_gives_no_answer_is_not_read() {
+        let Some(remote) = Remote::with(|_| "Subsystem sftp internal-sftp\n".into()) else {
+            return;
+        };
+        remote.write("a", b"needle");
+        symlink("/proc/kmsg", remote.path("b")).unwrap();
+        let mut wanted = query("NEEDLE");
+        wanted.match_case = false;
+        wanted.literal.push('\u{e9}');
+        remote.write("c", "needle\u{c9}".as_bytes());
+        let there = Wanted::all_in(&remote.path("")).on(&remote, &wanted);
+        assert_eq!((labels(&there), there.way), (vec!["c".into()], Way::Every));
+        assert_eq!((there.complete, there.skipped.unreadable), (true, 1));
+    }
+
+    /// A second walk that comes to the same files adds none.
+    #[test]
+    fn as_many_files_as_may_be_are_all_of_them() {
+        let Some(servers) = each_kind() else {
+            return;
+        };
+        for (remote, way) in &servers {
+            fs::create_dir(remote.path("a")).unwrap();
+            for name in 0..3 {
+                remote.write(format!("a/{name}"), b"needle");
+            }
+            symlink("..", remote.path("a/up")).unwrap();
+            let mut wanted = Wanted::all_in(&remote.path("a"));
+            wanted.limits.files = 3;
+            let there = wanted.on(remote, &query("needle"));
+            let here = wanted.here(&query("needle"));
+            assert_eq!((there.files.len(), there.limited), (3, None), "{way:?}");
+            assert_eq!(found(&there), found(&here));
+        }
     }
 
     /// C9: when the connection ends, what was found stays.

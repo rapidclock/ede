@@ -13,7 +13,7 @@ use super::command::{Allowed, Commands, Heard, Listener, Ran, SHORTLY, quoted, q
 use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     hash::{DefaultHasher, Hash, Hasher},
     io,
     os::unix::ffi::OsStrExt,
@@ -29,6 +29,9 @@ const FOLDED: [(char, char); 2] = [('s', '\u{17f}'), ('k', '\u{212a}')];
 /// path is given with `/.` at the end.
 const GIT: &str = r"\( -name .git \) -prune";
 const HIDDEN: &str = r"\( -name .git -o -name '.*' ! -name . \) -prune";
+/// Files that a system makes while they are read, and that have no end, or none
+/// before something happens. A file of no bytes holds no text anywhere else.
+const ENDLESS: &str = r"-size 0 \( -name kmsg -o -name pagemap -o -name 'trace_pipe*' \)";
 
 /// The most bytes that the programs may print, and the most that one part of
 /// that can have. No path is nearly as long.
@@ -64,6 +67,9 @@ fn can_pick(output: &[u8]) -> bool {
 pub(crate) struct Pick<'a> {
     /// The opened folder. Nothing is picked when it can not be entered.
     pub(crate) folder: &'a Path,
+    /// Some of the names that the file transfer shows in it. When most of them
+    /// are not there for the programs, this is another folder for them.
+    pub(crate) names: &'a [OsString],
     pub(crate) show_hidden: bool,
     /// Larger files are left out.
     pub(crate) largest: u64,
@@ -80,7 +86,7 @@ pub(crate) enum Picked {
     /// reason that is not known.
     Part,
     /// The programs of this server can not do it, or do not come to the opened
-    /// folder. Nothing was handed over.
+    /// folder. What was handed over is not all, and is of no use.
     Unable,
     /// It was not wanted any more, or the connection ended.
     Stopped,
@@ -139,16 +145,19 @@ fn patterns(literal: &str, match_case: bool) -> Option<Vec<String>> {
 
 /// What a line of the error output says.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Said {
+enum Said<'a> {
     /// It is not from `find` or `grep`, or of no concern.
     Nothing,
     /// This one file or folder could not be read.
-    Unread,
+    Unread(&'a [u8]),
+    /// It gave another program more names than the system lets through. The
+    /// `find` of BusyBox leaves no room for a large environment.
+    Crowded,
     /// The program could not go on.
     Failed,
 }
 
-fn said(line: &[u8]) -> Said {
+fn said(line: &[u8]) -> Said<'_> {
     let Some(end) = memchr::memchr(b':', line) else {
         return Said::Nothing;
     };
@@ -157,15 +166,21 @@ fn said(line: &[u8]) -> Said {
         return Said::Nothing;
     }
     let about = line[end + 1..].trim_ascii_start();
+    let end = memchr::memmem::rfind(about, b": ").unwrap_or(about.len());
+    let (path, reason) = about.split_at(end);
     // Some put the path in quotes.
-    let path = about.strip_prefix(b"'").or(about.strip_prefix(b"`"));
-    if !path.unwrap_or(about).starts_with(b"/") {
+    let quoted = path.strip_prefix(b"'").or(path.strip_prefix(b"`"));
+    let quoted = quoted.map(|path| path.strip_suffix(b"'").unwrap_or(path));
+    let path = quoted.unwrap_or(path);
+    if reason.ends_with(b"Argument list too long") {
+        Said::Crowded
+    } else if !path.starts_with(b"/") {
         Said::Failed
-    } else if about.ends_with(b"No such file or directory") {
+    } else if reason.ends_with(b"No such file or directory") {
         // It has gone meanwhile.
         Said::Nothing
     } else {
-        Said::Unread
+        Said::Unread(path)
     }
 }
 
@@ -276,8 +291,14 @@ impl<'a> Reader<'a> {
         }
         // As long as the longest folder and what follows it.
         let start = &text[..text.len().min(self.longest + SEPARATOR.len())];
-        match memchr::memmem::find(start, SEPARATOR) {
-            Some(end) => Some(self.roots.contains(&start[..end])),
+        let end = memchr::memmem::find(start, SEPARATOR);
+        let before = &start[..end.unwrap_or(start.len())];
+        // Two slashes start the next mark, so that nothing was said after this.
+        if memchr::memmem::find(before, b"//").is_some() {
+            return Some(false);
+        }
+        match end {
+            Some(_) => Some(self.roots.contains(before)),
             None => (start.len() == self.longest + SEPARATOR.len()).then_some(false),
         }
     }
@@ -380,6 +401,7 @@ grep -l -F{case}{patterns} -- "$@"
         let links = format!(
             r#"unset ede_links
 printf '//w\0'
+k=
 ( for l do
     [ -d "$l" ] || continue
     if cd -P -- "$l"; then
@@ -389,22 +411,31 @@ printf '//w\0'
     else
       printf '//d\0%s\0\0\0' "$l"
     fi
-  done ) 2>/dev/null
+  done
+  exit 0 ) 2>/dev/null || k=1
 find -L "$@" -prune {size} -exec sh -c 'eval "$ede_grep"' l {{}} +
-[ $? -gt 1 ] || printf '//e\0'"#
+[ $? -gt 1 ] || [ "$k" ] || printf '//e\0'"#
         );
         let (grep, links) = (quoted(&grep), quoted(&links));
+        let names = what.names.iter();
+        let names = names.map(|name| [b" ", &*quoted_bytes(name.as_bytes())].concat());
+        let names: Vec<_> = names.flatten().collect();
+        let most_missing = (what.names.len() / 2).to_string();
         let start = [
             b"( LC_ALL=C; export LC_ALL; unset GREP_OPTIONS\n  cd -- ",
             &*quoted_bytes(what.folder.as_os_str().as_bytes()),
-            b" || exit 3\n  ede_grep=",
+            b" || exit 3\n  n=0; for f in",
+            &names,
+            b"; do\n    [ -e \"./$f\" ] || [ -L \"./$f\" ] || n=$((n+1))\n  done\n  [ $n -le ",
+            most_missing.as_bytes(),
+            b" ] || exit 3\n  ede_grep=",
             grep.as_bytes(),
             b"\n  ede_links=",
             links.as_bytes(),
             b"\n  export ede_grep ede_links\n  exec find",
         ];
         let end = format!(
-            r#" {left_out} -o -type l -exec sh -c 'eval "$ede_links"' sh {{}} + -o {size} -exec sh -c 'eval "$ede_grep"' f {{}} + )"#
+            r#" {left_out} -o {ENDLESS} -o -type l -exec sh -c 'eval "$ede_links"' sh {{}} + -o {size} -exec sh -c 'eval "$ede_grep"' f {{}} + )"#
         );
         Some(Picker {
             commands: self.clone(),
@@ -452,7 +483,7 @@ impl Picker {
         command.extend_from_slice(self.end.as_bytes());
 
         let mut reader = Reader::new(roots);
-        let has_failed = Cell::new(false);
+        let (has_failed, is_crowded) = (Cell::new(false), Cell::new(false));
         let unread = RefCell::new(&mut self.unread);
         let room = &mut self.room;
         let mut listener = Listener {
@@ -461,14 +492,20 @@ impl Picker {
                 *room > 0 && reader.read(bytes, take)
             },
             is_complaint: &|line| {
-                let said = said(line);
-                has_failed.set(has_failed.get() || said == Said::Failed);
-                said == Said::Unread && unread.borrow_mut().insert(hash(line))
+                match said(line) {
+                    Said::Nothing => {}
+                    Said::Unread(path) => return unread.borrow_mut().insert(hash(path)),
+                    Said::Crowded => is_crowded.set(true),
+                    Said::Failed => has_failed.set(true),
+                }
+                false
             },
         };
         let heard = self.commands.listen(command, &mut listener, stop)?;
         self.unread.extend(&reader.closed);
         Ok(match heard {
+            Heard::Stopped => Picked::Stopped,
+            _ if is_crowded.get() => Picked::Unable,
             _ if reader.is_broken => Picked::Part,
             // A file without the text makes it 1, as does one that can not be
             // read.
@@ -477,7 +514,6 @@ impl Picker {
             }
             Heard::Done { status: 3, .. } | Heard::NoAnswer(_) => Picked::Unable,
             Heard::Done { .. } => Picked::Part,
-            Heard::Stopped => Picked::Stopped,
             Heard::Enough => Picked::Enough,
         })
     }
@@ -489,13 +525,13 @@ fn without_slash(folder: &Path) -> &[u8] {
     path.strip_suffix(b"/").unwrap_or(path)
 }
 
-/// The same for a line about the same file, whichever folder the walk that
-/// came to it started in.
-fn hash(line: &[u8]) -> u64 {
+/// The same for the same path, whichever folder the walk that came to it
+/// started in.
+fn hash(path: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
-    match memchr::memmem::find(line, SEPARATOR) {
-        Some(at) => [&line[..at], &line[at + 2..]].concat().hash(&mut hasher),
-        None => line.hash(&mut hasher),
+    match memchr::memmem::find(path, SEPARATOR) {
+        Some(at) => [&path[..at], &path[at + 2..]].concat().hash(&mut hasher),
+        None => path.hash(&mut hasher),
     }
     hasher.finish()
 }
@@ -557,20 +593,24 @@ mod tests {
 
     #[test]
     fn complaints_are_told_from_other_lines() {
+        let unread = Said::Unread(b"/a/./x");
         for (line, expected) in [
-            ("find: '/a/./x': Permission denied", Said::Unread),
-            ("find: `/a/./x': Permission denied", Said::Unread),
-            ("grep: /a/./x: Permission denied", Said::Unread),
+            ("find: '/a/./x': Permission denied", unread),
+            ("find: `/a/./x': Permission denied", unread),
+            ("grep: /a/./x: Permission denied", unread),
             (
                 "/usr/bin/find: /a/./x: Too many levels of symbolic links",
-                Said::Unread,
+                unread,
             ),
+            ("grep: /a: b: Permission denied", Said::Unread(b"/a: b")),
             ("find: '/a/./x': No such file or directory", Said::Nothing),
             ("", Said::Nothing),
             ("find", Said::Nothing),
             ("bash: warning: setlocale: LC_ALL", Said::Nothing),
             ("grep: memory exhausted", Said::Failed),
             ("find: 'sh' terminated by signal 9", Said::Failed),
+            ("find: sh: Argument list too long", Said::Crowded),
+            ("find: 'sh': Argument list too long", Said::Crowded),
             ("find: sh: No such file or directory", Said::Failed),
         ] {
             assert_eq!(said(line.as_bytes()), expected, "{line}");
@@ -607,7 +647,7 @@ mod tests {
     fn output_is_taken_apart_wherever_it_is_cut() {
         let output = b"//w\0//d\0/a/./l\nk\0/x/y\0\0//d\0/./m\0/x\0/q\0//d\0/a/./n\0\0\0\
             //l\0/a/./o\n//e\0//e\0//f\0/a/./p\nq\n/a\nb/c/./r/s\n/./t\n/u\n/a/./v\n\n//e\0\
-            //f\0//e\0";
+            //f\0//e\0//f\0/a/./f\n/g\n//e\0";
         let expected = [
             "/a l\nk > /x/y None",
             "/ m > /x Some(\"/q\")",
@@ -616,6 +656,7 @@ mod tests {
             "/a\nb/c r/s",
             "/ t\n/u",
             "/a v\n",
+            "/a f\n/g",
         ]
         .map(String::from);
         for size in [1, 2, 3, 7, 1000] {
@@ -692,6 +733,7 @@ mod tests {
         fn picker(&self, literal: &str, match_case: bool, show_hidden: bool) -> Option<Picker> {
             self.shell.connection.commands().picker(&Pick {
                 folder: &self.folder,
+                names: &[],
                 show_hidden,
                 largest: 16 << 20,
                 literal,
@@ -762,6 +804,7 @@ mod tests {
         tree.write("a/two", "nothing\n");
         tree.write("b\nc", "needle");
         tree.write("d\n/e", "needle");
+        tree.write("z/f\n/x", "needle");
         tree.write("fold", "\u{212a}\u{17f}");
         tree.write("quote", r"it's {} $(touch x) \n here");
         tree.write(".hidden/x", "needle");
@@ -782,12 +825,15 @@ mod tests {
         }
         assert!(tree.can_pick());
 
-        let needles = some(&["a/one", "b\nc", "d\n/e", "z-one", "z-x"]);
+        let needles = some(&["a/one", "b\nc", "d\n/e", "z-one", "z-x", "z/f\n/x"]);
         let links = some(&["a/up > ", "to\nhidden > .hidden"]);
         let mut picker = tree.picker("needle", true, false).unwrap();
         let all = Picked::All;
         let walked = tree.walk(&mut picker, &[""]);
         assert_eq!(walked, (needles.clone(), links.clone(), all, 0));
+        // Little comes after a name that could be two.
+        let walked = tree.walk(&mut picker, &["z"]);
+        assert_eq!(walked, (some(&["z/f\n/x"]), vec![], all, 0));
         // Some folders at once, one of them hidden and one of them twice.
         let walked = tree.walk(&mut picker, &[".hidden", "a", "a/../a"]);
         let twice = some(&[".hidden/x", "a/../a/one", "a/one"]);
@@ -871,7 +917,8 @@ mod tests {
         allow("shut", 0);
         let mut picker = tree.picker("needle", true, false).unwrap();
         for _ in 0..2 {
-            // What was told once is not counted again.
+            // What was told once is not counted again, also when it was told
+            // by two programs.
             assert_eq!(
                 tree.walk(&mut picker, &[""]),
                 (
@@ -909,7 +956,10 @@ mod tests {
         tree.write("b", "needle");
         symlink("a", tree.folder.join("l")).unwrap();
         let part = |files: &[&str]| (some(files), Picked::Part, 0);
+        let is_crowded = "echo 'find: sh: Argument list too long' >&2; exit 1";
         for (program, does, expected) in [
+            // One could not start the other.
+            ("find", is_crowded, (vec![], Picked::Unable, 0)),
             // `grep` is killed, for files and for links.
             ("grep", "case $* in */b*) kill -9 $$;; esac", part(&["l"])),
             (
@@ -945,6 +995,99 @@ mod tests {
             let (files, _, picked, unread) = tree.walk(&mut picker, &[""]);
             assert_eq!((files, picked, unread), expected, "{does}");
             fs::remove_file(tree.shell.fixture.root().join(path)).unwrap();
+        }
+
+        // What looks where the links lead is killed.
+        let kill = "cd() { case $3 in *here*) sh -c 'kill -9 $PPID';; esac; command cd \"$@\"; }\n";
+        let env = tree.shell.fixture.root().join("env");
+        fs::write(&env, kill).unwrap();
+        tree.shell.fixture.program(
+            "programs/sh",
+            &format!(
+                "#!/bin/sh\nBASH_ENV='{}' exec /bin/bash \"$@\"\n",
+                env.display()
+            ),
+        );
+        tree.write("c/file", "none");
+        symlink("c", tree.folder.join("d")).unwrap();
+        assert_eq!(
+            tree.pick("needle", true),
+            (some(&["a", "b", "l"]), Picked::Part)
+        );
+    }
+
+    /// Some names in the folder can be gone, but not most of them.
+    #[test]
+    fn a_folder_that_is_another_one_for_the_programs_is_noticed() {
+        let Some(tree) = Tree::new() else {
+            return;
+        };
+        for name in ["a", ".b", "it's\n{}"] {
+            tree.write(name, "needle");
+        }
+        symlink("missing", tree.folder.join("-link")).unwrap();
+        for (names, expected) in [
+            (&["a", ".b", "it's\n{}", "-link"][..], Picked::All),
+            (&["x", "a", ".b", "y"], Picked::All),
+            (&["x", "a", "y"], Picked::Unable),
+            (&["x"], Picked::Unable),
+            (&[], Picked::All),
+        ] {
+            let names: Vec<_> = names.iter().map(OsString::from).collect();
+            let picker = tree.shell.connection.commands().picker(&Pick {
+                folder: &tree.folder,
+                names: &names,
+                show_hidden: false,
+                largest: 1 << 20,
+                literal: "needle",
+                match_case: true,
+            });
+            let (_, _, picked, _) = tree.walk(&mut picker.unwrap(), &[""]);
+            assert_eq!(picked, expected, "{names:?}");
+        }
+    }
+
+    /// Such as `/proc/kmsg`. Nothing has to be read to know that an empty file
+    /// holds no text.
+    #[test]
+    fn files_without_an_end_are_not_read() {
+        for is_busybox in [false, true] {
+            let Some(tree) = Tree::new() else {
+                return;
+            };
+            if is_busybox && !tree.use_busybox() {
+                return;
+            }
+            for name in ["kmsg", "pagemap", "trace_pipe", "a/trace_pipe_raw"] {
+                tree.write(name, "");
+            }
+            for name in ["b/kmsg", "pagemap2", "empty"] {
+                tree.write(name, if name == "empty" { "" } else { "needle" });
+            }
+            let read = tree.shell.fixture.root().join("read");
+            if !is_busybox {
+                // That one runs a `grep` of its own.
+                let real = format!(
+                    "#!/bin/sh\necho \"$@\" >>'{}'; exec /usr/bin/grep \"$@\"\n",
+                    read.display()
+                );
+                tree.shell.fixture.program("programs/grep", &real);
+            }
+            assert_eq!(
+                tree.pick("needle", true),
+                (some(&["b/kmsg", "pagemap2"]), Picked::All)
+            );
+            if is_busybox {
+                continue;
+            }
+            let read = fs::read_to_string(read).unwrap();
+            assert!(
+                read.contains("/empty") && read.contains("/b/kmsg"),
+                "{read}"
+            );
+            for name in ["/./kmsg", "/pagemap ", "trace_pipe"] {
+                assert!(!read.contains(name), "{read}");
+            }
         }
     }
 }

@@ -117,14 +117,13 @@ fn find_searches_the_folder_of_a_server() {
         goes_on.store(true, Ordering::Release);
         // From a tab to the first match after the cursor, then the other files.
         ede.sees("of 5 matches");
-        assert_eq!(
-            ede.results(),
-            [
-                "1:1 a.txt  needle a needle",
-                "1:10 a.txt  needle a needle",
-                "1:1 logs/c.txt  needle"
-            ]
-        );
+        // The text of a row comes later.
+        let expected = [
+            "1:1 a.txt  needle a needle",
+            "1:10 a.txt  needle a needle",
+            "1:1 logs/c.txt  needle",
+        ];
+        ede.until("no results", |_| ede.results() == expected);
         let summary = ede.summary();
         let way = if has_commands {
             "Files without a possible match were not read (picked by the server's"

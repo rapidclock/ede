@@ -195,9 +195,12 @@ impl Follower {
             None => self.read_on(stop)?,
             reason => reason,
         };
-        if reason.is_some() {
-            // What is there now is read from its start.
+        if let Some(reason) = reason {
+            // What is there now is read from its start. When the open file was
+            // written anew, its text comes before that of the file that has
+            // its path since. The next look finds that one again.
             let next = self.next.take().map(|next| next.file);
+            let next = next.filter(|_| reason != TRUNCATED);
             if let Some(file) = next.or_else(|| self.file.take()) {
                 self.begin(file);
             }
@@ -912,5 +915,22 @@ mod tests {
         log.come_back();
         log.gives("one\n");
         assert_eq!(log.reasons, [""; 0]);
+    }
+
+    #[test]
+    fn a_file_written_anew_and_then_replaced_is_read_before_the_next() {
+        let Some(mut log) = Log::new(b"one\n") else {
+            return;
+        };
+        log.gives("one\n");
+        // Both happen between two looks.
+        log.follower.look_at += Duration::from_secs(1000);
+        let path = log.remote.path("app.log");
+        fs::write(&path, "two, and more than before\n").unwrap();
+        fs::rename(&path, log.remote.path("app.log.1")).unwrap();
+        log.remote.write("app.log", b"three\n");
+        log.follower.look_at = Instant::now();
+        log.gives("one\ntwo, and more than before\nthree\n");
+        assert_eq!(log.reasons, [TRUNCATED, ROTATED]);
     }
 }

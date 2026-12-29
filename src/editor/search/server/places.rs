@@ -162,6 +162,14 @@ impl Places {
         before.is_none_or(|before| before.kind != kind)
     }
 
+    /// Whether this file is known already.
+    pub(super) fn has_file(&mut self, spot: Spot) -> bool {
+        let folder = self.folder(&spot.root.join(spot.name.parent().unwrap_or(Path::new(""))));
+        let name = spot.name.file_name();
+        name.and_then(|name| self.folders[folder].entries.get(name))
+            .is_some_and(|entry| entry.kind == Kind::File && entry.is_met)
+    }
+
     /// Note a file, or a link to one. False when it is known already.
     pub(super) fn add_file(&mut self, spot: Spot) -> bool {
         self.meet(spot, Kind::File)

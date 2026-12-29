@@ -431,8 +431,12 @@ impl ServerSave<'_> {
         let resolved = files.resolve(folder, stop)?.join(name);
         for excluded in self.excluded.iter().flatten() {
             let own = |path: &Path| Some((path.parent()?.to_owned(), path.file_name()?.to_owned()));
+            // A link there can lead to a name that nothing has yet.
             let is_same = excluded == path
                 || *excluded == resolved
+                || files
+                    .resolve(excluded, stop)
+                    .is_ok_and(|real| real == resolved)
                 || own(excluded).is_some_and(|(folder, name)| {
                     let folder = files.resolve(&folder, stop);
                     folder.is_ok_and(|folder| folder.join(name) == resolved)
