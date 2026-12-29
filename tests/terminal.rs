@@ -902,8 +902,9 @@ fn saving_a_remote_tab_switches_it_to_the_local_copy() {
     let mut process = launch();
     process.expect_status("No open tabs");
     run_action(&mut process, "File", 2);
-    process.expect("Open Remote");
-    process.expect("No SSH servers yet.");
+    // The servers below it are those of the user who runs the test: like
+    // `ssh`, ede finds ~/.ssh/config through the account, not through HOME.
+    process.expect("Pick an SSH server, or type an ssh:// or http(s):// address below");
     process.send(url.as_bytes());
     process.send(b"\r");
     process.expect("@ main.rs");
@@ -12773,13 +12774,15 @@ fn working_files_stay_in_the_profile() {
     process.click_label("two.txt", 1);
     process.expect_body("pear two", support::timeout());
     process.send(b"\x13");
-    process.expect_absent("* two.txt");
+    // `* two.txt` becomes `*↑ two.txt` while the file is written, so only the
+    // name without a mark says that it is saved.
+    process.expect("│two.txt ×");
     // The names in the strip have moved. A click on the old frame is ignored.
     process.barrier();
     process.click_label("one.txt", 1);
     process.expect_body("pear one", support::timeout());
     process.send(b"\x13");
-    process.expect_absent("* one.txt");
+    process.expect("│one.txt ×");
     working.check(&process);
     assert_eq!(
         std::fs::read_to_string(&two).unwrap(),

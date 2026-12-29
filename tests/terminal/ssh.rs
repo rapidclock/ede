@@ -616,6 +616,9 @@ fn ssh_connection_comes_back() {
     process.click_label("[Accept and Connect]", 1);
     process.expect("[Session 1 @ web1]");
     process.expect("1 one");
+    // Said once the file is open. It would cover the news of a connection
+    // that is cut between the text on screen and this.
+    process.expect("Opened notes.txt in a new Session on web1");
 
     server.go();
     process.expect("Connection to web1 lost: ");
