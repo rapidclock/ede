@@ -1465,7 +1465,8 @@ the **Sessions** pane, next to **[Reconnect]**:
 
 With `(not connected)`, `(needs you)` and `(disconnected)` nothing happens until you press
 **[Reconnect]** or pick the server in **Open Remote**. With `(paused)` each of the causes above makes ede try again.
-In a window that is too narrow for the word, only the **Sessions** pane shows it.
+In a window that is too narrow for the word, only the **Sessions** pane shows it. In a
+very narrow one that has the dimmed name and **[Reconnect]** only.
 
 ede asks you nothing while it tries, so no dialog comes between you and your text.
 Where `ssh` would ask, or refuses to go on, ede stops trying and says why:
@@ -1552,6 +1553,9 @@ The file keeps the permissions that it has now. When the server is not connected
 that moment, the file is not overwritten later either: save again when it is back.
 Only edits that were kept over a restart have this button. Every other `Save conflict`,
 on a server and on this computer, has the first three only.
+
+A save of the file that was still waiting for its server is not made after that: the
+kept edits take its place.
 
 **How long they are kept.** Until you save the tab, or save it under another name, or
 discard the edits. Closing the tab or its session asks before that. When ede ends

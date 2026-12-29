@@ -535,18 +535,37 @@ mod tests {
         transact(&mut work.registry, change).unwrap();
         assert_eq!(work.kept(), Some(moved.clone()));
 
-        let close = Change::Close(CloseBatch {
-            session: membership(&work.registry, other),
-            viewers: Vec::new(),
-            tabs: {
-                let rows = work.registry.saved();
-                let tab = rows.tab(work.tab.id).unwrap();
-                vec![Approved::of(tab)]
-            },
-            destination: None,
-            checkpoints: Vec::new(),
-        });
-        assert_eq!(work.stored(), ["base", "text"]);
+        // The user agrees to what they saw. Newer edits are not that.
+        let approved = |work: &Work| {
+            let rows = work.registry.saved();
+            Approved::of(rows.tab(work.tab.id).unwrap())
+        };
+        let close = |work: &Work, row| {
+            Change::Close(CloseBatch {
+                session: membership(&work.registry, other),
+                viewers: Vec::new(),
+                tabs: vec![row],
+                destination: None,
+                checkpoints: Vec::new(),
+            })
+        };
+        let seen = approved(&work);
+        assert_eq!(seen.kept, Some(moved.id()));
+        let rows = work.registry.saved();
+        work.tab = rows.tab(work.tab.id).unwrap().clone();
+        work.keep(edits("base", "newer", None), Some(moved.id()))
+            .unwrap();
+        for before in [Some(moved.id()), None] {
+            let row = Approved {
+                kept: before,
+                ..approved(&work)
+            };
+            let close = close(&work, row);
+            let refused = transact(&mut work.registry, close).unwrap_err();
+            assert!(refused.to_string().contains("Review Close again"));
+        }
+        assert_eq!(work.stored(), ["base", "newer"]);
+        let close = close(&work, approved(&work));
         transact(&mut work.registry, close).unwrap();
         assert!(work.stored().is_empty());
 

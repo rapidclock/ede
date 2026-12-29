@@ -41,6 +41,8 @@ impl Window {
 
     fn keep_of(&mut self, tab: TabId) -> Result<(), String> {
         let after = After::QuitTab(tab);
+        // The answer to an earlier question can still be there.
+        self.inbox.try_iter().count();
         self.act(Action::Guard(after));
         self.act(Action::KeepEdits(after));
         let mut result = None;
