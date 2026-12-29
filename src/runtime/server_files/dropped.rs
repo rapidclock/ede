@@ -233,8 +233,8 @@ fn disconnect_and_reconnect_are_in_the_menu() {
     ede.sees("Not connected to web1");
 }
 
-/// C15: nobody waits for a server to quit. Then a file there can only be given
-/// up. A tab that closes can leave its save waiting.
+/// C15: nobody waits for a server to quit. Then the edits of a file there can only
+/// be kept here or given up. A tab that closes can leave its save waiting.
 #[test]
 fn quit_offers_no_save_without_the_server() {
     let Some(desk) = Desk::new() else { return };
@@ -252,23 +252,23 @@ fn quit_offers_no_save_without_the_server() {
     ede.sees("[Discard]");
     let dialog = ede.dialog();
     assert_eq!(dialog[1], "Quit — HOME/notes.txt on web1");
-    assert_eq!(
-        dialog[2],
-        "web1 is not connected, so this file cannot be saved now."
+    assert!(
+        dialog[2].starts_with("web1 is not connected, so this file cannot be saved now."),
+        "{dialog:?}"
     );
     assert!(
-        ede.screen().contains("[Discard]   >Cancel<"),
+        ede.screen().contains(">Keep Edits< [Discard]   [Cancel]"),
         "{}",
         ede.screen()
     );
     assert!(!dialog.concat().contains("[Save"));
     // The key of Save does nothing either.
     ede.press(KeyCode::Char('s'));
-    ede.sees("[Discard]   >Cancel<");
+    ede.sees(">Keep Edits< [Discard]   [Cancel]");
     // It is there again while the question is open.
     desk.remote.server.come_back();
     ede.connections.pass(ede.hold().next_try());
-    ede.sees("Save");
+    ede.sees("[Save]");
     ede.press(KeyCode::Esc);
     ede.has_closed();
 
