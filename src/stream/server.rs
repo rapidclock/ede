@@ -324,7 +324,10 @@ impl Follower {
         }
         // Now the open one has nothing that the other one would not have, if
         // they are the same.
-        let Some(mut next) = self.next.take_if(|next| next.is_doubted) else {
+        // Of an empty one nothing can be compared. When it was made empty, what is
+        // written to it now can take a moment.
+        let is_time = |next: &mut Next| next.is_doubted && (self.place > 0 || next.is_due);
+        let Some(mut next) = self.next.take_if(is_time) else {
             return Ok(None);
         };
         let seen = next.file.attributes(stop)?;
@@ -973,6 +976,34 @@ mod tests {
             log.gives(expected);
             assert_eq!(log.reasons, reasons, "{anew}");
         }
+    }
+
+    /// As a shell does with `>`, which makes the file empty before the program
+    /// has something to say.
+    #[test]
+    fn a_file_that_is_empty_for_a_moment_is_read_before_the_next() {
+        let Some(mut log) = Log::new(b"old 1\n") else {
+            return;
+        };
+        log.gives("old 1\n");
+        let old = log.remote.path("app.log.1");
+        fs::rename(log.remote.path("app.log"), &old).unwrap();
+        log.remote.write("app.log", b"new\n");
+        log.follower.interval = Duration::from_secs(1000);
+        log.follower.look_at = Instant::now();
+        log.until("no other file", |log| log.follower.next.is_some());
+        fs::write(&old, "").unwrap();
+        log.follower.look_at = Instant::now();
+        log.until("not empty", |log| log.reasons == [TRUNCATED]);
+        // And the look that follows at once.
+        for _ in 0..20 {
+            log.read();
+        }
+        fs::write(&old, "old 2\n").unwrap();
+        log.follower.interval = Duration::from_millis(20);
+        log.follower.look_at = Instant::now();
+        log.gives("old 1\nold 2\nnew\n");
+        assert_eq!(log.reasons, [TRUNCATED, ROTATED]);
     }
 
     /// As where a link leads to the file of the next job, while the one before

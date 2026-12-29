@@ -366,7 +366,9 @@ fn followers_share_four_places() {
     ede.sees("here.log");
     ede.press(KeyCode::Enter);
     ede.sees("limit: four live input sources");
-    ede.click(">Dismiss<");
+    // The session goes meanwhile, which would end a click that has begun.
+    ede.sees(">Dismiss<");
+    ede.press(KeyCode::Enter);
     ede.has_closed();
     // No session stays that was made for it.
     ede.sees("[Session 1 @ web1]");

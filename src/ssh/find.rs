@@ -33,9 +33,11 @@ const HIDDEN: &str = r"\( -name .git -o -name '.*' ! -name . \) -prune";
 /// before something happens: in `/proc` the messages of the system and the
 /// memory of each program, in `/sys` what AppArmor and the kernel's own records
 /// tell. A file of no bytes holds no text anywhere else. They are told as a
-/// `grep` would that can not read them.
-const ENDLESS: &str = r#"-size 0 \( -name kmsg -o -name pagemap -o -name revision -o -name 'trace_pipe*' \) \
-    -exec sh -c 'printf "grep: %s: Not read\n" "$@" >&2' sh {} +"#;
+/// `grep` would that can not read them, but not an ordinary `revision`.
+const ENDLESS: &str = r#"-type f -size 0 \( -name kmsg -o -name pagemap -o -name revision -o -name 'trace_pipe*' \) \
+    -exec sh -c 'for f do case $f in
+      /sys/*|/./sys/*|*/kmsg|*/pagemap|*/trace_pipe*) printf "grep: %s: Not read\n" "$f" >&2;;
+    esac; done' sh {} +"#;
 
 /// The most bytes that the programs may print, and the most that one part of
 /// that can have. No path is nearly as long.
@@ -1022,7 +1024,7 @@ mod tests {
         tree.shell.fixture.program(
             "programs/sh",
             &format!(
-                "#!/bin/sh\nBASH_ENV='{}' exec /bin/bash \"$@\"\n",
+                "#!/bin/sh\nexport BASH_ENV='{}'; exec /bin/bash \"$@\"\n",
                 env.display()
             ),
         );
@@ -1094,7 +1096,7 @@ mod tests {
             let mut picker = tree.picker("needle", true, false).unwrap();
             assert_eq!(
                 tree.walk(&mut picker, &[""]),
-                (some(&["b/kmsg", "pagemap2"]), vec![], Picked::All, 4)
+                (some(&["b/kmsg", "pagemap2"]), vec![], Picked::All, 3)
             );
             if is_busybox {
                 continue;

@@ -205,7 +205,9 @@ fn file(real: PathBuf, size: Option<u64>) -> What {
 /// See also `ENDLESS` in [`crate::ssh::find`].
 fn gives_no_answer(real: &Path) -> bool {
     let name = real.file_name().unwrap_or_default().as_bytes();
-    name == b"kmsg" || name == b"revision" || name.starts_with(b"trace_pipe")
+    name == b"kmsg"
+        || name == b"revision" && real.starts_with("/sys")
+        || name.starts_with(b"trace_pipe")
 }
 
 fn reason(error: &files::Error) -> String {
@@ -1523,7 +1525,7 @@ mod tests {
         // A small stack allows only the 128 KiB that every system has to allow.
         remote.program(
             "find",
-            &format!("ulimit -s 256; PAD=$(printf %03000d 0) exec {program} find \"$@\""),
+            &format!("ulimit -s 256; export PAD=$(printf %03000d 0); exec {program} find \"$@\""),
         );
         let count = 1000;
         for at in 0..count {

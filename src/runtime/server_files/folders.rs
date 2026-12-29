@@ -92,11 +92,10 @@ impl Program {
             self.click("[Change]");
             self.sees("Address");
         }
-        // A list that arrives ends a click that has begun.
+        // A list that arrives ends a click that has begun. The targets are there
+        // before the servers of the ssh config.
         self.sees("ede target");
-        self.until("still reading", |screen| {
-            !screen.contains("Reading ~/.ssh/config")
-        });
+        self.until("still reading", |_| !lock(&self.shown).is_listing);
         self.write(text);
         assert_eq!(self.row("Address"), self.words(text));
     }

@@ -64,8 +64,9 @@ them:
      ede_links='…'
      export ede_grep ede_links
      exec find 'ROOT/.' … \( -name .git -o -name '.*' ! -name . \) -prune -o \
-       -size 0 \( -name kmsg -o -name pagemap -o -name revision \
-         -o -name 'trace_pipe*' \) -exec sh -c '…' sh {} + -o \
+       -type f -size 0 \( -name kmsg -o -name pagemap -o -name revision \
+         -o -name 'trace_pipe*' \) \
+         -exec sh -c '…' sh {} + -o \
        -type l -exec sh -c 'eval "$ede_links"' sh {} + -o \
        -type f ! -size +32768 -exec sh -c 'eval "$ede_grep"' f {} + )
    ```
@@ -108,7 +109,8 @@ them:
      `trace_pipe` and AppArmor's `revision` give text for ever or wait for
      more. They say that they have 0 bytes, and an ordinary file of 0 bytes
      has no match, so files of these names are not read when they are that
-     short. They are counted as unreadable.
+     short. They are counted as unreadable, except an ordinary file with
+     the name `revision`, outside of `/sys`.
    - **Too many names.** The `find` of BusyBox gives a program so many
      names at once that nothing starts when the environment is large
      (`sh: Argument list too long`). ede then reads the files.
@@ -267,7 +269,10 @@ local ones), and **Export Retained Copy**.
     file is followed also when it is replaced again right away;
   - the open file is shorter than what ede has read: it was cut short;
     ede follows from its start. A file that was found at the path waits
-    until that is read, as it does for the last lines of an old file;
+    until that is read, as it does for the last lines of an old file.
+    When the open file is empty then, ede does not compare the two before
+    a look that finds no change, because a program that writes its file
+    anew empties it first;
   - the open file changed since the last look (in size, time or owner):
     ede reads the 4 KiB before its position again together with the new
     text. When they are not what it has, the file was cut short and
@@ -488,7 +493,9 @@ now are fixed with tests:
 A fourth one looked at what had changed since. The fix for the log that is
 written anew gave up the file that waits: that one was lost when it was
 replaced as well, and never came when the old one was written anew for ever.
-Now it waits on, for the five looks at most.
+Now it waits on, for the five looks at most. A last look at this found that
+the text was still lost when a look came between the emptying and the
+writing, which is fixed as well.
 
 ### Three tests that failed on the user's Mac
 
@@ -502,6 +509,12 @@ Now it waits on, for the five looks at most.
   does, and not through `HOME`. Only the tests that start the whole
   program reach the real one, and they only read it. All of them passed
   with a config that has hosts and options.
+
+Two tests failed on GitHub's Mac now and then because a click ended when
+something else came on screen between its press and its release:
+`open_folder_in_open_remote` (from stage 09; the servers of the ssh config
+come after the targets) and `followers_share_four_places`. They wait for
+that now.
 
 ## Validation record
 
@@ -537,7 +550,7 @@ which run the whole program with a screen, and "terminal" is
 | C9 | scan: `a_cut_ends_the_search_and_keeps_the_results`, `a_server_that_goes_while_it_picks_is_not_a_part`, `an_early_end_is_said`. pick: `a_program_that_is_killed_or_fails_gives_a_part`, `a_program_that_did_not_end_its_work_is_noticed`. find window: `find_without_a_connection`, `a_search_that_the_server_ended_early`. |
 | C10 | find window: `replace_all_in_the_folder_of_a_server`, `replace_all_after_the_connection_ended`. |
 | C11 | follower: `a_growing_file_is_followed` (64 MiB). follow window: `a_file_of_a_server_is_followed`. |
-| C12 | follower: `a_new_file_is_followed_from_its_start`, `a_new_file_is_followed_after_a_while`, `what_a_file_got_before_it_was_replaced_is_read`, `a_file_between_two_others_is_read`, `a_file_written_anew_and_then_replaced_is_read_before_the_next`, `a_file_that_waits_stays_when_the_open_one_is_written_anew`, `a_file_that_is_written_anew_for_ever_is_left`, `a_new_file_with_the_same_length_and_time_is_noticed`, `a_file_that_grows_while_it_is_compared_is_the_same`, `a_busy_file_is_one_file`. The last one looks 300 times, once a millisecond and not once a second, and the file grows between the two questions of every look. |
+| C12 | follower: `a_new_file_is_followed_from_its_start`, `a_new_file_is_followed_after_a_while`, `what_a_file_got_before_it_was_replaced_is_read`, `a_file_between_two_others_is_read`, `a_file_written_anew_and_then_replaced_is_read_before_the_next`, `a_file_that_waits_stays_when_the_open_one_is_written_anew`, `a_file_that_is_written_anew_for_ever_is_left`, `a_file_that_is_empty_for_a_moment_is_read_before_the_next`, `a_new_file_with_the_same_length_and_time_is_noticed`, `a_file_that_grows_while_it_is_compared_is_the_same`, `a_busy_file_is_one_file`. The last one looks 300 times, once a millisecond and not once a second, and the file grows between the two questions of every look. |
 | C13 | follower: `a_dropped_connection_loses_no_line` (also cut at each of its requests), `a_drop_is_told_from_an_older_error`. follow window: `a_follower_waits_for_its_server`. |
 | C14 | follow window: `a_file_of_a_server_is_followed`, `a_followed_file_stays_with_its_server`, `a_launch_follows_a_file_of_a_server`, `letters_after_the_name_of_a_file_to_follow_change_no_text`. |
 | C15 | follow window: `followers_share_four_places`. |
@@ -604,6 +617,7 @@ For following:
 | A file written anew is given up for the one at its path | `a_file_written_anew_and_then_replaced_is_read_before_the_next` |
 | The one at its path is given up for a file written anew | `a_file_that_waits_stays_when_the_open_one_is_written_anew` |
 | It waits as long as the other one is written anew | `a_file_that_is_written_anew_for_ever_is_left` |
+| It is taken at once when the open one is empty | `a_file_that_is_empty_for_a_moment_is_read_before_the_next` |
 | A replacement during a drop is not named as such, or an older error is named | `a_drop_is_told_from_an_older_error`, `a_dropped_connection_loses_no_line` |
 | Export Retained Copy goes to this computer, takes the name of the log, or the name that a link leads to; Save Copy may not take the same path here | `a_copy_of_a_follower_takes_the_name_of_its_file_only_elsewhere` |
 | Letters go on into the Tab before while the new one comes | `letters_after_the_name_of_a_file_to_follow_change_no_text` |
