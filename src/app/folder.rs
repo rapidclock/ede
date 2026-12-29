@@ -256,6 +256,19 @@ pub(crate) struct PartingSaves {
     offered_attached: bool,
 }
 
+/// A press on a row of the tree, which can be the first of a double-click.
+struct Press {
+    index: usize,
+    /// What the row showed: a tree change that moves another entry under the
+    /// pointer does not complete a double-click.
+    entry: Option<PathBuf>,
+    /// The line on screen.
+    line: u16,
+    at: Instant,
+    /// It also closed the name field, and the rows below that moved up.
+    moves_rows: bool,
+}
+
 /// The server that has the opened folder of a panel.
 struct There {
     server: Server,
@@ -326,10 +339,8 @@ pub(crate) struct Panel {
     changed_at: Option<Duration>,
     /// The state differs from what was last saved.
     unsaved: bool,
-    /// The last row press, for double-click: row, the entry it showed (so
-    /// a tree change that moves another entry under the pointer does not
-    /// complete it), terminal row and time.
-    click: Option<(usize, Option<PathBuf>, u16, Instant)>,
+    /// The last row press, for double-click.
+    click: Option<Press>,
     /// A divider drag is in progress.
     pub(crate) dragging: bool,
     /// The inline name field, while one is open.
@@ -1991,6 +2002,7 @@ impl AppState {
 
     /// Enter: validate the name and send the request, or show why not.
     pub(super) fn folder_commit(&mut self) -> Option<Intent> {
+        self.folder_waits();
         let panel = self.folder.as_mut()?;
         let root = panel.root.clone();
         let server = panel.there.as_ref().map(|there| there.server.clone());
@@ -2324,6 +2336,10 @@ impl AppState {
                 }
                 if attends {
                     self.focus = Some(Control::FolderTree);
+                } else if let Some(server) = server {
+                    let [old, new] = [&from, &relative]
+                        .map(|path| tree::display_name(path.file_name().unwrap_or_default()));
+                    message = Some(format!("Renamed {old} to {new} on {server}"));
                 }
             }
         }
@@ -2341,9 +2357,13 @@ impl AppState {
     /// that a server has not answered.
     fn folder_waits(&mut self) {
         let waits = self.folder.as_ref().filter(|panel| panel.sent.is_some());
-        let there = waits.and_then(|panel| panel.there.as_ref());
-        if let Some(server) = there.map(|there| there.server.name.clone()) {
-            self.message(&waiting_for(&server));
+        let text = waits.and_then(|panel| {
+            let there = panel.there.as_ref()?;
+            let waiting = || waiting_for(&there.server.name);
+            Some(panel.not_connected().unwrap_or_else(waiting))
+        });
+        if let Some(text) = text {
+            self.message(&text);
         }
     }
 
@@ -2447,8 +2467,10 @@ impl AppState {
         };
         panel.set_collapsed(false);
         if panel.sent.is_some() {
-            // Ordinary typing speed can beat the rename or create reply.
-            panel.menu_after_entry = true;
+            // Ordinary typing speed can beat the rename or create reply. One
+            // that comes after a reconnect is too late.
+            panel.menu_after_entry = panel.not_connected().is_none();
+            self.folder_waits();
             return;
         }
         panel.menu_after_entry = false;
@@ -2565,16 +2587,15 @@ impl AppState {
             Some(Command::Backspace | Command::FieldBackspace) => Edit::Backspace,
             Some(Command::Delete) => Edit::Delete,
             Some(Command::SelectAll) => Edit::SelectAll,
-            Some(_) => {
+            Some(command) => {
                 // Any other command leaves the field, as focus leaving the
-                // panel does; a name already sent keeps waiting for its answer.
-                if self
-                    .folder
-                    .as_ref()
-                    .and_then(|panel| panel.edit.as_ref())
-                    .is_some_and(|edit| edit.request.is_none())
+                // panel does. A name already sent keeps waiting for its answer,
+                // unless the user goes to another row.
+                let edit = self.folder.as_ref().and_then(|panel| panel.edit.as_ref());
+                if matches!(command, Command::Move(..))
+                    || edit.is_some_and(|edit| edit.request.is_none())
                 {
-                    self.folder_cancel_edit();
+                    self.folder_leave_name();
                 }
                 return None;
             }
@@ -2929,6 +2950,29 @@ impl AppState {
         self.dirty = true;
     }
 
+    /// The row that the second press of a double-click is on, when the first one
+    /// closed the name field and moved the rows: that of the same entry, though
+    /// another one is under the pointer now.
+    pub(super) fn folder_second_click(
+        &self,
+        mouse: &MouseEvent,
+        layout: &LayoutSnapshot,
+    ) -> Option<Control> {
+        let panel = self.folder.as_ref()?;
+        let press = panel.click.as_ref().filter(|press| press.moves_rows)?;
+        let is_second = mouse.kind == MouseEventKind::Down(MouseButton::Left)
+            && self.modal.is_none()
+            && !self.help
+            && press.line == mouse.row
+            && press.at.elapsed() <= self.click_interval
+            && matches!(
+                layout.hit(mouse.column, mouse.row),
+                Some(Control::FolderRow(_) | Control::FolderTree)
+            );
+        let entry = press.entry.as_deref().filter(|_| is_second)?;
+        panel.tree.index_of(entry).map(Control::FolderRow)
+    }
+
     /// Pointer input over the panel: rows, the divider and the wheel.
     /// `None` leaves the event to the ordinary handlers (the panel's
     /// buttons use them).
@@ -2949,6 +2993,7 @@ impl AppState {
             .folder
             .as_mut()
             .is_some_and(|panel| std::mem::take(&mut panel.dragging));
+        let mut moves_rows = false;
         let geometry = layout.folder.as_ref()?;
         if ended && mouse.kind == MouseEventKind::Up(MouseButton::Left) {
             self.dirty = true;
@@ -3038,6 +3083,7 @@ impl AppState {
                     self.dirty = true;
                     return Some(intent);
                 }
+                moves_rows = hit != moved;
                 hit = moved;
             }
             _ => {}
@@ -3124,20 +3170,23 @@ impl AppState {
                 }
                 let now = Instant::now();
                 let entry = row.path().map(Path::to_path_buf);
-                let double = panel
-                    .click
-                    .as_ref()
-                    .is_some_and(|(previous, shown, y, at)| {
-                        *previous == index
-                            && *shown == entry
-                            && *y == mouse.row
-                            && now.duration_since(*at) <= interval
-                    });
+                let double = panel.click.as_ref().is_some_and(|press| {
+                    press.index == index
+                        && press.entry == entry
+                        && press.line == mouse.row
+                        && now.duration_since(press.at) <= interval
+                });
                 if double {
                     panel.click = None;
                     return Some(self.folder_activate());
                 }
-                panel.click = Some((index, entry, mouse.row, now));
+                panel.click = Some(Press {
+                    index,
+                    entry,
+                    line: mouse.row,
+                    at: now,
+                    moves_rows,
+                });
                 Some(None)
             }
             _ => None,
@@ -3747,22 +3796,61 @@ mod tests {
             (false, true, true),
         ] {
             let mut app = folder_app(root.path(), None);
-            let panel = app.folder.as_mut().unwrap();
-            panel.there = Some(there());
-            let from = "b.txt".into();
-            panel.sent = Some((7, Sent::Rename { from }));
+            app.folder.as_mut().unwrap().there = Some(there());
+            select_entry(&mut app, "b.txt");
+            let (layout, _) = frame(&mut app, 80, 24);
+            app.input(Input::Command(Command::RenameFolderEntry), &layout);
+            let (layout, _) = frame(&mut app, 80, 24);
+            type_text(&mut app, &layout, "2");
+            let intent = key(&mut app, &layout, KeyCode::Enter, KeyModifiers::NONE);
+            let Some(Intent::Editor(Action::FolderEntry(request))) = intent else {
+                panic!("expected a rename request: {intent:?}");
+            };
+            assert_eq!(app.focus, Some(Control::FolderName));
             app.switching = switches.then_some(u64::MAX);
             if is_other {
                 app.screen.session.as_mut().unwrap().id = Id::fresh().unwrap();
             }
             let answer = ServerAnswer {
-                id: 7,
+                id: request.id,
                 result: Ok(root.path().join("c.txt")),
                 told: told.into(),
                 was_lost: false,
             };
             app.event(crate::editor::Event::FolderEntryOnServer(answer));
             assert_eq!(app.status.text() == told, is_told, "{switches} {is_other}");
+        }
+    }
+
+    /// The answer to a rename is out, and the panel says why it does nothing. It
+    /// waits for the server only when ede tries to reach it.
+    #[test]
+    fn the_panel_says_what_it_waits_for() {
+        let root = fixture();
+        for (standing, text) in [
+            (Standing::Connected, "Waiting for web1…"),
+            (Standing::NotConnected, "Not connected to web1"),
+        ] {
+            for command in [
+                Command::NewFolderFile,
+                Command::DeleteFolderEntry,
+                Command::FolderContextMenu,
+            ] {
+                let mut app = folder_app(root.path(), None);
+                let panel = app.folder.as_mut().unwrap();
+                let there = there();
+                panel.there = Some(There { standing, ..there });
+                let from = "b.txt".into();
+                panel.sent = Some((7, Sent::Rename { from }));
+                select_entry(&mut app, "b.txt");
+                let (layout, _) = frame(&mut app, 80, 24);
+                app.input(Input::Command(command), &layout);
+                assert_eq!(app.status.text(), text, "{command:?}");
+                assert!(app.modal.is_none());
+                let comes_later = app.folder.as_ref().unwrap().menu_after_entry;
+                let is_menu = command == Command::FolderContextMenu;
+                assert_eq!(comes_later, is_menu && standing == Standing::Connected);
+            }
         }
     }
 
@@ -4330,7 +4418,7 @@ mod tests {
             let y = row_y(&layout, 3);
             assert!(press(&mut app, &layout, 4, y).is_none());
             let click = app.folder.as_mut().unwrap().click.as_mut().unwrap();
-            click.3 -= CLICK_INTERVAL + std::time::Duration::from_millis(1);
+            click.at -= CLICK_INTERVAL + std::time::Duration::from_millis(1);
             let down = MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
                 column: 4,

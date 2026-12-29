@@ -99,6 +99,7 @@ impl AppState {
         }
         let mut press = self.press(mouse, layout, now);
         let row = self.tabs_second_click(mouse);
+        let row = row.or_else(|| self.folder_second_click(mouse, layout));
         if row.is_some() {
             press.around[1][1] = row;
         }

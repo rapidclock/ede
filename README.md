@@ -158,9 +158,10 @@ file transfer is enough. What is different:
 one they are refused with `Not connected to web1`, and nothing is done later by
 itself. You can go on working while the server carries them out. When a new entry
 or a rename takes longer than half a second, the status line says
-`Waiting for web1…`. A new file opens in a tab when you have not gone on to
-something else in the meantime. A save to the same server waits while a rename
-there is running.
+`Waiting for web1…`. **Enter** sends the name to the server. After that **Escape**
+only closes the field, and the status line tells you when it is done. A new file
+opens in a tab when you have not gone on to something else in the meantime. A
+save to the same server waits while a rename there is running.
 
 - A **Rename** never replaces another entry. On a server that takes `readme.md` and
   `README.md` for the same name, you can still change only the capitals, if the

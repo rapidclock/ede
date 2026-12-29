@@ -457,6 +457,22 @@ What a fourth review found in the changes after the third:
   `Waiting for web1…` went away with the next key in the name field. Two
   messages had no test.
 
+What a fifth review found in the changes after the fourth:
+
+- **Letters could still go into the document.** When the folder was listed with
+  the new name before the answer to a rename, or a dialog closed the name field,
+  the document got the keyboard. Now the tree gets it whenever the field goes
+  away. This is so for a folder of this computer, too.
+- **The second press of a double-click was on the entry below** when the first
+  one closed the field of a new name. It now stays with the first one's entry.
+- **Small.** The status line did not say that a rename was done which the user had
+  not waited for. Up and Down did nothing in a name that waits, and other keys
+  removed `Waiting for web1…`. That text also came when ede was not connected
+  and did not try to be.
+
+On a Mac a test made a file whose group is not one of the user's, and so without
+the bit that it was about. The test now makes sure of the bit, and of the group.
+
 The list that a deletion reads from also waits for the disk every 8 MiB, as all
 that writes much does since
 [Replace All was corrected](../../defects/replace_all_memory.md).
@@ -587,6 +603,11 @@ For what was changed after the reviews:
 | The name field stays open while a server is slow; Escape, a letter or the context menu says nothing | `the_panel_can_be_used_while_it_waits` |
 | An answer on the way to another Session is told nowhere | `an_answer_on_the_way_to_another_session_is_told` |
 | A lost connection is not told once the panel is gone | `an_answer_is_told_after_the_user_was_elsewhere` |
+| The document gets the keyboard when the name field goes away | `letters_for_a_name_that_is_gone_change_no_text` |
+| The second press of a double-click is for what is under the pointer | `a_double_click_below_a_new_name_opens_what_is_there` |
+| A rename that the user did not wait for is not told | `a_late_answer_does_not_take_the_keyboard`, `keys_in_a_name_that_waits` |
+| Down stays in a name that waits, or Enter says nothing | `keys_in_a_name_that_waits` |
+| The context menu says nothing, or `Waiting for web1…` without a connection | `the_panel_says_what_it_waits_for` |
 | A refused name is told below the field and in the status line | `a_refused_name_is_told_once` |
 | The list of a deletion does not wait for the disk | `little_of_a_long_list_waits_for_the_disk` |
 

@@ -1636,10 +1636,11 @@ mod tests {
             for special in [0o4755, 0o2755, 0o6755] {
                 // A write by somebody else than the administrator takes it away.
                 fs::set_permissions(&path, fs::Permissions::from_mode(special)).unwrap();
-                let mut special = there.open("file");
-                write(&mut special, "new ");
+                assert_eq!(mode(&path), special);
+                let mut document = there.open("file");
+                write(&mut document, "new ");
                 assert_eq!(
-                    there.refused(&mut special),
+                    there.refused(&mut document),
                     "Save As required: special permissions or flags"
                 );
             }

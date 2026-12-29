@@ -1104,6 +1104,9 @@ pub(crate) mod tests {
             // that show it.
             let folder = fixture.root().join("files");
             fs::create_dir(&folder).unwrap();
+            // What is made on a Mac gets the group of its folder. That of `/tmp`
+            // is not one of the user's, who then can not set the bit for it.
+            nix::unistd::chown(&folder, None, Some(nix::unistd::Gid::effective())).unwrap();
             let connection = connect(&fixture, &ssh, &server);
             Some(Self {
                 folder: folder.canonicalize().unwrap(),

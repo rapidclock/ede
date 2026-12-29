@@ -754,9 +754,10 @@ fn a_late_answer_does_not_take_the_keyboard() {
         ede.sees(&text);
         desk.signal(Signal::SIGCONT);
         ede.sees_tree(tree);
-        if command != Command::RenameFolderEntry {
-            ede.sees(&format!("Created {name} on web1"));
-        }
+        ede.sees(&match command {
+            Command::RenameFolderEntry => format!("Renamed notes.txt to {name} on web1"),
+            _ => format!("Created {name} on web1"),
+        });
         ede.write("def");
         text += "def";
         ede.sees(&text);
@@ -953,6 +954,9 @@ fn the_panel_can_be_used_while_it_waits() {
         ede.sees(waits);
         ede.sees_tree(&tree);
     }
+    // The menu for the new folder comes when that is there, until the next key.
+    ede.command(Command::FolderContextMenu);
+    ede.sees(waits);
     goes_on(&mut ede);
     let place = ede.place("a.txt");
     ede.mouse(MouseEventKind::Down(MouseButton::Right), place);
@@ -964,6 +968,139 @@ fn the_panel_can_be_used_while_it_waits() {
     ede.sees_tree(&["> logs", "v new", "- a.txt", "- notes.txt"]);
     ede.has_loaded();
     assert!(!ede.screen().contains(waits), "{}", ede.screen());
+}
+
+/// The keys of a name that is on its way. Up and Down go to another row, the
+/// others say what ede waits for.
+#[test]
+fn keys_in_a_name_that_waits() {
+    let Some(desk) = Desk::new() else { return };
+    fs::create_dir(desk.remote.path("site")).unwrap();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        desk.remote.write(format!("site/{name}"), b"");
+    }
+    let mut ede = desk.start();
+    ede.open_site(&desk);
+    ede.sees_tree(&["- a.txt", "- b.txt", "- c.txt"]);
+    ede.click_row("a.txt", 1);
+    desk.signal(Signal::SIGSTOP);
+    ede.command(Command::RenameFolderEntry);
+    ede.name_it("z.txt");
+    ede.sees("Waiting for web1…");
+    for code in [KeyCode::Enter, KeyCode::Backspace, KeyCode::Char('x')] {
+        ede.press(code);
+        assert!(
+            ede.status().contains("Waiting for web1…"),
+            "{}",
+            ede.screen()
+        );
+        ede.sees_tree(&["- z.txt", "- b.txt", "- c.txt"]);
+    }
+    ede.press(KeyCode::Down);
+    ede.sees_tree(&["- a.txt", "- b.txt", "- c.txt"]);
+    desk.signal(Signal::SIGCONT);
+    ede.sees_tree(&["- b.txt", "- c.txt", "- z.txt"]);
+    ede.sees("Renamed a.txt to z.txt on web1");
+    ede.command(Command::DeleteFolderEntry);
+    ede.sees("[Delete]");
+    assert_eq!(ede.head().1, "Delete the file b.txt?");
+}
+
+/// The first press of a double-click closes the field of a new name, and the
+/// rows below that move up. The second one is for the same entry.
+#[test]
+fn a_double_click_below_a_new_name_opens_what_is_there() {
+    let Some(desk) = Desk::new() else { return };
+    fs::create_dir(desk.remote.path("site")).unwrap();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        desk.remote.write(format!("site/{name}"), b"");
+    }
+    let mut ede = desk.start();
+    ede.open_site(&desk);
+    ede.sees_tree(&["- a.txt", "- b.txt", "- c.txt"]);
+    for (at, name) in ["b.txt", "c.txt"].into_iter().enumerate() {
+        ede.click_row("a.txt", 1);
+        desk.signal(Signal::SIGSTOP);
+        ede.command(Command::NewFolderDirectory);
+        ede.name_it(&format!("new{at}"));
+        ede.sees("Waiting for web1…");
+        ede.click_row(name, 2);
+        desk.signal(Signal::SIGCONT);
+        ede.until("no tab", |_| ede.lines()[0].contains(&format!("{name} ×")));
+        ede.sees(&format!("v new{at}"));
+        ede.has_loaded();
+    }
+}
+
+/// The name field is gone before the user has left it: the folder was listed
+/// with the new name before the answer, or a dialog came over it. What is typed
+/// next does not go into the document.
+#[test]
+fn letters_for_a_name_that_is_gone_change_no_text() {
+    let Some(desk) = Desk::new() else { return };
+    let site = desk.remote.path("site");
+    fs::create_dir(&site).unwrap();
+    for name in ["a.txt", "notes.txt"] {
+        desk.remote.write(format!("site/{name}"), b"");
+    }
+    let mut ede = desk.start();
+    ede.open_site(&desk);
+    ede.sees_tree(&["- a.txt", "- notes.txt"]);
+    ede.click_row("notes.txt", 2);
+    ede.sees("Opened notes.txt from web1");
+    ede.has_loaded();
+    let is_unchanged = |ede: &mut Program| {
+        ede.write("xyz");
+        ede.press(KeyCode::Backspace);
+        let lines = ede.lines();
+        assert!(!lines[0].contains('*'), "{}", ede.screen());
+        assert!(!ede.screen().contains("xy"), "{}", ede.screen());
+    };
+
+    for is_sent in [false, true] {
+        for command in [Command::Help, Command::Sessions, Command::FolderOptions] {
+            ede.click_row("a.txt", 1);
+            ede.command(Command::NewFolderFile);
+            if is_sent {
+                desk.signal(Signal::SIGSTOP);
+                ede.name_it("a.txt");
+                ede.sees("Waiting for web1…");
+            }
+            ede.command(command);
+            ede.press(KeyCode::Esc);
+            ede.has_closed();
+            is_unchanged(&mut ede);
+            if is_sent {
+                desk.signal(Signal::SIGCONT);
+                ede.sees("a.txt already exists");
+            }
+            ede.sees_tree(&["- a.txt", "- notes.txt"]);
+        }
+    }
+
+    let (go, going) = mpsc::channel::<()>();
+    let going = Mutex::new(going);
+    let (from, to) = (site.join("a.txt"), site.join("z.txt"));
+    ede.hold().files().unwrap().at_each_step(move |step| {
+        if step == Step::Change {
+            // As if the server had done it already.
+            fs::rename(&from, &to).unwrap();
+            let _ = going.lock().unwrap().recv();
+            fs::rename(&to, &from).unwrap();
+        }
+        Ok(())
+    });
+    ede.click_row("a.txt", 1);
+    ede.command(Command::RenameFolderEntry);
+    ede.name_it("z.txt");
+    ede.sees_tree(&["- notes.txt", "- z.txt"]);
+    is_unchanged(&mut ede);
+    go.send(()).unwrap();
+    ede.sees("Renamed a.txt to z.txt on web1");
+    is_unchanged(&mut ede);
+    ede.command(Command::DeleteFolderEntry);
+    ede.sees("[Delete]");
+    assert_eq!(ede.head().1, "Delete the file z.txt?");
 }
 
 /// The server renames an entry, and the connection ends with its answer. What

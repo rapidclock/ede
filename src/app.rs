@@ -1051,6 +1051,12 @@ impl AppState {
                 )
             {
                 self.search_focus(0);
+            } else if self.focus == Some(Control::FolderName)
+                && layout.contains(Control::FolderTree)
+            {
+                // The name field is gone: what it was for is, or a dialog closed
+                // it. Letters for it may not go into the document.
+                self.focus = Some(Control::FolderTree);
             } else {
                 self.focus = if layout.contains(Control::Content) {
                     Some(Control::Content)
@@ -3654,7 +3660,9 @@ impl AppState {
         }) {
             Some(Control::PaneOutside)
         } else {
-            self.tabs_second_click(&mouse).or_else(|| {
+            let second = self.tabs_second_click(&mouse);
+            let second = second.or_else(|| self.folder_second_click(&mouse, layout));
+            second.or_else(|| {
                 layout
                     .hit(mouse.column, mouse.row)
                     .filter(|control| !matches!(control, Control::TabDivider | Control::PinDivider))
