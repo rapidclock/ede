@@ -579,8 +579,8 @@ something else. No approved rule and no decision of the user is changed.
   quarter of a second. A Tab that is closed here in between is closed without
   the question, and the kept edits go with it.
 - A scratch can be recovered into a Session that is not connected. The page is
-  shown instead of its text until the Reconnect. Moved to another Session, it
-  can be read at once.
+  shown instead of its text until the Reconnect. Save Copy to This Computer
+  writes it to a file here.
 - When a **Save As** was cut off and turns out to have arrived after newer
   edits were kept, the Tab has the new file, and the kept edits are compared
   with that. They come back, but Save asks, or refuses to replace the file.
