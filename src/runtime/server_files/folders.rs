@@ -678,12 +678,15 @@ fn a_folder_of_this_computer_is_not_for_files_of_a_server() {
     let notes = desk.remote.write("notes.txt", b"one\n");
     let project = desk.here().join("project");
     fs::create_dir(&project).unwrap();
+    fs::write(project.join("inside.txt"), "").unwrap();
     let mut ede = desk.start();
     open(&mut ede, &desk, "notes.txt");
     ede.write("more ");
     ede.command(Command::Open);
     ede.sees("project/");
     ede.replace(&project.display().to_string());
+    // A list that arrives during a click ends that.
+    ede.sees("inside.txt");
     ede.click("[Open Folder]");
     ede.has_closed();
     ede.until("not opened", |_| ede.lines()[0].contains("project"));
