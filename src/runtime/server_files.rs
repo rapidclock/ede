@@ -265,8 +265,9 @@ impl Desk {
                 ),
             ],
         };
-        // The settings are read, and an editor is there.
+        // The settings are read, and an editor is there that takes commands.
         program.sees("User config");
+        program.has_loaded();
         program
     }
 }
@@ -926,7 +927,9 @@ fn a_connection_of_the_dialog_that_is_lost() {
     ede.sees("web1");
     ede.write(&format!("ssh://web1{}", notes.display()));
     ede.press(KeyCode::Enter);
-    ede.sees("1 one");
+    // This text would take the place of the one about the loss.
+    ede.sees("Opened notes.txt in a new Session on web1");
+    ede.has_loaded();
     // It stays away, as the message about the way back takes this one's place.
     desk.remote.server.go();
     ede.sees("Connection to web1 lost");
@@ -1141,17 +1144,12 @@ fn a_file_of_another_session_is_saved_on_its_computer() {
     );
 
     // The file on this computer, from the session on the server, which came on
-    // screen with the conflict. The first file keeps its edits.
+    // screen with the conflict. The edits of the first file are in the new one.
     ede.sees("@ web1]");
+    ede.sees("Copy saved; original reloaded");
+    ede.has_loaded();
     ede.command(Command::Quit);
     ede.sees("Unsaved changes");
-    assert!(
-        ede.first_line().ends_with("far.txt on web1"),
-        "{}",
-        ede.screen()
-    );
-    ede.click("[Discard]");
-    ede.until("not the next", |_| !ede.first_line().contains("far.txt"));
     assert!(ede.first_line().ends_with("/near.txt"), "{}", ede.screen());
     ede.click("[Save]");
     ede.sees("Save conflict");
@@ -1388,6 +1386,7 @@ fn a_tab_that_is_not_connected() {
     ede.sees(note);
     ede.press(KeyCode::Enter);
     ede.sees("1 one");
+    ede.has_loaded();
     assert!(!ede.screen().contains(note));
     ede.write("more ");
     ede.command(Command::Save);
