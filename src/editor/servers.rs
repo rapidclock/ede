@@ -142,7 +142,7 @@ enum Stage {
     /// Waits for the login, or for its turn.
     Waiting,
     Running(Task<Box<Fetched>>),
-    Here(Box<Fetched>),
+    Here(Box<There>),
 }
 
 /// A tab that the user has just opened. When its file does not open, the tab
@@ -1108,11 +1108,11 @@ impl Coordinator {
     }
 
     /// The file that was read for tab `id`.
-    pub(super) fn take_download(&mut self, id: TabId) -> Option<Box<Fetched>> {
+    pub(super) fn take_download(&mut self, id: TabId) -> Option<Box<There>> {
         let downloads = &mut self.servers.downloads;
         let place = downloads.iter().position(|download| download.tab == id)?;
         match downloads.remove(place).stage {
-            Stage::Here(fetched) => Some(fetched),
+            Stage::Here(there) => Some(there),
             _ => None,
         }
     }
@@ -1139,6 +1139,8 @@ impl Coordinator {
     }
 
     fn poll_download(&mut self, id: TabId) -> Result<bool, Error> {
+        // Kept edits come back whatever the server has.
+        let is_kept = self.awaits_kept(id);
         let servers = &mut self.servers;
         let mut downloads = servers.downloads.iter();
         let Some(place) = downloads.position(|download| download.tab == id) else {
@@ -1189,7 +1191,7 @@ impl Coordinator {
                     }
                 }
                 Some(Ok(fetched)) => {
-                    download.stage = Stage::Here(fetched);
+                    download.stage = Stage::Here(Box::new(There::File(fetched)));
                     return Ok(true);
                 }
                 // It begins again when the server is back.
@@ -1198,6 +1200,13 @@ impl Coordinator {
                     download.progress = Arc::default();
                     return Ok(true);
                 }
+                Some(Err(error)) if is_kept => match There::of(Err(error)) {
+                    Ok(there) => {
+                        download.stage = Stage::Here(Box::new(there));
+                        return Ok(true);
+                    }
+                    Err(error) => failed = Some((error, false)),
+                },
                 Some(Err(error)) => failed = Some((error, false)),
             },
         }

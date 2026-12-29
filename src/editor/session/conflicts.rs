@@ -10,10 +10,12 @@ pub(in crate::editor) enum Reopen {
 }
 
 impl Coordinator {
-    fn conflict_path(&self, conflict: NamedConflict) -> Result<PathBuf, Error> {
+    pub(super) fn conflict_path(&self, conflict: NamedConflict) -> Result<PathBuf, Error> {
         let state = self.state(conflict.tab).ok_or(Error::StaleRevision)?;
         if state.screen.document != Some(conflict.document)
-            || !state.screen.modified
+            // Without its kept edits such a tab still has to ask.
+            || !(state.screen.modified
+                || state.info.as_ref().is_some_and(|info| info.changed_meanwhile))
             || state.info.as_ref().map(|info| info.revision) != Some(conflict.revision)
         {
             return Err(Error::StaleRevision);

@@ -33,7 +33,7 @@ pub use kept::{Found, KeptEdits, Noted, OpenKept, Restored, Warning};
 pub(crate) use kept::{StoredText, There};
 #[doc(hidden)]
 pub use live::CaptureAdoption;
-pub(crate) use live::{Capture, CaptureFactory};
+pub(crate) use live::{Capture, CaptureFactory, StoredCopy};
 pub use model::Document;
 pub(crate) use platform::{Unsynced, Version as FileVersion, open_regular};
 pub use prepared_edit::{EditReport, EditTask, PreparedEdit};

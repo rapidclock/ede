@@ -219,7 +219,7 @@ pub enum Found {
 
 impl StoredText {
     /// Whether the file has every byte that it was written with.
-    fn is_whole(&self, format: Format, cancel: &Cancellation) -> Result<bool, Error> {
+    pub(super) fn is_whole(&self, format: Format, cancel: &Cancellation) -> Result<bool, Error> {
         let mark = if format.bom { 3 } else { 0 };
         if self.file.metadata()?.len() != self.len.saturating_add(mark) {
             return Ok(false);

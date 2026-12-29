@@ -32,7 +32,7 @@ mod closing;
 pub(crate) use closing::{ChooseAgain, CloseBatch, CloseSurvey, KeptElsewhere};
 mod deletion;
 mod kept;
-pub(crate) use kept::{KeptId, PinnedKept};
+pub(crate) use kept::{KeptCheckpoint, KeptId};
 mod maintenance;
 pub(super) use maintenance::refuse_older;
 mod movement;

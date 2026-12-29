@@ -7,7 +7,7 @@ use crate::recovery::{
         Binding, FolderPanel, Placement, SavedView as BoundView, Session, StreamSource,
         Tab as CatalogTab, TabKind, folder,
         registry::{
-            CatalogView, Change, CloseBatch, FileBatch, NewTab, TabAuthority, TabChange, ViewBatch,
+            CatalogView, Change, CloseBatch, FileBatch, KeptId, NewTab, TabAuthority, TabChange, ViewBatch,
             Work,
         },
     },
@@ -1348,9 +1348,11 @@ impl Coordinator {
         &mut self,
         id: TabId,
         authority: LoadAuthority,
+        kept: Option<KeptId>,
         completion: document::Completion,
     ) -> Result<(), Error> {
         let document = completion.document;
+        let mut outcome = None;
         let Some(tab) = self.tabs.with_id(id).and_then(|tab| tab.shared.as_ref()) else {
             self.service.close(document);
             return Ok(());
@@ -1362,12 +1364,19 @@ impl Coordinator {
         let saved = tab.row.view;
         let changed_since = tab.pending_load;
         let old = self.state(id).and_then(|state| state.screen.document);
-        let prepared = completion.result.and_then(|response| {
-            if matches!(response, Response::Ready { document: ready, .. } if ready == document) {
+        let prepared = completion.result.and_then(|response| match response {
+            Response::Ready {
+                document: ready, ..
+            } if ready == document => self.read_info(document),
+            Response::Restored {
+                document: ready,
+                outcome: restored,
+                ..
+            } if ready == document => {
+                outcome = Some(restored);
                 self.read_info(document)
-            } else {
-                Err(Error::CorruptStorage)
             }
+            _ => Err(Error::CorruptStorage),
         });
         let info = match prepared {
             Ok(info) => info,
@@ -1478,9 +1487,12 @@ impl Coordinator {
         for tab in self.tabs.iter_mut() {
             tab.startup = false;
         }
+        if let Some(outcome) = &outcome {
+            self.kept_came_back(id, kept, outcome);
+        }
         let state = self.state_mut(id).ok_or(Error::Closed)?;
         match state.loaded_message.take() {
-            Some(message) => state.screen.message = message,
+            Some(message) => state.screen.report_news(message),
             None if old.is_some() => state.screen.report_routine("Refreshed from session"),
             None => state.screen.message = READY.into(),
         }
