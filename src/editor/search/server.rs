@@ -1550,7 +1550,7 @@ mod tests {
         wanted.literal.push('\u{e9}');
         remote.write("c", "needle\u{c9}".as_bytes());
         let there = Wanted::all_in(&remote.path("")).on(&remote, &wanted);
-        assert_eq!((labels(&there), there.way), (vec!["c".into()], Way::Every));
+        assert_eq!((labels(&there), there.way), (vec!["c"], Way::Every));
         assert_eq!((there.complete, there.skipped.unreadable), (true, 1));
     }
 

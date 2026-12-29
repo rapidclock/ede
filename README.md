@@ -809,7 +809,7 @@ file is read (`Searching N files on web1 (reading each file)…`), which can tak
 in a large folder, when
 
 - the login allows only file transfer, or the server has no `find` or no `grep` that
-  can do this (those of GNU, BSD, macOS and BusyBox can),
+  can do this in the opened folder (those of GNU, BSD, macOS and BusyBox can),
 - **Match case** is off and the query has a letter outside ASCII, such as `é`, for
   which `grep` does not know the capital letter.
 

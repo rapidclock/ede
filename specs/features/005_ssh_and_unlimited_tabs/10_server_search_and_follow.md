@@ -56,10 +56,15 @@ them:
    ```sh
    ( LC_ALL=C; export LC_ALL; unset GREP_OPTIONS
      cd -- 'FOLDER' || exit 3
+     n=0; for f in 'NAME' …; do
+       [ -e "./$f" ] || [ -L "./$f" ] || n=$((n+1))
+     done
+     [ $n -le HALF ] || exit 3
      ede_grep='…'
      ede_links='…'
      export ede_grep ede_links
      exec find 'ROOT/.' … \( -name .git -o -name '.*' ! -name . \) -prune -o \
+       -size 0 \( -name kmsg -o -name pagemap -o -name 'trace_pipe*' \) -o \
        -type l -exec sh -c 'eval "$ede_links"' sh {} + -o \
        -type f ! -size +32768 -exec sh -c 'eval "$ede_grep"' f {} + )
    ```
@@ -76,6 +81,7 @@ them:
    ```sh
    unset ede_links
    printf '//w\0'
+   k=
    ( for l do
        [ -d "$l" ] || continue
        if cd -P -- "$l"; then
@@ -85,12 +91,25 @@ them:
        else
          printf '//d\0%s\0\0\0' "$l"
        fi
-     done ) 2>/dev/null
+     done
+     exit 0 ) 2>/dev/null || k=1
    find -L "$@" -prune -type f ! -size +32768 \
      -exec sh -c 'eval "$ede_grep"' l {} +
-   [ $? -gt 1 ] || printf '//e\0'
+   [ $? -gt 1 ] || [ "$k" ] || printf '//e\0'
    ```
 
+   - **The same folder.** `NAME` are the first 50 names that the file
+     transfer lists in the opened folder. When it can not be entered, or
+     more than half of them are not there, its path is another folder for
+     the programs. The command ends with 3, and ede [reads the
+     files](#reading-the-files).
+   - **Files without an end.** `/proc/kmsg`, `/proc/N/pagemap` and
+     `trace_pipe` give text for ever or wait for more. They say that they
+     have 0 bytes, and an ordinary file of 0 bytes has no match, so those
+     names are left out when they are that short.
+   - **Too many names.** The `find` of BusyBox gives a program so many
+     names at once that nothing starts when the environment is large
+     (`sh: Argument list too long`). ede then reads the files.
    - With **Show hidden files** on, the `-name '.*'` part is left out.
    - `-size +32768` leaves out files over 16 MiB.
    - **`find` follows no links.** One that does (`-L`) comes to a folder
@@ -172,7 +191,8 @@ them:
 ### Reading the files
 
 Used for a login that allows only file transfer, a server without `find`
-or `grep`, and the query case above. ede walks the folder over SFTP in
+or `grep` of use, a folder that these programs do not come to, and the
+query case above. ede walks the folder over SFTP in
 tree order with the rules and limits of the local walk (100,000 files,
 links followed with the loop check of stage 09) and reads every file that
 is not left out. Status: `Searching N files on web1 (reading each
@@ -368,9 +388,13 @@ something else. No approved rule and no decision of the user is changed.
   the command have started. The script of stage 06 now goes down level by
   level and stops each program. They go on from the bottom up: the command
   itself ends the script, and what is still stopped then would stay.
-- **Paths that the programs do not know.** The file transfer of some servers
-  shows other paths than their programs see. When the opened folder is not
-  there for `sh`, ede reads the files itself.
+- **Paths that the programs do not know.** The file transfer of a server can
+  show other paths than its programs see. When the opened folder is not
+  there for `sh`, or has other names in it, ede reads the files itself.
+- **`/proc/kmsg`** is not read over file transfer either. `sftp-server`
+  answers nothing else while it waits there. It is counted as unreadable, as
+  locally. A link to such a file is still given to `grep`, which then waits
+  until **Cancel search**.
 - **Replace All.** Not connected at the start, it works on the Tabs, and
   the confirmation says that the files were not searched. When the
   connection drops during the count, it is refused as after a search that
@@ -409,7 +433,8 @@ something else. No approved rule and no decision of the user is changed.
 - **Export Retained Copy** in a server's Session starts in the folder of
   the followed file. As locally, it is offered once the capture has
   stopped, and refuses the path of the followed file and what it led to,
-  even while nothing is there. Save Copy to This Computer takes the same
+  even while nothing is there, and what a link at that path leads to now.
+  Save Copy to This Computer takes the same
   path here.
 - **What can not be noticed.** A file that is at the path for less than the
   second between two looks is not seen. Of a file that was empty when the
@@ -438,6 +463,22 @@ the body above says how it is now.
 
 Two more came to light while these were fixed: a query with `{}` found
 nothing, and a cancelled command could leave stopped programs on the server.
+
+A third review looked at these fixes only. It compared about 4,500 random
+trees with a local search, gave a follower about 1,400 random orders of
+writes, rotations and drops, and cancelled about 1,700 commands. It found, and
+now are fixed with tests:
+
+- With the `find` of BusyBox and a large environment, most files of a large
+  folder were missing (and that was said).
+- A match in a folder whose name ends with a line break was missing when
+  nothing came after it.
+- The opened path can be another folder for the programs.
+- `/proc/kmsg` stopped a search of `/`, and the file transfer with it.
+- Text was lost when a log was written anew and then replaced between two
+  looks. Now it comes, and then the new file.
+- Export could take the name that a link leads to now. The limit was told for
+  a list that was whole. A killed loop over the links went unnoticed.
 
 ### Three tests that failed on the user's Mac
 
@@ -476,17 +517,17 @@ which run the whole program with a screen, and "terminal" is
 
 | Check | Tests |
 | --- | --- |
-| C1 | scan: `a_server_gives_the_results_of_this_computer`, `any_tree_gives_the_results_of_this_computer` (30 trees with links between their folders), `a_long_chain_of_links_is_followed_on_a_server`, `files_of_an_untrue_size_are_read_to_their_end`. pick: `output_is_taken_apart_wherever_it_is_cut`. |
+| C1 | scan: `a_server_gives_the_results_of_this_computer`, `any_tree_gives_the_results_of_this_computer` (30 trees with links between their folders), `a_long_chain_of_links_is_followed_on_a_server`, `files_of_an_untrue_size_are_read_to_their_end`, `a_folder_that_the_programs_do_not_find_is_read`, `a_file_that_gives_no_answer_is_not_read`. pick: `a_folder_that_is_another_one_for_the_programs_is_noticed`, `files_without_an_end_are_not_read`, `output_is_taken_apart_wherever_it_is_cut`. |
 | C2 | scan: `only_candidates_are_read`. |
 | C3 | pick: `every_other_form_of_a_letter_is_known`, `what_grep_looks_for_misses_nothing`, `files_are_picked_by_the_server`. scan: `a_server_gives_the_results_of_this_computer`. |
 | C4, C5 | scan: `a_server_gives_the_results_of_this_computer`, `folders_that_lead_to_each_other_are_searched_once`, `what_can_not_be_read_is_counted` (not as root), `open_files_are_left_to_the_tabs`. pick: `a_folder_below_one_that_can_not_be_listed_is_told` (not as root). |
 | C6 | pick: `files_are_picked_by_the_server`. scan: `a_server_gives_the_results_of_this_computer`. |
-| C7 | scan: `a_limit_ends_the_search`, `cancel_ends_the_search`. terminal: `ssh_search_on_a_server_ends_with_ede`. |
-| C8 | pick: `busybox_picks_the_same_files`. All tests of "scan" that compare servers have one with the programs of BusyBox. |
+| C7 | scan: `a_limit_ends_the_search`, `as_many_files_as_may_be_are_all_of_them`, `cancel_ends_the_search`. terminal: `ssh_search_on_a_server_ends_with_ede`. |
+| C8 | pick: `busybox_picks_the_same_files`. All tests of "scan" that compare servers have one with the programs of BusyBox. scan: `a_server_that_can_not_start_grep_is_read`. |
 | C9 | scan: `a_cut_ends_the_search_and_keeps_the_results`, `a_server_that_goes_while_it_picks_is_not_a_part`, `an_early_end_is_said`. pick: `a_program_that_is_killed_or_fails_gives_a_part`, `a_program_that_did_not_end_its_work_is_noticed`. find window: `find_without_a_connection`, `a_search_that_the_server_ended_early`. |
 | C10 | find window: `replace_all_in_the_folder_of_a_server`, `replace_all_after_the_connection_ended`. |
 | C11 | follower: `a_growing_file_is_followed` (64 MiB). follow window: `a_file_of_a_server_is_followed`. |
-| C12 | follower: `a_new_file_is_followed_from_its_start`, `a_new_file_is_followed_after_a_while`, `what_a_file_got_before_it_was_replaced_is_read`, `a_file_between_two_others_is_read`, `a_new_file_with_the_same_length_and_time_is_noticed`, `a_file_that_grows_while_it_is_compared_is_the_same`, `a_busy_file_is_one_file`. The last one looks 300 times, once a millisecond and not once a second, and the file grows between the two questions of every look. |
+| C12 | follower: `a_new_file_is_followed_from_its_start`, `a_new_file_is_followed_after_a_while`, `what_a_file_got_before_it_was_replaced_is_read`, `a_file_between_two_others_is_read`, `a_file_written_anew_and_then_replaced_is_read_before_the_next`, `a_new_file_with_the_same_length_and_time_is_noticed`, `a_file_that_grows_while_it_is_compared_is_the_same`, `a_busy_file_is_one_file`. The last one looks 300 times, once a millisecond and not once a second, and the file grows between the two questions of every look. |
 | C13 | follower: `a_dropped_connection_loses_no_line` (also cut at each of its requests), `a_drop_is_told_from_an_older_error`. follow window: `a_follower_waits_for_its_server`. |
 | C14 | follow window: `a_file_of_a_server_is_followed`, `a_followed_file_stays_with_its_server`, `a_launch_follows_a_file_of_a_server`, `letters_after_the_name_of_a_file_to_follow_change_no_text`. |
 | C15 | follow window: `followers_share_four_places`. |
@@ -495,41 +536,66 @@ which run the whole program with a screen, and "terminal" is
 
 ### Planted faults
 
-Run on 2026-12-28. Each fault was noticed by the tests named. Those that the
-stage asks for:
+Run on 2026-12-29 with the code as it is after the reviews. Each fault was
+noticed by the tests named. Those that the stage asks for:
 
 | Fault | Tests that failed |
 | --- | --- |
-| No `-e` for `ſ` and the Kelvin sign | `a_server_gives_the_results_of_this_computer`, `files_are_picked_by_the_server`, `what_grep_looks_for_misses_nothing` |
-| `-i` for a query outside ASCII | `a_server_gives_the_results_of_this_computer`, `files_are_picked_by_the_server`, `what_grep_looks_for_misses_nothing` |
-| No rule for a single quote | `files_are_picked_by_the_server`, `a_word_is_quoted_for_the_shell` |
+| No `-e` for `ſ` and the Kelvin sign | `a_server_gives_the_results_of_this_computer`, `files_are_picked_by_the_server`, `busybox_picks_the_same_files`, `what_grep_looks_for_misses_nothing` |
+| `-i` for a query outside ASCII | the same |
+| No rule for a single quote | `files_are_picked_by_the_server`, `a_word_is_quoted_for_the_shell` and many more |
 | Files that `grep` named are not checked for Whole Word | `a_server_gives_the_results_of_this_computer` |
 | No comparison after a reconnect | `a_dropped_connection_loses_no_line`, `a_follower_waits_for_its_server` |
 | Any difference counts as "replaced" | `a_busy_file_is_one_file` |
 | The reported path is not looked at for `.git` | `a_server_gives_the_results_of_this_computer` |
 
-Added to these:
+Added to these, for the search:
 
 | Fault | Tests that failed |
 | --- | --- |
 | Hidden files are not left out by `find` | `a_server_gives_the_results_of_this_computer`, `files_are_picked_by_the_server` |
-| BusyBox is used in a folder with loops | `busybox_is_kept_out_of_loops` |
-| A NUL is expected of every `grep` | `a_grep_without_null_misses_only_names_with_a_line_break`, `files_are_picked_by_the_server` |
-| What could not be read is not counted | `a_program_that_is_killed_gives_a_part` |
-| The command goes on after the limit | `a_limit_ends_the_search`, `files_are_picked_by_the_server` |
-| Only `find` is ended, and not the `grep` that it started | `cancel_ends_the_search` |
-| Nothing is ended when ede closes the command | `cancel_ends_the_search`, `the_end_of_the_connection_ends_its_commands` |
+| A failure that `grep` or `find` tells is passed over | `a_program_that_is_killed_or_fails_gives_a_part` |
+| A missing `//e` is passed over | `a_program_that_did_not_end_its_work_is_noticed`, `an_early_end_is_said` |
+| The loop over the links has no end mark | `a_program_that_is_killed_or_fails_gives_a_part` |
+| A name that was cut off is taken | `a_program_that_did_not_end_its_work_is_noticed` |
+| A line break always ends a name | `files_are_picked_by_the_server`, `output_is_taken_apart_wherever_it_is_cut` |
+| The next mark does not end a name | the same |
+| Links are walked through by the inner `find` | `folders_that_lead_to_each_other_are_searched_once`, `files_are_picked_by_the_server` |
+| `grep` gets the whole of a long text | `a_long_text_in_many_files_is_found` |
+| A folder that the programs do not come to counts as empty | `a_folder_that_the_programs_do_not_find_is_read` |
+| Other names in the folder are passed over; one that is gone is enough | `a_folder_that_is_another_one_for_the_programs_is_noticed` |
+| `Argument list too long` counts as an early end | `a_server_that_can_not_start_grep_is_read` |
+| Files without an end are given to `grep`; they are read over file transfer (as root) | `files_without_an_end_are_not_read`; `a_file_that_gives_no_answer_is_not_read` |
+| What could not be read is not counted, or twice | `a_program_that_is_killed_or_fails_gives_a_part`, `what_can_not_be_read_is_counted` (not as root) |
+| A folder below one that can not be listed counts as walked (not as root) | `what_can_not_be_read_is_counted` |
+| A folder is walked again although a walk came to it; a file is taken by the first way that was found | `any_tree_gives_the_results_of_this_computer` |
+| A way of any length is gone | `folders_that_lead_to_each_other_are_searched_once` |
 | A file is searched at each of its paths | `a_server_gives_the_results_of_this_computer` |
-| Files that are open are searched again | `open_files_are_left_to_the_tabs`, `find_searches_the_folder_of_a_server`, `replace_all_in_the_folder_of_a_server` |
-| The names stay in the order in which they came | `find_searches_the_folder_of_a_server`, `only_candidates_are_read` |
-| A list that is not whole is not told | `an_early_end_is_said` |
-| A cut search counts as complete | `find_without_a_connection` |
-| No comparison when the open file changed | `a_new_file_is_followed_from_its_start` |
-| No second comparison when it stands still | `a_new_file_is_followed_from_its_start` |
+| Files that are open are searched again | `open_files_are_left_to_the_tabs`, `replace_all_in_the_folder_of_a_server` |
+| The command goes on after the limit | `a_limit_ends_the_search` |
+| The limit is told for a list that is whole | `as_many_files_as_may_be_are_all_of_them` |
+| A list that is not whole is not told | `an_early_end_is_said`, `a_search_that_the_server_ended_early` |
+| A lost connection counts as an early end | `a_server_that_goes_while_it_picks_is_not_a_part` |
+| A cut search counts as complete | `find_without_a_connection`, `a_cut_ends_the_search_and_keeps_the_results` |
+| A size of 0 is believed | `files_of_an_untrue_size_are_read_to_their_end` |
+| Only the first level of programs is ended; nothing is; only the command goes on | `a_cancelled_command_ends_all_that_it_started`, `cancel_ends_the_search` |
+| The Summary after Replace All without a connection has no reason | `replace_all_after_the_connection_ended` |
+
+For following:
+
+| Fault | Tests that failed |
+| --- | --- |
+| No comparison when the open file changed, or no second one when it stands still | `a_new_file_is_followed_from_its_start` |
 | The new file is followed at once | `a_new_file_is_followed_from_its_start`, `a_new_file_is_followed_after_a_while` |
-| The old file is followed as long as it grows | `a_new_file_is_followed_after_a_while` |
-| ede looks at the old file again when it is about to leave it | `a_new_file_is_followed_after_a_while` |
-| A replacement during a drop is not named as such | `a_dropped_connection_loses_no_line`, `a_follower_waits_for_its_server` |
-| Export Retained Copy goes to this computer | `the_text_of_a_follower_is_exported_to_its_server` |
+| The old file is followed as long as it grows; ede looks at it again when it is about to leave it | `a_new_file_is_followed_after_a_while` |
+| The file that waits is given up for a newer one | `a_file_between_two_others_is_read` |
+| Nothing is compared when the times are the same | `a_new_file_with_the_same_length_and_time_is_noticed` |
+| A file that grew while it was compared counts as shorter | `a_file_that_grows_while_it_is_compared_is_the_same` |
+| A file written anew is given up for the one at its path | `a_file_written_anew_and_then_replaced_is_read_before_the_next` |
+| A replacement during a drop is not named as such, or an older error is named | `a_drop_is_told_from_an_older_error`, `a_dropped_connection_loses_no_line` |
+| Export Retained Copy goes to this computer, takes the name of the log, or the name that a link leads to; Save Copy may not take the same path here | `a_copy_of_a_follower_takes_the_name_of_its_file_only_elsewhere` |
 | Letters go on into the Tab before while the new one comes | `letters_after_the_name_of_a_file_to_follow_change_no_text` |
-| A follower opens in any server's Session | `a_followed_file_stays_with_its_server` |
+| A follower opens in any server's Session (run on 2026-12-28) | `a_followed_file_stays_with_its_server` |
+
+Two were not noticed: the limit of 100,000 links to folders, and a link that
+counts twice for it. Both only bound the work.
