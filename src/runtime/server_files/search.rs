@@ -2,10 +2,19 @@
 
 use super::*;
 use crate::ssh::files::Step;
-use std::sync::atomic::AtomicUsize;
+use std::sync::Arc;
 
 /// Only file transfer.
 const NO_COMMANDS: &str = "Subsystem sftp internal-sftp\nForceCommand internal-sftp\n";
+
+/// Sets this when it is dropped.
+struct Set(Arc<AtomicBool>);
+
+impl Drop for Set {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
 
 impl Desk {
     /// With the folder `site` on the server, which has these files.
@@ -96,11 +105,13 @@ fn find_searches_the_folder_of_a_server() {
         ede.write("needle ");
         ede.sees("1 needle a needle");
         ede.look_for("needle");
-        let (reads, goes_on) = (AtomicUsize::new(0), Arc::<AtomicBool>::default());
+        let goes_on = Arc::<AtomicBool>::default();
+        // It is set also when the test fails, or the program would not end.
+        let _end = Set(goes_on.clone());
         let held = goes_on.clone();
         let files = ede.hold().files().unwrap();
         files.at_each_step(move |step| {
-            if step == Step::Read && reads.fetch_add(1, Ordering::AcqRel) >= 1 {
+            if step == Step::Search(1) {
                 while !held.load(Ordering::Acquire) {
                     thread::sleep(Duration::from_millis(1));
                 }
@@ -229,10 +240,10 @@ fn find_without_a_connection() {
 
     // It ends while the second file is read.
     let files = ede.hold().files().unwrap();
-    let (cut, reads) = (files.clone(), AtomicUsize::new(0));
+    let cut = files.clone();
     files.at_each_step(move |step| {
         // The other files are asked for at the same time.
-        if step == Step::Read && reads.fetch_add(1, Ordering::AcqRel) == 1 {
+        if step == Step::Search(1) {
             thread::sleep(Duration::from_millis(500));
             cut.cut();
         }

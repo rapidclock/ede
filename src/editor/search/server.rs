@@ -437,7 +437,9 @@ impl Far {
             while !is_over.load(Ordering::Relaxed)
                 && let at = next.fetch_add(1, Ordering::Relaxed)
                 && let Some(candidate) = candidates.get(at)
-                && to.send((at, self.read(candidate, &stop_reading))).is_ok()
+                && to
+                    .send((at, self.read(at, candidate, &stop_reading)))
+                    .is_ok()
             {}
         };
         let mut result = Ok(true);
@@ -468,8 +470,13 @@ impl Far {
         result
     }
 
-    /// Read and search one file.
-    fn read(&self, candidate: &Candidate, stop: files::Stop) -> Result<Outcome, files::Error> {
+    /// Read and search the file at this place among those that are read together.
+    fn read(
+        &self,
+        at: usize,
+        candidate: &Candidate,
+        stop: files::Stop,
+    ) -> Result<Outcome, files::Error> {
         let (real, mut size) = match &candidate.what {
             What::File { real, size } => (real, *size),
             What::Left(left) => return Ok(Outcome::Skipped(*left)),
@@ -480,7 +487,7 @@ impl Far {
             if size > limits.size {
                 return Ok(Outcome::Skipped(Left::Large));
             }
-            self.files.step(Step::Read)?;
+            self.files.step(Step::Search(at))?;
             let mut bytes = vec![0; usize::try_from(size).expect("a small file")];
             let (mut got, mut is_binary) = (0, false);
             let mut take = |place: u64, piece: &[u8]| {
@@ -1046,7 +1053,10 @@ mod tests {
             let reads = Arc::new(AtomicUsize::new(0));
             let counted = reads.clone();
             remote.files().at_each_step(move |step| {
-                counted.fetch_add(usize::from(step == Step::Read), Ordering::Relaxed);
+                counted.fetch_add(
+                    usize::from(matches!(step, Step::Search(_))),
+                    Ordering::Relaxed,
+                );
                 Ok(())
             });
             let there = Wanted::all_in(&remote.path("")).on(remote, &query("needle"));

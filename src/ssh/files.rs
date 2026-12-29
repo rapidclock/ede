@@ -138,6 +138,9 @@ pub(crate) enum Step {
     /// Reading: where the path leads to, and what is there.
     Look,
     Read,
+    /// A search reads the file at this place among those of one group. Some are
+    /// read at the same time.
+    Search(usize),
     /// Whether the file stayed the same meanwhile.
     LookAgain,
     /// Saving: whether a save that was cut off has put its text there.

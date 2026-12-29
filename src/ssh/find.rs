@@ -1017,15 +1017,14 @@ mod tests {
             fs::remove_file(tree.shell.fixture.root().join(path)).unwrap();
         }
 
-        // What looks where the links lead is killed.
-        let kill = "cd() { case $3 in *here*) sh -c 'kill -9 $PPID';; esac; command cd \"$@\"; }\n";
-        let env = tree.shell.fixture.root().join("env");
-        fs::write(&env, kill).unwrap();
+        // What looks where the links lead is killed. Any `bash` that starts from
+        // here has this function, whatever name it has.
+        let kill = "case $3 in *here*) sh -c \"kill -9 \\$PPID\";; esac; command cd \"$@\"";
         tree.shell.fixture.program(
             "programs/sh",
             &format!(
-                "#!/bin/sh\nexport BASH_ENV='{}'; exec /bin/bash \"$@\"\n",
-                env.display()
+                "#!/bin/sh\nexec /bin/bash -c 'cd() {{ {kill}; }}; export -f cd; \
+                 exec /bin/bash \"$@\"' bash \"$@\"\n"
             ),
         );
         tree.write("c/file", "none");
