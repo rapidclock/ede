@@ -370,7 +370,19 @@ impl Registry {
         #[cfg(test)]
         let expected =
             cfg!(debug_assertions).then(|| ede_0_4::rewritten(rows, &update, receipt, &instances));
-        let outcome = catalog.publish(&self.options, &operations)?;
+        let outcome = match catalog.publish(&self.options, &operations) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                // Nobody has the change, so nothing names its texts.
+                let texts = update
+                    .tabs
+                    .iter()
+                    .filter_map(|tab| tab.replacement.as_ref());
+                let texts = texts.flat_map(maintenance::objects_of).collect();
+                maintenance::reclaim(&self.options, catalog.records(), texts);
+                return Err(error);
+            }
+        };
         #[cfg(test)]
         if let Some(expected) = expected {
             assert!(

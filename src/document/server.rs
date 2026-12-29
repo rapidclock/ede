@@ -818,7 +818,7 @@ fn preserve(new: &New, old: &Version, stop: files::Stop) -> Result<Version, Erro
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     //! Documents whose files are on a real server, which is this computer.
 
     use super::*;
@@ -847,18 +847,18 @@ mod tests {
     const FILE_TRANSFER_ONLY: &str = "Subsystem sftp internal-sftp\nForceCommand internal-sftp\n";
 
     /// A server, and what an Instance has here.
-    struct There {
-        remote: Remote,
-        work: tempfile::TempDir,
+    pub(in crate::document) struct There {
+        pub(in crate::document) remote: Remote,
+        pub(in crate::document) work: tempfile::TempDir,
         profile: tempfile::TempDir,
     }
 
     impl There {
-        fn new() -> Option<Self> {
+        pub(in crate::document) fn new() -> Option<Self> {
             Remote::new().map(Self::on)
         }
 
-        fn with(options: &str) -> Option<Self> {
+        pub(in crate::document) fn with(options: &str) -> Option<Self> {
             Remote::with(|_| options.into()).map(Self::on)
         }
 
@@ -872,7 +872,7 @@ mod tests {
             }
         }
 
-        fn fetch(&self, path: &Path) -> Result<Fetched, Error> {
+        pub(in crate::document) fn fetch(&self, path: &Path) -> Result<Fetched, Error> {
             let cancel = Cancellation::default();
             let files = self.remote.files();
             fetch(&files, path, self.work.path(), 0, &cancel, |_, _| {})
@@ -894,15 +894,19 @@ mod tests {
             )
         }
 
-        fn open(&self, name: &str) -> Document {
+        pub(in crate::document) fn open(&self, name: &str) -> Document {
             self.open_path(&self.remote.path(name)).unwrap()
         }
 
-        fn save_to(&self, document: &mut Document, target: SaveTarget) -> SaveReport {
+        pub(in crate::document) fn save_to(
+            &self,
+            document: &mut Document,
+            target: SaveTarget,
+        ) -> SaveReport {
             self.save_as(document, target, false)
         }
 
-        fn save_as(
+        pub(in crate::document) fn save_as(
             &self,
             document: &mut Document,
             target: SaveTarget,
@@ -922,7 +926,7 @@ mod tests {
             self.save_as(document, SaveTarget::Current, true)
         }
 
-        fn save(&self, document: &mut Document) -> SaveReport {
+        pub(in crate::document) fn save(&self, document: &mut Document) -> SaveReport {
             self.save_to(document, SaveTarget::Current)
         }
 
@@ -940,17 +944,17 @@ mod tests {
             report.error.unwrap().to_string()
         }
 
-        fn is_work_empty(&self) -> bool {
+        pub(in crate::document) fn is_work_empty(&self) -> bool {
             fs::read_dir(self.work.path()).unwrap().next().is_none()
         }
 
-        fn read(&self, name: &str) -> Vec<u8> {
+        pub(in crate::document) fn read(&self, name: &str) -> Vec<u8> {
             fs::read(self.remote.path(name)).unwrap()
         }
     }
 
     /// Put `text` before everything else.
-    fn write(document: &mut Document, text: &str) {
+    pub(in crate::document) fn write(document: &mut Document, text: &str) {
         let range = TextRange::new(0, 0).unwrap();
         let edits = [Edit { range, text }];
         document
@@ -959,11 +963,11 @@ mod tests {
     }
 
     #[track_caller]
-    fn saved(report: &SaveReport) {
+    pub(in crate::document) fn saved(report: &SaveReport) {
         assert_eq!(report.outcome, SaveOutcome::Saved, "{:?}", report.error);
     }
 
-    fn mode(path: &Path) -> u32 {
+    pub(in crate::document) fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().mode() & 0o7777
     }
 
@@ -1159,7 +1163,7 @@ mod tests {
         }
     }
 
-    const SAVING: [Step; 12] = [
+    pub(in crate::document) const SAVING: [Step; 12] = [
         Step::Same,
         Step::Faithful,
         Step::Room,
@@ -1176,7 +1180,7 @@ mod tests {
     ];
 
     /// The new file of a save that is not over yet.
-    fn unfinished(folder: &Path) -> PathBuf {
+    pub(in crate::document) fn unfinished(folder: &Path) -> PathBuf {
         let mut names = fs::read_dir(folder).unwrap().map(|name| name.unwrap());
         let new = names.find(|name| name.file_name().to_string_lossy().starts_with(".ede-save-"));
         new.expect("a new file").path()
