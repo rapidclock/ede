@@ -270,7 +270,9 @@ replaces a file, ede
 1. reads the whole file on the server once more and compares it with what you
    opened, so that nobody's change is lost. When it differs, the dialog
    `Save conflict` offers to keep editing, to open the version on the server, or
-   to save under another name. Saving a large file therefore takes about as long
+   to save under another name. Only edits that were
+   [kept when you quit](#edits-kept-when-you-quit) can also be put over the changed
+   file. Saving a large file therefore takes about as long
    as opening it and saving it together;
 2. writes the new text into a new file in the same folder and has the server write
    it to its disk;
@@ -341,8 +343,8 @@ file on this computer, use **Save Copy to This Computer…**.
 It ends with the last session on that server. When the connection is lost, your
 tabs and unsaved changes stay and ede reconnects by itself (see
 [When a connection drops](#when-a-connection-drops)). When ede starts it connects
-to no server by itself: the tabs of a server's session say
-`Not connected to web1. Press Enter to connect.`
+to no server by itself (see
+[Sessions on a server after a restart](#sessions-on-a-server-after-a-restart)).
 When a target is no longer in Settings, its sessions can not connect until you add
 it again, as the same name could lead to another computer.
 
@@ -1036,7 +1038,9 @@ writes your edits to a new file. Editing can continue during saving; a save of
 older content leaves newer edits unsaved.
 Close protects every scratch, including empty ones, with Save / Discard / Cancel
 and Cancel selected initially. Quit automatically retains scratches and checks
-modified named tabs in tab order. Canceling a later prompt cancels Quit.
+modified named tabs in tab order. Canceling a later prompt cancels Quit. For a file
+on a server that is not connected, Quit offers to
+[keep the edits](#edits-kept-when-you-quit) on this computer.
 An uncertain save explicitly reports that the destination may have changed.
 
 Scratches checkpoint every five seconds and flush their final contents on normal
@@ -1425,8 +1429,9 @@ A search over all tabs leaves out those that have not loaded and says so.
 
 You can close a tab, a session or ede while a save waits. ede asks first, and
 **[Discard]** gives the save up. **[Save]** leaves it waiting, and the tab stays open.
-To quit there is no **[Save]**, because ede does not wait for the server then. A new
-tab that has no file yet keeps its text when you quit.
+To quit there is **[Keep Edits]** in place of **[Save]**, because ede does not wait
+for the server then (see [Edits kept when you quit](#edits-kept-when-you-quit)). A
+new tab that has no file yet keeps its text anyway.
 
 When a save was cut off in its last step, nobody knows at first whether the server
 has done it (`Save of notes.txt was cut off. ede checks it when web1 is back.`).
@@ -1451,13 +1456,14 @@ the **Sessions** pane, next to **[Reconnect]**:
 
 | State | Meaning |
 | --- | --- |
-| no word | ede is connected, or has not reached the server since you started ede. |
+| no word | ede is connected. |
+| `(not connected)` | You have not reconnected the session since you started ede. |
 | `(reconnecting)` | ede tries by itself. |
 | `(paused)` | An hour has passed without a connection. |
 | `(needs you)` | ede can not log in alone. |
 | `(disconnected)` | You have disconnected. |
 
-With `(needs you)` and `(disconnected)` nothing happens until you press
+With `(not connected)`, `(needs you)` and `(disconnected)` nothing happens until you press
 **[Reconnect]** or pick the server in **Open Remote**. With `(paused)` each of the causes above makes ede try again.
 In a window that is too narrow for the word, only the **Sessions** pane shows it.
 
@@ -1480,6 +1486,82 @@ connection after**. A shorter time notices a dead network sooner. A longer one
 survives longer gaps without a reconnect. After the computer wakes up ede asks the
 server at once and waits 10 seconds for an answer. A changed time applies at the
 next login to each server.
+
+#### Sessions on a server after a restart
+
+When you start ede again, the sessions on servers are there with all their tabs, and
+none of them is connected. Their names are dimmed in the **Sessions** pane, and in
+place of a text you see this:
+
+```text
+              Not connected to web1.
+
+                  [Reconnect]
+
+  12 Tabs · 2 with kept edits · folder /srv/site
+```
+
+ede connects nothing by itself. **[Reconnect]**, on this page or on the session's row
+in the **Sessions** pane, connects that one session, and you do this for each session
+that you want to use. A second session on the same server needs no second login. Tabs
+load when you show them. You can rename, close and sort a session and its tabs without
+reconnecting it. New tabs and HTTP(S) tabs of the session wait as well.
+
+#### Edits kept when you quit
+
+When you quit, a file on a server can have unsaved changes while its server is not
+connected. ede then asks for each such file:
+
+```text
+web1 is not connected, so this file cannot be saved now. Keep Edits
+stores your text on this computer until you reconnect the Session.
+ >Keep Edits<  [Discard]  [Cancel]
+```
+
+**[Keep Edits]** stores the text, and the file as ede last read it, in ede's profile on
+this computer, where only you can read them. The undo history is not kept. The tab
+has its `*` after the next start, also while the session is not connected. ede keeps
+only what you tell it to keep here: when ede or the computer crashes, the unsaved
+changes of a file are lost.
+
+When you have reconnected the session and show the tab, your text is back, as unsaved
+changes. Undo leads back to the file as it was. ede compares that with the file on the
+server:
+
+| The file on the server | What happens |
+| --- | --- |
+| has not changed | You go on, and Save works as usual. |
+| already has your text | The tab has nothing to save any more. |
+| has changed | The status line says so, and Save asks you. |
+| is gone, is no longer a file, or can not be read | The status line says so. Save tells you again, and does not write. |
+
+**When the file has changed meanwhile**, Save writes nothing and shows this:
+
+```text
+app.conf changed on web1 while your edits were kept.
+On web1 now: 1,204 bytes, changed 2026-12-24 11:02.
+Your edits are still in this tab. Overwrite puts your text over the
+file. The change made meanwhile is lost.
+ >Keep Editing<  [Open Saved Version]  [Save As]  [Overwrite]
+```
+
+**[Open Saved Version]** shows the file on the server in a tab of its own.
+**[Overwrite]** puts your text over exactly the version that the dialog names. When
+the file changes once more before that, nothing is written and the dialog comes again.
+The file keeps the permissions that it has now. When the server is not connected at
+that moment, the file is not overwritten later either: save again when it is back.
+Only edits that were kept over a restart have this button. Every other `Save conflict`,
+on a server and on this computer, has the first three only.
+
+**How long they are kept.** Until you save the tab, or save it under another name, or
+discard the edits. Closing the tab or its session asks before that. When ede ends
+before you have saved, the next **[Reconnect]** brings the text back as it was kept
+last.
+
+**Without the server.** **Save Copy to This Computer…** writes kept edits to a new
+file on this computer, also when the server never comes back. It is in the **File**
+menu while the session is not connected, and in the question that comes when you close
+the tab. New tabs of such a session can be copied in the same way.
 
 ### Command IDs and default shortcuts
 
