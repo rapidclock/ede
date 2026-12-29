@@ -28,7 +28,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs, io,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
-    path::{Component, Components, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender},
     thread,
     time::{Duration, Instant, SystemTime},
@@ -1208,21 +1208,6 @@ pub(super) fn sort(entries: &mut [Entry]) {
 pub(crate) fn sort_key(is_folder: bool, name: &OsStr) -> (bool, String, Vec<u8>) {
     let shown = name.to_string_lossy().to_lowercase();
     (!is_folder, shown, name.as_bytes().to_vec())
-}
-
-/// Which of two files a walk of the tree comes to first, by their paths in it.
-pub(crate) fn walk_order(one: &Path, other: &Path) -> std::cmp::Ordering {
-    let (mut one, mut other) = (one.components(), other.components());
-    loop {
-        let (Some(name), Some(other_name)) = (one.next(), other.next()) else {
-            return one.as_path().cmp(other.as_path());
-        };
-        if name != other_name {
-            let key =
-                |name: Component, rest: Components| sort_key(rest.count() != 0, name.as_os_str());
-            return key(name, one).cmp(&key(other_name, other));
-        }
-    }
 }
 
 /// Work for the [`Lister`]'s worker.

@@ -1,62 +1,64 @@
-//! Picks the files of a folder on the server that can hold a text, with the
+//! Picks the files of folders on the server that can hold a text, with the
 //! server's own `find` and `grep`.
 //!
 //! What is picked is only a choice of what to read: whether a file holds the
 //! text is for the one who reads it to say. So the choice can be too large,
 //! and must never be too small.
+//!
+//! `find` follows no links. A `find` that does comes to a folder once for each
+//! way that leads there, and links between folders make these too many. It
+//! names the links, and whoever asks says which other folders to walk.
 
 use super::command::{Allowed, Commands, Heard, Listener, Ran, SHORTLY, quoted, quoted_bytes};
-use std::{io, os::unix::ffi::OsStrExt, path::Path};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashSet,
+    ffi::OsStr,
+    hash::{DefaultHasher, Hash, Hasher},
+    io,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+};
 
 /// The characters outside ASCII that ede's matcher takes for a letter from A to
 /// Z when it ignores case, which `grep` does not do in its simplest setting.
 const FOLDED: [(char, char); 2] = [('s', '\u{17f}'), ('k', '\u{212a}')];
 
 /// What `find` leaves out by its name: Git's own files, and with this also
-/// everything hidden. The opened folder itself is `.`.
+/// everything hidden. The name of a folder that is walked is `.`, because its
+/// path is given with `/.` at the end.
 const GIT: &str = r"\( -name .git \) -prune";
 const HIDDEN: &str = r"\( -name .git -o -name '.*' ! -name . \) -prune";
 
-/// Says what the programs of the server can do. Each part prints a line when it
-/// works, and the last one prints a NUL.
+/// The most bytes that the programs may print, and the most that one part of
+/// that can have. No path is nearly as long.
+const OUTPUT: usize = 64 << 20;
+const PART: usize = 1 << 20;
+
+/// Says what the programs of the server can do. Each line comes from what works.
 ///
 /// `/dev/null` is a tree of one entry, with nothing to walk through.
 const ABOUT_TOOLS: &str = r#"( LC_ALL=C; export LC_ALL; unset GREP_OPTIONS
-  find -L /dev/null \( -name .git -o -name '.*' ! -name . \) -prune -o \
-    ! -type f ! -size +32768 -exec echo find {} +
+  cd -P -- /. && echo "cd $PWD"
+  find /dev/null \( -name .git -o -name '.*' ! -name . \) -prune -o \
+    -type l -exec sh -c 'echo "$0" "$@"' link {} + -o \
+    ! -type f ! -size +32768 -exec sh -c 'echo "$0" "$@"' find {} +
+  find -L /dev/null -prune ! -type f ! -size +32768 -exec sh -c 'echo "$0" "$@"' through {} +
   [ -n "$(echo x | grep -l -F -i -e y -e X)" ] && echo grep
-  case $(find --help 2>&1) in *BusyBox*) ;; *) echo loops ;; esac
-  echo x | grep --null -l -F -i -e y -e X
   exec true )"#;
 
-/// What the server's `find` and `grep` can do.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Tools {
-    /// `grep` can write a NUL after a name, and not only a line break.
-    has_null: bool,
-    /// `find` notices a link that leads back to where it came from. That of
-    /// BusyBox goes round and round.
-    sees_loops: bool,
-}
-
-impl Tools {
-    /// By what [`ABOUT_TOOLS`] printed. Nothing when they are of no use.
-    fn read(output: &[u8]) -> Option<Self> {
-        let has = |line: &str| {
-            let mut lines = output.split(|byte| *byte == b'\n');
-            lines.any(|other| other == line.as_bytes())
-        };
-        (has("find /dev/null") && has("grep")).then(|| Self {
-            has_null: output.contains(&0),
-            sees_loops: has("loops"),
-        })
-    }
+/// Whether the programs that printed this are of use.
+fn can_pick(output: &[u8]) -> bool {
+    let lines: Vec<_> = output.split(|byte| *byte == b'\n').collect();
+    ["cd /", "find /dev/null", "through /dev/null", "grep"]
+        .iter()
+        .all(|line| lines.contains(&line.as_bytes()))
 }
 
 /// Which files to pick.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Pick<'a> {
-    /// The folder, with its full path.
+    /// The opened folder. Nothing is picked when it can not be entered.
     pub(crate) folder: &'a Path,
     pub(crate) show_hidden: bool,
     /// Larger files are left out.
@@ -65,22 +67,48 @@ pub(crate) struct Pick<'a> {
     pub(crate) match_case: bool,
 }
 
-/// How the picking ended.
+/// How a walk ended.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Picked {
-    /// All names were handed over. `unread` is how many files and folders
-    /// could not be looked at.
-    All { unread: u64 },
-    /// The programs ended before that, for a reason that is not known.
-    Part { unread: u64 },
-    /// The folder can not be opened.
+    /// Everything was handed over.
+    All,
+    /// The programs ended before that, or one did not do all it had to, for a
+    /// reason that is not known.
+    Part,
+    /// The opened folder can not be entered.
     NoFolder,
-    /// The programs of this server can not do it. No name was handed over.
+    /// The programs of this server can not do it. Nothing was handed over.
     Unable,
     /// It was not wanted any more, or the connection ended.
     Stopped,
-    /// Whoever takes the names had enough.
+    /// Whoever takes it had enough, or the programs printed too much.
     Enough,
+}
+
+/// Something in a folder that was walked: the full path of that folder, and
+/// the path from there.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Spot<'a> {
+    pub(crate) root: &'a Path,
+    pub(crate) name: &'a Path,
+}
+
+/// What a link leads to that leads to a folder.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Target<'a> {
+    /// The full path of the folder.
+    pub(crate) real: &'a Path,
+    /// The lowest folder above it that can not be listed, so that a walk that
+    /// starts there or above does not come to it.
+    pub(crate) closed: Option<&'a Path>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Found<'a> {
+    /// A file that can hold the text, or a link to one.
+    File(Spot<'a>),
+    /// A link to a folder. Nothing walks through it.
+    Link(Spot<'a>, Target<'a>),
 }
 
 /// What `grep` is to look for so that no file is missed that holds the text.
@@ -104,144 +132,368 @@ fn patterns(literal: &str, match_case: bool) -> Option<Vec<String>> {
     Some(patterns)
 }
 
-/// A line in which `find` or `grep` says what it could not do. That a loop
-/// ended is as it should be.
-fn is_complaint(line: &[u8]) -> bool {
+/// What a line of the error output says.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Said {
+    /// It is not from `find` or `grep`, or of no concern.
+    Nothing,
+    /// This one file or folder could not be read.
+    Unread,
+    /// The program could not go on.
+    Failed,
+}
+
+fn said(line: &[u8]) -> Said {
     let Some(end) = memchr::memchr(b':', line) else {
-        return false;
+        return Said::Nothing;
     };
     let program = line[..end].rsplit(|byte| *byte == b'/').next();
-    let holds = |text: &str| memchr::memmem::find(line, text.as_bytes()).is_some();
-    matches!(program, Some(b"find" | b"grep"))
-        && !holds("loop detected")
-        && !holds("is part of a loop")
+    if !matches!(program, Some(b"find" | b"grep")) {
+        return Said::Nothing;
+    }
+    let about = line[end + 1..].trim_ascii_start();
+    // Some put the path in quotes.
+    let path = about.strip_prefix(b"'").or(about.strip_prefix(b"`"));
+    if !path.unwrap_or(about).starts_with(b"/") {
+        Said::Failed
+    } else if about.ends_with(b"No such file or directory") {
+        // It has gone meanwhile.
+        Said::Nothing
+    } else {
+        Said::Unread
+    }
 }
 
-/// Takes the output of `grep` apart.
-struct Names<'a> {
-    /// What ends a name.
-    end: u8,
-    /// The start of a name that is not whole yet.
+/// Takes the output of a walk apart. It has these parts, each with a NUL at its
+/// end:
+///
+/// - `//f` and `//l`: a `grep` starts to name files, or links to files. Each
+///   name ends with a line break.
+/// - `//w`: links are looked at.
+/// - `//d`, and then a link to a folder, the full path of the folder, which is
+///   empty when it can not be entered, and the folder above it that can not be
+///   listed, if there is one.
+/// - `//e`: what was started last has done all of its work.
+///
+/// No path has two slashes in a row, and only that of a walked folder is
+/// followed by `/./`. So a name with a line break is told from two names.
+struct Reader<'a> {
+    /// The full paths of the folders that are walked, without the slash that
+    /// is all of `/`.
+    roots: HashSet<&'a [u8]>,
+    /// The longest one of these.
+    longest: usize,
+    /// The start of a part that is not whole yet.
     rest: Vec<u8>,
-    take: &'a mut dyn FnMut(&[u8]) -> bool,
+    /// Where the end of it is looked for next.
+    seen: usize,
+    /// Whether names of files are read.
+    is_naming: bool,
+    /// How many of the programs that were started have not said that they did
+    /// their work.
+    open: usize,
+    is_broken: bool,
+    /// The hashes of the links to a folder that can not be entered.
+    closed: Vec<u64>,
 }
 
-impl Names<'_> {
-    /// False when nobody wants more names.
-    fn read(&mut self, bytes: &[u8]) -> bool {
-        self.rest.extend_from_slice(bytes);
+impl<'a> Reader<'a> {
+    fn new(roots: &'a [PathBuf]) -> Self {
+        let roots: HashSet<_> = roots.iter().map(|root| without_slash(root)).collect();
+        Self {
+            longest: roots.iter().map(|root| root.len()).max().unwrap_or(0),
+            roots,
+            rest: Vec::new(),
+            seen: 0,
+            is_naming: false,
+            open: 0,
+            is_broken: false,
+            closed: Vec::new(),
+        }
+    }
+
+    /// Whether all programs did their work.
+    fn is_whole(&self) -> bool {
+        !self.is_broken && self.open == 0 && self.rest.is_empty()
+    }
+
+    /// False when nobody wants more, or when it makes no sense any more.
+    fn read(&mut self, bytes: &[u8], take: &mut dyn FnMut(Found) -> bool) -> bool {
+        let mut rest = std::mem::take(&mut self.rest);
+        rest.extend_from_slice(bytes);
         let mut start = 0;
-        for end in memchr::memchr_iter(self.end, &self.rest) {
-            let name = &self.rest[start..end];
-            start = end + 1;
-            // Anything else is the rest of a name with a line break.
-            if let Some(name) = name.strip_prefix(b"./")
-                && !(self.take)(name)
-            {
-                return false;
-            }
-        }
-        self.rest.drain(..start);
-        true
-    }
-}
-
-impl Commands {
-    /// What the server's `find` and `grep` can do, or `None` when they are of
-    /// no use or the login allows no commands. This is asked once for each
-    /// connection.
-    pub(crate) fn tools(&self, stop: &dyn Fn() -> bool) -> io::Result<Option<Tools>> {
-        let known = &self.0.tools;
-        if known.get().is_none() {
-            let tools = match self.are_allowed_until(stop) {
-                Some(Allowed::Yes) => match self.run_shortly(ABOUT_TOOLS, SHORTLY, stop)? {
-                    Ran::Done { status: 0, output } => Tools::read(&output),
-                    Ran::Done { .. } | Ran::NoAnswer(_) => None,
-                    Ran::Stopped => return Ok(None),
-                },
-                Some(Allowed::No | Allowed::NoAnswer) => None,
-                None => return Ok(None),
-            };
-            // Whoever asked at the same time has the same answer.
-            let _ = known.set(tools);
-        }
-        Ok(known.get().copied().flatten())
-    }
-
-    /// Hand the names of the files to `take` that can hold the text, relative
-    /// to the folder and in no order, until it says false.
-    pub(crate) fn pick(
-        &self,
-        tools: Tools,
-        what: &Pick,
-        take: &mut dyn FnMut(&[u8]) -> bool,
-        stop: &dyn Fn() -> bool,
-    ) -> io::Result<Picked> {
-        let Some(patterns) = patterns(what.literal, what.match_case) else {
-            return Ok(Picked::Unable);
-        };
-        let start = [
-            b"( LC_ALL=C; export LC_ALL; unset GREP_OPTIONS\n  cd -- ",
-            &*quoted_bytes(what.folder.as_os_str().as_bytes()),
-            b" || exit 3\n",
-        ]
-        .concat();
-        let left_out = if what.show_hidden { GIT } else { HIDDEN };
-
-        if !tools.sees_loops {
-            // It can walk only where no link leads into a folder.
-            let links = format!(
-                "  exec find . {left_out} -o -type l -exec test -d {{}} \\; -exec echo {{}} \\; )"
-            );
-            let mut listener = Listener {
-                take: &mut |_| false,
-                is_complaint: &|_| false,
-            };
-            match self.listen([&start, links.as_bytes()].concat(), &mut listener, stop)? {
-                Heard::Done { status: 3, .. } => return Ok(Picked::NoFolder),
-                Heard::Done { status: 0 | 1, .. } => {}
-                Heard::Stopped => return Ok(Picked::Stopped),
-                Heard::Enough | Heard::Done { .. } | Heard::NoAnswer(_) => {
-                    return Ok(Picked::Unable);
+        while let Some(length) = self.length(&rest[start..]) {
+            let part = &rest[start..start + length];
+            start += length;
+            self.seen = 0;
+            match self.found(part) {
+                Ok(Some(found)) if !take(found) => return false,
+                Ok(_) => {}
+                Err(Broken) => {
+                    self.is_broken = true;
+                    return false;
                 }
             }
         }
+        rest.drain(..start);
+        self.is_broken = rest.len() > PART;
+        self.rest = rest;
+        !self.is_broken
+    }
 
-        let null = if tools.has_null { " --null" } else { "" };
+    /// How long the part is that `text` starts with, once that is known.
+    fn length(&mut self, text: &[u8]) -> Option<usize> {
+        if text.starts_with(b"//") {
+            // That of a link to a folder has three more.
+            let ends = if text.get(2)? == &b'd' { 4 } else { 1 };
+            let end = memchr::memchr_iter(0, text).nth(ends - 1)?;
+            return Some(end + 1);
+        }
+        while let Some(end) = memchr::memchr(b'\n', &text[self.seen..]) {
+            let end = self.seen + end + 1;
+            if self.is_start(&text[end..])? {
+                return Some(end);
+            }
+            // The line break belongs to the name.
+            self.seen = end;
+        }
+        self.seen = text.len();
+        None
+    }
+
+    /// Whether a part starts here, once that is known.
+    fn is_start(&self, text: &[u8]) -> Option<bool> {
+        if *text.first()? != b'/' {
+            return Some(false);
+        }
+        if text.starts_with(b"//") {
+            return Some(true);
+        }
+        // As long as the longest folder and what follows it.
+        let start = &text[..text.len().min(self.longest + SEPARATOR.len())];
+        match memchr::memmem::find(start, SEPARATOR) {
+            Some(end) => Some(self.roots.contains(&start[..end])),
+            None => (start.len() == self.longest + SEPARATOR.len()).then_some(false),
+        }
+    }
+
+    /// What this part says.
+    fn found<'b>(&mut self, part: &'b [u8]) -> Result<Option<Found<'b>>, Broken> {
+        let text = &part[..part.len() - 1];
+        let Some(mark) = text.strip_prefix(b"//") else {
+            // A name that was cut off goes on with the next mark.
+            let is_name = self.is_naming && memchr::memmem::find(text, b"//").is_none();
+            let spot = self.spot(text).filter(|_| is_name);
+            return spot.map(|spot| Some(Found::File(spot))).ok_or(Broken);
+        };
+        self.is_naming = matches!(mark, b"f" | b"l");
+        match mark {
+            b"f" | b"l" | b"w" => self.open += 1,
+            b"e" => self.open = self.open.checked_sub(1).ok_or(Broken)?,
+            _ => {
+                let parts: Vec<_> = mark.split(|byte| *byte == 0).collect();
+                let [b"d", link, real, closed] = parts[..] else {
+                    return Err(Broken);
+                };
+                let spot = self.spot(link).ok_or(Broken)?;
+                if memchr::memmem::find(real, b"//").is_some() {
+                    return Err(Broken);
+                }
+                if real.is_empty() {
+                    self.closed.push(hash(link));
+                    return Ok(None);
+                }
+                let closed = (!closed.is_empty()).then(|| path(closed));
+                let real = path(real);
+                return Ok(Some(Found::Link(spot, Target { real, closed })));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Where something is that has this path.
+    fn spot<'b>(&self, text: &'b [u8]) -> Option<Spot<'b>> {
+        let end = memchr::memmem::find(text, SEPARATOR)?;
+        self.roots.contains(&text[..end]).then(|| Spot {
+            root: path(&text[..end.max(1)]),
+            name: path(&text[end + SEPARATOR.len()..]),
+        })
+    }
+}
+
+/// The output is not what the programs print when they do their work.
+struct Broken;
+
+/// What is between the path of a walked folder and the name of something in it.
+const SEPARATOR: &[u8] = b"/./";
+
+fn path(bytes: &[u8]) -> &Path {
+    Path::new(OsStr::from_bytes(bytes))
+}
+
+impl Commands {
+    /// Whether the server's `find` and `grep` are of use. They are not when the
+    /// login allows no commands. This is asked once for each connection.
+    pub(crate) fn can_pick(&self, stop: &dyn Fn() -> bool) -> io::Result<bool> {
+        let known = &self.0.can_pick;
+        if known.get().is_none() {
+            let can = match self.are_allowed_until(stop) {
+                Some(Allowed::Yes) => match self.run_shortly(ABOUT_TOOLS, SHORTLY, stop)? {
+                    Ran::Done { status: 0, output } => can_pick(&output),
+                    Ran::Done { .. } | Ran::NoAnswer(_) => false,
+                    Ran::Stopped => return Ok(false),
+                },
+                Some(Allowed::No | Allowed::NoAnswer) => false,
+                None => return Ok(false),
+            };
+            // Whoever asked at the same time has the same answer.
+            let _ = known.set(can);
+        }
+        Ok(known.get().copied().unwrap_or(false))
+    }
+
+    /// Whoever picks files by the text. Nothing when `grep` can not be asked
+    /// for it.
+    pub(crate) fn picker(&self, what: &Pick) -> Option<Picker> {
         let case = if what.match_case { "" } else { " -i" };
-        let patterns: String = patterns
+        let patterns: String = patterns(what.literal, what.match_case)?
             .iter()
             .map(|pattern| format!(" -e {}", quoted(pattern)))
             .collect();
-        let command = format!(
-            "  exec find -L . {left_out} -o -type f ! -size +{} \
-             -exec grep{null} -l -F{case}{patterns} -- {{}} + )",
-            what.largest / 512,
+        let left_out = if what.show_hidden { GIT } else { HIDDEN };
+        let size = format!("-type f ! -size +{}", what.largest / 512);
+        // The programs of `find` come in the environment, because it puts names
+        // in the place of every `{}` in an argument, and the text can hold one.
+        // They take themselves out of there, so that a command that is as long
+        // as it may be has room for the options.
+        let grep = format!(
+            r#"unset ede_grep
+printf '//%s\0' "$0"
+grep -l -F{case}{patterns} -- "$@"
+[ $? -gt 2 ] || printf '//e\0'"#
         );
-        let mut names = Names {
-            end: if tools.has_null { 0 } else { b'\n' },
-            rest: Vec::new(),
-            take,
-        };
+        let links = format!(
+            r#"unset ede_links
+printf '//w\0'
+( for l do
+    [ -d "$l" ] || continue
+    if cd -P -- "$l"; then
+      c=$PWD
+      while c=${{c%/*}}; [ -n "$c" ] && [ -r "$c" ]; do :; done
+      printf '//d\0%s\0%s\0%s\0' "$l" "$PWD" "$c"
+    else
+      printf '//d\0%s\0\0\0' "$l"
+    fi
+  done ) 2>/dev/null
+find -L "$@" -prune {size} -exec sh -c 'eval "$ede_grep"' l {{}} +
+[ $? -gt 1 ] || printf '//e\0'"#
+        );
+        let (grep, links) = (quoted(&grep), quoted(&links));
+        let start = [
+            b"( LC_ALL=C; export LC_ALL; unset GREP_OPTIONS\n  cd -- ",
+            &*quoted_bytes(what.folder.as_os_str().as_bytes()),
+            b" || exit 3\n  ede_grep=",
+            grep.as_bytes(),
+            b"\n  ede_links=",
+            links.as_bytes(),
+            b"\n  export ede_grep ede_links\n  exec find",
+        ];
+        let end = format!(
+            r#" {left_out} -o -type l -exec sh -c 'eval "$ede_links"' sh {{}} + -o {size} -exec sh -c 'eval "$ede_grep"' f {{}} + )"#
+        );
+        Some(Picker {
+            commands: self.clone(),
+            start: start.concat(),
+            end,
+            unread: HashSet::new(),
+            room: OUTPUT,
+        })
+    }
+}
+
+/// Picks files with the programs of the server, one group of folders after the
+/// other.
+pub(crate) struct Picker {
+    commands: Commands,
+    /// The command before and after the folders to walk.
+    start: Vec<u8>,
+    end: String,
+    /// What the programs said that they could not read, as hashes. A folder can
+    /// be walked twice, when a link leads to one above it.
+    unread: HashSet<u64>,
+    /// How many bytes the programs may still print.
+    room: usize,
+}
+
+impl Picker {
+    /// How many files and folders could not be read so far.
+    pub(crate) fn unread(&self) -> u64 {
+        self.unread.len() as u64
+    }
+
+    /// Hand what there is in these folders, whose full paths are given, to
+    /// `take`, in no order, until it says false.
+    pub(crate) fn walk(
+        &mut self,
+        roots: &[PathBuf],
+        take: &mut dyn FnMut(Found) -> bool,
+        stop: &dyn Fn() -> bool,
+    ) -> io::Result<Picked> {
+        let mut command = self.start.clone();
+        for root in roots {
+            command.push(b' ');
+            command.extend(quoted_bytes(&[without_slash(root), b"/."].concat()));
+        }
+        command.extend_from_slice(self.end.as_bytes());
+
+        let mut reader = Reader::new(roots);
+        let has_failed = Cell::new(false);
+        let unread = RefCell::new(&mut self.unread);
+        let room = &mut self.room;
         let mut listener = Listener {
-            take: &mut |bytes| names.read(bytes),
-            is_complaint: &is_complaint,
+            take: &mut |bytes| {
+                *room = room.saturating_sub(bytes.len());
+                *room > 0 && reader.read(bytes, take)
+            },
+            is_complaint: &|line| {
+                let said = said(line);
+                has_failed.set(has_failed.get() || said == Said::Failed);
+                said == Said::Unread && unread.borrow_mut().insert(hash(line))
+            },
         };
-        let heard = self.listen([&start, command.as_bytes()].concat(), &mut listener, stop)?;
+        let heard = self.commands.listen(command, &mut listener, stop)?;
+        self.unread.extend(&reader.closed);
         Ok(match heard {
+            _ if reader.is_broken => Picked::Part,
             // A file without the text makes it 1, as does one that can not be
             // read.
-            Heard::Done {
-                status: 0 | 1,
-                complaints,
-            } => Picked::All { unread: complaints },
+            Heard::Done { status: 0 | 1, .. } if reader.is_whole() && !has_failed.get() => {
+                Picked::All
+            }
             Heard::Done { status: 3, .. } => Picked::NoFolder,
-            Heard::Done { complaints, .. } => Picked::Part { unread: complaints },
+            Heard::Done { .. } => Picked::Part,
             Heard::NoAnswer(_) => Picked::Unable,
             Heard::Stopped => Picked::Stopped,
             Heard::Enough => Picked::Enough,
         })
     }
+}
+
+/// The full path of a folder so that a slash and a name can follow it.
+fn without_slash(folder: &Path) -> &[u8] {
+    let path = folder.as_os_str().as_bytes();
+    path.strip_suffix(b"/").unwrap_or(path)
+}
+
+/// The same for a line about the same file, whichever folder the walk that
+/// came to it started in.
+fn hash(line: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    match memchr::memmem::find(line, SEPARATOR) {
+        Some(at) => [&line[..at], &line[at + 2..]].concat().hash(&mut hasher),
+        None => line.hash(&mut hasher),
+    }
+    hasher.finish()
 }
 
 #[cfg(test)]
@@ -296,52 +548,106 @@ mod tests {
 
     #[test]
     fn complaints_are_told_from_other_lines() {
-        for line in [
-            "find: './x': Permission denied",
-            "grep: ./x: Permission denied",
-            "/usr/bin/find: ./loop: Too many levels of symbolic links",
+        for (line, expected) in [
+            ("find: '/a/./x': Permission denied", Said::Unread),
+            ("find: `/a/./x': Permission denied", Said::Unread),
+            ("grep: /a/./x: Permission denied", Said::Unread),
+            (
+                "/usr/bin/find: /a/./x: Too many levels of symbolic links",
+                Said::Unread,
+            ),
+            ("find: '/a/./x': No such file or directory", Said::Nothing),
+            ("", Said::Nothing),
+            ("find", Said::Nothing),
+            ("bash: warning: setlocale: LC_ALL", Said::Nothing),
+            ("grep: memory exhausted", Said::Failed),
+            ("find: 'sh' terminated by signal 9", Said::Failed),
+            ("find: sh: No such file or directory", Said::Failed),
         ] {
-            assert!(is_complaint(line.as_bytes()), "{line}");
+            assert_eq!(said(line.as_bytes()), expected, "{line}");
         }
-        for line in [
-            "",
-            "find",
-            "bash: warning: setlocale: LC_ALL",
-            "find: File system loop detected; './a' is part of the same file system loop as '.'.",
-            "find: './a': loop detected",
-        ] {
-            assert!(!is_complaint(line.as_bytes()), "{line}");
+    }
+
+    /// What a reader makes of some output that comes in pieces of this size.
+    fn read(output: &[u8], size: usize) -> (Vec<String>, bool, usize) {
+        let roots = ["/", "/a", "/a\nb/c", "/x"].map(PathBuf::from);
+        let mut reader = Reader::new(&roots);
+        let mut found = Vec::new();
+        let mut take = |it: Found| {
+            found.push(match it {
+                Found::File(Spot { root, name }) => {
+                    format!("{} {}", root.display(), name.display())
+                }
+                Found::Link(Spot { root, name }, Target { real, closed }) => format!(
+                    "{} {} > {} {closed:?}",
+                    root.display(),
+                    name.display(),
+                    real.display()
+                ),
+            });
+            true
+        };
+        let mut pieces = output.chunks(size);
+        while let Some(piece) = pieces.next()
+            && reader.read(piece, &mut take)
+        {}
+        (found, reader.is_whole(), reader.closed.len())
+    }
+
+    #[test]
+    fn output_is_taken_apart_wherever_it_is_cut() {
+        let output = b"//w\0//d\0/a/./l\nk\0/x/y\0\0//d\0/./m\0/x\0/q\0//d\0/a/./n\0\0\0\
+            //l\0/a/./o\n//e\0//e\0//f\0/a/./p\nq\n/a\nb/c/./r/s\n/./t\n/u\n/a/./v\n\n//e\0\
+            //f\0//e\0";
+        let expected = [
+            "/a l\nk > /x/y None",
+            "/ m > /x Some(\"/q\")",
+            "/a o",
+            "/a p\nq",
+            "/a\nb/c r/s",
+            "/ t\n/u",
+            "/a v\n",
+        ]
+        .map(String::from);
+        for size in [1, 2, 3, 7, 1000] {
+            assert_eq!(read(output, size), (expected.to_vec(), true, 1), "{size}");
         }
     }
 
     #[test]
-    fn names_come_in_pieces() {
-        let output = b"./a\0./b\nc\0./d/e\0";
-        for size in [1, 4, 100] {
-            let mut found = Vec::new();
-            let mut names = Names {
-                end: 0,
-                rest: Vec::new(),
-                take: &mut |name| {
-                    found.push(name.to_vec());
-                    found.len() < 3
-                },
-            };
-            let ends: Vec<_> = output.chunks(size).map(|piece| names.read(piece)).collect();
-            assert!(!ends.last().unwrap());
-            assert_eq!(found, [&b"a"[..], b"b\nc", b"d/e"]);
+    fn a_program_that_did_not_end_its_work_is_noticed() {
+        for (output, names) in [
+            // Killed before, between and in the names.
+            (&b"//f\0//f\0/a/./b\n//e\0"[..], 1),
+            (b"//f\0/a/./b\n//f\0/a/./c\n//e\0", 2),
+            (b"//f\0/a/./b//f\0/a/./c\n//e\0", 0),
+            (b"//w\0//f\0/a/./c\n//e\0", 1),
+            (b"//f\0/a/./b\n", 0),
+            (b"//f\0/a/./b", 0),
+            // Nothing that these programs print.
+            (b"//e\0", 0),
+            (b"//x\0", 0),
+            (b"//d\0/a/./b\0/c\n//e\0//e\0//e\0", 0),
+            (b"/a/./b\n//f\0//e\0", 0),
+            (b"//f\0/b/./b\n//e\0", 0),
+            (b"text\n//f\0//e\0", 0),
+        ] {
+            for size in [1, 1000] {
+                let (found, is_whole, _) = read(output, size);
+                let output = String::from_utf8_lossy(output);
+                assert!(!is_whole, "{output}");
+                assert_eq!(found.len(), names, "{output}");
+            }
         }
-        let mut found = Vec::new();
-        let mut names = Names {
-            end: b'\n',
-            rest: Vec::new(),
-            take: &mut |name| {
-                found.push(name.to_vec());
-                true
-            },
-        };
-        assert!(names.read(b"./a\n./b\nc\n"));
-        assert_eq!(found, [b"a", b"b"]);
+        let endless = vec![b'x'; 3 << 20];
+        for start in ["//f\0/a/./", "//d\0/a/./", "", "//f\0/a/./x\n/"] {
+            let output = [start.as_bytes(), &endless].concat();
+            let roots = [PathBuf::from("/a")];
+            let mut reader = Reader::new(&roots);
+            let mut pieces = output.chunks(64 << 10);
+            assert!(!pieces.all(|piece| reader.read(piece, &mut |_| true)));
+            assert!(reader.is_broken && reader.rest.len() <= PART + (64 << 10));
+        }
     }
 
     /// A tree on the server, and what is picked of it.
@@ -350,10 +656,15 @@ mod tests {
         folder: PathBuf,
     }
 
+    /// How a walk is told to a test: the files, the links and where they lead,
+    /// and how it ended.
+    type Walked = (Vec<String>, Vec<String>, Picked, u64);
+
     impl Tree {
         fn new() -> Option<Self> {
             let shell = Shell::new("", "Welcome\n")?;
-            let folder = shell.fixture.root().join("it's $(touch x) here");
+            let folder = fs::canonicalize(shell.fixture.root()).unwrap();
+            let folder = folder.join("it's {} $(touch x) here");
             fs::create_dir(&folder).unwrap();
             Some(Self { shell, folder })
         }
@@ -364,28 +675,53 @@ mod tests {
             fs::write(path, text).unwrap();
         }
 
-        fn tools(&self) -> Option<Tools> {
+        fn can_pick(&self) -> bool {
             let commands = self.shell.connection.commands();
-            commands.tools(&|| false).unwrap()
+            commands.can_pick(&|| false).unwrap()
         }
 
-        fn pick(&self, tools: Tools, literal: &str, match_case: bool) -> (Vec<String>, Picked) {
-            let mut found = Vec::new();
-            let what = Pick {
+        fn picker(&self, literal: &str, match_case: bool, show_hidden: bool) -> Option<Picker> {
+            self.shell.connection.commands().picker(&Pick {
                 folder: &self.folder,
-                show_hidden: false,
+                show_hidden,
                 largest: 16 << 20,
                 literal,
                 match_case,
+            })
+        }
+
+        fn walk(&self, picker: &mut Picker, roots: &[&str]) -> Walked {
+            let roots: Vec<_> = roots.iter().map(|root| self.folder.join(root)).collect();
+            let (mut files, mut links) = (Vec::new(), Vec::new());
+            let show = |path: &Path| {
+                let path = path.strip_prefix(&self.folder).unwrap_or(path);
+                path.to_str().unwrap().to_owned()
             };
-            let mut take = |name: &[u8]| {
-                found.push(String::from_utf8(name.to_vec()).unwrap());
+            let mut take = |found: Found| {
+                match found {
+                    Found::File(spot) => files.push(show(&spot.root.join(spot.name))),
+                    Found::Link(spot, target) => {
+                        let closed = target.closed.map(|path| format!(" below {}", show(path)));
+                        links.push(format!(
+                            "{} > {}{}",
+                            show(&spot.root.join(spot.name)),
+                            show(target.real),
+                            closed.unwrap_or_default()
+                        ));
+                    }
+                }
                 true
             };
-            let commands = self.shell.connection.commands();
-            let picked = commands.pick(tools, &what, &mut take, &|| false).unwrap();
-            found.sort();
-            (found, picked)
+            let picked = picker.walk(&roots, &mut take, &|| false).unwrap();
+            files.sort();
+            links.sort();
+            (files, links, picked, picker.unread())
+        }
+
+        fn pick(&self, literal: &str, match_case: bool) -> (Vec<String>, Picked) {
+            let mut picker = self.picker(literal, match_case, false).unwrap();
+            let (files, _, picked, _) = self.walk(&mut picker, &[""]);
+            (files, picked)
         }
 
         /// Use the programs of BusyBox. False when it is missing.
@@ -395,106 +731,150 @@ mod tests {
                 eprintln!("Skipped: busybox is missing");
                 return false;
             };
-            for name in ["find", "grep", "test"] {
+            for name in ["find", "grep", "sh"] {
                 symlink(program, self.shell.programs.join(name)).unwrap();
             }
             true
         }
     }
 
-    const ALL: Picked = Picked::All { unread: 0 };
+    fn some(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
 
-    #[test]
-    fn files_are_picked_by_the_server() {
+    fn pick_everything(is_busybox: bool) {
         let Some(tree) = Tree::new() else {
             return;
         };
+        if is_busybox && !tree.use_busybox() {
+            return;
+        }
         tree.write("a/one", "a needle\n");
         tree.write("a/two", "nothing\n");
         tree.write("b\nc", "needle");
+        tree.write("d\n/e", "needle");
         tree.write("fold", "\u{212a}\u{17f}");
-        tree.write("quote", r"it's $(touch x) \n here");
+        tree.write("quote", r"it's {} $(touch x) \n here");
         tree.write(".hidden/x", "needle");
         tree.write(".git/x", "needle");
-        symlink("..", tree.folder.join("a/up")).unwrap();
         fs::write(tree.folder.join("large"), vec![b'x'; (16 << 20) + 1]).unwrap();
         fs::write(tree.folder.join("full"), vec![b'x'; 16 << 20]).unwrap();
-        let tools = tree.tools().unwrap();
-        assert!(tools.has_null && tools.sees_loops);
-        assert_eq!(
-            tree.shell.connection.commands().0.tools.get(),
-            Some(&Some(tools))
-        );
-
-        let of = |names: &[&str]| {
-            names
-                .iter()
-                .map(|name| (*name).to_owned())
-                .collect::<Vec<_>>()
-        };
-        let pick = |literal, match_case| tree.pick(tools, literal, match_case);
-        assert_eq!(pick("needle", true), (of(&["a/one", "b\nc"]), ALL));
-        assert_eq!(pick("NEEDLE", true), (vec![], ALL));
-        assert_eq!(pick("NEEDLE", false), (of(&["a/one", "b\nc"]), ALL));
-        assert_eq!(pick("ks", false).0, of(&["fold"]));
-        assert_eq!(pick("xxx", true), (of(&["full"]), ALL));
-        for text in ["it's", "$(touch x)", r"\n", "-e"] {
-            let expected: &[_] = if text == "-e" { &[] } else { &["quote"] };
-            assert_eq!(pick(text, true), (of(expected), ALL), "{text}");
+        for (target, link) in [
+            ("..", "a/up"),
+            (".hidden", "to\nhidden"),
+            ("large", "z-large"),
+            ("a/one", "z-one"),
+            ("a/two", "z-two"),
+            (".hidden/x", "z-x"),
+            ("missing", "z-missing"),
+            ("/dev/null", "z-null"),
+        ] {
+            symlink(target, tree.folder.join(link)).unwrap();
         }
-        assert_eq!(pick("é", false), (vec![], Picked::Unable));
+        assert!(tree.can_pick());
+
+        let needles = some(&["a/one", "b\nc", "d\n/e", "z-one", "z-x"]);
+        let links = some(&["a/up > ", "to\nhidden > .hidden"]);
+        let mut picker = tree.picker("needle", true, false).unwrap();
+        let all = Picked::All;
+        let walked = tree.walk(&mut picker, &[""]);
+        assert_eq!(walked, (needles.clone(), links.clone(), all, 0));
+        // Some folders at once, one of them hidden and one of them twice.
+        let walked = tree.walk(&mut picker, &[".hidden", "a", "a/../a"]);
+        let twice = some(&[".hidden/x", "a/../a/one", "a/one"]);
+        assert_eq!(walked, (twice, some(&["a/../a/up > ", "a/up > "]), all, 0));
+        // And the hidden ones, but never those of Git.
+        let mut picker = tree.picker("needle", true, true).unwrap();
+        let walked = tree.walk(&mut picker, &[""]);
+        let with_hidden = [&[".hidden/x".to_owned()], &*needles].concat();
+        assert_eq!(walked, (with_hidden, links, all, 0));
+
+        assert_eq!(tree.pick("NEEDLE", true), (vec![], all));
+        assert_eq!(tree.pick("NEEDLE", false), (needles, all));
+        assert_eq!(tree.pick("ks", false), (some(&["fold"]), all));
+        assert_eq!(tree.pick("xxx", true), (some(&["full"]), all));
+        for text in ["it's", "$(touch x)", r"\n", "{}", " {} $"] {
+            assert_eq!(tree.pick(text, true), (some(&["quote"]), all), "{text}");
+        }
+        assert_eq!(tree.pick("-e", true), (vec![], all));
+        assert!(tree.picker("é", false, false).is_none());
         assert!(!fs::exists("x").unwrap() && !tree.folder.join("x").exists());
 
-        // Without the NUL, a line break in a name can not be told.
-        let plain = Tools {
-            has_null: false,
-            ..tools
-        };
-        assert_eq!(tree.pick(plain, "needle", true), (of(&["a/one", "b"]), ALL));
-
-        let commands = tree.shell.connection.commands();
-        let mut what = Pick {
-            folder: &tree.folder,
-            show_hidden: true,
-            largest: 16 << 20,
-            literal: "needle",
-            match_case: true,
-        };
-        let mut names = 0;
-        let mut count = |_: &[u8]| {
-            names += 1;
-            true
-        };
-        assert_eq!(
-            commands.pick(tools, &what, &mut count, &|| false).unwrap(),
-            ALL
-        );
-        assert_eq!(names, 3, "the hidden one, too");
-        let enough = commands.pick(tools, &what, &mut |_| false, &|| false);
+        let mut picker = tree.picker("needle", true, false).unwrap();
+        let roots = [tree.folder.clone()];
+        let enough = picker.walk(&roots, &mut |_| false, &|| false);
         assert_eq!(enough.unwrap(), Picked::Enough);
-        what.folder = Path::new("/no/such/folder");
-        let missing = commands.pick(tools, &what, &mut |_| true, &|| false);
+        picker.room = 100;
+        let much = picker.walk(&roots, &mut |_| true, &|| false);
+        assert_eq!(much.unwrap(), Picked::Enough);
+        fs::remove_dir_all(&tree.folder).unwrap();
+        let mut picker = tree.picker("needle", true, false).unwrap();
+        let missing = picker.walk(&roots, &mut |_| true, &|| false);
         assert_eq!(missing.unwrap(), Picked::NoFolder);
     }
 
-    /// A `find` that does not see loops is used only where there are none.
     #[test]
-    fn busybox_is_kept_out_of_loops() {
+    fn files_are_picked_by_the_server() {
+        pick_everything(false);
+    }
+
+    #[test]
+    fn busybox_picks_the_same_files() {
+        pick_everything(true);
+    }
+
+    /// The programs get the longest command that is allowed, and `grep` gets
+    /// some options more.
+    #[test]
+    fn a_long_text_in_many_files_is_found() {
         let Some(tree) = Tree::new() else {
             return;
         };
-        if !tree.use_busybox() {
+        let text = "long ".repeat(8000);
+        let names: Vec<_> = (0..3000)
+            .map(|at| format!("{at:04}{}", "x".repeat(100)))
+            .collect();
+        for name in &names {
+            tree.write(name, &text);
+        }
+        assert_eq!(tree.pick(&text, true), (names, Picked::All));
+    }
+
+    /// What `find` is not allowed to list. (The superuser can list everything.)
+    #[test]
+    fn a_folder_below_one_that_can_not_be_listed_is_told() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
             return;
         }
-        tree.write("a/one", "needle\n");
-        tree.write("two", "nothing\n");
-        symlink("a/one", tree.folder.join("link")).unwrap();
-        let tools = tree.tools().unwrap();
-        assert!(!tools.sees_loops && !tools.has_null);
-        let found = vec!["a/one".to_owned(), "link".to_owned()];
-        assert_eq!(tree.pick(tools, "needle", true), (found, ALL));
-        symlink("..", tree.folder.join("a/up")).unwrap();
-        assert_eq!(tree.pick(tools, "needle", true), (vec![], Picked::Unable));
+        let Some(tree) = Tree::new() else {
+            return;
+        };
+        tree.write("half/open/x", "needle");
+        tree.write("shut/x", "needle");
+        symlink("half/open", tree.folder.join("link")).unwrap();
+        symlink("shut", tree.folder.join("no")).unwrap();
+        let allow = |name: &str, mode| {
+            let mode = fs::Permissions::from_mode(mode);
+            fs::set_permissions(tree.folder.join(name), mode).unwrap();
+        };
+        allow("half", 0o311);
+        allow("shut", 0);
+        let mut picker = tree.picker("needle", true, false).unwrap();
+        for _ in 0..2 {
+            // What was told once is not counted again.
+            assert_eq!(
+                tree.walk(&mut picker, &[""]),
+                (
+                    vec![],
+                    some(&["link > half/open below half"]),
+                    Picked::All,
+                    3
+                )
+            );
+        }
+        allow("half", 0o755);
+        allow("shut", 0o755);
     }
 
     #[test]
@@ -507,24 +887,52 @@ mod tests {
             tree.shell
                 .fixture
                 .program(&format!("programs/{name}"), text);
-            assert_eq!(tree.tools(), None, "{name}");
+            assert!(!tree.can_pick(), "{name}");
         }
     }
 
     #[test]
-    fn a_program_that_is_killed_gives_a_part() {
+    fn a_program_that_is_killed_or_fails_gives_a_part() {
         let Some(tree) = Tree::new() else {
             return;
         };
-        let tools = tree.tools().unwrap();
-        let find = "#!/bin/sh\nprintf './a\\0'; echo 'find: ./b: Permission denied' >&2; kill $$\n";
-        tree.shell.fixture.program("programs/find", find);
-        let part = Picked::Part { unread: 1 };
-        assert_eq!(tree.pick(tools, "x", true), (vec!["a".into()], part));
-        // One that has only met something that it may not read goes on.
-        let find = find.replace("kill $$", "exit 1");
-        tree.shell.fixture.program("programs/find", &find);
-        let all = Picked::All { unread: 1 };
-        assert_eq!(tree.pick(tools, "x", true), (vec!["a".into()], all));
+        tree.write("a", "needle");
+        tree.write("b", "needle");
+        symlink("a", tree.folder.join("l")).unwrap();
+        let part = |files: &[&str]| (some(files), Picked::Part);
+        for (program, does, expected) in [
+            // `grep` is killed, for files and for links.
+            ("grep", "case $* in */b*) kill -9 $$;; esac", part(&["l"])),
+            (
+                "grep",
+                "case $* in */l*) kill -9 $$;; esac",
+                part(&["a", "b"]),
+            ),
+            // It says why it did not go on.
+            (
+                "grep",
+                "echo 'grep: memory exhausted' >&2; exit 2",
+                part(&[]),
+            ),
+            // `find` is killed, and the one that looks through links.
+            ("find", "kill -9 $$", part(&[])),
+            (
+                "find",
+                "case $1 in -L) kill -9 $$;; esac",
+                part(&["a", "b"]),
+            ),
+            // One that has only met something that it may not read goes on.
+            (
+                "grep",
+                "echo 'grep: /x/./y: Permission denied' >&2",
+                (some(&["a", "b", "l"]), Picked::All),
+            ),
+        ] {
+            let script = format!("#!/bin/sh\n{does}\nexec /usr/bin/{program} \"$@\"\n");
+            let path = format!("programs/{program}");
+            tree.shell.fixture.program(&path, &script);
+            assert_eq!(tree.pick("needle", true), expected, "{does}");
+            fs::remove_file(tree.shell.fixture.root().join(path)).unwrap();
+        }
     }
 }

@@ -11,7 +11,6 @@ use super::{
     ask::{self, Asked, Class, Ticket},
     command::{Allowed, Commands},
     files::{Counter, Files, Setup, Unfinished},
-    find::Tools,
     folder::{Pipe, Written},
     options::{self, Config},
     outcome::{self, End, KeyPlace, Messages, Notes, Outcome, Way, clean},
@@ -173,8 +172,8 @@ pub(crate) struct Shared {
     command_ended: Condvar,
     /// Whether the login allows commands, once that is known.
     pub(super) allowed: OnceLock<Allowed>,
-    /// What its `find` and `grep` can do, once that is known.
-    pub(super) tools: OnceLock<Option<Tools>>,
+    /// Whether its `find` and `grep` can pick files, once that is known.
+    pub(super) can_pick: OnceLock<bool>,
     /// What others want of the server's files.
     pub(super) files: Counter,
     /// Whether the server is a Mac, once that is known.
@@ -394,7 +393,7 @@ impl Ssh {
             commands: Mutex::new(0),
             command_ended: Condvar::new(),
             allowed: OnceLock::new(),
-            tools: OnceLock::new(),
+            can_pick: OnceLock::new(),
             files: Counter::new(self.unfinished(&login.destination())),
             is_mac: OnceLock::new(),
         });

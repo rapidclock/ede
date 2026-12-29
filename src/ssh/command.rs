@@ -66,19 +66,26 @@ pub(crate) fn quoted_bytes(text: &[u8]) -> Vec<u8> {
 fn script(mark: &str, command: &[u8]) -> Vec<u8> {
     // The braces make `sh` read all of it before it runs any of it. `cat`
     // waits until the input closes. `ps` names the programs that the command
-    // started itself, which is stopped so that it starts no other one
-    // meanwhile. The command starts before there is a copy of the input:
+    // started, and then those that these started, and so on. Each is stopped
+    // before that, so that it starts no other one meanwhile. `ps` gives the
+    // numbers in lines, and `echo` puts them in one.
+    // The command starts before there is a copy of the input:
     // the `sh` of macOS, bash 3.2, crashes when it has to close such a copy.
     let start = format!("{{\nprintf '%s\\n' {mark}\n");
     let end = r#" </dev/null &
 p=$!
 exec 3<&0
 ( cat <&3 >/dev/null 2>&1
-  kill -s STOP "$p" 2>/dev/null
-  c=$(ps -A -o pid= -o ppid= 2>/dev/null |
-      awk -v p="$p" '$2 == p { print $1 }')
-  kill "$p" $c 2>/dev/null
-  kill -s CONT "$p" 2>/dev/null ) &
+  a= n=$p
+  while [ -n "$n" ]; do
+    kill -s STOP $n
+    a="$a $n"
+    n=$(ps -A -o pid= -o ppid= |
+        awk -v p=" $n " 'index(p, " " $2 " ") { print $1 }')
+    n=$(echo $n)
+  done
+  kill $a
+  kill -s CONT $a ) 2>/dev/null &
 w=$!
 wait "$p"; s=$?
 kill "$w" 2>/dev/null

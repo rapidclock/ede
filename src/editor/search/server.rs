@@ -16,6 +16,8 @@
 //! followed however many other links it leads through, as the side panel does
 //! on a server.
 
+mod places;
+
 use super::folder::{
     Cut, Left, Limit, Outcome, Scan, Scope, Search, Way, is_binary_start, is_in_git, lock,
     search_text, text_of,
@@ -26,15 +28,16 @@ use crate::{
     search::Query,
     ssh::{
         files::{self, Attributes, Files, Step},
-        find::{Pick, Picked},
+        find::{Found, Pick, Picked},
     },
 };
+use places::{Places, Reached};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     io,
-    os::unix::ffi::{OsStrExt, OsStringExt},
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -52,16 +55,15 @@ const TOGETHER: usize = 128;
 const COLLECT: Duration = Duration::from_millis(250);
 /// How many folders are listed at a time.
 const FOLDERS: usize = 16;
-/// The most that the names of the picked files can have together.
-const NAME_BYTES: usize = 8 << 20;
-
-/// The files that the server picked, in tree order, and the limit that ended
-/// the list.
-type Names = (Vec<PathBuf>, Option<Limit>);
-/// A longer path is not followed: no server opens it.
+/// The most that the paths of the picked files can have together.
+const PICKED_BYTES: usize = 8 << 20;
+/// No program goes a way that is as long as this. A search does not either,
+/// because the ways through links to folders have no end.
 const PATH_BYTES: usize = 4096;
 /// How often a file is read that changes meanwhile.
 const TRIES: usize = 3;
+/// How much is read at a time of a file whose size is not known.
+const PIECE: usize = 64 << 10;
 
 impl Scan {
     /// As [`Scan::start`], for a folder on the server that has these `files`.
@@ -117,8 +119,9 @@ struct Candidate {
 }
 
 enum What {
-    /// It was named by a program of the server.
-    Named,
+    /// It was named by a program of the server, by this path without links on
+    /// the way.
+    Named(PathBuf),
     File {
         real: PathBuf,
         size: u64,
@@ -211,6 +214,11 @@ fn kind(attributes: &Attributes) -> Kind {
     }
 }
 
+/// Whether the search has nothing to do with an entry of this name.
+fn leaves_out(name: &OsStr, show_hidden: bool) -> bool {
+    name == ".git" || !show_hidden && name.as_bytes().first() == Some(&b'.')
+}
+
 /// Whether an answer is about one path only, so that the search goes on.
 fn is_about_one(error: &files::Error) -> bool {
     !matches!(error, files::Error::Gone | files::Error::Stopped)
@@ -230,9 +238,9 @@ impl Far {
         self.files.resolve_all(&open, &mut resolved, stop)?;
 
         match self.pick(stop)? {
-            Some((names, limited)) => {
+            Some((places, limited)) => {
                 lock(&self.search.progress).way = Way::Picked;
-                self.search_picked(names, limited, stop)
+                self.search_picked(places, limited, stop)
             }
             None => {
                 lock(&self.search.progress).way = Way::Every;
@@ -241,74 +249,98 @@ impl Far {
         }
     }
 
-    /// Have the server pick the files, in tree order. Nothing when it can not.
-    fn pick(&mut self, stop: files::Stop) -> Result<Option<Names>, files::Error> {
+    /// Have the server pick the files, up to a limit. Nothing when it can not.
+    fn pick(&self, stop: files::Stop) -> Result<Option<(Places, Option<Limit>)>, files::Error> {
         let commands = self.files.commands();
-        let Some(tools) = commands.tools(stop)? else {
-            return Ok(None);
-        };
-        let what = Pick {
-            folder: &self.scope.root,
+        let picker = commands.picker(&Pick {
+            folder: &self.root,
             show_hidden: self.scope.show_hidden,
             largest: self.search.limits.size,
             literal: &self.query.literal,
             match_case: self.query.match_case,
+        });
+        let Some(mut picker) = picker else {
+            return Ok(None);
         };
-        let mut names = Vec::new();
-        let mut bytes = 0;
-        let mut take = |name: &[u8]| {
-            bytes += name.len();
-            let is_enough = names.len() as u64 == self.search.limits.files || bytes > NAME_BYTES;
-            if !is_enough {
-                names.push(PathBuf::from(OsString::from_vec(name.to_vec())));
-            }
-            !is_enough
-        };
-        let picked = commands.pick(tools, &what, &mut take, stop)?;
+        if !commands.can_pick(stop)? {
+            return Ok(None);
+        }
+        let most = self.search.limits.files;
+        let mut places = Places::new(&self.root, self.scope.show_hidden);
+        let (mut files, mut links, mut bytes) = (0, 0, 0);
         let mut limited = None;
-        let unread = match picked {
-            Picked::All { unread } => unread,
-            Picked::Part { unread } => {
-                lock(&self.search.progress).is_part = true;
-                unread
+        let mut is_part = false;
+        loop {
+            let folders = places.next();
+            if folders.is_empty() {
+                break;
             }
-            Picked::Enough => {
-                limited = Some(Limit::Picked(names.len() as u64));
-                0
+            let mut take = |found: Found| {
+                match found {
+                    Found::File(_) if files == most || bytes > PICKED_BYTES => return false,
+                    Found::File(spot) => {
+                        if places.add_file(spot) {
+                            files += 1;
+                            bytes += spot.name.as_os_str().len();
+                        }
+                    }
+                    Found::Link(spot, target) => links += u64::from(places.add_link(spot, target)),
+                }
+                links <= most
+            };
+            match picker.walk(&folders, &mut take, stop)? {
+                Picked::All => {}
+                Picked::Part => {
+                    is_part = true;
+                    // Unless that is because the connection has ended.
+                    self.files.look_through(&self.root, stop)?;
+                    break;
+                }
+                Picked::Enough => {
+                    limited = Some(Limit::Picked(files));
+                    break;
+                }
+                Picked::Unable => return Ok(None),
+                // It was a folder a moment ago.
+                Picked::NoFolder => return Err(files::Error::Denied),
+                Picked::Stopped if stop() => return Err(files::Error::Stopped),
+                Picked::Stopped => return Err(files::Error::Gone),
             }
-            Picked::Unable => return Ok(None),
-            // It was a folder a moment ago.
-            Picked::NoFolder => return Err(files::Error::Denied),
-            Picked::Stopped if stop() => return Err(files::Error::Stopped),
-            Picked::Stopped => return Err(files::Error::Gone),
-        };
-        if names.is_empty() && unread != 0 {
+        }
+        let unread = picker.unread();
+        if files == 0 && (unread != 0 || is_part) {
             // The opened folder can be what could not be read.
             self.files.list(&self.root, &mut |_| false, stop)?;
         }
-        lock(&self.search.progress).unread = unread;
-        names.sort_unstable_by(|one, other| tree::walk_order(one, other));
-        Ok(Some((names, limited)))
+        let mut progress = lock(&self.search.progress);
+        progress.unread = unread;
+        progress.is_part = is_part;
+        drop(progress);
+        Ok(Some((places, limited)))
     }
 
     fn search_picked(
         &mut self,
-        names: Vec<PathBuf>,
+        places: Places,
         limited: Option<Limit>,
         stop: files::Stop,
     ) -> Result<(), files::Error> {
-        let mut names = names.into_iter().peekable();
-        while names.peek().is_some() {
-            let named = names.by_ref().take(TOGETHER).map(|relative| Candidate {
+        let mut candidates = places
+            .in_order(&self.scope.root)
+            .map(|Reached { relative, path }| Candidate {
                 relative,
-                what: What::Named,
+                what: path.map_or(What::Left(Left::Unreadable), What::Named),
             });
-            if !self.examine(named.collect(), stop)? {
+        loop {
+            let next: Vec<_> = candidates.by_ref().take(TOGETHER).collect();
+            if next.is_empty() {
+                self.search.complete(limited);
+                return Ok(());
+            }
+            if !self.examine(next, stop)? {
                 return Ok(());
             }
         }
-        self.search.complete(limited);
-        Ok(())
     }
 
     /// Search these files, which come next in tree order. False when the scan
@@ -321,9 +353,8 @@ impl Far {
         self.look(&mut candidates, stop)?;
         candidates.retain(|candidate| {
             let What::File { real, .. } = &candidate.what else {
-                // One that has gone is not what the server named, which can
-                // happen to a name with a line break.
-                return !matches!(candidate.what, What::Named);
+                // Nothing was found there, so it has gone meanwhile.
+                return !matches!(candidate.what, What::Named(_));
             };
             let path = self.scope.root.join(&candidate.relative);
             // Open in a tab, where the tab search covers it, or already
@@ -348,11 +379,12 @@ impl Far {
 
     /// Learn about the files that a program of the server has named.
     fn look(&self, candidates: &mut [Candidate], stop: files::Stop) -> Result<(), files::Error> {
-        let named: Vec<_> = (0..candidates.len())
-            .filter(|at| matches!(candidates[*at].what, What::Named))
-            .collect();
-        let path = |at: &usize| self.scope.root.join(&candidates[*at].relative);
-        let paths: Vec<_> = named.iter().map(path).collect();
+        let named = candidates.iter().enumerate();
+        let named = named.filter_map(|(at, candidate)| match &candidate.what {
+            What::Named(path) => Some((at, path.clone())),
+            _ => None,
+        });
+        let (named, paths): (Vec<_>, Vec<_>) = named.unzip();
         let mut real: Vec<_> = paths.iter().map(|_| None).collect();
         let mut resolved = |at: usize, found: Result<PathBuf, _>| real[at] = found.ok();
         self.files.resolve_all(&paths, &mut resolved, stop)?;
@@ -417,7 +449,7 @@ impl Far {
         let (real, mut size) = match &candidate.what {
             What::File { real, size } => (real, *size),
             What::Left(left) => return Ok(Outcome::Skipped(*left)),
-            What::Named => return Ok(Outcome::Covered),
+            What::Named(_) => return Ok(Outcome::Covered),
         };
         let limits = &self.search.limits;
         for _ in 0..TRIES {
@@ -447,19 +479,53 @@ impl Far {
                     return Ok(Outcome::Skipped(Left::Unreadable));
                 }
                 Err(error) => return Err(error),
-                // A file that has grown is searched as it was.
-                Ok(is_whole) if is_whole || got as u64 == size => {
-                    return Ok(self.search_file(candidate, real, bytes));
-                }
-                Ok(_) => {}
+                Ok(true) => return Ok(self.search_file(candidate, real, bytes)),
+                Ok(false) => {}
             }
-            match self.files.look_through(real, stop) {
-                Ok(found) if found.is_file() => size = found.size.unwrap_or(u64::MAX),
+            let now = match self.files.look_through(real, stop) {
+                Ok(found) if found.is_file() => Some(found.size.unwrap_or(u64::MAX)),
                 Err(error) if !is_about_one(&error) => return Err(error),
-                _ => break,
+                _ => None,
+            };
+            match now {
+                Some(now) if now == size => return self.read_to_end(candidate, real, stop),
+                // A file that has grown is searched as it was.
+                _ if got as u64 == size => return Ok(self.search_file(candidate, real, bytes)),
+                Some(now) => size = now,
+                None => break,
             }
         }
         Ok(Outcome::Skipped(Left::Unreadable))
+    }
+
+    /// The same for a file that does not have the size that the server says, as
+    /// those that a system makes while they are read.
+    fn read_to_end(
+        &self,
+        candidate: &Candidate,
+        real: &Path,
+        stop: files::Stop,
+    ) -> Result<Outcome, files::Error> {
+        let mut bytes = Vec::new();
+        let mut read = || {
+            let file = self.files.open(real, stop)?;
+            while bytes.len() as u64 <= self.search.limits.size {
+                let (piece, _) = file.read(bytes.len() as u64, PIECE, 0, stop)?;
+                if piece.is_empty() {
+                    break;
+                }
+                bytes.extend(piece);
+            }
+            Ok(())
+        };
+        match read() {
+            Err(error) if is_about_one(&error) => Ok(Outcome::Skipped(Left::Unreadable)),
+            Err(error) => Err(error),
+            Ok(()) if bytes.len() as u64 > self.search.limits.size => {
+                Ok(Outcome::Skipped(Left::Large))
+            }
+            Ok(()) => Ok(self.search_file(candidate, real, bytes)),
+        }
     }
 
     fn search_file(&self, candidate: &Candidate, real: &Path, bytes: Vec<u8>) -> Outcome {
@@ -513,19 +579,23 @@ impl Far {
                 continue;
             };
             let relative = level.relative.join(&entry.name);
-            let real = match entry.real(&level.real) {
-                Ok(real) if real.as_os_str().len() <= PATH_BYTES => real,
-                _ => {
-                    let what = What::Left(Left::Unreadable);
-                    waiting.push(Candidate { relative, what });
-                    continue;
-                }
+            let Ok(real) = entry.real(&level.real) else {
+                let what = What::Left(Left::Unreadable);
+                waiting.push(Candidate { relative, what });
+                continue;
             };
             match entry.kind {
                 Kind::Folder => {
-                    if is_in_git(&real, Some(&self.root)) || !walked.insert(real.clone()) {
+                    if is_in_git(&real, Some(&self.root)) || walked.contains(&real) {
                         continue;
                     }
+                    let way = self.scope.root.join(&relative);
+                    if way.as_os_str().len().max(real.as_os_str().len()) >= PATH_BYTES {
+                        let what = What::Left(Left::Unreadable);
+                        waiting.push(Candidate { relative, what });
+                        continue;
+                    }
+                    walked.insert(real.clone());
                     if !ahead.contains_key(&real) {
                         let mut wanted = vec![real.clone()];
                         let later = stack.iter().rev().flat_map(Level::folders);
@@ -559,11 +629,6 @@ impl Far {
         Ok(())
     }
 
-    /// Whether the search has nothing to do with an entry of this name.
-    fn leaves_out(&self, name: &OsStr) -> bool {
-        name == ".git" || !self.scope.show_hidden && name.as_bytes().first() == Some(&b'.')
-    }
-
     /// List these folders at once, each in tree order.
     fn list(
         &self,
@@ -575,7 +640,7 @@ impl Far {
         // The entries that the listing does not tell enough of, and the links.
         let (unknown, links) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
         let mut each = |at: usize, name: files::Name| {
-            if self.leaves_out(&name.name) {
+            if leaves_out(&name.name, self.scope.show_hidden) {
                 return true;
             }
             let mut all = all.borrow_mut();
@@ -669,11 +734,23 @@ mod tests {
     /// Only file transfer.
     const NO_COMMANDS: &str = "Subsystem sftp internal-sftp\nForceCommand internal-sftp\n";
 
-    /// A server with commands, and one without.
-    fn both() -> Option<[(Remote, Way); 2]> {
+    /// A server with commands, one without, and one with the commands of
+    /// BusyBox if that is there.
+    fn each_kind() -> Option<Vec<(Remote, Way)>> {
         let commands = Remote::with_programs()?;
         let transfer = Remote::with(|_| NO_COMMANDS.into())?;
-        Some([(commands, Way::Picked), (transfer, Way::Every)])
+        let mut servers = vec![(commands, Way::Picked), (transfer, Way::Every)];
+        let places = ["/bin/busybox", "/usr/bin/busybox"];
+        if let Some(program) = places.iter().find(|path| fs::exists(path).unwrap()) {
+            let small = Remote::with_programs()?;
+            for name in ["find", "grep", "sh"] {
+                small.program(name, &format!("exec {program} {name} \"$@\""));
+            }
+            servers.push((small, Way::Picked));
+        } else {
+            eprintln!("Skipped in part: busybox is missing");
+        }
+        Some(servers)
     }
 
     fn query(literal: &str) -> Query {
@@ -836,7 +913,7 @@ mod tests {
     /// gives on this computer.
     #[test]
     fn a_server_gives_the_results_of_this_computer() {
-        let Some(servers) = both() else {
+        let Some(servers) = each_kind() else {
             return;
         };
         for (remote, way) in &servers {
@@ -887,7 +964,7 @@ mod tests {
     /// on this computer follows.
     #[test]
     fn a_long_chain_of_links_is_followed_on_a_server() {
-        let Some(servers) = both() else {
+        let Some(servers) = each_kind() else {
             return;
         };
         for (remote, way) in &servers {
@@ -917,7 +994,7 @@ mod tests {
     /// has no match.
     #[test]
     fn only_candidates_are_read() {
-        let Some(servers) = both() else {
+        let Some(servers) = each_kind() else {
             return;
         };
         for (remote, way) in &servers {
@@ -947,7 +1024,7 @@ mod tests {
 
     #[test]
     fn open_files_are_left_to_the_tabs() {
-        let Some(servers) = both() else {
+        let Some(servers) = each_kind() else {
             return;
         };
         for (remote, way) in &servers {
@@ -968,7 +1045,7 @@ mod tests {
 
     #[test]
     fn a_limit_ends_the_search() {
-        let Some(servers) = both() else {
+        let Some(servers) = each_kind() else {
             return;
         };
         for (remote, way) in &servers {
@@ -1005,7 +1082,7 @@ mod tests {
     /// not be read, or that change.
     #[test]
     fn a_file_that_goes_or_grows_does_not_end_the_search() {
-        let Some(servers) = both() else {
+        let Some(servers) = each_kind() else {
             return;
         };
         for (remote, way) in &servers {
@@ -1038,7 +1115,7 @@ mod tests {
 
     #[test]
     fn a_folder_that_can_not_be_searched_says_why() {
-        let Some(servers) = both() else {
+        let Some(servers) = each_kind() else {
             return;
         };
         for (remote, way) in &servers {
@@ -1060,7 +1137,7 @@ mod tests {
         if nix::unistd::geteuid().is_root() {
             return;
         }
-        let Some(servers) = both() else {
+        let Some(servers) = each_kind() else {
             return;
         };
         for (remote, way) in &servers {
@@ -1069,6 +1146,10 @@ mod tests {
                 remote.write(format!("{name}/file"), b"needle");
             }
             remote.write("secret", b"needle");
+            // One that can be entered, but not listed, and a link past it.
+            fs::create_dir_all(remote.path("half/inner")).unwrap();
+            remote.write("half/inner/file", b"needle");
+            symlink("half/inner", remote.path("way")).unwrap();
             let set = |name: &str, mode| {
                 let mode = fs::Permissions::from_mode(mode);
                 fs::set_permissions(remote.path(name), mode).unwrap();
@@ -1076,40 +1157,18 @@ mod tests {
             for name in ["locked", "secret", "shut"] {
                 set(name, 0);
             }
+            set("half", 0o311);
             let there = Wanted::all_in(&remote.path("")).on(remote, &query("needle"));
             let shut = Wanted::all_in(&remote.path("shut")).on(remote, &query("needle"));
-            for name in ["locked", "shut"] {
+            for name in ["half", "locked", "shut"] {
                 set(name, 0o700);
             }
-            assert_eq!(labels(&there), ["open/file"]);
+            assert_eq!(labels(&there), ["open/file", "way/file"]);
             let counted = there.unread + there.skipped.unreadable;
-            assert_eq!(counted, 3, "{way:?} {there:?}");
+            assert_eq!(counted, 4, "{way:?} {there:?}");
             assert_eq!(there.unread != 0, *way == Way::Picked);
             let error = format!("Permission denied: {}", remote.path("shut").display());
             assert_eq!(shut.error, Some(error), "{way:?}");
-        }
-    }
-
-    /// C8: without the NUL, only a name with a line break is not found.
-    #[test]
-    fn a_grep_without_null_misses_only_names_with_a_line_break() {
-        let Some(remote) = Remote::with_programs() else {
-            return;
-        };
-        remote.program(
-            "grep",
-            "for it; do case $it in --) break;; --null) echo bad >&2; exit 2;; esac; done\n\
-             PATH=/bin:/usr/bin; exec grep \"$@\"",
-        );
-        let wanted = Wanted::all_in(&make_tree(&remote));
-        for query in queries() {
-            let there = wanted.on(&remote, &query);
-            let mut here = found(&wanted.here(&query));
-            if there.way == Way::Picked {
-                here.retain(|(_, label, ..)| !label.contains('\u{fffd}'));
-            }
-            assert_eq!(found(&there), here, "{query:?}");
-            assert!(there.error.is_none() && there.unread == 0, "{there:?}");
         }
     }
 
@@ -1120,12 +1179,184 @@ mod tests {
             return;
         };
         remote.write("a", b"needle");
+        remote.write("b", b"needle");
+        symlink("a", remote.path("link")).unwrap();
         let wanted = Wanted::all_in(&remote.path(""));
         assert!(!wanted.on(&remote, &query("needle")).is_part);
-        remote.program("find", "printf './a\\0'; echo 'find: x: No' >&2; kill $$");
+        remote.program(
+            "grep",
+            "case $* in */b*) kill -9 $$;; esac; exec /usr/bin/grep \"$@\"",
+        );
         let there = wanted.on(&remote, &query("needle"));
-        assert!(there.is_part);
-        assert_eq!((labels(&there), there.unread), (vec!["a"], 1));
+        assert!(there.is_part && there.complete && there.cut.is_none());
+        assert_eq!((labels(&there), there.unread), (vec!["link"], 0));
+    }
+
+    /// Before the first name came, nothing else says that the connection ended.
+    #[test]
+    fn a_server_that_goes_while_it_picks_is_not_a_part() {
+        let Some(remote) = Remote::with_programs() else {
+            return;
+        };
+        remote.write("a", b"needle");
+        let started = remote.fixture.root().join("started");
+        remote.program(
+            "grep",
+            &format!(
+                "case $* in *needle*) : >'{}'; exec sleep 1000;; esac\n\
+                 exec /usr/bin/grep \"$@\"",
+                started.display()
+            ),
+        );
+        let scan = Wanted::all_in(&remote.path("")).start(&query("needle"), Some(&remote));
+        wait_until(|| started.exists());
+        remote.server.go();
+        let there = finish(scan);
+        assert_eq!(there.cut, Some(Cut::During), "{there:?}");
+        assert!(!there.is_part && !there.complete && there.error.is_none());
+    }
+
+    /// Each folder is walked once, however many ways lead to it.
+    #[test]
+    fn folders_that_lead_to_each_other_are_searched_once() {
+        let Some(servers) = each_kind() else {
+            return;
+        };
+        for (remote, way) in &servers {
+            let make = |name: &str, links: &[String]| {
+                let folder = remote.path(name);
+                fs::create_dir_all(&folder).unwrap();
+                fs::write(folder.join("file"), "needle").unwrap();
+                for link in links {
+                    let name = Path::new(link).file_name().unwrap();
+                    symlink(link, folder.join(name)).unwrap();
+                }
+            };
+            // The packages of a workspace, each with links to all others.
+            for at in 0..20 {
+                let others = (0..20).filter(|other| *other != at);
+                let others: Vec<_> = others.map(|at| format!("../../p{at:02}")).collect();
+                make(&format!("all/work/p{at:02}/modules"), &others);
+            }
+            // Each one outside of the opened folder, and known from the one
+            // before.
+            for at in 0..5 {
+                let next = [format!("../o{}", (at + 1) % 5), "../../work".into()];
+                make(&format!("all/outside/o{at}"), &next);
+            }
+            symlink("../outside/o3", remote.path("all/work/z")).unwrap();
+            for root in ["all/work", "all/outside/o1", "all"] {
+                let wanted = Wanted::all_in(&remote.path(root));
+                let here = wanted.here(&query("needle"));
+                let there = wanted.on(remote, &query("needle"));
+                assert_eq!(labels(&there), labels(&here), "{way:?} {root}");
+                assert_eq!(found(&there), found(&here), "{way:?} {root}");
+                assert!(there.complete && there.limited.is_none() && there.unread == 0);
+                assert_eq!(there.skipped, here.skipped, "{way:?} {root}");
+            }
+
+            // A way so long that no program can go it. Most folders are come to
+            // by a shorter one later, and the others are counted.
+            let long = "l".repeat(90);
+            for at in 0..100 {
+                let next = format!("../../{:02}", (at + 1) % 100);
+                make(&format!("long/{at:02}/{long}"), &[next]);
+            }
+            let there = Wanted::all_in(&remote.path("long")).on(remote, &query("needle"));
+            let found = there
+                .files
+                .iter()
+                .map(|file| match file.identity.as_ref().unwrap() {
+                    Identity::There(real) => real.clone(),
+                    Identity::Here(..) => unreachable!("it is on the server"),
+                });
+            let found = found.collect::<HashSet<_>>().len();
+            assert_eq!(there.files.len(), found, "{way:?}");
+            let unreadable = there.skipped.unreadable as usize;
+            assert!((95..100).contains(&found), "{way:?} {found}");
+            assert!(found + unreadable >= 100, "{way:?} {found} {unreadable}");
+        }
+    }
+
+    /// Trees of any shape, with links to any of their folders.
+    #[test]
+    fn any_tree_gives_the_results_of_this_computer() {
+        let Some(servers) = each_kind() else {
+            return;
+        };
+        let mut state = 7_u64;
+        let mut below = |end: usize| {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            (state >> 33) as usize % end
+        };
+        for tree in 0..30 {
+            let (remote, way) = &servers[[0, 0, 2][tree % 3] % servers.len()];
+            let root = remote.path(format!("tree{tree}"));
+            let mut folders = vec![root.join("a"), root.join("b")];
+            for at in 0..10 {
+                let name = [".h", "f", "G", "x", ".git", "k"][below(6)];
+                let number = if name == ".git" {
+                    String::new()
+                } else {
+                    at.to_string()
+                };
+                let above = &folders[below(folders.len())];
+                folders.push(above.join(format!("{name}{number}")));
+            }
+            for folder in &folders {
+                fs::create_dir_all(folder).unwrap();
+                for at in 0..below(3) {
+                    fs::write(folder.join(format!("n{at}")), "needle").unwrap();
+                }
+            }
+            for at in 0..12 {
+                let mut target = folders[below(folders.len())].clone();
+                if below(4) == 0 {
+                    target.push("n0");
+                }
+                let name = format!("{}{at}", ["l", ".l", "Z"][below(3)]);
+                symlink(target, folders[below(folders.len())].join(name)).unwrap();
+            }
+            for show_hidden in [true, false] {
+                let mut wanted = Wanted::all_in(&root.join("a"));
+                wanted.show_hidden = show_hidden;
+                let here = wanted.here(&query("needle"));
+                let there = wanted.on(remote, &query("needle"));
+                let what = format!("{way:?} {tree} {show_hidden}");
+                assert_eq!(labels(&there), labels(&here), "{what}");
+                assert_eq!(found(&there), found(&here), "{what}");
+                assert_eq!((there.way, there.unread), (*way, 0), "{what}");
+            }
+        }
+    }
+
+    /// The size of a file that the system makes while it is read is not true.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn files_of_an_untrue_size_are_read_to_their_end() {
+        let Some(servers) = each_kind() else {
+            return;
+        };
+        // None at all, one that is too large, and more than one answer long.
+        let places = [
+            ("/proc/sys/kernel", "Linux", "ostype"),
+            ("/sys/kernel/mm", "always", "transparent_hugepage/enabled"),
+            ("/proc/tty", "", "drivers"),
+        ];
+        for (remote, way) in &servers {
+            for (root, text, label) in places {
+                if !fs::exists(Path::new(root).join(label)).unwrap() {
+                    eprintln!("Skipped in part: {root} is missing");
+                    continue;
+                }
+                let text = if text.is_empty() { "tty" } else { text };
+                let wanted = Wanted::all_in(Path::new(root));
+                let here = wanted.here(&query(text));
+                let there = wanted.on(remote, &query(text));
+                assert!(labels(&here).contains(&label));
+                assert_eq!(found(&there), found(&here), "{way:?} {root}");
+            }
+        }
     }
 
     fn wait_until(is_so: impl Fn() -> bool) {
@@ -1139,7 +1370,7 @@ mod tests {
     /// C7: Cancel ends the programs on the server and keeps what was found.
     #[test]
     fn cancel_ends_the_search() {
-        let Some(servers) = both() else {
+        let Some(servers) = each_kind() else {
             return;
         };
         for (remote, way) in &servers {
@@ -1175,7 +1406,7 @@ mod tests {
             "grep",
             &format!(
                 "case $* in *f000*) echo $$ >'{}'; exec sleep 1000;; esac\n\
-                 PATH=/bin:/usr/bin; exec grep \"$@\"",
+                 exec /usr/bin/grep \"$@\"",
                 started.display()
             ),
         );
@@ -1201,7 +1432,7 @@ mod tests {
     /// C9: when the connection ends, what was found stays.
     #[test]
     fn a_cut_ends_the_search_and_keeps_the_results() {
-        let Some(servers) = both() else {
+        let Some(servers) = each_kind() else {
             return;
         };
         for (remote, way) in &servers {
