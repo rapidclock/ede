@@ -875,6 +875,132 @@ mod tests {
         },
         profile::{transact, transact_files, transact_tab},
     };
+    #[cfg(target_os = "linux")]
+    use crate::{
+        document::{Document, FaultInjector},
+        test_support::unsynced,
+    };
+    #[cfg(target_os = "linux")]
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    /// Looks before each write how much of the object that is being written waits
+    /// for the disk, and counts the syncs. Fails the sync it is told to.
+    #[cfg(target_os = "linux")]
+    #[derive(Debug, Default)]
+    struct Watched {
+        objects: PathBuf,
+        most: AtomicU64,
+        syncs: AtomicU64,
+        fails: AtomicU64,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Watched {
+        fn look(&self) -> u64 {
+            let staged = std::fs::read_dir(&self.objects).into_iter().flatten();
+            let waits = staged
+                .flatten()
+                .filter_map(|file| unsynced(&File::open(file.path()).ok()?))
+                .sum();
+            self.most.fetch_max(waits, Ordering::AcqRel);
+            waits
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl FaultInjector for Watched {
+        fn check(&self, point: IoPoint) -> io::Result<()> {
+            self.look();
+            if point == IoPoint::Sync
+                && self.syncs.fetch_add(1, Ordering::AcqRel) + 1
+                    == self.fails.load(Ordering::Acquire)
+            {
+                return Err(io::Error::from_raw_os_error(nix::libc::EIO));
+            }
+            Ok(())
+        }
+    }
+
+    /// Linux counts what waits for the disk as memory of ede, and kills it when
+    /// a limit is reached before the disk has taken enough. The copy of an
+    /// unnamed tab for the next start can have any size.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn little_of_a_copy_waits_for_the_disk() {
+        let fixture = tempfile::tempdir().unwrap();
+        let mut options = options(fixture.path());
+        let disk = Arc::new(Watched {
+            objects: options.root.join("objects"),
+            ..Watched::default()
+        });
+        options.faults = Some(disk.clone());
+        let registry = Registry::open(options).unwrap();
+        let text = "line of 16 bytes".repeat(30 << 16);
+        let path = fixture.path().join("large");
+        std::fs::write(&path, &text).unwrap();
+        let cancel = Cancellation::default();
+        let document = Document::open(&path, Default::default(), &cancel, |_| {}).unwrap();
+        let snapshot = document.snapshot().unwrap();
+        disk.syncs.store(0, Ordering::Release);
+        let object = registry.writer().prepare(Some(&snapshot), &cancel).unwrap();
+        // 30 MiB: three times on the way, and at the end.
+        assert_eq!(disk.syncs.load(Ordering::Acquire), 4);
+        let most = disk.most.load(Ordering::Acquire);
+        // One piece more, because it is written before it is counted.
+        assert!(most <= (8 << 20) + (64 << 10), "{most} bytes wait");
+        assert_eq!(std::fs::read_to_string(object.staged.path()).unwrap(), text);
+
+        // What the disk did not take reads as zeros later, so nothing is stored.
+        disk.syncs.store(0, Ordering::Release);
+        disk.fails.store(2, Ordering::Release);
+        let failed = registry.writer().prepare(Some(&snapshot), &cancel);
+        assert_eq!(failed.err().unwrap().raw_os_error(), Some(nix::libc::EIO));
+    }
+
+    /// TEMPORARY, for the measurement on GitHub.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "measurement"]
+    fn measure_large_copies() {
+        let fixture = tempfile::tempdir().unwrap();
+        let mut options = options(fixture.path());
+        let watch = std::env::var_os("EDE_WATCH").is_some();
+        let disk = Arc::new(Watched {
+            objects: options.root.join("objects"),
+            ..Watched::default()
+        });
+        if watch {
+            options.faults = Some(disk.clone());
+        }
+        let registry = Registry::open(options).unwrap();
+        let path = fixture.path().join("large");
+        let mib: usize = std::env::var("EDE_MIB").unwrap().parse().unwrap();
+        let mut file = File::create(&path).unwrap();
+        let piece = "line of 16 bytes".repeat(1 << 16);
+        for index in 0..mib {
+            file.write_all(piece.as_bytes()).unwrap();
+            if index % 8 == 7 {
+                file.sync_data().unwrap();
+            }
+        }
+        file.sync_all().unwrap();
+        let cancel = Cancellation::default();
+        let document = Document::open(&path, Default::default(), &cancel, |_| {}).unwrap();
+        let snapshot = document.snapshot().unwrap();
+        for copy in 0..5 {
+            eprintln!("copy {copy} begins");
+            let started = std::time::Instant::now();
+            drop(registry.writer().prepare(Some(&snapshot), &cancel).unwrap());
+            eprintln!(
+                "copy {copy} done in {:.2} s, most waiting {} MB",
+                started.elapsed().as_secs_f64(),
+                disk.most.load(Ordering::Acquire) >> 20
+            );
+        }
+    }
 
     /// What a stream has read is only in the window that reads it, so only that
     /// window can remove its row, until it is gone.
