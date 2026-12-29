@@ -699,7 +699,7 @@ fn a_file_of_a_launch_stays_without_a_connection() {
     );
     // The user's own login fails too, and says why.
     window.told();
-    window.act(Action::Reconnect(web1()));
+    window.reconnect();
     window.until("not ended", |window| {
         matches!(window.away(), Some(Away::NeedsUser(_)))
     });
@@ -715,7 +715,7 @@ fn a_file_of_a_launch_stays_without_a_connection() {
         .remote
         .server
         .make_known(&known, &setup.remote.server.host());
-    window.act(Action::Reconnect(web1()));
+    window.reconnect();
     window.settled();
     assert_eq!(window.text(), "two\n");
     window.close();
@@ -776,8 +776,8 @@ fn the_end_of_a_login_of_the_dialog_is_told() {
     window.close();
 }
 
-/// Until stage 11: a session on a server that comes back is not connected until
-/// the user wants that.
+/// C1, C3: a session on a server that comes back is not connected until the user
+/// wants that.
 #[test]
 fn a_session_that_comes_back_waits_for_the_user() {
     let Some(setup) = Setup::new() else { return };
@@ -789,20 +789,20 @@ fn a_session_that_comes_back_waits_for_the_user() {
 
     let mut window = setup.window();
     window.act(Action::SelectSession(session));
-    let shown = window.local.tab.screen.tab.unwrap();
     for _ in 0..50 {
         window.local.poll_background();
     }
-    window.local.publish();
-    let screen = &window.local.tab.screen;
-    let expected = "Not connected to web1. Press Enter to connect.";
-    assert_eq!(screen.unconnected, Some(vec![expected.to_owned()]));
+    let page = Unconnected {
+        session,
+        server: "web1".into(),
+        tabs: 1,
+        ..Unconnected::default()
+    };
+    assert_eq!(window.local.unconnected(), Some(page));
     assert_eq!((window.told(), setup.logins()), (Vec::new(), 1));
-    window.act(Action::Connect(shown));
-    window.settled();
+    window.connect();
     assert_eq!(window.text(), "one\n");
-    window.local.publish();
-    assert_eq!(window.local.tab.screen.unconnected, None);
+    assert_eq!(window.told(), ["Reconnected Session 1 @ web1"]);
     assert_eq!(setup.logins(), 2);
     window.close();
 }
@@ -1206,10 +1206,18 @@ impl Window {
         others.next().unwrap().id
     }
 
-    /// Enter in a tab that is not connected.
+    /// Reconnect for the session on screen.
+    fn reconnect(&mut self) {
+        self.act(Action::Reconnect(self.session()));
+    }
+
+    /// The same, until its server is there and the tab on screen has loaded.
     #[track_caller]
     fn connect(&mut self) {
-        self.act(Action::Connect(self.local.tab.screen.tab.unwrap()));
+        self.reconnect();
+        self.until("not connected", |window| {
+            window.local.unconnected().is_none()
+        });
         self.settled();
     }
 
@@ -1601,7 +1609,7 @@ fn a_second_save_takes_the_place_of_one_that_waits() {
         .remote
         .server
         .make_known(&known, &setup.remote.server.host());
-    window.act(Action::Reconnect(web1()));
+    window.reconnect();
     window.saved();
     assert_eq!(window.results(), [(tab, SaveResult::Saved)]);
     assert_eq!(fs::read(&notes).unwrap(), b"a b c d one\n");
@@ -1993,7 +2001,7 @@ fn disconnect_leaves_the_text() {
         window.local.poll_background();
     }
     assert_eq!(setup.logins(), 1);
-    window.act(Action::Reconnect(web1()));
+    window.reconnect();
     window.saved();
     assert_eq!(window.told(), ["Reconnected to web1"]);
     assert_eq!(fs::read(&notes).unwrap(), b"a b one\n");

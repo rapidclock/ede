@@ -1766,6 +1766,12 @@ impl Coordinator {
     }
 
     pub(super) fn start_search(&mut self, request: SearchRequest) -> Result<(), Error> {
+        // The pane can be open when such a session comes on screen.
+        if let Some(server) = self.waiting_server() {
+            self.search.cancel(true);
+            self.search.refuse(super::servers::not_connected(&server));
+            return Ok(());
+        }
         let mut state = std::mem::take(&mut self.search);
         let result = state.start(self, request, true);
         self.search = state;

@@ -1022,7 +1022,13 @@ pub(super) fn render(
             } else {
                 strip_text(tab, area.width).into()
             };
-            (line, if shown { active } else { Style::new() })
+            let style = if shown { active } else { Style::new() };
+            // Nothing in it can be used until its session is connected.
+            let style = match app.waits() {
+                true => style.add_modifier(Modifier::DIM),
+                false => style,
+            };
+            (line, style)
         }
         _ => return false,
     };
@@ -1104,6 +1110,8 @@ mod tests {
             folder: None,
             folder_error: None,
             server: None,
+            waits: false,
+            kept: 0,
             panel: None,
         });
         let mut groups: Vec<GroupSummary> = Vec::new();

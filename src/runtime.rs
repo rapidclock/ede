@@ -1052,6 +1052,8 @@ mod tests {
             folder: Some(folder),
             folder_error: None,
             server: None,
+            waits: false,
+            kept: 0,
             panel: Some(Default::default()),
         });
         app.folder_tick(Duration::ZERO);
@@ -1100,6 +1102,8 @@ mod tests {
             folder: None,
             folder_error: None,
             server: None,
+            waits: false,
+            kept: 0,
             panel: None,
         });
         app.screen.tab = Some(TabId(1));

@@ -473,7 +473,9 @@ fn render_row(
             }
             let active = screen.tab == Some(id);
             let note = if active { ACTIVE } else { "" };
-            (format!(" {}", tab_text(tab)), bar, note.to_owned())
+            let waits = screen.session.as_ref().is_some_and(|session| session.waits);
+            let style = if waits && !highlighted { DIM } else { bar };
+            (format!(" {}", tab_text(tab)), style, note.to_owned())
         }
     };
     let before: usize = spans.iter().map(Span::width).sum();

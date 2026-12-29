@@ -752,7 +752,7 @@ fn nothing_is_changed_without_a_connection() {
         matches!(window.away(), Some(Away::Disconnected))
     });
     refused(&mut window);
-    window.act(Action::Reconnect(web1()));
+    window.reconnect();
     window.until("not back", |window| window.away().is_none());
     // The session was there before this window.
     let session = window.session();

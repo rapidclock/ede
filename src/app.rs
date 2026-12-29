@@ -39,6 +39,7 @@ pub(crate) mod question;
 pub(crate) mod recovery;
 pub(crate) mod search;
 mod servers;
+pub(crate) use servers::Absence;
 pub(crate) mod sessions;
 pub(crate) mod settings_ui;
 pub(crate) mod tab_menu;
@@ -769,6 +770,8 @@ impl AppState {
         } else {
             summary.and_then(|tab| tab.parked_cursor)
         };
+        // A page is in the place of the text.
+        let summary = summary.filter(|_| !active || self.screen.unconnected.is_none());
         let counts = summary.and_then(|tab| tab.counts);
         let document_ready = if active {
             self.screen.document.is_some()
@@ -3304,11 +3307,15 @@ impl AppState {
         }
         match command {
             Command::Newline
-                if self.screen.unconnected.is_some()
-                    && self.switching.is_none()
-                    && self.focus == Some(Control::Content) =>
+                if self.switching.is_none()
+                    && self.focus == Some(Control::Content)
+                    && let Some(page) = &self.screen.unconnected =>
             {
-                Some(Intent::Editor(Action::Connect(self.screen.tab?)))
+                Some(Intent::Editor(Action::Reconnect(page.session)))
+            }
+            _ if self.is_held_up(command) => {
+                self.say_held_up();
+                None
             }
             Command::Settings => {
                 self.open_settings();
@@ -3486,7 +3493,10 @@ impl AppState {
                 self.message(NOT_ON_SERVER);
                 None
             }
-            Command::SaveCopy if self.ready() && self.screen.tab.is_some() => {
+            Command::SaveCopy
+                if (self.ready() || self.waits() && self.switching.is_none())
+                    && self.screen.tab.is_some() =>
+            {
                 self.open_picker(picker::Mode::Copy, self.screen.tab, None)
             }
             Command::SaveAs if self.ready() && self.screen.tab.is_some() => {
@@ -4999,6 +5009,8 @@ pub(crate) mod tests {
             folder: None,
             folder_error: None,
             server: None,
+            waits: false,
+            kept: 0,
             panel: None,
         });
         let toggles = |intent: Option<Intent>| {

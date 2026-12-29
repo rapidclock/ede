@@ -2,7 +2,7 @@
 use crate::settings::LineNumberStyle;
 use crate::text::{Span, View};
 use crate::{
-    app::{AppState, Modal, menu, settings_ui},
+    app::{Absence, AppState, Modal, menu, settings_ui},
     command::Command,
     editor::{After, LineEndingStatus, TabId, TabSummary},
     picker::{self, Mode},
@@ -36,6 +36,7 @@ mod ssh;
 mod strip;
 mod tab_menu;
 mod tabs;
+mod unconnected;
 pub(crate) use strip::{
     StripAnchor, StripKeys, StripStart, TabScroll, anchor_at, edge, has_anchor,
 };
@@ -132,6 +133,8 @@ pub(crate) enum Control {
     SessionRow(crate::recovery::Id),
     /// Reconnect in the row of a session.
     SessionReconnect(crate::recovery::Id),
+    /// Reconnect on the page of a session that is not connected.
+    Reconnect,
     SessionSwitch,
     SessionNew,
     SessionRename,
@@ -304,6 +307,7 @@ impl Control {
             | Self::FolderName
             | Self::FolderMenuItem(_)
             | Self::TabMenuItem(_) => None,
+            Self::Reconnect => Some(Command::ReconnectServer),
             Self::FolderOptions => Some(Command::FolderOptions),
             Self::FolderCollapse | Self::FolderExpand => Some(Command::ToggleFolderPanel),
             Self::FolderRetry => Some(Command::RefreshFolderPanel),
@@ -465,7 +469,7 @@ impl Control {
             Self::Tabs => "Tabs",
             Self::Sessions => "Sessions",
             Self::SessionList | Self::SessionRow(_) => "",
-            Self::SessionReconnect(_) => "Reconnect",
+            Self::SessionReconnect(_) | Self::Reconnect => "Reconnect",
             Self::SessionSwitch => "Switch",
             Self::SessionNew => "New",
             Self::SessionRename => "Rename",
@@ -563,6 +567,8 @@ pub(crate) struct Signature {
     /// The session button's width follows the active session's name.
     /// The session's name, and how its connection stands.
     session: Option<(String, Option<&'static str>)>,
+    /// The page in place of a text, which has a button.
+    unconnected: Option<crate::editor::Unconnected>,
     /// Where the tab strip was scrolled to; `None` follows the active tab.
     strip_first: Option<StripStart>,
     /// The strip's pinned tabs and chips; empty under help or a dialog.
@@ -947,9 +953,10 @@ impl LayoutSnapshot {
             session: app.screen.session.as_ref().map(|session| {
                 (
                     session.label.clone(),
-                    app.session_away().map(|it| it.word()),
+                    app.session_absence().map(|it| it.word()),
                 )
             }),
+            unconnected: app.screen.unconnected.clone(),
             strip_first: app.strip_first(),
             strip_sections: if strip_hidden {
                 Arc::default()
@@ -1032,7 +1039,10 @@ impl LayoutSnapshot {
                 });
                 result.add_workspace_buttons(Some(app));
                 result.add_tab_strip(app);
-                if result.signature.welcome {
+                if let Some(page) = &app.screen.unconnected {
+                    result.add(Control::Content, result.content());
+                    result.add_unconnected(page);
+                } else if result.signature.welcome {
                     for (offset, control) in [Control::WelcomeOpen, Control::WelcomeNew]
                         .into_iter()
                         .enumerate()
@@ -2550,8 +2560,8 @@ fn session_name(
     most: u16,
 ) -> String {
     let name = safe(&session.label);
-    let word = app.session_away();
-    let word = word.map_or_else(String::new, |away| format!(" ({})", away.word()));
+    let word = app.session_absence();
+    let word = word.map_or_else(String::new, |absence| format!(" ({})", absence.word()));
     let room = cells.saturating_sub(word.width() as u16);
     if word.is_empty() || room < 4 {
         return fit_cells(&(name + &word), cells.min(most));
@@ -2569,16 +2579,44 @@ fn session_row(name: &str, state: &str, cells: u16) -> String {
     fit_cells(name, room) + state
 }
 
+/// Where the Sessions pane says that `row` is not connected, and what it says
+/// there. It is the same column for every such row, and what matters less gives
+/// way to the name.
+fn state_column(
+    app: &AppState,
+    layout: &LayoutSnapshot,
+    dialog: &crate::app::sessions::Dialog,
+    row: &crate::editor::shared::SessionRow,
+) -> Option<(u16, String)> {
+    let button = |row: &crate::editor::shared::SessionRow| {
+        layout.target_area(Control::SessionReconnect(row.id))
+    };
+    let start = layout.target_area(Control::SessionRow(row.id))?.x;
+    let end = button(row)?.x.checked_sub(3)?;
+    let fits = |x: &u16| *x >= start + SESSION_ROW_NAME + 3;
+    let absence = app.absence(row).filter(|_| row.waits)?;
+    let shown = dialog
+        .rows
+        .iter()
+        .filter(|row| row.waits && button(row).is_some());
+    let widest = shown.filter_map(|row| Some(app.absence(row)?.text().width() as u16));
+    let column = end.checked_sub(widest.max()?).filter(fits);
+    if let Some(x) = column {
+        return Some((x, absence.text()));
+    }
+    let word = absence.word();
+    let x = (end + 2).checked_sub(word.width() as u16).filter(fits)?;
+    Some((x, word.to_owned()))
+}
+
 /// The sessions in the pane that offer Reconnect.
 fn reconnect_rows(
     app: &AppState,
     dialog: &crate::app::sessions::Dialog,
 ) -> impl Iterator<Item = crate::recovery::Id> {
     let is_offered = !dialog.choosing() && !dialog.loading;
-    let rows = dialog.rows.iter().filter(move |row| {
-        let server = row.server.as_ref().filter(|_| is_offered);
-        server.is_some_and(|server| app.away(server).is_some())
-    });
+    let rows = dialog.rows.iter();
+    let rows = rows.filter(move |row| is_offered && app.absence(row).is_some());
     rows.map(|row| row.id)
 }
 
@@ -2824,9 +2862,8 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Paragraph::new("Preparing tab view"),
             Rect::new(content.x, content.y, content.width, 1),
         );
-    } else if let Some(lines) = &app.screen.unconnected {
-        let lines: Vec<_> = lines.iter().map(|line| Line::raw(safe(line))).collect();
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), content);
+    } else if let Some(page) = &app.screen.unconnected {
+        unconnected::render(frame, page, content);
     } else if let Some(preview) = &app.screen.preview {
         let lines = preview.lines().take(usize::from(content.height));
         // The preview starts at the file's first line: number its rows too,
@@ -3504,12 +3541,14 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                     } else {
                         ""
                     };
-                    let word = row.server.as_ref().and_then(|server| app.away(server));
-                    let word = word.map_or_else(String::new, |away| format!(" ({})", away.word()));
-                    let button = layout.target_area(Control::SessionReconnect(id));
-                    let cells = button.map_or(u16::MAX, |button| {
-                        button.x.saturating_sub(target.area.x + 1)
-                    });
+                    let word = match app.absence(row) {
+                        Some(Absence::Away(away)) => format!(" ({})", away.word()),
+                        _ => String::new(),
+                    };
+                    let end = state_column(app, layout, dialog, row)
+                        .map(|(x, _)| x.saturating_sub(1))
+                        .or_else(|| Some(layout.target_area(Control::SessionReconnect(id))?.x));
+                    let cells = end.map_or(u16::MAX, |end| end.saturating_sub(target.area.x + 1));
                     let name = format!("{marker} {}", safe(&row.label));
                     let state = format!("{word}{note}");
                     (session_row(&name, &state, cells), index == dialog.highlight)
@@ -3626,16 +3665,33 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 area.width = button.x.saturating_sub(area.x + 1);
             }
             let label_width = label.width() as u16;
+            let session = match (target.control, app.surface()) {
+                (Control::SessionRow(id), Some(Modal::Sessions(dialog))) => {
+                    let row = dialog.rows.iter().find(|row| row.id == id);
+                    row.map(|row| (dialog, row))
+                }
+                _ => None,
+            };
+            let dim = Style::default().add_modifier(Modifier::DIM);
+            let style = match session {
+                Some((_, row)) if row.waits && !focused => dim,
+                _ => style,
+            };
             frame.render_widget(Paragraph::new(label).style(style), target.area);
-            if let (Control::SessionRow(id), Some(Modal::Sessions(dialog))) =
-                (target.control, app.surface())
-                && let Some(row) = dialog.rows.iter().find(|row| row.id == id)
-            {
-                let away = row.server.as_ref().and_then(|server| app.away(server));
-                match away {
-                    Some(away) => {
-                        let style = Style::default().add_modifier(Modifier::DIM);
-                        let mut text = away.text();
+            if let Some((dialog, row)) = session {
+                match app.absence(row) {
+                    Some(Absence::NotConnected { .. }) => {
+                        if let Some((x, text)) = state_column(app, layout, dialog, row) {
+                            let buffer = frame.buffer_mut();
+                            let cells = usize::from(area.right().saturating_sub(x));
+                            buffer.set_stringn(x, area.y, &text, cells, dim);
+                            area.width = x.saturating_sub(area.x + 1);
+                        }
+                        render_session_folder(frame.buffer_mut(), area, label_width, row);
+                    }
+                    Some(absence) => {
+                        let style = dim;
+                        let mut text = absence.text();
                         let cells = area.width.saturating_sub(label_width + 2);
                         // What comes next matters more than what was.
                         if text.width() > usize::from(cells)
@@ -3715,6 +3771,10 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             app.focus == Some(target.control),
             target.area,
         );
+        if target.control == Control::Sessions && app.waits() {
+            let dim = Style::default().add_modifier(Modifier::DIM);
+            frame.buffer_mut().set_style(target.area, dim);
+        }
     }
 }
 
@@ -3931,6 +3991,7 @@ fn render_actions(
         Command::DisconnectServer | Command::ReconnectServer if !app.is_offered(command) => {
             format!("{} (disabled)", command.label())
         }
+        _ if app.is_held_up(command) => format!("{} (disabled)", command.label()),
         _ => {
             let map = &app.settings.applied.map;
             let mut keys = map.shortcuts(Context::Global, command);
@@ -5114,6 +5175,8 @@ mod tests {
             folder: None,
             folder_error: None,
             server: None,
+            waits: false,
+            kept: 0,
             panel: None,
         }
     }

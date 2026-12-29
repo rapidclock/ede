@@ -39,7 +39,7 @@ pub(crate) mod remote_copy;
 use refresh::{Monitor, Watch};
 pub(crate) mod search;
 mod servers;
-pub(crate) use servers::{noted, refused_without_connection};
+pub(crate) use servers::{Unconnected, noted, refused_without_connection};
 mod session;
 pub(crate) mod shared;
 mod streams;
@@ -312,10 +312,8 @@ pub(crate) enum Action {
     OpenOnServer(Hold, PathBuf, PathBuf),
     /// Open a folder of a server in a new session.
     OpenFolderOnServer(Hold, PathBuf),
-    /// Log in to the server of a tab that is not connected, and load the tab.
-    Connect(TabId),
-    /// Log in to a server now, whatever ede tries by itself.
-    Reconnect(Server),
+    /// Connect this session to its server now, whatever ede tries by itself.
+    Reconnect(crate::recovery::Id),
     /// End the connection to a server, until the user wants it again.
     Disconnect(Server),
     Follow(PathBuf),
@@ -757,9 +755,9 @@ pub(crate) struct Screen {
     /// The hinted occurrence the next Select Next Occurrence would take.
     pub hint_next: Option<std::ops::Range<u64>>,
     pub path: Option<PathBuf>,
-    /// What the tab shows in place of its text while its server is not
-    /// connected.
-    pub(crate) unconnected: Option<Vec<String>>,
+    /// What the session shows in place of a text while its server is not
+    /// connected. The document is `None` then, also when the tab has one.
+    pub(crate) unconnected: Option<Unconnected>,
     pub modified: bool,
     pub loading: bool,
     /// What the status row says for this tab.
@@ -1676,12 +1674,23 @@ impl Coordinator {
         self.tab.screen.settings_generation = self.settings_generation;
         self.tab.screen.can_replace = self.tab.capability == crate::search::Capability::Editable;
         self.tab.screen.exporting = self.export.is_some();
-        let shown = self.tab.screen.tab;
-        self.tab.screen.unconnected = shown.and_then(|tab| self.unconnected_text(tab));
         self.tab.screen.search = Arc::new(self.search.status.clone());
         self.summarize();
+        let mut screen = self.tab.screen.clone();
+        screen.unconnected = self.unconnected();
+        if let Some(page) = &screen.unconnected {
+            // Nothing works on a text that nobody sees.
+            if screen.is_routine() {
+                screen.report_routine(format!("Not connected to {}", page.server));
+            }
+            screen.stream = None;
+            screen.document = None;
+            screen.view = None;
+            screen.preview = None;
+            screen.loading = false;
+        }
         if let Ok(mut slot) = self.output.lock() {
-            *slot = Some(self.tab.screen.clone());
+            *slot = Some(screen);
         }
     }
     /// Tell why an action failed, in the status row and in an alert.
@@ -2569,8 +2578,8 @@ impl Coordinator {
             self.folder_delete(request);
             return Ok(());
         }
-        if let Action::Reconnect(server) = &action {
-            return self.reconnect(server);
+        if let Action::Reconnect(session) = action {
+            return self.reconnect(session);
         }
         if let Action::Disconnect(server) = &action {
             self.servers.disconnect(server);
@@ -2595,11 +2604,8 @@ impl Coordinator {
         if self.tab.capability == crate::search::Capability::ReadOnly && search::mutates(&action) {
             return Err(Error::ReadOnly);
         }
-        if self.servers.are_used()
-            && search::mutates(&action)
-            && let Some(server) = self.session_server()
-        {
-            self.servers.try_again(&server, Cause::Typing);
+        if search::mutates(&action) {
+            self.is_back(Cause::Typing);
         }
         if self.search.defer_lifecycle(&action, self.active_sequence) {
             return Ok(());
@@ -2805,7 +2811,6 @@ impl Coordinator {
             Action::OpenOnServer(hold, path, leads_to) => {
                 self.open_there(hold, path, leads_to)?;
             }
-            Action::Connect(tab) => self.connect(tab)?,
             Action::OpenSavedVersion(conflict) => self.open_saved_version(conflict)?,
             Action::SaveConflictCopy(conflict, path) => self.save_conflict_copy(conflict, path)?,
             Action::KeepSeparateScratch(conflict) => self.keep_separate_scratch(conflict)?,

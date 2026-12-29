@@ -639,7 +639,10 @@ impl Coordinator {
                     label: tab.label.clone(),
                     path_hint: tab.path_hint.clone(),
                     path: state.screen.path.clone(),
-                    modified: state.screen.modified,
+                    // Kept edits are in the tab once it is loaded.
+                    modified: state.screen.modified
+                        || state.screen.document.is_none()
+                            && tab.shared.as_ref().is_some_and(|shared| shared.is_kept()),
                     waiting: state.screen.loading && !opening,
                     loading: state.screen.loading && opening,
                     saving: self.saving.for_tab(tab.id).is_some(),

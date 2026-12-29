@@ -517,6 +517,8 @@ pub(crate) mod tests {
             folder: None,
             folder_error: None,
             server: None,
+            waits: false,
+            kept: 0,
             panel: None,
         });
         app.screen = follow(&app, tabs);

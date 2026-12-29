@@ -272,9 +272,12 @@ struct Press {
 /// The server that has the opened folder of a panel.
 struct There {
     server: Server,
-    /// `None` when the window can use no servers.
+    /// `None` when the window can use no servers, and while the session waits
+    /// for the user to connect it.
     hold: Option<Hold>,
     standing: Standing,
+    /// Whether it does.
+    waits: bool,
 }
 
 fn waiting_for(server: &str) -> String {
@@ -286,6 +289,8 @@ impl There {
     fn waiting(&self) -> Option<String> {
         let name = &self.server.name;
         match self.standing {
+            // The page beside it says to what.
+            _ if self.waits => Some("Not connected".into()),
             Standing::Connected => None,
             Standing::Waiting => Some(waiting_for(name)),
             Standing::NotConnected => Some(refused_without_connection(name)),
@@ -421,9 +426,12 @@ impl Panel {
     pub(crate) fn new(row: &SessionRow, connections: Option<&Connections>) -> Option<Self> {
         let root = row.folder.clone()?;
         let there = row.server.clone().map(|server| There {
-            hold: connections.map(|connections| connections.hold(&server)),
+            hold: connections
+                .filter(|_| !row.waits)
+                .map(|connections| connections.hold(&server)),
             server,
             standing: Standing::NotConnected,
+            waits: row.waits,
         });
         let saved = row.panel.clone().unwrap_or_default();
         let mut panel = Self {
@@ -513,6 +521,15 @@ impl Panel {
         changed
     }
 
+    /// The user has connected the session.
+    fn join(&mut self, connections: Option<&Connections>) {
+        if let Some(there) = self.there.as_mut().filter(|there| there.waits) {
+            there.waits = false;
+            there.hold = connections.map(|connections| connections.hold(&there.server));
+            self.tree.set_waiting(there.waiting());
+        }
+    }
+
     /// Whether the folder is on a server.
     pub(crate) fn is_on_server(&self) -> bool {
         self.there.is_some()
@@ -534,7 +551,8 @@ impl Panel {
     fn unconnected_server(&self) -> Option<&Server> {
         let there = self.there.as_ref()?;
         let is_empty = !self.tree.listed(Path::new(""));
-        (there.standing == Standing::NotConnected && is_empty).then_some(&there.server)
+        let is_unconnected = there.standing == Standing::NotConnected && !there.waits;
+        (is_unconnected && is_empty).then_some(&there.server)
     }
 
     /// Where `entry` (root-relative) really is when a followed link puts it
@@ -1334,7 +1352,12 @@ impl AppState {
         }
         let focused = self.folder_focused();
         let mut revoke_paste = false;
+        let has_joined = !self.waits();
+        let connections = self.connections.as_ref();
         if let Some(panel) = &mut self.folder {
+            if has_joined {
+                panel.join(connections);
+            }
             self.dirty |= panel.follow();
             panel.schedule(now);
             let wait = panel.wait(now);
@@ -2889,8 +2912,9 @@ impl AppState {
             return None;
         };
         self.dirty = true;
-        if let Some(server) = panel.unconnected_server() {
-            return Some(Intent::Editor(Action::Reconnect(server.clone())));
+        let waits = panel.there.as_ref().is_some_and(|there| there.waits);
+        if waits || panel.unconnected_server().is_some() {
+            return Some(Intent::Editor(Action::Reconnect(panel.session)));
         }
         if let Some(message) = panel.not_connected() {
             self.message(&message);
@@ -3269,6 +3293,8 @@ mod tests {
             folder: Some(root.to_path_buf()),
             folder_error: None,
             server: None,
+            waits: false,
+            kept: 0,
             panel: Some(panel.unwrap_or_default()),
         }
     }
@@ -3397,6 +3423,7 @@ mod tests {
             server: Server::picked("web1", crate::ssh::address::Kind::Target),
             hold: None,
             standing: Standing::Connected,
+            waits: false,
         }
     }
 

@@ -296,20 +296,33 @@ impl Registry {
         Ok((absent, present(rows, ids)))
     }
 
-    /// The servers that sessions are on, each once.
-    pub(crate) fn servers(&self) -> io::Result<Vec<Server>> {
+    /// The sessions that are on a server, with that.
+    pub(crate) fn servers(&self) -> io::Result<Vec<(Id, Server)>> {
         let catalog = self.catalog.observe()?;
-        let mut servers: Vec<Server> = Vec::new();
-        for server in catalog
-            .records()
-            .sessions()
-            .filter_map(|session| session.server.as_ref())
-        {
-            if !servers.iter().any(|known| known.has_same_login(server)) {
-                servers.push(server.clone());
+        let sessions = catalog.records().sessions();
+        let servers = sessions.filter_map(|session| Some((session.id, session.server.clone()?)));
+        Ok(servers.collect())
+    }
+
+    /// The session `id`.
+    pub(crate) fn session(&self, id: Id) -> io::Result<Session> {
+        let catalog = self.catalog.observe()?;
+        let session = catalog.records().session(id).cloned();
+        session.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Session not found"))
+    }
+
+    /// How many tabs with kept edits each of these `sessions` has.
+    pub(crate) fn kept_in(&self, sessions: &[Id]) -> io::Result<Vec<usize>> {
+        let catalog = self.catalog.observe()?;
+        let mut counts = vec![0; sessions.len()];
+        for tab in catalog.records().tabs() {
+            if tab.kind.kept().is_some()
+                && let Some(at) = sessions.iter().position(|id| *id == tab.session)
+            {
+                counts[at] += 1;
             }
         }
-        Ok(servers)
+        Ok(counts)
     }
 
     /// Return the session allocated by this generation, even after a later rename.
