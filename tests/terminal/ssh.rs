@@ -756,7 +756,7 @@ impl Desk {
     fn reconnect(&self) -> PtyChild {
         let mut process = self.start(&[]);
         process.expect("New Scratch");
-        process.open_sessions();
+        process.click_label_until("[default]", "[Back]");
         process.expect("not connected");
         connect(&mut process);
         process
@@ -939,7 +939,7 @@ fn ssh_ede_ends_in_every_state() {
             let logins = server.logins();
             process = desk.start(&[]);
             process.expect("New Scratch");
-            process.open_sessions();
+            process.click_label_until("[default]", "[Back]");
             process.expect("not connected");
             if has_kept {
                 process.expect("1 kept edit");
