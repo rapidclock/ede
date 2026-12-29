@@ -843,4 +843,8 @@ fn long_names_leave_room_for_the_question() {
     assert_eq!(text.len(), 4, "{text:?}");
     assert_eq!(text[..2], expected[..2]);
     assert!(text[2..].join(" ").starts_with(expected[2]), "{text:?}");
+    // The names have what room there is.
+    ede.resize((60, 8));
+    let expected = "a-quite-long-n… changed on production-web-frontend-01.";
+    assert_eq!(ede.text()[0], expected);
 }

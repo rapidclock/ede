@@ -5,7 +5,8 @@ use crate::{
     document::{Cancellation, JobId},
     editor::{
         Action, After, COPIED_INTERNALLY, CUT_INTERNALLY, ClickSelection, Event, HiddenTab,
-        LineEndingStatus, NamedConflict, PointerGesture, SaveResult, Screen, TabId, TabSummary,
+        LineEndingStatus, NamedConflict, PointerGesture, SaveResult, Screen, ShortWarning, TabId,
+        TabSummary,
         shared::{NEEDS_SESSION, PlacementRequest},
     },
     input::{CLICK_INTERVAL, Input, QUICK_CLICK},
@@ -312,7 +313,7 @@ pub(crate) enum Modal {
     /// A save that would have replaced a file which is not the one that the tab
     /// was read from, and what to say about it. When **Overwrite** is offered,
     /// also what to say where the whole of that has no room.
-    SaveConflict(NamedConflict, String, Option<String>),
+    SaveConflict(NamedConflict, String, Option<ShortWarning>),
     /// Whether to discard the kept edits of a tab that is to close.
     DiscardKept(Box<kept::Dialog>),
     ScratchConflict(NamedConflict, String),

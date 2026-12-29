@@ -107,21 +107,38 @@ pub(crate) fn warning_lines(warning: &Warning, name: &str, server: &str) -> Vec<
     vec![first, now, rest.into()]
 }
 
-/// The same where the whole of it has no room, or nothing when the file can not
+/// The same where the whole of it has no room. There is none when the file can not
 /// be overwritten.
-pub(crate) fn short_warning(warning: &Warning, name: &str, server: &str) -> Option<String> {
-    let Found::File { len, modified } = warning.found else {
-        return None;
-    };
-    // Each sentence has a row of the smallest terminal, where a dialog has 34 cells
-    // for its text.
-    let room = 34 - " changed on .".len();
-    let server = fit_cells(server, room.saturating_sub(name.width()).max(10) as u16);
-    let name = fit_cells(name, (room - server.width()) as u16);
-    let now = now(len, modified);
-    Some(format!(
-        "{name} changed on {server}.\nOverwrite loses that change.\nNow: {now}"
-    ))
+#[derive(Clone, Debug)]
+pub(crate) struct ShortWarning {
+    name: String,
+    server: String,
+    /// The size and time of the file.
+    now: String,
+}
+
+impl ShortWarning {
+    pub(crate) fn new(warning: &Warning, name: &str, server: &str) -> Option<Self> {
+        let Found::File { len, modified } = warning.found else {
+            return None;
+        };
+        Some(Self {
+            name: name.to_owned(),
+            server: server.to_owned(),
+            now: now(len, modified),
+        })
+    }
+
+    /// The text for rows of `cells`. Its first sentence has one of them, for which
+    /// long names are cut.
+    pub(crate) fn text(&self, cells: u16) -> String {
+        let room = cells.saturating_sub(" changed on .".len() as u16);
+        let name = self.name.width().min(11) as u16;
+        let server = fit_cells(&self.server, room.saturating_sub(name));
+        let name = fit_cells(&self.name, room.saturating_sub(server.width() as u16));
+        let now = &self.now;
+        format!("{name} changed on {server}.\nOverwrite loses that change.\nNow: {now}")
+    }
 }
 
 /// `1,204 bytes, changed 2026-12-24 11:02.`

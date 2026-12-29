@@ -506,6 +506,9 @@ something else. No approved rule and no decision of the user is changed.
   of the Instance does.
 - **An HTTP(S) address** can not be opened from such a Session, for the
   reason that New can not: nobody would see the Tab.
+- **Open Remote in such a Session** begins with the files of its server, as in
+  any Session on a server, and logs in to list them. That does not connect the
+  Session.
 - **Another Session on the same server** can be trying to reconnect at the
   time. A Reconnect that fails is told on the page all the same, and the
   tries that go on do not connect the Session.
@@ -575,6 +578,9 @@ something else. No approved rule and no decision of the user is changed.
 - When another window keeps edits to a file, this one learns of it within a
   quarter of a second. A Tab that is closed here in between is closed without
   the question, and the kept edits go with it.
+- A scratch can be recovered into a Session that is not connected. The page is
+  shown instead of its text until the Reconnect. Moved to another Session, it
+  can be read at once.
 - When a **Save As** was cut off and turns out to have arrived after newer
   edits were kept, the Tab has the new file, and the kept edits are compared
   with that. They come back, but Save asks, or refuses to replace the file.

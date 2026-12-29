@@ -6,7 +6,7 @@ use super::{AppState, Control, Intent, LayoutSnapshot, Modal, picker};
 use crate::{
     command::{Command, Movement},
     document::Warning,
-    editor::{Action, After, NamedConflict, TabId, short_warning, warning_lines},
+    editor::{Action, After, NamedConflict, ShortWarning, TabId, warning_lines},
     status::{Severity, StatusMessage},
 };
 
@@ -195,7 +195,7 @@ impl AppState {
         let server = self.tab_server(tab);
         let server = server.map_or("the server", |server| &server.name);
         let lines = warning_lines(warning, self.tab_label(tab), server);
-        let short = short_warning(warning, self.tab_label(tab), server);
+        let short = ShortWarning::new(warning, self.tab_label(tab), server);
         Modal::SaveConflict(conflict, lines.join("\n"), short)
     }
 }

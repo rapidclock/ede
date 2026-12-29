@@ -3428,8 +3428,10 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                     let text = safe_lines(text.split('\n'));
                     wrapped_rows(&text, inner.width) <= usize::from(inner.height)
                 };
-                let short = short.as_ref().filter(|_| !fits(text));
-                safe_lines(short.unwrap_or(text).split('\n'))
+                match short {
+                    Some(short) if !fits(text) => safe_lines(short.text(inner.width).split('\n')),
+                    _ => safe_lines(text.split('\n')),
+                }
             }
             Some(Modal::DiscardKept(dialog)) => {
                 let mut lines = app.kept_question_text(dialog);

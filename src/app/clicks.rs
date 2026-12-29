@@ -232,11 +232,17 @@ pub(crate) mod tests {
         };
         let changed_meanwhile: Ask = |app, tab| {
             let conflict = NamedConflict::sample(TabId(tab));
-            app.modal = Some(Modal::SaveConflict(
-                conflict,
-                "changed".into(),
-                Some("changed".into()),
-            ));
+            let found = crate::document::Found::File {
+                len: 1,
+                modified: 0,
+            };
+            let warning = crate::document::Warning {
+                number: 1,
+                again: false,
+                found,
+            };
+            let short = crate::editor::ShortWarning::new(&warning, "changed", "web1");
+            app.modal = Some(Modal::SaveConflict(conflict, "changed".into(), short));
         };
         let kept: Ask = |app, tab| {
             app.expect_guard_for(tab, After::Close(TabId(tab)));

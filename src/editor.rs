@@ -47,7 +47,7 @@ mod streams;
 pub(crate) use streams::{INCOMPLETE_DOWNLOAD, StreamStatus};
 #[path = "editor/syntax.rs"]
 mod syntax_state;
-pub(crate) use kept::{short_warning, warning_lines};
+pub(crate) use kept::{ShortWarning, warning_lines};
 pub(crate) use recovery::RecoveryPage;
 #[cfg(test)]
 pub(crate) use recovery::RecoveryRow;

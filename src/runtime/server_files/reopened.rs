@@ -132,13 +132,6 @@ fn each_session_waits_for_its_own_reconnect() {
             ede.command(command);
             assert_eq!(ede.page(), page);
         }
-        // Nobody could see a page from the web here.
-        ede.address("http://127.0.0.1:9/page");
-        ede.press(KeyCode::Enter);
-        ede.sees("Not connected to web1. Use Reconnect.");
-        assert!(ede.has_dialog());
-        ede.press(KeyCode::Esc);
-        ede.has_closed();
         for command in [Command::Save, Command::Find, Command::New] {
             ede.command(command);
             assert_eq!(ede.page(), page);
@@ -201,14 +194,26 @@ fn each_session_waits_for_its_own_reconnect() {
 
     // The other server, by the command.
     ede.goes_to("Session 3 @ web2");
-    assert_eq!(
-        ede.page(),
-        ["Not connected to web2.", "[Reconnect]", "1 Tab"]
-    );
+    let page = ["Not connected to web2.", "[Reconnect]", "1 Tab"];
+    assert_eq!(ede.page(), page);
+    assert_eq!(desk.remote.server.logins(), logins + 1);
+    // Open Remote logs in to list files, and only for that. Nobody could see a
+    // page from the web here.
+    ede.command(Command::OpenUrl);
+    ede.sees("more.txt");
+    assert_eq!(desk.remote.server.logins(), logins + 2);
+    ede.press(KeyCode::Esc);
+    ede.has_closed();
+    ede.address("http://127.0.0.1:9/page");
+    ede.press(KeyCode::Enter);
+    ede.sees("Not connected to web2. Use Reconnect.");
+    assert!(ede.has_dialog());
+    ede.press(KeyCode::Esc);
+    ede.has_closed();
+    assert_eq!(ede.page(), page);
     ede.command(Command::ReconnectServer);
     ede.sees("1 more");
     ede.sees("Reconnected Session 3 @ web2");
-    assert_eq!(desk.remote.server.logins(), logins + 2);
 }
 
 /// C2: the page and the panel of a session with a folder, and the page in a small
