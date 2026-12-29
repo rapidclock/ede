@@ -10,6 +10,7 @@ use nix::{
 };
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicU32, Ordering},
@@ -555,6 +556,102 @@ fn ssh_server_folder_is_opened_from_the_menu_and_changed() {
     assert!(!site.join("todo.txt").exists());
     assert!(site.join("NOTES.md").exists());
     process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+    server.wait_until_idle();
+    desk.wait_for_ssh();
+}
+
+/// Check C7 of the search on a server: whether ede ends as usual or is killed
+/// in the middle of a search, the programs that looked for it on the server
+/// end too.
+#[test]
+fn ssh_search_on_a_server_ends_with_ede() {
+    for (is_killed, number) in [(false, 7), (true, 8)] {
+        // A number of its own, by which the program is found.
+        let sleep = format!("sleep {number}{}", std::process::id());
+        let programs = tempfile::tempdir().unwrap();
+        // The `grep` that looks for the text takes long.
+        make_program(
+            &programs.path().join("grep"),
+            &format!(
+                "#!/bin/sh\nPATH=/usr/bin:/bin\ncase $* in *needle*) exec {sleep};; esac\n\
+                 exec grep \"$@\"\n"
+            ),
+        );
+        let options = format!(
+            "Subsystem sftp internal-sftp\nSetEnv PATH={}:/usr/bin:/bin\n",
+            programs.path().display()
+        );
+        let Some(server) = Server::start(&options) else {
+            return;
+        };
+        let desk = Desk::real(&server);
+        server.make_known(&server.path("known"), &server.host());
+        let site = server.path("site");
+        fs::create_dir(&site).unwrap();
+        fs::write(site.join("a.txt"), "a needle\n").unwrap();
+        let address = format!("ssh://web1{}/", site.canonicalize().unwrap().display());
+        let mut process = desk.start(&[&address]);
+        process.expect("- a.txt");
+        process.expect("site @ web1           [⚙]");
+        super::find_in_session(&mut process, "needle");
+        process.expect("Searching ");
+        wait_until("nothing looked for it", || runs(&sleep));
+        if is_killed {
+            kill(process.editor_pid(), Signal::SIGKILL).unwrap();
+        } else {
+            process.send(b"\x11");
+            assert!(process.wait().success());
+            process.assert_restored();
+        }
+        desk.wait_for_ssh();
+        wait_until("the program is left", || !runs(&sleep));
+        server.wait_until_idle();
+    }
+}
+
+/// Check C17 of the search on a server: the folder of a server is searched and
+/// a result opened, and a file there is followed.
+#[test]
+fn ssh_server_folder_is_searched_and_a_log_followed() {
+    let Some(server) = Server::plain() else {
+        return;
+    };
+    let desk = Desk::real(&server);
+    server.make_known(&server.path("known"), &server.host());
+    let site = server.path("site");
+    fs::create_dir_all(site.join("sub")).unwrap();
+    fs::write(site.join("a.txt"), "nothing\n").unwrap();
+    fs::write(site.join("sub/deep.txt"), "x needle needle\n").unwrap();
+    let log = server.path("site/sub/today.log");
+    fs::write(&log, "first line\n").unwrap();
+    let site = site.canonicalize().unwrap();
+    let mut process = desk.start(&[&format!("ssh://web1{}/", site.display())]);
+    process.expect("- a.txt");
+    process.expect("site @ web1           [⚙]");
+    super::find_in_session(&mut process, "needle");
+    process.expect("2 matches in 1 unopened file");
+    process.click_label_until("1:3 sub/deep.txt", "deep.txt ×");
+    process.expect("1 x needle needle");
+    process.expect("Ln 1, Col 3");
+    process.send(b"\x1b");
+    process.expect_absent("Options");
+
+    process.click_label("[Menu]", 1);
+    process.click_label_until("Streams", "Follow Remote File…");
+    process.click_label_until("Follow Remote File…", "Server web1  ");
+    process.expect("  today.log");
+    process.click_label("  today.log", 2);
+    process.expect("today.log ×");
+    process.expect("1 first line");
+    process.expect("Waiting for more");
+    let mut file = fs::File::options().append(true).open(&log).unwrap();
+    file.write_all(b"second line\n").unwrap();
+    process.expect("2 second line");
+    process.send(b"\x11");
+    process.expect("discard retained stream history");
+    process.send(b"\x1b[Z\r");
     assert!(process.wait().success());
     process.assert_restored();
     server.wait_until_idle();

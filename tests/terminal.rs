@@ -6391,14 +6391,14 @@ fn export_picker_cancels_and_publishes_only_to_a_new_path() {
     process.expect_body("retained stream payload", support::timeout());
     writer.write_all(b"\xff").unwrap();
     process.expect_status("Incomplete capture");
-    run_action(&mut process, "Streams", 5);
+    run_action(&mut process, "Streams", 6);
     process.expect("Export Retained Copy (new path)");
     process.expect("Only the committed prefix will be copied.");
     process.send(destination.as_os_str().as_encoded_bytes());
     process.send(b"\x1b");
     process.expect_absent("Export Retained Copy (new path)");
     assert!(!destination.exists());
-    run_action(&mut process, "Streams", 5);
+    run_action(&mut process, "Streams", 6);
     process.expect("Export Retained Copy (new path)");
     process.send(b"\x1b[200~");
     process.send(destination.as_os_str().as_encoded_bytes());
