@@ -890,7 +890,9 @@ impl AppState {
             };
             label.push_str(&format!(
                 "\nRead-only retained history — {} bytes; {following}\n{}; generation {}",
-                stream.retained, stream.phase, stream.generations
+                stream.retained,
+                stream.state(),
+                stream.generations
             ));
             if let Some(boundary) = stream.boundary {
                 label.push_str(&format!("\nLatest boundary: {boundary}"));

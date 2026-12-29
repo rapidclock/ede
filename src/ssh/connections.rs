@@ -945,7 +945,6 @@ impl Hold {
     }
 
     /// The files of the server, while the connection is there.
-    #[cfg(test)]
     pub(crate) fn files(&self) -> Option<Files> {
         match self.state() {
             State::LoggedIn(files, _) => Some(files),

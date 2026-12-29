@@ -352,6 +352,15 @@ impl Drop for New<'_> {
     }
 }
 
+/// A file that stays open while ede reads what is written to it.
+pub(crate) struct Opened {
+    files: Files,
+    file: Handle,
+    path: PathBuf,
+    /// Where the path leads to.
+    real: PathBuf,
+}
+
 /// Several requests on their way.
 struct Batch<'a> {
     files: &'a Files,
@@ -916,6 +925,24 @@ impl Files {
         }
     }
 
+    /// Open the regular file that `path` leads to, for whoever reads it while it
+    /// grows.
+    pub(crate) fn open(&self, path: &Path, stop: Stop) -> Result<Opened, Error> {
+        self.step(Step::Look)?;
+        // The server would wait for the other end of a pipe, and answer nobody
+        // meanwhile.
+        if !self.look_through(path, stop)?.is_file() {
+            return Err(Error::Refused("Not a regular file".into()));
+        }
+        let real = self.resolve(path, stop)?;
+        Ok(Opened {
+            file: self.handle(Request::Open(bytes(path), Open::Read), stop)?,
+            files: self.clone(),
+            path: path.to_owned(),
+            real,
+        })
+    }
+
     /// How many bytes there is room for where `path` is. `None` when the server
     /// does not say.
     pub(crate) fn space(&self, path: &Path, stop: Stop) -> Result<Option<u64>, Error> {
@@ -970,6 +997,101 @@ impl Files {
             }
         }
         Ok(new)
+    }
+}
+
+impl Opened {
+    /// The files that this one is of.
+    pub(crate) fn files(&self) -> &Files {
+        &self.files
+    }
+
+    /// Where the path led to when the file was opened.
+    pub(crate) fn real(&self) -> &Path {
+        &self.real
+    }
+
+    /// What the server says of the open file.
+    pub(crate) fn attributes(&self, stop: Stop) -> Result<Attributes, Error> {
+        self.files
+            .attributes(Request::Fstat(self.file.bytes()), stop)
+    }
+
+    /// What the server says of the open file, and then of what its path leads to
+    /// now. The two are of slightly different moments.
+    pub(crate) fn look(
+        &self,
+        stop: Stop,
+    ) -> Result<(Attributes, Result<Attributes, Error>), Error> {
+        let mut batch = self.files.batch();
+        batch.send(0, Request::Fstat(self.file.bytes()))?;
+        self.files.step(Step::LookAgain)?;
+        batch.send(1, Request::Stat(bytes(&self.path)))?;
+        let mut answers = [None, None];
+        while batch.open > 0 {
+            let (tag, answer) = batch.next(stop)?;
+            answers[own_tag(tag)] = Some(match answer {
+                Ok(Answer::Attributes(attributes)) => Ok(attributes),
+                Ok(_) => return Err(misfit()),
+                Err(refused) => Err(Error::from(refused)),
+            });
+        }
+        let [Some(open), Some(path)] = answers else {
+            return Err(misfit());
+        };
+        Ok((open?, path))
+    }
+
+    /// Read at most `length` bytes from `place` on, and then once more the
+    /// `before` bytes in front of them. Each comes out shorter where the file
+    /// ends, and the first one also where the server gives less at once.
+    pub(crate) fn read(
+        &self,
+        place: u64,
+        length: usize,
+        before: usize,
+        stop: Stop,
+    ) -> Result<(Vec<u8>, Vec<u8>), Error> {
+        self.files.step(Step::Read)?;
+        let most = self.files.offers()?.read as usize;
+        let mut pieces: Vec<_> = (0..length)
+            .step_by(most.max(1))
+            .take(AT_ONCE - 1)
+            .map(|at| (place + at as u64, most.min(length - at)))
+            .collect();
+        // The server reads them in this order.
+        if before > 0 {
+            pieces.push((place.saturating_sub(before as u64), before));
+        }
+        let mut batch = self.files.batch();
+        for (tag, (place, length)) in pieces.iter().enumerate() {
+            let length = u32::try_from(*length).unwrap_or(u32::MAX);
+            batch.send(tag as u64, Request::Read(self.file.bytes(), *place, length))?;
+        }
+        let mut answers = vec![Vec::new(); pieces.len()];
+        while batch.open > 0 {
+            let (tag, answer) = batch.next(stop)?;
+            answers[own_tag(tag)] = match answer {
+                Ok(Answer::Data(data)) => data,
+                Ok(_) => return Err(misfit()),
+                Err(refused) if refused.code == Refused::END => Vec::new(),
+                Err(refused) => return Err(refused.into()),
+            };
+        }
+        let witness = if before > 0 {
+            answers.pop().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut data = Vec::with_capacity(length);
+        for (answer, (_, length)) in answers.iter().zip(&pieces) {
+            data.extend_from_slice(answer);
+            // What comes after a gap is read the next time.
+            if answer.len() < *length {
+                break;
+            }
+        }
+        Ok((data, witness))
     }
 }
 
@@ -1074,6 +1196,7 @@ pub(crate) mod tests {
     use std::{
         ffi::OsStr,
         fs,
+        io::Write,
         os::unix::ffi::OsStringExt,
         os::unix::fs::{MetadataExt, PermissionsExt, symlink},
         thread,
@@ -1277,6 +1400,71 @@ pub(crate) mod tests {
         for size in [0, 99_999, 100_001, 200_000] {
             assert!(read_all(&files, &path, size).unwrap().is_none(), "{size}");
         }
+    }
+
+    /// C11: a file is read as it grows, and what is in front of the new text comes
+    /// once more. A file that was replaced or cut short is noticed.
+    #[test]
+    fn an_open_file_is_read_as_it_grows() {
+        let Some(remote) = Remote::new() else { return };
+        let files = remote.files();
+        let first = text(300_000);
+        let path = remote.write("app.log", &first);
+        symlink(&path, remote.path("link.log")).unwrap();
+        let open = files.open(&remote.path("link.log"), ON).unwrap();
+        assert_eq!(open.real(), path);
+        // More than one request can hold.
+        assert_eq!(
+            open.read(0, 1 << 20, 0, ON).unwrap(),
+            (first.clone(), Vec::new())
+        );
+        assert_eq!(
+            open.read(200_000, 50_000, 4096, ON).unwrap(),
+            (
+                first[200_000..250_000].to_vec(),
+                first[195_904..200_000].to_vec()
+            )
+        );
+        let mut file = fs::File::options().append(true).open(&path).unwrap();
+        file.write_all(b"more").unwrap();
+        let (now, there) = open.look(ON).unwrap();
+        assert_eq!(now.size, Some(300_004));
+        assert_eq!(there.unwrap(), now);
+        assert_eq!(
+            open.read(300_000, 4, 2, ON).unwrap(),
+            (b"more".to_vec(), first[299_998..].to_vec())
+        );
+        // Nothing is behind the end, and only a part around it.
+        assert_eq!(
+            open.read(300_004, 10, 0, ON).unwrap(),
+            (Vec::new(), Vec::new())
+        );
+        assert_eq!(open.read(300_002, 10, 0, ON).unwrap().0, b"re");
+        file.set_len(300_001).unwrap();
+        assert_eq!(
+            open.read(300_004, 0, 4, ON).unwrap(),
+            (Vec::new(), b"m".to_vec())
+        );
+
+        // The name goes to another file: the open one is still there.
+        fs::rename(&path, remote.path("app.log.1")).unwrap();
+        let (now, there) = open.look(ON).unwrap();
+        assert_eq!(now.size, Some(300_001));
+        assert!(matches!(there, Err(Error::NoSuchFile)), "{there:?}");
+        remote.write("app.log", b"new");
+        let (now, there) = open.look(ON).unwrap();
+        assert_eq!((now.size, there.unwrap().size), (Some(300_001), Some(3)));
+
+        // A pipe would hold up everybody.
+        let pipe = remote.path("pipe");
+        nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        for path in [&pipe, &remote.path("")] {
+            let error = files.open(path, ON).err().unwrap();
+            assert_eq!(error.to_string(), "Not a regular file");
+        }
+        files.cut();
+        assert!(matches!(open.look(ON), Err(Error::Gone)));
+        assert!(matches!(open.read(0, 1, 0, ON), Err(Error::Gone)));
     }
 
     #[test]

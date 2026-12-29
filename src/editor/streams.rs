@@ -18,6 +18,9 @@ pub(crate) struct StreamStatus {
     pub generations: u64,
     pub boundary: Option<&'static str>,
     pub phase: &'static str,
+    /// What stands in the place of the phase while the server of a followed file
+    /// is not connected.
+    pub away: Option<Arc<str>>,
     pub detail: Option<String>,
     pub stopped: bool,
     pub retry: bool,
@@ -28,6 +31,11 @@ pub(crate) struct StreamStatus {
 }
 
 impl StreamStatus {
+    /// What goes on with the source.
+    pub(crate) fn state(&self) -> &str {
+        self.away.as_deref().unwrap_or(self.phase)
+    }
+
     /// Why the source, or the latest check of a remote tab, failed.
     pub(super) fn failure(&self) -> Option<&str> {
         let last = self.poll.as_ref().and_then(|poll| poll.last.as_ref());
@@ -48,6 +56,7 @@ impl Default for StreamStatus {
             generations: 1,
             boundary: None,
             phase: "Opening stream",
+            away: None,
             detail: None,
             stopped: false,
             retry: false,
@@ -366,15 +375,16 @@ impl Coordinator {
         let path = match &source {
             Source::Stdin(_) | Source::Remote(_) => None,
             Source::Follow(path) => Some(absolute(&self.launch_directory, path)),
+            Source::FollowOnServer(_, path) => Some(path.clone()),
             Source::Check(_) | Source::Cached(_) => return Err(Error::InvalidRange),
         };
         let remote = match &source {
             Source::Remote(request) => Some((request.url.clone(), request.env_proxy)),
             _ => None,
         };
-        let source = match path.as_ref() {
-            Some(path) => Source::Follow(path.clone()),
-            None => source,
+        let source = match (source, &path) {
+            (Source::Follow(_), Some(path)) => Source::Follow(path.clone()),
+            (source, _) => source,
         };
         let id = self.admit_tab(path.clone())?;
         let kind = if let Some((url, _)) = &remote {
@@ -560,6 +570,7 @@ impl Coordinator {
                 downloaded = matches!(phase, Phase::Downloaded);
                 let status = state.screen.stream.as_mut().unwrap();
                 status.detail = None;
+                status.away = None;
                 match phase {
                     Phase::Reading(warning) => {
                         status.phase = if status.remote.is_some() {
@@ -572,6 +583,10 @@ impl Coordinator {
                     Phase::Waiting(warning) => {
                         status.phase = "Waiting for more";
                         status.detail = warning;
+                    }
+                    Phase::Away(text) => {
+                        status.phase = "Waiting for more";
+                        status.away = Some(text.into());
                     }
                     Phase::Finishing => status.phase = "Finishing stdin",
                     Phase::Downloaded => {
@@ -882,12 +897,13 @@ impl TabState {
             } else {
                 "Paused"
             };
-            let mut message = if status.phase == "Receiving" {
+            let mut message = if status.state() == "Receiving" {
                 format!("{view} | {} bytes · read-only", status.retained)
             } else {
                 format!(
                     "{view} | {} · {} bytes · read-only",
-                    status.phase, status.retained
+                    status.state(),
+                    status.retained
                 )
             };
             if let Some(detail) = &status.detail {
