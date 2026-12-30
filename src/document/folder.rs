@@ -76,6 +76,12 @@ impl Folder {
         Ok(is_new)
     }
 
+    /// Some of the files are those of a folder with this doubt. What the disk says
+    /// about one of them in either folder counts for both.
+    pub(crate) fn share_doubt(&mut self, doubt: &Doubt) {
+        self.doubt = doubt.clone();
+    }
+
     /// Whether the disk may lack something of these files.
     pub(crate) fn doubt(&self) -> &Doubt {
         &self.doubt

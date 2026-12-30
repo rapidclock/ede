@@ -47,6 +47,24 @@ pub(super) struct Source {
     pub(super) doubt: Doubt,
 }
 impl Source {
+    /// Whether `bytes`, which were read from this page of the text, are what was
+    /// written there, as far as that can be told when the disk may have lost some of
+    /// it: the lines were counted before the disk was asked.
+    pub(super) fn check_lines(&self, page: u64, bytes: &[u8]) -> Result<(), Error> {
+        if !self.doubt.is_there() {
+            return Ok(());
+        }
+        let after = if bytes.len() == self.limits.text_page_bytes {
+            self.index.prefix(page + 1, self.length)?
+        } else {
+            self.index.total()
+        };
+        let lines = memchr::memchr_iter(b'\n', bytes).count() as u64;
+        match self.index.prefix(page, self.length)?.checked_add(lines) {
+            Some(lines) if lines == after => Ok(()),
+            _ => Err(Error::CorruptStorage),
+        }
+    }
     /// New source; all file handles remain open for the lifetime of its generation.
     pub(super) fn new(
         file: File,
@@ -410,8 +428,13 @@ impl Store {
         let _permit = resources
             .buffers
             .acquire(options.limits.text_page_bytes * 2)?;
-        let original = Original::Copy(reader.source.file.try_clone()?);
-        let (mut fresh, cloned) = Self::empty(options, resources, Some(original))?;
+        // A clone has what the disk has. Of doubtful files that is not all.
+        let is_doubtful = reader.source.doubt.is_there();
+        let original = match is_doubtful {
+            true => None,
+            false => Some(Original::Copy(reader.source.file.try_clone()?)),
+        };
+        let (mut fresh, cloned) = Self::empty(options, resources, original)?;
         fresh.source.uncached = true;
         fresh
             .source
@@ -425,6 +448,8 @@ impl Store {
             cancel.check()?;
             let count = (reader.source.length - offset).min(bytes.len() as u64) as usize;
             reader.source.read(offset, &mut bytes[..count])?;
+            let block = offset / options.limits.text_page_bytes as u64;
+            reader.source.check_lines(block, &bytes[..count])?;
             fresh.source.append(&bytes[..count], cloned)?;
             offset += count as u64;
             progress(offset, reader.source.length);

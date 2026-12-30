@@ -581,7 +581,17 @@ impl Document {
                 resolved,
                 version,
                 fetched,
-            } => match find(&bytes, &text, &mut base, cut, cancel) {
+            } => match find(&bytes, &text, &mut base, cut, cancel).and_then(|known| {
+                // The edits end with that, and ede can have been killed before the
+                // disk had the file.
+                if known == Known::Text && fetched.is_none() {
+                    if let Some(faults) = &options.faults {
+                        faults.check(super::IoPoint::DirectorySync)?;
+                    }
+                    platform::confirm(&bytes, &resolved)?;
+                }
+                Ok(known)
+            }) {
                 Ok(Known::Text) => {
                     let document = match fetched {
                         Some(file) => {
@@ -686,6 +696,7 @@ impl OpenKept {
 }
 
 /// Which text of the kept edits a file has.
+#[derive(Eq, PartialEq)]
 enum Known {
     /// The edited one.
     Text,

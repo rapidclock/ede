@@ -50,8 +50,10 @@ const MAGIC: &[u8; 8] = b"EDEBACK1";
 /// What each note begins with.
 const MARK: [u8; 4] = *b"\x1e\x02ed";
 /// The mark, the length and the check.
-const FRAME_BYTES: usize = 12;
+const FRAME_BYTES: usize = 16;
 const MAX_NOTE_BYTES: usize = 1 << 20;
+/// What a disk writes as a whole.
+const SECTOR_BYTES: usize = 512;
 /// The list is written anew when it is longer than this and most of it is old.
 const LONG_BYTES: u64 = 1 << 20;
 
@@ -141,9 +143,11 @@ impl Note {
             return Err(invalid("A note about unsaved edits is too long"));
         }
         bytes[..4].copy_from_slice(&MARK);
-        bytes[4..8].copy_from_slice(&(length as u32).to_le_bytes());
+        let length = length as u32;
+        bytes[4..8].copy_from_slice(&length.to_le_bytes());
+        bytes[8..12].copy_from_slice(&(!length).to_le_bytes());
         let check = check(&bytes);
-        bytes[8..12].copy_from_slice(&check.to_le_bytes());
+        bytes[12..16].copy_from_slice(&check.to_le_bytes());
         Ok(bytes)
     }
 
@@ -183,26 +187,56 @@ impl Note {
 
     /// The note at the start of `bytes` and its length, if there is a whole one.
     fn first(bytes: &[u8]) -> Option<(Self, usize)> {
-        if !bytes.starts_with(&MARK) {
-            return None;
-        }
-        let number = |at: usize| {
-            let bytes = bytes.get(at..at + 4)?;
-            Some(u32::from_le_bytes(bytes.try_into().ok()?))
-        };
-        let end = usize::try_from(number(4)?).ok()?.checked_add(FRAME_BYTES)?;
+        let end = frame(bytes)??;
         let bytes = bytes.get(..end)?;
-        if number(8)? != check(bytes) {
+        if number(bytes, 12)? != check(bytes) {
             return None;
         }
         Some((Self::decode(&bytes[FRAME_BYTES..]).ok()?, end))
     }
 }
 
+fn number(bytes: &[u8], at: usize) -> Option<u32> {
+    let bytes = bytes.get(at..at + 4)?;
+    Some(u32::from_le_bytes(bytes.try_into().ok()?))
+}
+
+/// The length of the note that begins here, with its frame. The outer `None` stands
+/// for a frame that is cut off, the inner one for something else than a frame.
+fn frame(bytes: &[u8]) -> Option<Option<usize>> {
+    let mark = &MARK[..bytes.len().min(MARK.len())];
+    if !bytes.starts_with(mark) {
+        return Some(None);
+    }
+    let length = number(bytes, 4)?;
+    let is_length = number(bytes, 8)? == !length && length as usize <= MAX_NOTE_BYTES;
+    Some(is_length.then_some(length as usize + FRAME_BYTES))
+}
+
+/// Whether nothing but a note that was still being written begins at `at`, the end of
+/// what can be read. Then it was never confirmed, and nobody misses it.
+///
+/// Its end is not there, or the disk has the length of the file already but not all
+/// that belongs there: that reads as zeros, from the note or a sector of the disk on.
+/// Everything else was damaged after it had been written.
+fn was_being_written(bytes: &[u8], at: usize) -> bool {
+    let written = bytes.len() - bytes.iter().rev().take_while(|byte| **byte == 0).count();
+    let end = match written <= at {
+        true => at,
+        false => written.next_multiple_of(SECTOR_BYTES).min(bytes.len()),
+    };
+    let rest = &bytes[at..end];
+    match frame(rest) {
+        None => true,
+        Some(None) => false,
+        Some(Some(end)) => rest.len() < end,
+    }
+}
+
 /// The CRC-32 of a framed note, but for the four bytes that have it.
 fn check(note: &[u8]) -> u32 {
     let mut check = Check::default();
-    check.add(&note[..8]);
+    check.add(&note[..12]);
     check.add(&note[FRAME_BYTES..]);
     check.value()
 }
@@ -252,12 +286,14 @@ impl Found {
         let mut at = if is_ours { MAGIC.len() } else { 0 };
         while at < bytes.len() {
             let Some((note, length)) = Note::first(&bytes[at..]) else {
-                // Go on where the next whole one begins. Without any, this is the
-                // one that was being written.
+                // Go on where the next whole one begins.
                 let marks = memchr::memmem::find_iter(&bytes[at + 1..], &MARK);
                 let mut starts = marks.map(|place| at + 1 + place);
                 let next = starts.find(|start| Note::first(&bytes[*start..]).is_some());
-                let Some(next) = next else { break };
+                let Some(next) = next else {
+                    notes.is_damaged |= !was_being_written(&bytes, at);
+                    break;
+                };
                 notes.is_damaged = true;
                 at = next;
                 continue;
@@ -355,7 +391,10 @@ impl List {
                 Ok(())
             })
             .collect();
-        if is_new && let Err(error) = self.sync_names(folders) {
+        let done = folders.iter().zip(&results);
+        let done = done.filter(|(_, result)| result.is_ok());
+        let done: Vec<_> = done.map(|(folder, _)| &**folder).collect();
+        if is_new && let Err(error) = self.sync_names(&done) {
             for result in results.iter_mut().filter(|result| result.is_ok()) {
                 *result = Err(io::Error::new(error.kind(), error.to_string()));
             }
@@ -364,7 +403,7 @@ impl List {
     }
 
     /// The same for the names of new folders.
-    fn sync_names(&self, folders: &[Arc<Folder>]) -> io::Result<()> {
+    fn sync_names(&self, folders: &[&Folder]) -> io::Result<()> {
         let parents: HashSet<_> = folders
             .iter()
             .filter(|folder| !folder.is_named())
@@ -415,11 +454,15 @@ impl List {
             folder: None,
         });
         let notes: Vec<_> = notes.collect();
-        if inner.is_over || notes.is_empty() {
+        if inner.is_over || notes.is_empty() && inner.doubtful.is_empty() {
             inner.is_over = true;
             return Ok(());
         }
-        let freed = inner.add(self, notes)?;
+        // What may be in the file although it failed has ended too.
+        let freed = match notes.is_empty() {
+            true => inner.write_anew(self)?,
+            false => inner.add(self, notes)?,
+        };
         inner.is_over = true;
         drop(inner);
         drop(freed);
@@ -573,6 +616,14 @@ impl Inner {
             let _ = self.write(list, &BTreeMap::new());
         }
         Ok(freed)
+    }
+
+    /// Write only what counts, so that nothing is in the file of which nobody knows.
+    /// Answers with the folders that only that could name.
+    fn write_anew(&mut self, list: &List) -> io::Result<Vec<Arc<Folder>>> {
+        self.file = None;
+        self.write(list, &BTreeMap::new())?;
+        Ok(std::mem::take(&mut self.doubtful))
     }
 
     fn append(&mut self, list: &List, mut file: File, new: &BTreeMap<Id, Last>) -> io::Result<()> {
@@ -877,26 +928,33 @@ mod tests {
         work.add(entry(2, "b"), None).unwrap();
         let path = work.list().path();
         let start = fs::metadata(&path).unwrap().len() as usize;
-        work.add(entry(1, "c"), None).unwrap();
+        let long = entry(1, &"c".repeat(2 * SECTOR_BYTES));
+        work.add(long.clone(), None).unwrap();
         let whole = fs::read(&path).unwrap();
-        let expected = [entry(1, "a"), entry(2, "b")];
+        let is_left_out = |bytes: &[u8], what: &str, end: usize| {
+            fs::write(&path, bytes).unwrap();
+            let notes = work.notes();
+            assert_eq!(notes.newest, [entry(1, "a"), entry(2, "b")], "{what} {end}");
+            assert!(!notes.is_damaged, "{what} {end}");
+        };
+        let mut sectors = 0;
         for end in start..whole.len() {
-            fs::write(&path, &whole[..end]).unwrap();
-            assert_eq!(work.newest(), expected, "{end}");
+            is_left_out(&whole[..end], "cut", end);
             // The disk can have the length and not the bytes.
-            let mut zeros = whole[..end].to_vec();
-            zeros.resize(whole.len(), 0);
-            if zeros == whole {
-                break;
+            if end == start || end.is_multiple_of(SECTOR_BYTES) {
+                let mut zeros = whole[..end].to_vec();
+                zeros.resize(whole.len(), 0);
+                is_left_out(&zeros, "zeros", end);
+                sectors += 1;
             }
-            fs::write(&path, zeros).unwrap();
-            assert_eq!(work.newest(), expected, "{end}");
         }
+        assert!(sectors > 2);
         fs::write(&path, &whole).unwrap();
-        assert_eq!(work.newest(), [entry(2, "b"), entry(1, "c")]);
+        assert_eq!(work.newest(), [entry(2, "b"), long]);
     }
 
-    /// C15: a note with a changed byte is left out, and only that one.
+    /// C15: a note with a changed byte is left out, and only that one. That it is the
+    /// last one makes no difference: it had been written.
     #[test]
     fn a_damaged_note_does_not_take_the_others_with_it() {
         let work = Work::new();
@@ -907,13 +965,14 @@ mod tests {
         let end = fs::metadata(&path).unwrap().len() as usize;
         work.add(entry(3, "c"), None).unwrap();
         let whole = fs::read(&path).unwrap();
-        for at in start..end {
+        for at in start..whole.len() {
             let mut bytes = whole.clone();
             bytes[at] ^= 0x10;
             fs::write(&path, &bytes).unwrap();
             let notes = work.notes();
             assert!(notes.is_damaged, "{at}");
-            assert_eq!(notes.newest, [entry(1, "a"), entry(3, "c")], "{at}");
+            let other = if at < end { entry(3, "c") } else { entry(2, "b") };
+            assert_eq!(notes.newest, [entry(1, "a"), other], "{at}");
         }
         // The start of the file too.
         let mut bytes = whole.clone();
@@ -1024,6 +1083,35 @@ mod tests {
         assert!(work.folders().is_empty());
     }
 
+    /// C4: a note that failed can be in the file nevertheless. What it says has ended
+    /// at Quit like everything else.
+    #[test]
+    fn quit_ends_what_may_be_in_the_list() {
+        for point in [
+            IoPoint::BackupWrite,
+            IoPoint::BackupSync,
+            IoPoint::BackupNames,
+        ] {
+            for has_other in [false, true] {
+                let (work, faults) = Work::failing(point);
+                let a = work.folder("a");
+                if has_other {
+                    work.add(ended(2, &[]), None).unwrap();
+                }
+                // The names are only waited for with a new list.
+                let fails = !(has_other && matches!(point, IoPoint::BackupNames));
+                faults.1.store(1, Ordering::Release);
+                assert_eq!(work.add(entry(1, "a"), Some(&a)).is_err(), fails);
+                faults.1.store(0, Ordering::Release);
+                drop(a);
+                work.list().end_all(HashMap::new()).unwrap();
+                let is_entry = |note: &Note| matches!(note, Note::Entry(_));
+                assert!(!work.newest().iter().any(is_entry), "{point:?}");
+                assert!(work.folders().is_empty(), "{point:?}");
+            }
+        }
+    }
+
     /// A list of which most is old is written anew.
     #[test]
     fn a_long_list_is_written_anew() {
@@ -1069,7 +1157,11 @@ mod tests {
             results.map(|result| result.is_ok()).collect::<Vec<_>>()
         };
         assert_eq!(is_done(&folders), [false, true, true]);
+        // Nobody has waited for the names in the first one.
+        let is_named = |folder: &Arc<Folder>| folder.is_named();
+        assert_eq!(folders.each_ref().map(is_named), [false, true, true]);
         assert_eq!(is_done(&folders), [true, true, true]);
+        assert_eq!(folders.each_ref().map(is_named), [true; 3]);
         folders[1].doubt().note(Err::<(), _>(())).unwrap_err();
         assert_eq!(is_done(&folders), [true, false, true]);
         fs::remove_file(folders[2].path().join("tree")).unwrap();

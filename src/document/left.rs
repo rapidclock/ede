@@ -459,6 +459,7 @@ mod tests {
         Completion, FaultInjector, IoPoint, KeptTexts, OpenKept, Request, Response, Restored,
         SaveOutcome, SaveTarget, StorageService, TextRange,
         sleep::tests::{all, insert, options, text},
+        source::Store,
     };
     use std::{
         io::Write,
@@ -812,6 +813,39 @@ mod tests {
         let failed = document.back_up(&Cancellation::default());
         assert!(matches!(failed, Err(Error::CorruptStorage)), "{failed:?}");
         assert!(document.unsaved().unwrap().unwrap().is_doubtful);
+        // Nor by who makes new files for another reason.
+        let reader = document.store.lock().unwrap().reader().unwrap();
+        let cancel = Cancellation::default();
+        let failed = Store::fork(&reader, &work.options, &cancel, |_, _| {});
+        assert!(matches!(failed, Err(Error::CorruptStorage)));
+    }
+
+    /// C16: a compaction gives the text file a second name in the new folder. When the
+    /// disk refuses the file afterwards in the old one, the new one has the same file.
+    #[test]
+    fn a_refused_file_counts_in_both_folders() {
+        for fails_in_the_old_one in [true, false] {
+            let work = Work::new();
+            let mut document = work.open(TEXTS[3]);
+            insert(&mut document, 0, "new\n");
+            let before = back_up(&mut document);
+            insert(&mut document, 0, "newer\n");
+            document.compact(&Cancellation::default()).unwrap();
+            let ino = |folder: &Path| fs::metadata(folder.join(TEXT)).unwrap().ino();
+            let now = document.store.lock().unwrap().directory.clone();
+            assert_ne!(now.path(), before.folder.path());
+            assert_eq!(ino(now.path()), ino(before.folder.path()));
+            let of_which = if fails_in_the_old_one { &before.folder } else { &now };
+            of_which.doubt().note(Err::<(), _>(())).unwrap_err();
+            assert!(now.doubt().is_there() && before.folder.doubt().is_there());
+            assert!(document.unsaved().unwrap().unwrap().is_doubtful);
+
+            let after = back_up(&mut document);
+            assert!(!after.of.is_doubtful);
+            assert_ne!(ino(after.folder.path()), ino(before.folder.path()));
+            let expected = (TEXTS[3].to_owned(), text(&document), None);
+            assert_eq!(work.read(&after.texts), expected);
+        }
     }
 
     /// A document whose files were moved away gets others before it is backed up.
@@ -827,6 +861,28 @@ mod tests {
             let expected = (TEXTS[3].to_owned(), text(&document), None);
             assert_eq!(work.read(&backup.texts), expected, "{name}");
         }
+    }
+
+    /// C6: ede was killed right after a save had replaced the file. The edits do not end
+    /// before the disk has that: the computer can still go back to the old file.
+    #[test]
+    fn a_save_counts_once_the_disk_has_it() {
+        let faults = Fails::at(IoPoint::DirectorySync);
+        let work = Work::with(|options| options.faults = Some(faults.clone()));
+        let mut document = work.open(TEXTS[3]);
+        insert(&mut document, 0, "new ");
+        let backup = back_up(&mut document);
+        std::mem::forget(backup.folder.clone());
+        let expected = text(&document);
+        drop(document);
+        work.write(&expected);
+        faults.set(true);
+        let (document, restored) = work.restore(&backup).unwrap();
+        assert!(matches!(restored, Restored::Unclear(_)), "{restored:?}");
+        assert!(document.is_dirty());
+        assert_eq!(text(&document), expected);
+        faults.set(false);
+        assert_eq!(work.restore(&backup).unwrap().1, Restored::AlreadyThere);
     }
 
     /// C6: from the start of a save until it is known what became of it, a backup

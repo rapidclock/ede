@@ -96,7 +96,12 @@ impl Document {
         let text = if keep_text {
             fresh.source = old.source.reader()?;
             fresh.source.dirty_bytes = old.source.dirty_bytes;
-            fresh.source.doubt = fresh.directory.doubt().clone();
+            // A wait for the disk can fail in the old folder from now on, and says
+            // nothing in this one then.
+            fresh.source.doubt = old.source.doubt.clone();
+            Arc::get_mut(&mut fresh.directory)
+                .ok_or(Error::CorruptStorage)?
+                .share_doubt(&old.source.doubt);
             None
         } else {
             let mapping = tempfile::tempfile_in(fresh.directory.path())?;
@@ -231,19 +236,7 @@ fn pack_text(
         let count = (old.source.len() - start).min(page) as usize;
         buffer.fill(0);
         old.source.read(start, &mut buffer[..count])?;
-        if old.source.doubt.is_there() {
-            // The lines were counted before the disk was asked.
-            let index = &old.source.index;
-            let after = if count as u64 == page {
-                index.prefix(block + 1, old.source.len())?
-            } else {
-                index.total()
-            };
-            let lines = memchr::memchr_iter(b'\n', &buffer[..count]).count() as u64;
-            if index.prefix(block, old.source.len())?.checked_add(lines) != Some(after) {
-                return Err(Error::CorruptStorage);
-            }
-        }
+        old.source.check_lines(block, &buffer[..count])?;
         let offset = fresh
             .source
             .len()

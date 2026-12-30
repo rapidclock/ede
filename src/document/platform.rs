@@ -102,6 +102,13 @@ pub(super) fn pass_to_disk(file: &File) -> io::Result<()> {
     file.sync_data()
 }
 
+/// Wait until the disk has this file, and that it is the one at `path`.
+pub(super) fn confirm(file: &File, path: &Path) -> io::Result<()> {
+    file.sync_all()?;
+    let parent = path.parent().unwrap_or(Path::new("/"));
+    File::open(parent)?.sync_all()
+}
+
 /// Copy a captured immutable prefix without holding an owner or shared cache
 /// lock, and tell what of it the disk may not have yet.
 pub(super) fn copy_prefix(
