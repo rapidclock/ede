@@ -278,9 +278,11 @@ fn a_discard_that_ends_at_kept_edits_leaves_the_file_to_save_all() {
     assert_eq!(window.hear(Action::Guard(after)), Heard::Question(None));
     window.inbox.try_iter().for_each(drop);
     window.act(Action::Discard(after, None));
-    let mut events = window.inbox.try_iter();
-    assert!(events.any(|event| matches!(event, Event::KeptGuard(..))));
-    drop(events);
+    let asks = window
+        .inbox
+        .try_iter()
+        .any(|event| matches!(event, Event::KeptGuard(..)));
+    assert!(asks);
     window.act(Action::CancelGuard);
     window.come_back(&setup);
     let report = window.report();
