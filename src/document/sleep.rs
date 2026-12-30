@@ -62,6 +62,7 @@ pub(super) struct Sleeping {
     /// What a save wrote of which nobody knows whether it arrived. No save of a
     /// document that sleeps waits.
     writing: Option<Kept>,
+    came_back: Option<u64>,
     attention: bool,
     mark: Option<Box<Mark>>,
     id: DocumentId,
@@ -123,6 +124,7 @@ impl Document {
             current: self.current,
             baseline: self.baseline,
             writing: self.kept.writing,
+            came_back: self.kept.came_back,
             attention: self.attention,
             mark: self.mark,
             id: self.id,
@@ -184,6 +186,7 @@ impl Sleeping {
             current: self.current,
             baseline: self.baseline.as_ref(),
             writing: self.writing.map(|(_, state)| state),
+            came_back: self.came_back,
             attention: self.attention,
             source: self.source,
             tree: self.tree,
@@ -244,6 +247,7 @@ impl Sleeping {
             kept: SaveTexts {
                 waiting: Vec::new(),
                 writing: self.writing,
+                came_back: self.came_back,
             },
             attention: self.attention,
             mark: self.mark,

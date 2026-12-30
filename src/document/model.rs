@@ -121,6 +121,8 @@ pub(super) struct SaveTexts {
     /// What the latest save of the document's own file writes, until it is known
     /// what became of that.
     pub(super) writing: Option<Kept>,
+    /// Which text came back from kept edits (see [`State::identity`]).
+    pub(super) came_back: Option<u64>,
 }
 impl SaveTexts {
     pub(super) fn iter(&self) -> impl Iterator<Item = &Kept> {

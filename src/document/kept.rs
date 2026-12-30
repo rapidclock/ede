@@ -639,6 +639,7 @@ impl Document {
         let all = TextRange::new(0, document.current.root.entry.bytes)?;
         transaction.replace(all, &mut text.read_plain(), cancel)?;
         document.apply_staged(transaction, cancel)?;
+        document.kept.came_back = Some(document.current.identity);
         document.leave(cancel)?;
         Ok((document, restored))
     }

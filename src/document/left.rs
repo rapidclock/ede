@@ -76,6 +76,8 @@ pub struct Unsaved {
     /// Which working files it has.
     files: u64,
     noted: Noted,
+    /// The text is the one that came back from kept edits.
+    pub(crate) is_as_kept: bool,
     /// The disk may lack something of these files, so no backup in them counts.
     pub(crate) is_doubtful: bool,
 }
@@ -96,6 +98,7 @@ pub(super) struct Edits<'a> {
     pub(super) baseline: Option<&'a Baseline>,
     /// What a save writes, or has written without an answer.
     pub(super) writing: Option<State>,
+    pub(super) came_back: Option<u64>,
     pub(super) attention: bool,
     pub(super) source: ClosedSource,
     pub(super) tree: ClosedTree,
@@ -113,6 +116,7 @@ impl Edits<'_> {
             writing: self.cut().map(|state| state.identity),
             files: self.source.generation.0,
             noted: Noted::of(baseline),
+            is_as_kept: self.came_back == Some(self.current.identity),
             is_doubtful: self.folder.doubt().is_there(),
         })
     }
@@ -209,6 +213,7 @@ impl Document {
             current: self.current,
             baseline: self.baseline.as_ref(),
             writing: self.kept.writing.map(|(_, state)| state),
+            came_back: self.kept.came_back,
             attention: self.attention,
             source: store.source.closed(),
             tree: store.tree.closed(),
@@ -722,6 +727,34 @@ mod tests {
         assert_eq!(asleep.noted, awake.noted);
         let expected = (TEXTS[3].to_owned(), edited, None);
         assert_eq!(work.read(&asleep.texts), expected);
+    }
+
+    /// The owner of kept edits can tell whether the text is still exactly theirs,
+    /// also after a sleep.
+    #[test]
+    fn kept_edits_are_known_until_they_are_edited() {
+        let work = Work::new();
+        let mut document = work.open(TEXTS[3]);
+        insert(&mut document, 0, "new ");
+        let backup = back_up(&mut document);
+        assert!(!backup.of.is_as_kept);
+        drop(document);
+        let is_as_kept = |document: &Document| document.unsaved().unwrap().unwrap().is_as_kept;
+
+        let (document, restored) = work.restore(&backup).unwrap();
+        assert_eq!(restored, Restored::Unchanged);
+        assert!(is_as_kept(&document));
+        let mut document = asleep_and_awake(document, &work);
+        assert!(is_as_kept(&document));
+        document.compact(&Cancellation::default()).unwrap();
+        assert!(is_as_kept(&document));
+        insert(&mut document, 0, "more ");
+        assert!(!is_as_kept(&document));
+        document.undo(document.revision()).unwrap();
+        assert!(is_as_kept(&document));
+        // Without these edits it is the file, which never is.
+        document.undo(document.revision()).unwrap();
+        assert!(document.unsaved().unwrap().is_none());
     }
 
     /// C16: after a failed wait for the disk nothing in these files counts. The
