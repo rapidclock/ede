@@ -1171,6 +1171,8 @@ mod tests {
         work.here = Some(work.open());
         assert_eq!(work.kept(), None);
         assert_eq!(work.here().recovered(), None);
+        // What this start cleans up goes on a thread of its own.
+        thread::sleep(Duration::from_millis(100));
         assert_eq!(work.folders(), ["ede-2", "ede-3"]);
         assert!(directory.join("backup.damaged").exists());
         assert_eq!(fs::read(&path).unwrap(), bytes);

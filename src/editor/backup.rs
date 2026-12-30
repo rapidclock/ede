@@ -440,7 +440,7 @@ impl Coordinator {
     /// The unsaved edits of tab `id` as the list has them, with their working files.
     /// `None` when these are lost, and an error when they can not be opened for the
     /// moment.
-    pub(super) fn from_backup(&self, id: TabId) -> io::Result<Option<(Entry, OpenLeft)>> {
+    pub(super) fn backup_of(&self, id: TabId) -> io::Result<Option<(Entry, OpenLeft)>> {
         let Some(shared) = &self.shared else {
             return Ok(None);
         };

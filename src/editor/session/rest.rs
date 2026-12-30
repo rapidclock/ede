@@ -393,7 +393,7 @@ impl Coordinator {
         let state = self.state_mut(id);
         let is_modified = state.as_ref().is_some_and(|state| state.screen.modified);
         let own = state.map(|state| std::mem::take(&mut state.own_kept));
-        let has_backup = is_modified && !matches!(self.from_backup(id), Ok(None));
+        let has_backup = is_modified && !matches!(self.backup_of(id), Ok(None));
         self.give_up_document(id);
         if has_backup && let Some(state) = self.state_mut(id) {
             state.is_in_backup = true;

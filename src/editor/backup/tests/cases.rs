@@ -103,6 +103,38 @@ fn a_crash_during_save_as_is_no_change_by_others() {
     }
 }
 
+/// C6: the same when the tab has its new file already and the backup does not know that
+/// yet. ede knows its own text in it.
+#[test]
+fn a_crash_right_after_save_as_is_no_change_by_others() {
+    for edited_before in [false, true] {
+        let place = Place::new();
+        let mut window = seldom(&place, edited_before);
+        window.act(Action::Insert("own ".into()));
+        window.files.hold(IoPoint::Verify);
+        window.inbox.try_iter().for_each(drop);
+        window.act(Action::Save(Some(place.path("b.txt"))));
+        window.until("no save", |window| window.files.is_held());
+        window.act(Action::Insert("more ".into()));
+        window.back_up();
+        window.profile.fail(IoPoint::BackupWrite);
+        window.files.release();
+        assert_eq!(window.saved(), SaveResult::Saved);
+        assert_eq!(window.labels(), ["b.txt"]);
+        window.kill();
+        assert_eq!(place.read("b.txt"), "my own file\n");
+        let mut window = place.start(&["b.txt"]);
+        assert_eq!(window.text("b.txt"), "my own more file\n");
+        assert_eq!(
+            window.message(),
+            "Restored your unsaved edits to b.txt",
+            "{edited_before}"
+        );
+        assert_eq!(window.save(), SaveResult::Saved);
+        assert_eq!(place.read("b.txt"), "my own more file\n");
+    }
+}
+
 /// C6: a save writes other text while Undo leads back to the restored edits. That these
 /// are on the row does not say what is in the file.
 #[test]
@@ -452,7 +484,7 @@ fn edits_of_a_refused_close_are_backed_up_at_once() {
         window.profile.fail(None);
         let tab = window.tab("a.txt");
         window.until("no backup", |window| {
-            window.local.from_backup(tab).unwrap().is_some()
+            window.local.backup_of(tab).unwrap().is_some()
         });
         window.kill();
         assert_eq!(place.after_start("a.txt"), unsaved("my file\n"));
