@@ -337,11 +337,18 @@ impl Coordinator {
     /// A quit or close is over, or another one begins: no Save All goes on with it.
     /// One that its question has started ends.
     pub(super) fn drop_save_all_guards(&mut self) {
-        self.keep_all = None;
         for run in &mut self.save_all {
             if run.guard.take().is_some() && run.is_for_guard {
                 run.is_stopping = true;
             }
+        }
+    }
+
+    /// ede is about to end: no tab gets a turn any more. What is not saved by now has
+    /// been decided on, or is in the profile.
+    pub(super) fn end_save_all(&mut self) {
+        for run in &mut self.save_all {
+            run.is_stopping = true;
         }
     }
 
@@ -594,16 +601,15 @@ impl Coordinator {
             return Ok(Some(Outcome::Nothing));
         }
         // Its kept edits are in its text once it has loaded.
-        let has_loaded = std::mem::replace(&mut turn.loads, true);
+        if !std::mem::replace(&mut turn.loads, true) {
+            self.need(id)?;
+            return Ok(None);
+        }
         if self.settling(id) {
             return Ok(None);
         }
-        let state = self.state(id).ok_or(Error::Closed)?;
-        if has_loaded || state.open_failed {
-            return Ok(Some(Outcome::Left(state.screen.message.clone())));
-        }
-        self.need(id)?;
-        Ok(None)
+        let message = self.state(id).map(|state| state.screen.message.clone());
+        Ok(Some(Outcome::Left(message.unwrap_or_default())))
     }
 
     /// Nobody waits for a server that is away in order to quit or to close a
@@ -716,4 +722,4 @@ enum Outcome {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

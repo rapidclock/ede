@@ -227,6 +227,7 @@ impl Coordinator {
         match self.store_edits(after, id, sequence) {
             Ok(mut keeping) => {
                 keeping.waited = self.take_waiting_saves(id);
+                self.leave_out_of_save_all(id);
                 self.keeping = Some(keeping);
             }
             Err(error) => {
@@ -309,7 +310,6 @@ impl Coordinator {
                     }
                 }
                 self.quit_decided.insert(id);
-                self.leave_out_of_save_all(id);
                 self.event(Event::Proceed(sequence, after));
             }
             Err(error) => {

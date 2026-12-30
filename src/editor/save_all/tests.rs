@@ -15,6 +15,8 @@ use crate::{
 };
 use std::{fs, os::unix::fs::MetadataExt, sync::mpsc::Receiver};
 
+mod random;
+
 /// A window on a profile, and a folder with files for it.
 struct Desk {
     local: Coordinator,
@@ -231,7 +233,7 @@ enum Asked {
     LetGo,
 }
 
-fn labels(rows: &[NotSaved]) -> Vec<String> {
+pub(in crate::editor) fn labels(rows: &[NotSaved]) -> Vec<String> {
     let row = |row: &NotSaved| format!("{}: {}", row.label, row.reason);
     rows.iter().map(row).collect()
 }

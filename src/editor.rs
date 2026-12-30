@@ -2960,12 +2960,14 @@ impl Coordinator {
                 self.stream_guard = None;
                 self.waiting_guard = None;
                 self.drop_save_all_guards();
+                self.keep_all = None;
                 self.stop_keeping();
                 self.cancel_shared_quit();
                 self.capture_shared_close(None)?;
                 self.cancel_retained_close()?;
             }
             Action::FinishQuit => {
+                self.end_save_all();
                 if self.shared.is_some() {
                     self.begin_shared_quit(self.active_sequence);
                 } else if self.retention.is_some() {

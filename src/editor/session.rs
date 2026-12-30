@@ -2722,6 +2722,9 @@ impl Coordinator {
         self.stop_keeping();
         self.stream_guard = None;
         self.close_beside = None;
+        if !matches!(after, After::QuitTab(_)) {
+            self.keep_all = None;
+        }
         if after == After::Quit {
             self.quit_decided.clear();
         }
