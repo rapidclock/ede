@@ -100,6 +100,12 @@ pub(super) fn restored_message(outcome: &Restored, name: &str, server: Option<&s
     }
 }
 
+/// The first sentence of that when the edits are back.
+pub(super) fn restored_alone(name: &str, server: Option<&Server>) -> String {
+    let server = server.map(|server| safe(&server.name));
+    restored_message(&Restored::Unchanged, name, server.as_deref())
+}
+
 fn recovered_message(outcome: &Restored, name: &str) -> String {
     let done = format!("Restored your unsaved edits to {name}");
     match outcome {
@@ -694,7 +700,7 @@ impl Coordinator {
         let label = tab.label.clone();
         let mut text = restored_message(outcome, &label, server.as_deref());
         // The others that came back with it are named in the same sentence.
-        let alone = restored_message(&Restored::Unchanged, &label, server.as_deref());
+        let alone = restored_alone(&label, tab.server.as_deref());
         match text.strip_prefix(&alone).map(str::to_owned) {
             Some(rest) => {
                 if let Some(all) = self.restored_with_others(id, &label) {

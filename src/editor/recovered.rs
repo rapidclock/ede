@@ -119,6 +119,7 @@ impl Coordinator {
                 row: edits[0].tab,
                 edits,
             });
+            self.tell_with_loaded();
         } else if !edits.is_empty() {
             texts.push(restored_text(&edits, self.session_scope()));
         }
@@ -147,6 +148,35 @@ impl Coordinator {
             [] => {}
             [text] => self.event(Event::Notice(text.clone())),
             texts => self.event(Event::Notice(texts.join(". ") + ".")),
+        }
+    }
+
+    /// The tab on screen can have its edits already, and has said so without the
+    /// others.
+    fn tell_with_loaded(&mut self) {
+        let Some(id) = self.tab.screen.tab else {
+            return;
+        };
+        let Some(tab) = self.tabs.with_id(id) else {
+            return;
+        };
+        let is_there = !self.tab.screen.loading
+            && !self.settling(id)
+            && !self.following.contains(&id)
+            && !self.awaits_kept(id);
+        if !is_there {
+            return;
+        }
+        let label = tab.label.clone();
+        let alone = kept::restored_alone(&label, tab.server.as_deref());
+        let rest = self.tab.screen.message.strip_prefix(&alone);
+        match rest.map(str::to_owned) {
+            Some(rest) => {
+                if let Some(all) = self.restored_with_others(id, &label) {
+                    self.tab.screen.report_news(all + &rest);
+                }
+            }
+            None => self.tell_without(id, false),
         }
     }
 

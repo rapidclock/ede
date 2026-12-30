@@ -1629,17 +1629,14 @@ impl Coordinator {
         }
     }
     /// Process lifecycle commands and asynchronous results in admission order.
-    fn run(mut self, launch_directory: PathBuf, mut startup: crate::stream::Startup) {
+    /// Show what ede was started with, in a session of the profile.
+    fn start_with(
+        &mut self,
+        launch_directory: PathBuf,
+        mut startup: crate::stream::Startup,
+    ) -> Result<(), Error> {
         self.launch_directory = launch_directory.clone();
-        let elsewhere = match self.attach_for(&mut startup) {
-            Ok(elsewhere) => elsewhere,
-            Err(error) => {
-                self.event(Event::ProfileUnavailable(error.to_string()));
-                self.stop.store(true, Ordering::Release);
-                self.close();
-                return;
-            }
-        };
+        let elsewhere = self.attach_for(&mut startup)?;
         if let Some(source) = startup.source
             && let Err(error) = self.add_stream(source, false)
         {
@@ -1647,6 +1644,15 @@ impl Coordinator {
         }
         self.start(launch_directory, startup.paths);
         self.tell_at_start(elsewhere);
+        Ok(())
+    }
+    fn run(mut self, launch_directory: PathBuf, startup: crate::stream::Startup) {
+        if let Err(error) = self.start_with(launch_directory, startup) {
+            self.event(Event::ProfileUnavailable(error.to_string()));
+            self.stop.store(true, Ordering::Release);
+            self.close();
+            return;
+        }
         self.syntax.reload();
         self.publish();
         let mut pending = None;
@@ -3371,6 +3377,15 @@ mod tests {
     /// A coordinator whose saves publish under `profile`'s file-save lock,
     /// as a window attached to that profile does in production.
     pub(super) fn coordinator_with_profile(
+        options: OpenOptions,
+        profile: Option<&std::path::Path>,
+    ) -> Coordinator {
+        let mut worker = empty_coordinator(options, profile);
+        worker.add_new().unwrap();
+        worker
+    }
+    /// One without a tab, as the program has it before it starts.
+    pub(super) fn empty_coordinator(
         mut options: OpenOptions,
         profile: Option<&std::path::Path>,
     ) -> Coordinator {
@@ -3396,7 +3411,6 @@ mod tests {
             Arc::new(ViewControl::default()),
         );
         worker.begin();
-        worker.add_new().unwrap();
         worker
     }
     /// Read small test contents with the same bounded snapshot interface as production.

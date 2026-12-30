@@ -2288,10 +2288,8 @@ impl Coordinator {
             }
             match result {
                 Ok(job) => {
-                    if is_of_file {
-                        self.back_up_for_save(intent.tab, gate);
-                    }
-                    if let Some(state) = self.state_mut(intent.tab) {
+                    let tab = intent.tab;
+                    if let Some(state) = self.state_mut(tab) {
                         state.screen.report_routine("Saving");
                     }
                     self.saving.0.push(RunningSave {
@@ -2301,6 +2299,9 @@ impl Coordinator {
                         reservation,
                         in_place,
                     });
+                    if is_of_file {
+                        self.back_up_for_save(tab, gate);
+                    }
                 }
                 Err(Error::Closed) => return Err(Error::Closed),
                 Err(error) => {
