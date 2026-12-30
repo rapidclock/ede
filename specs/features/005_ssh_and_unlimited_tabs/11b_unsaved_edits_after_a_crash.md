@@ -72,7 +72,8 @@ The rest of this file is how these are met.
    change at the latest. ede compares this again and again and does not rely on
    being told.
 2. **Only the user ends a backup**: by saving, by undoing to the saved text, by a
-   discard, by Keep Edits.
+   discard, by Keep Edits. Lost files of a document do not end it, as long as those
+   are there that its entry names.
 3. **The list decides.** An end is written into the list first, together with the
    kept edits that end with it, and the disk has it before anything else follows from
    it. The Tab's row comes after that. Whoever finds the list later completes what is
@@ -97,16 +98,17 @@ read-only).
 ## When
 
 - **Every five seconds, while a Tab is not backed up.** The time is that of the
-  setting `checkpoint_interval_seconds`, which so far was only for scratches. An
-  Instance in which nothing changes writes nothing.
-- **At once when a save starts**, unless its text is backed up already. The save goes
+  setting `checkpoint_interval_seconds`, which so far was only for scratches. When the
+  user changes the setting, ede compares at once and counts from then on. An Instance in
+  which nothing changes writes nothing.
+- **At once when a save or a Save As starts**, unless its text is backed up already. The save goes
   on meanwhile, but before it takes the lock for saving and puts the new file in the
   place of the old one, it waits until that backup has ended, however it ended. So
   after a crash at any moment ede knows its own text when it finds it in the file,
   and does not take it for somebody else's.
-- **At once** when a backed-up text has moved to other working files, when a file was
-  renamed or moved in ede, and when a close that had already ended a backup was
-  refused.
+- **At once** when a close that had already ended a backup was refused. Text that has
+  moved to other working files, and a file or Tab that was renamed or moved in ede, come
+  with the next comparison: until then the entry before is still right.
 - **When ede has to end** without a Quit (see [How ede ends](#how-ede-ends)).
 
 So the most that a crash can take is what was typed in the last five seconds (or the
@@ -139,7 +141,7 @@ are part of the text, the caret, the selection and the scroll position, and the 
 For a file on a server it has the target.
 
 **The list** starts with letters and a version number. Every record in it has its
-length and a CRC-32. Only the newest record of a Tab counts, so each has everything
+length, twice, and a CRC-32. Only the newest record of a Tab counts, so each has everything
 that applies then. A record is
 
 - an **entry**;
@@ -188,15 +190,16 @@ that looked at it has failed.
 
 | What happens | What is written, in this order |
 | --- | --- |
-| The Tab is saved, also by Save As, Overwrite and Save All | "Ended" with the kept edits that are in the saved text, then the row without them. When the user has typed meanwhile, a new entry follows. |
-| Undo leads back to the saved text | "Ended". Kept edits on the row stay, as in stage 11: only a save or a discard ends those. |
+| The Tab is saved, also by Save As, Overwrite and Save All | "Ended" with the kept edits that are in the saved text, then the row without them. This does not wait for the next comparison, because another program can change the file right after the save. When the user has typed meanwhile, a new entry follows. |
+| Undo leads back to the saved text | "Ended". Kept edits on the row stay, as in stage 11: only a save or a discard ends those. When the user undoes them and types something else, the entry about that does not name them (rule 5). |
+| **Delete** in the folder panel removes the file | Nothing. The edits stay in their Tab, as before, and come back after a crash: the file is gone, Save As writes it again. |
 | After a conflict the text was saved under another name, and the Tab has its file's text again | "Ended" with the kept edits that are in the saved text, once the old document is really gone, then the row. Until then, and when it stays because the user went on typing, nothing. (Today the row loses its kept edits as soon as the copy is saved.) |
 | Another window has closed the Tab or its Session, which it can when nothing was changed here since the edits came back | "Ended" |
 | **Discard** when a Tab is closed | "Ended" with the kept edits that the user was asked about, then the row goes |
 | Discard while a Session is closed | Nothing until all questions are answered. Then "ended" for all its Tabs together, then the Session goes. |
 | Discard at Quit | Nothing until Quit has asked everything: the user can still cancel. **This changes stage 11**, where Discard at Quit took kept edits off the row at once. |
 | Keep Edits at Quit | An entry that names the kept edits to come as part of its text, then the kept edits on the row, then "ended" |
-| Quit has asked everything | "Ended" for all Tabs together, with the kept edits that were discarded; then the rows; then the list is removed; then the working files. What can fail and is no part of this, such as taking the window off the profile's list, comes before it. From the first of these on nothing is written into the list any more, also no last backup. When Quit fails after all and the user goes on editing, rule 1 applies again and the Tabs that are still unsaved are backed up at once. |
+| Quit has asked everything | "Ended" for all Tabs together, with the kept edits that were discarded; then the rows; then the list is removed; then the working files. What can fail and is no part of this, such as taking the window off the profile's list, comes before it. From the first of these on nothing is written into the list any more, also no last backup and nothing that still waits for a round. When Quit fails after all and the user goes on editing, rule 1 applies again and the Tabs that are still unsaved are backed up at once. |
 
 - When "ended" can not be written for a **close**, the Tab or Session is not closed,
   and the alert says why, as when its row can not be written.
@@ -205,8 +208,11 @@ that looked at it has failed.
 - When at **Quit** the rows can not be changed, the list stays with its "ended", and
   so does the Instance's folder without the working files. The next start completes
   the rows.
-- After a **save or Undo** it is tried again. A crash before that brings back edits
-  that the file has already, and ede notices that.
+- An entry that failed can be in the list nevertheless. So Quit writes the list anew
+  when there was one, and only then says that all has ended.
+- After a **save or Undo** it is tried again when the interval is over. The user is not
+  told, because no edit is at risk: a crash before that brings back edits that the file
+  has already, and ede notices that.
 - When a close is refused after "ended", because another window works in the Tab or
   the catalog can not be written, the Tab is backed up again at once (rule 1).
 
@@ -217,13 +223,20 @@ were not saved or kept by then, also those for which Discard was already chosen.
 
 The status row of the Tab says `Unsaved edits are not backed up: No space left on
 device (os error 28)`, once for each reason, and Tab details keep it. ede tries
-again after the interval. Editing and saving go on. When it works again, the message
+again after the interval, and not sooner. Editing and saving go on. When it works again, the message
 goes. The list may use the disk space that ede otherwise leaves free.
 
 A failed sync of a working file, whoever asked for it, makes the files of that
 document doubtful: a second sync can succeed without having written anything. The Tab
 does not count as backed up until the document has new files. It gets them by
-compaction, with its text copied and compared with its line counts.
+compaction, with its text copied and compared with its line counts. The doubt belongs
+to the file and not to its name: when compaction has given a file a second name, a
+failed sync under one of them counts for both. Replace All and a refresh copy text as
+well, and compare it in the same way.
+
+Working files that are lost while a document sleeps do not end its backup when they are
+not those that the entry names: then the Tab is loaded from its entry, like one after a
+crash. When those are lost as well, nothing is left that could come back.
 
 ## How ede ends
 
@@ -237,9 +250,9 @@ compaction, with its text copied and compared with its line counts.
 
 **The last backup comes before the end.** Today the end begins with a flag that
 stops the editor and every request to the storage, and that cancels a paste. Now the
-editor is asked to leave: it carries out the actions that were accepted before,
-pastes too, but opens, saves and asks nothing any more and reports to nobody. Then it
-makes the last backup, and only then sets that flag. A key that was still on its way
+editor is asked to leave: it carries out all actions that were accepted before, as
+usual, and only cuts off a Replace All. Then it makes the last backup, stores the
+scratches once more, and only then sets that flag. A key that was still on its way
 from the terminal is lost.
 
 This has two seconds. When they are over, ede ends without the last backup, waits 250
@@ -265,7 +278,9 @@ twice.
 **How**, under the registry lock, for each Instance that has ended (its `lease` is
 free) and has a backup list:
 
-1. Read the list. An incomplete last record was never confirmed and is ignored.
+1. Read the list. A last record that was still being written was never confirmed and is
+   ignored: its end is missing, or reads as zeros from some sector on. Anything else that
+   can not be read was damaged later (below).
 2. Put the edits on their Tabs' rows as kept edits, and take kept edits off that a
    record says have ended, in one change of the catalog.
 3. When that change is confirmed, remove the list, and wait for the disk.
@@ -340,6 +355,8 @@ status row says
 - `Restored unsaved edits to 5 files`, when it is not
 - with `, 3 of them in other Sessions: docs, site @ web1` when that is so. One file
   is named: `Restored your unsaved edits to a.txt in the Session docs`.
+- When a file has two texts, which are in two Tabs, it counts Tabs: `Restored your
+  unsaved edits to a.txt and those in 1 other Tab`, `Restored unsaved edits in 5 Tabs`.
 
 **Starting ede with the same file again.** `ede a.txt` makes a new Session each time.
 After a crash that would show the old text, while the edits lie in the Session of the
@@ -360,6 +377,11 @@ the one with the edits: after Keep Edits at Quit, when the file has another text
 (a program such as `git commit` writes the same file anew each time and wants an
 answer to that), with piped Stdin, with `--follow`, and for an address on a server.
 
+The first named file decides which Session is shown. The status row speaks of all named
+files with unsaved edits in other Sessions: `Unsaved edits to b.txt, c.txt are in the
+Sessions docs, notes`. Opening a file from inside ede does not look for them; the Sessions
+pane lists `2 kept edits`.
+
 **Each Tab** says when it is shown first what became of its file. On this computer
 ede compares, as on a server, the contents with the base and where the path leads.
 Times and file numbers do not count, because they can change with the disk or a
@@ -376,7 +398,7 @@ restored backup:
 
 A start checks the named files before it loads them, and marks a Tab as failed when
 its file can not be opened. It does not do that for a Tab with kept edits: this table
-applies to it.
+applies to it. Of other Tabs in a Session that it shows again it says nothing.
 
 In the last three rows the Tab has stage 11's mark *changed meanwhile*, on this
 computer too: the file is not loaded again by itself, not even after Undo, and
@@ -410,7 +432,7 @@ edits first; other Tabs that were not loaded yet are still read from their files
 question.
 
 **In a window that was open all the time**, a Tab of the file gets the edits from a
-crash when nothing was changed in it here, no save is under way and no key waits: its
+crash when nothing was changed in it here, no save and no paste is under way and no key waits: its
 document is closed, and it is loaded again like a Tab after the start, at once when
 it is on screen, otherwise when it is shown. Its undo history begins anew. A Tab with
 changes made here keeps those; closing it asks about the others, as stage 11 says for
@@ -419,7 +441,14 @@ edits that another window kept.
 A Tab whose text is exactly the kept edits of its row counts as not changed here. So
 it **follows its row**: when another window saves or discards these edits, or has
 edited them further and ends, the Tab is loaded again and shows what is right then.
-Otherwise an older text would stay in it and come back later as a second one.
+Otherwise an older text would stay in it and come back later as a second one. This is
+so in every Session of the window, also in one that is not on screen: Quit saves and asks
+about its Tabs, too.
+
+**A save that is newer than the edits** changes nothing about them. When one window is
+killed with edits to a file and another one has saved the same file after them, the edits
+come back into the Tab, and Save compares the file: it was changed meanwhile. The user
+sees both and decides.
 
 ## Privacy, space, older versions
 
@@ -452,9 +481,6 @@ Otherwise an older text would stay in it and come back later as a second one.
 - Two saves in a row of which nobody knows the outcome: only the text of the later
   one is known after a crash. The first can be reported as a change by others.
 - What was typed after the last backup.
-- Backups of scratches when the terminal is closed: they have their last checkpoint,
-  as before. *(To be looked at while building: when it is as simple as for files, it
-  is added here.)*
 - A list of the edits of all crashes with a choice for each. The Tabs are the list.
 - A disk that says that it has written something and has not.
 
@@ -555,8 +581,6 @@ Mutation checks:
 - **"Ended" can be followed by an entry at once.** When the user types on while a saved
   text is written into the list, the new entry takes its place, with the kept edits
   that are part of it.
-- **Working files that are lost while a document sleeps** (somebody has removed them)
-  end its backup. There is nothing left that an entry could name.
 - ede writes `session` in lower case, so the texts of this stage do, too. A Tab with
   changes of its own says `Other unsaved edits to app.conf are kept with its tab.
   Closing it asks about them`.
@@ -571,6 +595,34 @@ Mutation checks:
 - Before a file is replaced, `Sync` and `Metadata` of the save are done, and then it
   waits for the backup. It takes no longer this way, because the disk works on both at
   the same time.
+
+From the first review, which looked at the finished code (8 findings of weight and about
+20 smaller ones). The text above has what applies now.
+
+- **A damaged last record** was taken for one that was still being written, and its edits
+  were left out without a word. The length stands twice in a record now, so that a wrong
+  length and a missing end can be told apart.
+- **A Tab whose undo history was lost** while it slept lost its edits, although its backup
+  had them. It is loaded from the backup now.
+- **A doubt about a file** did not reach its second name in another folder, and Replace
+  All and a refresh copied such text without comparing it.
+- **"Your edits are already saved"** ended the edits before the disk was sure to have the
+  file. Now the file and its folder are synced first.
+- **Save As** did not wait for the backup, and the backup ended up to five seconds after a
+  save. In between a change by another program brought the saved text back as edits.
+- **Quit** waited two seconds for rounds that nobody needed any more, and could leave an
+  entry whose write had failed.
+- **A Tab in a Session that is not on screen** did not follow its row, so Quit could save
+  what another window had discarded.
+- **Undone kept edits** were named in the entry about what was typed after them. When that
+  was saved or discarded, they went, too.
+- **A shorter interval** in Settings counted only after the old one had ended.
+- **A paste on its way** went into a Tab that was loaded again at that moment.
+- **Messages:** a saved Tab said that its edits are not backed up; a start looked for the
+  first named file only, spoke of files that nobody had named, and called two texts of one
+  file two files; a Tab that stayed open after all said nothing about it.
+- **With too many files open** the edits were called damaged and the Tab showed the file.
+  Now it says that it could not be opened, and can be tried again.
 
 ### How it is built
 
@@ -594,6 +646,21 @@ Mutation checks:
 
 - The numbers of the two seconds and the five seconds are not measured against slow
   network disks.
+- **Save As in a Tab whose row has the edits of another window** gives the row its new
+  file, and those edits go with it. They come back in the Tab of the new file as changes
+  against a file that has changed, so nothing is written over, and one Undo shows what
+  they were made from. `ede OLD-NAME` does not find them.
+- **Delete says "Unsaved edits will be lost in 1 file"**, as before this stage. They stay in
+  their Tab. The text is from the [specification of Delete](../003_folders/04_delete.md)
+  and errs on the side of care.
+- **Edits that were taken over although the disk did not confirm it** are announced only by
+  their Tabs, and not by the text of the start.
+- **Edits that were kept at Quit, when that Quit was canceled and the user undid them**,
+  still count as part of what is typed afterwards. A save or a discard of that ends them.
+- **For a moment after a save** (until the editor has heard of it) a crash still counts the
+  file among the restored ones. Its Tab says that the edits are saved already.
+- **Two windows that go on typing in the same restored edits** leave two texts after a
+  crash of both, the newer one in the Tab and the other one in a Session of its own.
 
 ## Validation record
 

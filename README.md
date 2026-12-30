@@ -1173,8 +1173,9 @@ written to them until you save.
 - **Quit is no crash.** It asks about each unsaved file, and what you discard there, or
   when you close a tab or a session, does not come back.
 - **Where they are.** In the tab and session where you made them. `ede app.conf` opens
-  that session again when it is the command that you had used before. In another case
-  the status row names the session: `Unsaved edits to app.conf are in the session docs`.
+  that session again, as long as the file has not changed. In other cases, and for other
+  files that you name with it, the status row names the session:
+  `Unsaved edits to app.conf are in the session docs`.
   When their tab is gone, or has other edits by then, they are in a new session,
   `Recovered edits`.
 - **With several windows.** When one of them crashes, another one that is open has the
@@ -1190,7 +1191,9 @@ ede compares the file with the one that you had edited:
 | has changed, is gone or can not be read | The status row says so. Save writes nothing over it, and offers **[Open Saved Version]** and **[Save As]**. For a file on a server see [below](#edits-kept-when-you-quit). |
 
 **How long they are kept.** Until you save the tab, or save it under another name, or
-discard the edits. A second crash changes nothing about that. Closing a tab or a session
+choose **[Discard]** when you close it or quit. Undo alone does not discard them: when you
+undo them and quit, they are back at the next start. A second crash changes nothing about
+that. Closing a tab or a session
 with such edits asks first, also when you have not looked at the tab since the start.
 The **Sessions** pane shows how many a session has, such as `2 kept edits`.
 
