@@ -28,6 +28,8 @@ use unicode_width::UnicodeWidthStr;
 
 /// How long to wait before kept edits that are over are taken off their row again.
 const RETRY: Duration = Duration::from_secs(1);
+/// The same while they only wait for the backup of newer edits.
+const SOON: Duration = Duration::from_millis(20);
 
 /// Edits on their way into the profile. When they are there, the quit goes on.
 /// Dropping it cancels the work.
@@ -52,6 +54,8 @@ pub(super) struct OwnKept {
     text: Option<(DocumentId, document::Revision)>,
     /// They are saved or discarded, and the row may still have them.
     pub(super) is_over: bool,
+    /// The tab got them back when it was loaded.
+    pub(super) has_come_back: bool,
 }
 
 impl Drop for Keeping {
@@ -185,7 +189,7 @@ impl Coordinator {
     }
 
     /// Which kept edits the row of tab `id` has.
-    fn kept_on_row(&self, id: TabId) -> Option<KeptId> {
+    pub(super) fn kept_on_row(&self, id: TabId) -> Option<KeptId> {
         let row = self.tabs.with_id(id)?.shared.as_ref()?.row();
         Some(row.kind.kept()?.id())
     }
@@ -362,8 +366,10 @@ impl Coordinator {
         let state = self.state(id).ok_or_else(closed)?;
         let own = state.own_kept.iter().map(|own| own.id);
         let own = own.chain(state.unreadable_kept).collect();
-        let profile = self.shared.as_ref().ok_or_else(closed)?.profile();
         let kept = edits.id();
+        // After a crash between the two, the edits are not to come back twice.
+        self.back_up_before_keeping(id, kept)?;
+        let profile = self.shared.as_ref().ok_or_else(closed)?.profile();
         let change = TabChange::Keep {
             at,
             edits: Box::new(edits),
@@ -380,6 +386,7 @@ impl Coordinator {
                 id: kept,
                 text: Some(text),
                 is_over: false,
+                has_come_back: false,
             });
         }
         let (row, unconfirmed) = made?;
@@ -429,9 +436,15 @@ impl Coordinator {
         for (id, due) in std::mem::take(&mut self.ending_kept) {
             if due > now {
                 later.push((id, due));
-            } else if let Err(error) = self.try_end_kept(id) {
-                later.push((id, now + RETRY));
-                self.say_that_they_stay(id, &error);
+                continue;
+            }
+            match self.try_end_kept(id) {
+                Ok(true) => {}
+                Ok(false) => later.push((id, now + SOON)),
+                Err(error) => {
+                    later.push((id, now + RETRY));
+                    self.say_that_they_stay(id, &error);
+                }
             }
         }
         self.ending_kept = later;
@@ -455,25 +468,45 @@ impl Coordinator {
         }
     }
 
-    /// The last chance to take kept edits off that are over.
-    pub(super) fn end_kept_at_quit(&mut self) {
-        let now = Instant::now();
+    /// Quit has asked everything. Unsaved edits that were not kept are over, and so
+    /// are the kept edits in these texts.
+    ///
+    /// The backup list says that first. Should ede end before the rows say it, or
+    /// should they not be written, the next start completes them from there.
+    pub(super) fn end_edits_at_quit(&mut self) {
+        for id in std::mem::take(&mut self.quit_discarded) {
+            if let Some(state) = self.state_mut(id) {
+                state.own_kept.iter_mut().for_each(|own| own.is_over = true);
+                self.ending_kept.push((id, Instant::now()));
+            }
+        }
+        let is_noted = self.end_all_backups();
         for (_, due) in &mut self.ending_kept {
-            *due = now;
+            *due = Instant::now();
         }
         self.poll_ending_kept();
+        if !is_noted || self.ending_kept.is_empty() {
+            self.remove_backups();
+        }
     }
 
-    /// Nothing is left to do for tab `id` after this, unless it fails.
-    fn try_end_kept(&mut self, id: TabId) -> io::Result<()> {
+    /// Whether nothing is left to do for tab `id`. Edits that the user has made
+    /// since have to be backed up first.
+    fn try_end_kept(&mut self, id: TabId) -> io::Result<bool> {
         let own = self.state(id).into_iter().flat_map(|state| &state.own_kept);
         let ended = own.filter(|own| own.is_over).map(|own| own.id);
         let ended: Vec<_> = ended.collect();
         if ended.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
-        let (Some(at), Some(shared)) = (self.kept_authority(id), &self.shared) else {
-            return Ok(());
+        let Some(at) = self.kept_authority(id) else {
+            return Ok(true);
+        };
+        if !self.may_leave_row(id, &ended)? {
+            return Ok(false);
+        }
+        let Some(shared) = &self.shared else {
+            return Ok(true);
         };
         let change = TabChange::EndKept { at, ended };
         let change = move |registry: &mut _| transact_tab_made(registry, change);
@@ -487,7 +520,7 @@ impl Coordinator {
             state.own_kept.retain(|own| !own.is_over);
             state.kept_told.clear();
         }
-        Ok(())
+        Ok(true)
     }
 
     /// What tab `id` is opened from: the file that came from its server, or its
@@ -556,6 +589,7 @@ impl Coordinator {
             id,
             text: None,
             is_over: false,
+            has_come_back: true,
         });
         state.own_kept = own.into_iter().collect();
         if *outcome == Restored::AlreadyThere {

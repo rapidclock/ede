@@ -29,7 +29,9 @@ use std::{
 use unicase::UniCase;
 
 mod closing;
-pub(crate) use closing::{Approved, ChooseAgain, CloseBatch, CloseSurvey, KeptElsewhere};
+pub(crate) use closing::{
+    Approved, ChooseAgain, CloseBatch, CloseSurvey, KeptElsewhere, OtherKept,
+};
 mod deletion;
 mod kept;
 pub(crate) use kept::{KeptCheckpoint, KeptId};

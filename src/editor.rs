@@ -10,7 +10,7 @@ use crate::{
         OpenProgress, Request, Response, SaveOutcome, SaveTarget, Snapshot, StorageService,
         TextRange,
     },
-    recovery::catalog::registry::KeptElsewhere,
+    recovery::catalog::registry::{KeptElsewhere, OtherKept},
     spool::Spool,
     ssh::{address::Server, connections::Hold, schedule::Cause},
     syntax,
@@ -30,6 +30,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+mod backup;
 mod carets;
 mod clipboard;
 mod kept;
@@ -714,6 +715,9 @@ pub(crate) enum Event {
         name: String,
         reason: String,
     },
+    /// This tab was to be closed, and has kept edits by now that the user was not
+    /// asked about.
+    AskAgain(TabId),
     /// An approved removal was not made. `true`: the tab is still open.
     RemoveSkipped(TabId, bool),
     /// What became of the window rather than of a tab, for the status row. The
@@ -1434,6 +1438,8 @@ struct Coordinator {
     save_all: Vec<save_all::SaveAll>,
     /// Tabs whose edits the user has given up or kept since Quit began.
     quit_decided: HashSet<TabId>,
+    /// Those of them whose edits were given up.
+    quit_discarded: HashSet<TabId>,
     /// What the questions of this quit have in common, and those of the close of a
     /// session.
     quit_buttons: Buttons,
@@ -1445,6 +1451,8 @@ struct Coordinator {
     /// Tabs whose kept edits are over and still on their rows, and when to take
     /// them off.
     ending_kept: Vec<(TabId, Instant)>,
+    /// The unsaved edits that would survive a crash now.
+    backups: backup::Backups,
     acknowledged: u64,
     active_open_admission: Option<(TabId, u64)>,
     summaries: Arc<[TabSummary]>,
@@ -1567,11 +1575,13 @@ impl Coordinator {
             waiting_guard: None,
             save_all: Vec::new(),
             quit_decided: HashSet::new(),
+            quit_discarded: HashSet::new(),
             quit_buttons: Buttons::default(),
             close_buttons: Buttons::default(),
             keep_all: None,
             keeping: None,
             ending_kept: Vec::new(),
+            backups: backup::Backups::default(),
             acknowledged: 0,
             active_open_admission: None,
             summaries: Arc::default(),
@@ -1779,6 +1789,11 @@ impl Coordinator {
                 name: self.shared_name(tab),
                 reason: message,
             });
+        }
+        if let Subject::Closing(tab) = subject
+            && matches!(error, Error::Io(error) if OtherKept::row(error).is_some())
+        {
+            return self.event(Event::AskAgain(tab));
         }
         if subject == Subject::Tab {
             if self.tab.pending_edit.is_some() {
@@ -2199,7 +2214,8 @@ impl Coordinator {
                 | self.poll_search()?
                 | self.poll_save_all()?
                 | self.settle_shown()?
-                | self.poll_shown();
+                | self.poll_shown()
+                | self.poll_backups()?;
             self.rest_unused();
             #[cfg(test)]
             self.check_awake();

@@ -180,6 +180,7 @@ impl Coordinator {
         if let Some(shared) = &mut self.shared {
             shared.quitting = None;
         }
+        self.go_on_after_quit();
     }
 
     pub(in crate::editor) fn set_shared_interval(&mut self, interval: Duration) {
@@ -708,12 +709,13 @@ impl Coordinator {
         }
         self.publish_session_view(session, self.tab.screen.tab)?;
         self.save_all_collapsed();
-        self.end_kept_at_quit();
         let shared = self.shared.as_mut().ok_or(Error::Closed)?;
         shared
             .profile
             .call(move |registry| registry.presence(None, None))?;
         shared.quitting = None;
+        // Nothing can fail any more, so all that was discarded goes now.
+        self.end_edits_at_quit();
         self.quit_ready = true;
         self.event(Event::QuitReady(sequence));
         Ok(())
@@ -1144,7 +1146,14 @@ mod tests {
         let profile = &local.shared.as_ref().unwrap().profile;
         profile
             .call(move |registry| {
-                transact(registry, Change::Tab(TabChange::Remove { at, content }))
+                transact(
+                    registry,
+                    Change::Tab(TabChange::Remove {
+                        at,
+                        content,
+                        kept: Vec::new(),
+                    }),
+                )
             })
             .unwrap();
         checkpointed(&mut local, kept);

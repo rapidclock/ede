@@ -699,6 +699,7 @@ impl Coordinator {
                         .and_then(|scratch| scratch.warning.as_deref())
                         .or(state.watch.warning.as_deref())
                         .map(Arc::from)
+                        .or_else(|| self.backup_warning(tab).map(Arc::from))
                         .or_else(|| {
                             (state.attention || state.uncertain.is_some())
                                 .then(|| Arc::from(state.screen.message.as_str()))
@@ -2193,6 +2194,11 @@ impl Coordinator {
             let mut in_place = None;
             let mut waiting = None;
             let captured = intent.captured.take();
+            // Before it replaces the file, a save waits for the backup of what it
+            // writes. So ede knows this text when it finds it there after a crash.
+            let (gate, backup) = mpsc::channel();
+            let is_of_file = intent.destination.is_none();
+            let backup = is_of_file.then_some(backup);
             let result = captured
                 .map_or_else(|| self.text_to_save(document, intent.kept), Ok)
                 .and_then(|snapshot| {
@@ -2228,7 +2234,6 @@ impl Coordinator {
                             intent.was_cut,
                         );
                     }
-                    let backup = None;
                     self.service.submit_save(
                         self.counter,
                         snapshot,
@@ -2257,6 +2262,9 @@ impl Coordinator {
             }
             match result {
                 Ok(job) => {
+                    if is_of_file {
+                        self.back_up_for_save(intent.tab, gate);
+                    }
                     if let Some(state) = self.state_mut(intent.tab) {
                         state.screen.report_routine("Saving");
                     }
@@ -2736,7 +2744,9 @@ impl Coordinator {
         }
         if after == After::Quit {
             self.quit_decided.clear();
+            self.quit_discarded.clear();
         }
+        self.go_on_after_quit();
         self.begin_questions(after);
         if let After::Close(id) = after
             && !self.close_target_in_scope(id)
@@ -2859,7 +2869,7 @@ impl Coordinator {
             if let After::Close(id) = after
                 && self.would_lose_kept(id, false)
             {
-                self.event(Event::KeptGuard(sequence, after));
+                self.ask_about_kept(id, after, sequence);
                 return Ok(());
             }
             self.approve_close_guard(after);
@@ -2973,7 +2983,7 @@ impl Coordinator {
             if matches!(after, After::Close(_)) {
                 // The text that was given up is not that of the kept edits.
                 if self.would_lose_kept(id, true) {
-                    self.event(Event::KeptGuard(sequence, after));
+                    self.ask_about_kept(id, after, sequence);
                     return;
                 }
                 if self.retire_before_close(id, after, sequence) {
@@ -2983,7 +2993,9 @@ impl Coordinator {
             // The text is given up for good only now.
             self.give_up_in_save_all(id);
             if after.quits() {
-                self.end_kept(id);
+                // The user can still cancel. The kept edits in this text stay until
+                // all is asked.
+                self.quit_discarded.insert(id);
                 self.quit_decided.insert(id);
             }
             self.approve_close_guard(after);

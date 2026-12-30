@@ -814,7 +814,11 @@ mod tests {
         let ended = work.open();
         back_up(&ended, work.edits(4));
         let at = TabAuthority::from(&work.tab);
-        let remove = TabChange::Remove { at, content: None };
+        let remove = TabChange::Remove {
+            at,
+            content: None,
+            kept: Vec::new(),
+        };
         transact(work.here(), Change::Tab(remove)).unwrap();
         ended.kill();
         work.here().take_over().unwrap();

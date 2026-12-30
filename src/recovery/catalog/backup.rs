@@ -399,27 +399,20 @@ impl List {
         result
     }
 
-    /// Note that all edits have ended because the user has decided about each, with
-    /// the kept edits of these tabs that have ended with them. Nothing is written
-    /// after that until [`Self::go_on`].
+    /// Note that all edits have ended because the user has decided about each, and
+    /// for these tabs which kept edits have. What the list says about others that
+    /// have ended before stays. Nothing is written after that until [`Self::go_on`].
     pub(crate) fn end_all(&self, mut kept: HashMap<Id, Vec<Id>>) -> io::Result<()> {
         let mut inner = self.inner();
-        let of_list = inner.last.iter().filter(|(_, last)| last.matters);
-        for (tab, _) in of_list {
-            kept.entry(*tab).or_default();
+        for (tab, last) in &inner.last {
+            if !matches!(Note::first(&last.bytes), Some((Note::Ended { .. }, _))) {
+                kept.entry(*tab).or_default();
+            }
         }
-        let notes = kept.into_iter().map(|(tab, mut kept)| {
-            // What has ended before stays so.
-            if let Some(last) = inner.last.get(&tab)
-                && let Some((Note::Ended { kept: before, .. }, _)) = Note::first(&last.bytes)
-            {
-                kept.extend(before);
-            }
-            Numbered {
-                number: self.number(),
-                note: Note::Ended { tab, kept },
-                folder: None,
-            }
+        let notes = kept.into_iter().map(|(tab, kept)| Numbered {
+            number: self.number(),
+            note: Note::Ended { tab, kept },
+            folder: None,
         });
         let notes: Vec<_> = notes.collect();
         if inner.is_over || notes.is_empty() {
@@ -456,14 +449,13 @@ impl List {
     /// that it is not needed.
     pub(crate) fn remove(&self) -> io::Result<()> {
         let mut inner = self.inner();
-        inner.is_over = true;
-        self.options.check(IoPoint::BackupRemoval)?;
-        remove(&self.directory)?;
+        // The working files go in any case. Without them the list means nothing.
         let done = std::mem::take(&mut *inner);
         inner.is_over = true;
         drop(inner);
         drop(done);
-        Ok(())
+        self.options.check(IoPoint::BackupRemoval)?;
+        remove(&self.directory)
     }
 
     #[cfg(test)]
@@ -1008,7 +1000,7 @@ mod tests {
         newest.sort_by_key(|note| note.tab().0);
         let expected = [
             ended(1, &[]),
-            ended(2, &[22, 21]),
+            ended(2, &[22]),
             ended(3, &[31]),
             ended(4, &[]),
             ended(5, &[]),

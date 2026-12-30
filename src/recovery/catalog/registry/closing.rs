@@ -75,6 +75,34 @@ impl fmt::Display for KeptElsewhere {
 
 impl error::Error for KeptElsewhere {}
 
+/// Why a tab stays open although it was to be closed: its row has kept edits that
+/// the user does not know of. They can have come from a window that has just ended.
+///
+/// It is carried inside an [`io::Error`] as [`ChooseAgain`] is, with the row, so
+/// that the user can be asked about them.
+#[derive(Debug)]
+pub(crate) struct OtherKept(Box<Tab>);
+
+impl OtherKept {
+    pub(super) fn error(row: &Tab) -> io::Error {
+        io::Error::new(io::ErrorKind::WouldBlock, Self(Box::new(row.clone())))
+    }
+
+    /// The row, when `error` says this about it.
+    pub(crate) fn row(error: &io::Error) -> Option<&Tab> {
+        let inner = error.get_ref()?.downcast_ref::<Self>()?;
+        Some(&inner.0)
+    }
+}
+
+impl fmt::Display for OtherKept {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("There are other unsaved edits to this file by now. Close the tab again.")
+    }
+}
+
+impl error::Error for OtherKept {}
+
 /// What the initiating window must show before it asks for consent.
 #[derive(Clone, Debug)]
 pub(crate) struct CloseSurvey {

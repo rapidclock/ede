@@ -1,14 +1,14 @@
 //! Process-local views of the durable Sessions catalog.
 
-use super::{session::Rest, *};
+use super::{backup::Writer, session::Rest, *};
 use crate::recovery::{
     Id, Options, View as SavedView,
     catalog::{
         Binding, FolderPanel, Placement, SavedView as BoundView, Session, StreamSource,
         Tab as CatalogTab, TabKind, folder,
         registry::{
-            CatalogView, Change, CloseBatch, FileBatch, KeptId, NewTab, TabAuthority, TabChange,
-            ViewBatch, Work,
+            CatalogView, Change, CloseBatch, FileBatch, KeptId, NewTab, OtherKept, TabAuthority,
+            TabChange, ViewBatch, Work,
         },
     },
     profile::{
@@ -187,6 +187,8 @@ struct CloseGuard {
     authority: LoadAuthority,
     /// The section the tab has to stay in for the close to go on.
     section: Option<Placement>,
+    /// The kept edits on its row that the user was asked about.
+    asked: Option<KeptId>,
 }
 
 /// A remote copy's catalog claim on its destination path, held from before
@@ -239,6 +241,8 @@ pub(super) fn unusable(root: &Path, error: impl std::fmt::Display) -> String {
 /// One pending asynchronous catalog observation and local focus for each visited session.
 pub(super) struct Shared {
     profile: Profile,
+    /// Writes down which unsaved edits are where.
+    pub(super) backup: Writer,
     /// The profile directory, for the lock that file saves publish under.
     root: PathBuf,
     selected: Option<Session>,
@@ -311,9 +315,12 @@ impl Shared {
 
     pub(super) fn new(options: Options) -> io::Result<Self> {
         let checkpoint_interval = options.interval;
+        let root = options.root.clone();
+        let profile = Profile::new(options)?;
         Ok(Self {
-            root: options.root.clone(),
-            profile: Profile::new(options)?,
+            root,
+            backup: Writer::new(profile.backup.clone())?,
+            profile,
             selected: None,
             generation: None,
             servers_at: None,
@@ -364,7 +371,13 @@ impl Shared {
             checkpoint.cancel.cancel();
             let _ = checkpoint.worker.join();
         }
+        drop(self.backup);
         self.profile.shutdown();
+    }
+
+    /// How often unsaved edits are backed up. It is what scratches have, too.
+    pub(super) fn backup_interval(&self) -> Duration {
+        self.checkpoint_interval
     }
 
     /// Observe the catalog again soon, and follow all of it even if its
@@ -958,12 +971,36 @@ impl Coordinator {
         };
         let (label, current) = (entry.label.clone(), tab.authority());
         let shared = self.shared.as_mut().expect("attached tab has a profile");
-        let LoadAuthority(at, content) = shared
-            .close_guard
-            .take_if(|guard| guard.tab == id)
-            .map_or(current, |guard| guard.authority);
+        let guard = shared.close_guard.take_if(|guard| guard.tab == id);
+        let LoadAuthority(at, content) = guard.map_or(current, |guard| guard.authority);
+        let asked = guard.and_then(|guard| guard.asked);
+        let kept = self.kept_to_close(id, asked);
+        // The backup is to be void before anything goes from the profile.
+        if let Err(error) = self.end_backups(vec![(id, kept.clone())]) {
+            self.go_on_backing_up([id]);
+            return Err(error.into());
+        }
+        let result = self.remove_row(at, content, kept);
+        if let Err(error) = &result {
+            self.go_on_backing_up([id]);
+            // The user is asked about those on this row next.
+            if let Some(row) = OtherKept::row(error) {
+                self.adopt_row(id, row.clone());
+            }
+        }
+        self.tell_unconfirmed(&format!("Closed {label}"), result?);
+        Ok(())
+    }
+
+    fn remove_row(
+        &mut self,
+        at: TabAuthority,
+        content: Option<u64>,
+        kept: Vec<KeptId>,
+    ) -> io::Result<Option<io::Error>> {
+        let shared = self.shared.as_mut().expect("attached tab has a profile");
         let result = shared.profile.call(move |registry| {
-            let change = Change::Tab(TabChange::Remove { at, content });
+            let change = Change::Tab(TabChange::Remove { at, content, kept });
             let (_, unconfirmed) = transact_made(registry, Id::fresh()?, change)?;
             // Peers look at the claims of rows only. One that cannot be taken
             // back now protects nothing, and is no reason to keep the tab.
@@ -971,8 +1008,18 @@ impl Coordinator {
             Ok(unconfirmed)
         });
         shared.refresh_after_publication();
-        self.tell_unconfirmed(&format!("Closed {label}"), result?);
-        Ok(())
+        result
+    }
+
+    /// The user is asked whether the kept edits of tab `id` go with it.
+    pub(super) fn ask_about_kept(&mut self, id: TabId, after: After, sequence: u64) {
+        let asked = self.kept_on_row(id);
+        if let Some(shared) = &mut self.shared
+            && let Some(guard) = shared.close_guard.as_mut().filter(|guard| guard.tab == id)
+        {
+            guard.asked = asked;
+        }
+        self.event(Event::KeptGuard(sequence, after));
     }
 
     pub(super) fn capture_shared_close(&mut self, after: Option<After>) -> Result<(), Error> {
@@ -993,6 +1040,7 @@ impl Coordinator {
                 tab: id,
                 authority: tab.authority(),
                 section: None,
+                asked: None,
             };
             Some(guard)
         } else {
@@ -1261,6 +1309,11 @@ impl Coordinator {
         {
             state.screen.modified = false;
         }
+    }
+
+    /// Where the user is in the text of tab `id`.
+    pub(super) fn view_of(&self, id: TabId) -> Option<SavedView> {
+        Some(self.shared_mark(id)?.view)
     }
 
     fn shared_mark(&self, id: TabId) -> Option<ContentMark> {

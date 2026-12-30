@@ -1406,6 +1406,28 @@ impl AppState {
                     self.finish_tab_close();
                 }
             }
+            Event::AskAgain(tab) => {
+                let batch = self.tab_close.take_if(|batch| batch.closed.contains(&tab));
+                let Some(mut batch) = batch else {
+                    // What the user does by now goes first. The tab stays.
+                    if self.has_moved_on() {
+                        return None;
+                    }
+                    return self.close_tab(tab);
+                };
+                batch.closed.retain(|closed| *closed != tab);
+                let is_last = batch.removing == Some(tab);
+                if !is_last {
+                    batch.remaining.push_front(tab);
+                    self.tab_close = Some(batch);
+                    return None;
+                }
+                batch.removing = None;
+                self.guard_return = batch.surface(tab);
+                let guard = Intent::Editor(batch.guard(tab));
+                self.tab_close = Some(batch);
+                return Some(guard);
+            }
             Event::RemoveSkipped(tab, open) => {
                 if let Some(batch) = &mut self.tab_close {
                     // A stream tab is gone as soon as its prompt is answered.

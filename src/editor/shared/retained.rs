@@ -97,7 +97,11 @@ impl Coordinator {
         let LoadAuthority(at, content) = self.recovery_authority(generation, id)?;
         let shared = self.shared.as_mut().ok_or(Error::Closed)?;
         let (_, unconfirmed) = shared.profile.call(move |registry| {
-            let change = Change::Tab(TabChange::Remove { at, content });
+            let change = Change::Tab(TabChange::Remove {
+                at,
+                content,
+                kept: Vec::new(),
+            });
             transact_made(registry, Id::fresh()?, change)
         })?;
         shared.refresh_after_publication();

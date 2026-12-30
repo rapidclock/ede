@@ -208,7 +208,8 @@ mod tests {
         recovery::{
             Options,
             catalog::{
-                Placement, Reader, Record, codec, publish,
+                Placement, Record, codec,
+                registry::OtherKept,
                 registry::{
                     Approved, Change, CloseBatch, MoveBatch, MoveItem, NewTab, TabChange,
                     closing::tests::{create, named, options},
@@ -571,11 +572,24 @@ mod tests {
         transact(&mut work.registry, close).unwrap();
         assert!(work.stored().is_empty());
 
+        // A close of the tab names them, too. Otherwise it tells which there are.
         let mut work = Work::new();
-        work.keep(edits("base", "text", None), None).unwrap();
+        let there = work.keep(edits("base", "text", None), None).unwrap().id();
         let at = work.at();
-        let remove = TabChange::Remove { at, content: None };
-        transact(&mut work.registry, Change::Tab(remove)).unwrap();
+        let remove = |kept| {
+            Change::Tab(TabChange::Remove {
+                at,
+                content: None,
+                kept,
+            })
+        };
+        for known in [vec![], vec![Id::fresh().unwrap()]] {
+            let refused = transact(&mut work.registry, remove(known)).unwrap_err();
+            let row = OtherKept::row(&refused).unwrap();
+            assert_eq!(row.kind.kept().unwrap().id(), there);
+        }
+        assert_eq!(work.stored(), ["base", "text"]);
+        transact(&mut work.registry, remove(vec![there])).unwrap();
         assert!(work.stored().is_empty());
     }
 

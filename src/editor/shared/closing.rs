@@ -767,6 +767,20 @@ impl Coordinator {
             checkpoints: Vec::with_capacity(captures.len()),
         };
         let captured: Vec<Id> = captures.iter().map(|(id, ..)| *id).collect();
+        // All questions are answered. The backups of these tabs are void before
+        // anything goes from the profile.
+        let asked: HashMap<Id, _> = survey.tabs.iter().map(|row| (row.id, kept(row))).collect();
+        let ended = self.tabs.iter().filter_map(|tab| {
+            let row = tab.shared.as_ref()?.row.id;
+            let asked = asked.get(&row).copied()?;
+            Some((tab.id, self.kept_to_close(tab.id, asked)))
+        });
+        let ended: Vec<_> = ended.collect();
+        let closing: Vec<_> = ended.iter().map(|(id, _)| *id).collect();
+        if let Err(error) = self.end_backups(ended) {
+            self.go_on_backing_up(closing);
+            return Err(error.into());
+        }
         self.event(Event::CloseCommitting(plan));
         let stop = self.stop.clone();
         let cancel = self.cancel.clone();
@@ -823,7 +837,14 @@ impl Coordinator {
             Ok((moved, note))
         });
         shared.refresh_after_publication();
-        let (moved, note) = result?;
+        let (moved, note) = match result {
+            Ok(closed) => closed,
+            Err(error) => {
+                self.go_on_backing_up(closing);
+                return Err(error.into());
+            }
+        };
+        let shared = self.shared.as_mut().ok_or(Error::Closed)?;
         shared.closing = None;
         shared.sessions_page = None;
         shared.focus.remove(&target);
