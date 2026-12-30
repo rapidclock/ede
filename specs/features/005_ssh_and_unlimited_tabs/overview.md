@@ -342,7 +342,7 @@ Measured on `0.4.0` with its limits raised, on a 4-core Linux machine:
 | A Session with more than 150 Tabs | Ordinary rows | 04 | `Session has too many ordinary tabs`. |
 | A Session on a target, and a folder Session on a target | Record kinds `7` and `8` | 07, 09 | `Unknown session record kind`. |
 | A Tab with kept edits | Tab kind `5`, two or three files in the recovery store | 11 | Only inside kinds `7` and `8`. |
-| The same after a crash, also in a local Session | Tab kind `5`, a folder of working files in the recovery store | 11b | `Unknown session tab kind`. |
+| The same after a crash, also in a local Session | Tab kind `5` with an entry of a backup list; the working files stay in `instances/<instance id>/work/` of the Instance that ended | 11b | `Unknown session tab kind`. |
 | Which working files have unsaved edits | `instances/<instance id>/backup` | 11b | Not read. While edits of an Instance that ended wait, the catalog stays `EDECAT03`, which it refuses. |
 | Targets, Global options, the drop time | `config.toml`, `[ssh]` | 05 | Rejects the file's unknown table: shows `Settings error`, runs on defaults and leaves the file as it is. |
 | ede's ssh folder (generated ssh files, sockets) | `instances/<instance id>/s`, or a folder with a short plain path named in `instances/<instance id>/ssh-folder` | 05 | Not read. |
