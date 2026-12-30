@@ -303,4 +303,65 @@ Both were there before, and the tests of this stage found them.
 
 ## Validation record
 
-Status: pending. No check has been run.
+Status: built, and checked on Linux on 2026-12-29 (Pacific). The review and the
+checks on GitHub follow.
+
+### Tests for each check
+
+| Check | Tests |
+| --- | --- |
+| C1 | `every_unsaved_tab_of_the_session_is_saved` |
+| C2 | `sleeping_tabs_are_saved_one_after_the_other`. 2,000 Tabs: `how_long_many_tabs_take`, 64 s in a debug build on 4 cores (60 Tabs: 1.1 s) |
+| C3 | `what_cannot_be_saved_is_listed`, `a_save_that_fails_is_listed_with_its_error`, `what_is_not_saved_can_be_shown` |
+| C4 | `save_all_tells_what_it_saved`, `the_status_row_tells_the_result` |
+| C5 | `typing_goes_on_during_save_all`, `what_is_not_saved_can_be_shown` |
+| C6 | `save_all_can_be_stopped`, `save_all_goes_on_after_a_drop`, `save_all_says_what_it_waits_for` |
+| C7 | `save_all_leaves_out_what_is_closed_or_moved` |
+| C8 | `save_all_waits_for_replace_all` |
+| C9 | `quit_saves_all_but_what_was_discarded`, `quit_offers_save_all_for_each_session` |
+| C10 | `quit_stops_when_something_is_left`, `canceling_the_quit_stops_its_save_all`, `quit_waits_for_save_all`, `quit_offers_save_all_for_each_session` |
+| C11 | `a_close_saves_all_but_what_was_discarded`, `a_session_is_not_closed_during_save_all`, `a_close_offers_save_all` |
+| C12 | `save_all_goes_on_after_a_drop`, `a_close_does_not_wait_for_save_all_without_a_server`, `quit_asks_again_when_the_server_goes_away`, `save_all_says_what_it_waits_for` |
+| C13 | `keep_all_keeps_the_edits_of_a_session`, `keep_all_ends_with_a_failure_or_a_connection`, `keep_all_is_for_one_session`, `keep_all_takes_the_place_of_save_all` |
+| C14 | `keep_all_keeps_the_edits_of_a_session` |
+| C15 | `keep_all_takes_the_place_of_save_all`, `what_is_not_saved_can_be_shown`, `a_list_keeps_the_chosen_row_on_screen` |
+| C16 | `save_all_in_random_orders`: 240 runs with different seeds, no fault. `save_all_in_random_orders_with_drops`, with a real `sshd` that goes and comes back: 144 runs after the last fix |
+| C17 | `save_all_from_the_menu_and_with_its_shortcut`, `quit_saves_all_of_two_sessions`; 20 times beside six busy loops on 4 cores |
+
+The whole unit test suite and all terminal tests passed, the tests of this stage also
+as an ordinary user.
+
+### Planted faults
+
+| Fault | Test that failed |
+| --- | --- |
+| All Tabs are put in the queue at once | `sleeping_tabs_are_saved_one_after_the_other` and 5 more |
+| Files that were decided on are saved too, at Quit | `quit_saves_all_but_what_was_discarded` and 3 more |
+| The same at Close Session | `a_close_saves_all_but_what_was_discarded` |
+| A discarded Tab stays in the run | `save_all_leaves_out_what_is_closed_or_moved` |
+| The Session is not compared: when a Tab is chosen, and in its turn | `every_unsaved_tab_of_the_session_is_saved` and 2 more |
+| Quit goes on although something is left | `quit_stops_when_something_is_left` and 2 more |
+| Save All does not wait for Replace All | `save_all_waits_for_replace_all` |
+| The list opens with the focus on Show Tab | `what_is_not_saved_can_be_shown` |
+| The list comes up over another dialog | `save_all_says_what_it_waits_for` |
+| Nothing tells what is left once the list is closed | `what_is_not_saved_can_be_shown` |
+| Keep All goes on after a failure | `keep_all_ends_with_a_failure_or_a_connection` |
+| Keep All goes on when the server is back | the same |
+| Keep All counts for every Session | `keep_all_is_for_one_session` |
+| A question stays when the server goes away | `quit_asks_again_when_the_server_goes_away`, `a_close_does_not_wait_for_save_all_without_a_server` |
+| Canceling the question does not stop its Save All | `canceling_the_quit_stops_its_save_all`, `quit_waits_for_save_all` |
+| Quit does not wait for a Save All that runs | `quit_waits_for_save_all` |
+| A Session is closed during its Save All | `a_session_is_not_closed_during_save_all` |
+| Escape stops one that waits for a server | `save_all_goes_on_after_a_drop` |
+| Chosen again, it does not go round again | `save_all_chosen_again_saves_what_was_typed_since` |
+| Unchanged files are written | `every_unsaved_tab_of_the_session_is_saved` and 6 more |
+| Tabs without a name are not told | the same and 3 more |
+| Tabs are woken before others sleep | `sleeping_tabs_are_saved_one_after_the_other` |
+| Kept edits are not loaded | `keep_all_keeps_the_edits_of_a_session` |
+| The end of a connection counts as an answer | `a_connection_that_ends_says_nothing_about_a_file` |
+| Ctrl+Alt with a letter is not understood | `decode_tilde_u_and_focus_sequences` |
+
+Three planted faults changed nothing that a test could see, because something else
+has the same effect: a run that goes on when ede ends, a save that ends without a
+result, and the count of an earlier question. The status row was one frame behind:
+no planted fault showed it, but the test that was written for one of them did.

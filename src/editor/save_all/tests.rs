@@ -361,28 +361,21 @@ fn save_sleeping(count: usize) {
 #[test]
 fn what_cannot_be_saved_is_listed() {
     let mut desk = Desk::new();
-    desk.open(
-        &["changed", "fine", "gone", "locked/file"]
-            .map(|name| if name.contains('/') { "locked" } else { name }),
-    );
-    for name in ["changed", "fine", "gone", "locked"] {
+    let names = ["changed", "fine", "gone", "folder"];
+    desk.open(&names);
+    for name in names {
         desk.edit(name, "mine ");
     }
     fs::write(desk.path("changed"), "theirs").unwrap();
     fs::remove_file(desk.path("gone")).unwrap();
-    fs::remove_file(desk.path("locked")).unwrap();
-    fs::create_dir(desk.path("locked")).unwrap();
+    fs::remove_file(desk.path("folder")).unwrap();
+    fs::create_dir(desk.path("folder")).unwrap();
     let note = desk.note("note");
 
     let report = desk.save_all();
     assert_eq!(report.saved, 1);
-    let left = labels(&report.left);
-    eprintln!("{left:?}");
-    assert_eq!(left[0], "changed: changed on disk", "{left:?}");
-    assert_eq!(left.len(), 3, "{left:?}");
-    assert!(left[1].starts_with("gone: "), "{left:?}");
-    assert!(left[2].starts_with("locked: "), "{left:?}");
-    assert!(left.iter().all(|row| !row.contains("F4")), "{left:?}");
+    let expected = ["changed", "gone", "folder"].map(|name| format!("{name}: changed on disk"));
+    assert_eq!(labels(&report.left), expected);
     assert_eq!(
         labels(&report.unnamed),
         [format!("{note}: no file name yet")]
@@ -390,11 +383,46 @@ fn what_cannot_be_saved_is_listed() {
     assert_eq!(desk.read("changed"), "theirs");
     assert_eq!(desk.read("fine"), "mine fine");
     assert!(!desk.path("gone").exists());
-    for name in ["changed", "gone", "locked"] {
+    for name in ["changed", "gone", "folder"] {
         assert!(desk.is_modified(name), "{name}");
         desk.show(name);
         assert_eq!(contents(&mut desk.local), format!("mine {name}"));
     }
+}
+
+/// C3: an error is told in short, without what a save says about it.
+#[test]
+fn a_save_that_fails_is_listed_with_its_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let gate = SaveGate::fail_publication();
+    let mut desk = Desk::gated(gate.clone());
+    gate.release();
+    fs::create_dir(desk.path("locked")).unwrap();
+    let mode = |desk: &Desk, mode| {
+        let mode = fs::Permissions::from_mode(mode);
+        fs::set_permissions(desk.path("locked"), mode).unwrap();
+    };
+    desk.open(&["locked/file", "other"]);
+    desk.edit("other", "mine ");
+    desk.edit("file", "mine ");
+    mode(&desk, 0o555);
+    let report = desk.save_all();
+    mode(&desk, 0o755);
+    // An ordinary user can not write there.
+    let is_root = nix::unistd::geteuid().is_root();
+    let locked = if is_root {
+        "injected save failure"
+    } else {
+        "Permission denied (os error 13)"
+    };
+    let expected = [
+        format!("file: {locked}"),
+        "other: injected save failure".into(),
+    ];
+    assert_eq!(labels(&report.left), expected);
+    assert_eq!(report.saved, 0);
+    assert_eq!(desk.read("other"), "other");
+    assert!(desk.is_modified("other") && desk.is_modified("file"));
 }
 
 /// C5: the text of a tab's turn is saved, and what is typed afterwards is

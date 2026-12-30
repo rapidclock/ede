@@ -322,7 +322,7 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::editor::TabId;
+    use crate::editor::{SaveAllProgress, TabId};
 
     fn left(count: usize) -> Vec<NotSaved> {
         let tabs = (1..=count as u64).map(|id| NotSaved {
@@ -382,6 +382,26 @@ mod tests {
                 "Save All stopped in docs: 12 saved, 288 not saved"
             ]
         );
+    }
+
+    #[test]
+    fn the_status_row_tells_how_far_it_is() {
+        let mut screen = Screen::default();
+        assert_eq!(screen.save_all_status(), None);
+        let mut progress = SaveAllProgress {
+            saved: 12,
+            total: 300,
+            waits_for: None,
+        };
+        let mut told = |progress: &SaveAllProgress| {
+            screen.save_all = Some(progress.clone());
+            screen.save_all_status().unwrap()
+        };
+        assert_eq!(told(&progress), "Save All: 12 of 300 saved");
+        progress.waits_for = Some("web1".into());
+        assert_eq!(told(&progress), "Save All waits for web1: 288 files to go");
+        progress.saved = 299;
+        assert_eq!(told(&progress), "Save All waits for web1: 1 file to go");
     }
 
     #[test]
