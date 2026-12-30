@@ -50,8 +50,8 @@ impl Desk {
         fs::read_to_string(self.file()).unwrap()
     }
 
-    /// Wait until the disk has the edits. The list has its name only once they are
-    /// in it.
+    /// Wait until the disk has the first edits. The list has its name only once they
+    /// are in it.
     #[track_caller]
     fn wait_for_backup(&self) {
         until("no backup", || has_backup(&self.profile()));
@@ -65,6 +65,22 @@ impl Desk {
         process.expect_body("my file", support::timeout());
         process.expect("* notes.txt");
         process
+    }
+}
+
+/// Wait until the disk has what is on screen, also when there was a backup before. ede
+/// writes every five seconds. When nothing comes within two of these times, it has
+/// written the edits before this began to look.
+pub(super) fn wait_for_next_backup(profile: &Path) {
+    let written = || -> u64 {
+        let lists = instance_folders(profile).into_iter();
+        let lists = lists.filter_map(|folder| fs::metadata(folder.join("backup")).ok());
+        lists.map(|list| list.len()).sum()
+    };
+    let before = written();
+    let end = Instant::now() + Duration::from_secs(10);
+    while written() == before && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 

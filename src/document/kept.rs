@@ -401,8 +401,9 @@ impl OneText {
             Self::Left(text) => text,
         };
         let mut from = Serialized::new(&text);
-        let temporary = std::env::temp_dir();
-        let folder = options.working_directory.as_deref().unwrap_or(&temporary);
+        // The editor always gives one.
+        let folder = options.working_directory.as_deref();
+        let folder = folder.ok_or(Error::CorruptStorage)?;
         let mut file = tempfile::Builder::new()
             .prefix(super::left::FOLDER)
             .tempfile_in(folder)?;
