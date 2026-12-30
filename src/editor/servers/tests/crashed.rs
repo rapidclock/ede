@@ -161,10 +161,11 @@ fn a_crash_after_a_save_that_was_cut_off_is_no_change_by_others() {
     }
 }
 
-/// C5: ede is killed at Keep Edits, or right after that. The edits come back once.
+/// C5: ede is killed at Keep Edits, or once the profile has the edits, or at the end of
+/// Quit. The edits come back once.
 #[test]
 fn a_crash_beside_keep_edits_brings_them_back_once() {
-    for is_done in [false, true] {
+    for (is_kept, is_done) in [(false, false), (true, false), (true, true)] {
         let Some(setup) = Setup::new() else { return };
         let notes = setup.remote.write("notes.txt", b"one\n");
         let mut window = setup.window();
@@ -175,18 +176,20 @@ fn a_crash_beside_keep_edits_brings_them_back_once() {
         let after = After::QuitTab(window.tab("notes.txt"));
         window.act(Action::Guard(after));
         window.act(Action::KeepEdits(after));
-        if is_done {
+        if is_kept {
             window.until("not kept", |window| {
                 let mut events = window.inbox.try_iter();
                 events.any(|event| matches!(event, Event::Proceed(..)))
             });
+        }
+        if is_done {
             let _ = window.local.finish_shared_quit(1);
         }
         window.kill();
         setup.remote.server.come_back();
 
         let mut window = setup.next_window();
-        assert_eq!(window.sessions(), 2);
+        assert_eq!(window.sessions(), 2, "{is_kept} {is_done}");
         window.connect();
         assert_eq!(window.text(), "mine one\n");
         window.undo_all();

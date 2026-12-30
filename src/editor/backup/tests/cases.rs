@@ -408,3 +408,53 @@ fn edits_to_one_file_are_not_called_two_files() {
     assert!(told.contains(" and those in 1 other tab"), "{told}");
     window.kill();
 }
+
+/// C7: edits were undone here, and another window has closed their tab since. They do
+/// not come back into a tab of their own.
+#[test]
+fn undone_edits_stay_away_when_another_window_closes_their_tab() {
+    let place = Place::new();
+    let mut window = seldom(&place, false);
+    window.command(Command::Undo);
+    assert!(!window.is_modified("a.txt"));
+    let mut other = window.beside(&place, "a.txt");
+    // It may once this window has no unsaved edits for everyone to see.
+    window.until("refused", |_| other.close("a.txt", Discard).is_ok());
+    other.quit(&[]);
+    window.until("not closed", |window| window.labels().is_empty());
+    window.back_up();
+    window.kill();
+    let window = place.start(&[]);
+    assert_eq!(window.notices, [""; 0]);
+    let sought = Sought::Files(None, vec![place.path("a.txt")]);
+    let look = move |registry: &mut Registry| registry.with_edits(&sought);
+    let found = window.local.shared.as_ref().unwrap().profile().call(look);
+    assert!(found.unwrap().is_empty());
+}
+
+/// C4: a tab stays open because it could not be closed. Its edits are backed up again
+/// at once, as the backup had been given up for that.
+#[test]
+fn edits_of_a_refused_close_are_backed_up_at_once() {
+    for closes_session in [false, true] {
+        let place = Place::new();
+        let mut window = seldom(&place, false);
+        window.profile.fail(IoPoint::JournalWrite);
+        window.may_fail = true;
+        if closes_session {
+            let session = window.local.session_scope().unwrap();
+            let said = window.close_session(session, &[("a.txt", Discard)]);
+            assert!(!matches!(said, Said::Closed(_)), "{said:?}");
+        } else {
+            let said = window.close("a.txt", Discard).unwrap_err();
+            assert!(matches!(said, Said::Fails(_)), "{said:?}");
+        }
+        window.profile.fail(None);
+        let tab = window.tab("a.txt");
+        window.until("no backup", |window| {
+            window.local.from_backup(tab).unwrap().is_some()
+        });
+        window.kill();
+        assert_eq!(place.after_start("a.txt"), unsaved("my file\n"));
+    }
+}
