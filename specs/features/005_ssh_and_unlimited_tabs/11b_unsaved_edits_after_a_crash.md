@@ -664,7 +664,108 @@ From the first review, which looked at the finished code (8 findings of weight a
 
 ## Validation record
 
-Status: pending. No check has been run.
+Status: built, and checked on Linux on 2026-12-30 (Pacific). Two separate reviewers, one
+for the data and one for the editor and the screen, looked at it. They found 8 faults of
+weight and about 20 smaller ones, which are corrected or stated
+[above](#corrections-of-this-specification). Their second look, at the corrections, and
+the checks on GitHub follow.
+
+### Tests for each check
+
+| Check | Tests |
+| --- | --- |
+| C1 | `working_files_have_both_texts`, `unsaved_edits_are_back_after_a_crash`, `edits_by_replace_all_are_back_in_every_tab` |
+| C2 | `edits_to_a_file_of_a_server_come_back`, `a_file_that_changed_since_the_crash_is_not_written_over`, `a_renamed_file_keeps_its_edits` |
+| C3 | `the_file_on_this_computer_decides_what_the_edits_become`, `the_file_is_compared_before_a_save` |
+| C4 | `edits_discarded_with_their_tab_stay_away`, `a_close_needs_the_list`, `edits_discarded_with_their_session_stay_away`, `discarded_edits_stay_away_when_their_row_does_not_know`, `edits_discarded_at_quit_stay_away`, `a_quit_without_its_rows_is_completed_at_the_next_start`, `a_window_follows_what_becomes_of_the_edits`, `edits_of_a_refused_close_are_backed_up_at_once`, `quit_ends_everything`, `quit_ends_what_may_be_in_the_list` |
+| C5 | `undecided_edits_come_back`, `a_quit_that_was_given_up_ends_nothing`, `a_quit_that_failed_backs_up_again`, `a_crash_beside_keep_edits_brings_them_back_once` |
+| C6 | `a_save_counts_once_the_disk_has_it`, `the_text_of_a_running_save_is_backed_up`, `the_file_on_this_computer_decides_what_the_edits_become`, `a_save_that_arrived_before_the_crash_is_the_base`, `a_save_waits_for_the_backup`, `a_crash_during_a_save_is_no_change_by_others`, `saved_edits_stay_away`, `edits_saved_as_another_file_stay_away`, `a_save_does_not_depend_on_its_backup`, `a_change_right_after_a_save_brings_nothing_back`, `a_crash_during_save_as_is_no_change_by_others`, `a_crash_right_after_save_as_is_no_change_by_others`, `the_text_of_a_save_counts_beside_restored_edits`, `a_crash_after_a_save_that_was_cut_off_is_no_change_by_others` |
+| C7 | `edits_that_were_undone_stay_away`, `undone_edits_stay_beside_what_was_typed_then`, `undone_edits_stay_away_when_another_window_closes_their_tab` |
+| C8 | `the_end_of_the_terminal_takes_nothing`, `the_end_of_the_terminal_takes_nothing_beside_a_stream`, `the_end_of_the_terminal_takes_nothing_from_many_tabs`, `a_disk_that_hangs_does_not_hold_the_end_up`, `a_quit_leaves_nothing`, `quit_does_not_wait_for_backups_that_nobody_needs`, `edits_stay_when_nobody_has_decided`, `unsaved_edits_come_back_after_the_terminal_was_closed` |
+| C9 | `the_disk_gets_everything_in_its_order`, `a_note_that_was_written_in_part_is_left_out` |
+| C10 | `working_files_have_both_texts`, `a_compaction_leaves_backed_up_files_alone`, `a_sleeping_document_is_backed_up` |
+| C11 | `two_starts_at_the_same_time_find_the_edits_once`, `edits_go_on_their_row_or_apart_from_it`, `taking_over_can_be_interrupted` |
+| C12 | `another_window_takes_the_edits_over`, `a_tab_with_changes_keeps_its_own`, `a_close_right_after_a_crash_asks`, `another_window_cannot_close_what_was_just_typed`, `a_tab_that_receives_a_paste_is_not_loaded_again`, `a_change_comes_after_what_was_left_behind` |
+| C13 | `a_second_text_gets_its_own_session`, `edits_to_one_file_are_not_called_two_files`, `edits_go_on_their_row_or_apart_from_it`, `each_text_has_a_place` |
+| C14 | `edits_survive_one_crash_after_the_other`, `edits_that_nobody_looked_at_stay`, `edits_that_two_windows_have_come_back_once`, `a_window_follows_what_becomes_of_the_edits`, `a_tab_that_is_not_on_screen_follows_its_row`, `edits_go_on_their_row_or_apart_from_it` |
+| C15 | `damaged_working_files_are_not_shown`, `edits_that_can_not_be_opened_for_the_moment_are_not_damaged`, `damaged_edits_are_left_where_they_are`, `a_damaged_note_does_not_take_the_others_with_it`, `a_damaged_list_is_set_aside` |
+| C16 | `files_that_the_disk_may_lack_are_replaced`, `a_refused_file_counts_in_both_folders`, `a_failing_backup_is_told_until_it_works`, `a_saved_tab_does_not_say_that_it_is_not_backed_up`, `a_failing_backup_waits_for_its_time`, `a_failed_sync_is_told_for_its_folder` |
+| C17 | `a_decision_comes_after_a_backup_that_is_under_way`, `an_older_note_does_not_count` |
+| C18 | `an_idle_window_writes_nothing`, `many_tabs_are_backed_up_and_back`, `a_shorter_interval_is_heard`. In a release build on 4 cores a backup takes 3 to 5 ms with a file of 1 KiB and 4 to 6 ms with one of 1 GiB (`how_long_a_large_file_takes`), and holds the editor up for 2 ms. 2,000 changed Tabs are backed up in 1.0 s, in steps of 9 ms at most, and a save meanwhile takes 21 ms (`how_long_many_tabs_take`) |
+| C19 | `many_tabs_are_backed_up_and_back`. With 2,000 Tabs the edits are there 0.07 s after the start |
+| C20 | `ede_0_4_refuses_a_profile_with_edits`, `edits_stay_when_nobody_has_decided` |
+| C21 | `only_working_files_are_opened`, `what_is_left_is_private` |
+| C22 | `edits_in_random_orders`: 1,280 runs with different seeds, the last 480 of them at the final code, no fault. Many processes ran at the same time, for rare moments |
+| C23 | `a_tab_that_was_not_shown_is_searched_and_saved_with_its_edits`, `delete_asks_about_kept_edits` |
+| C24 | `the_same_command_shows_the_session_with_the_edits`, `another_start_says_where_the_edits_are`, `a_start_checks_only_the_files_that_it_names`, `a_start_tells_about_edits_to_each_named_file` |
+| C25 | `unsaved_edits_come_back_after_a_crash`, `a_file_that_was_changed_after_the_crash_is_not_overwritten`, `unsaved_edits_come_back_after_the_terminal_was_closed` |
+
+The whole unit test suite passed but for one run of `a_banner_decides_nothing`, a test of
+the login that this stage does not touch, which then passed five times alone. All terminal
+tests passed, also those with tmux, except `tmux_mouse_copy_reaches_attached_client`,
+which GitHub leaves out on Linux too. The new terminal tests passed 21 times beside six
+busy programs on four cores. The tests of this stage also passed as an ordinary user, and
+with the limit of 256 open files that a shell on a Mac sets.
+
+### Planted faults
+
+| Fault | Tests that failed |
+| --- | --- |
+| The entry is written before the working files are synced | `the_disk_gets_everything_in_its_order` |
+| A folder that an entry names is not held | `a_decision_comes_after_a_backup_that_is_under_way` and 6 more |
+| Compaction renames the text of a held folder | `a_compaction_leaves_backed_up_files_alone` |
+| The row goes before "ended" is on the disk | `edits_discarded_with_their_tab_stay_away`, `edits_discarded_with_their_session_stay_away`, `edits_in_random_orders` and more |
+| "Ended" does not name the kept edits | `discarded_edits_stay_away_when_their_row_does_not_know` |
+| The list stays at the end of Quit | `edits_discarded_at_quit_stay_away`, `unsaved_edits_are_back_after_a_crash` |
+| Nothing is noted at the end of Quit | `a_quit_without_its_rows_is_completed_at_the_next_start` |
+| A backup is made after Quit has asked everything | `edits_discarded_at_quit_stay_away` and 2 more |
+| The list goes although the rows are not done | `a_quit_without_its_rows_is_completed_at_the_next_start`, `the_end_of_the_terminal_takes_nothing_from_many_tabs` |
+| Nothing is noted for a Tab that another window closed | `undone_edits_stay_away_when_another_window_closes_their_tab` |
+| An entry in place of "same" | `edits_that_two_windows_have_come_back_once`, `a_window_follows_what_becomes_of_the_edits` |
+| A Tab does not follow its row | `a_window_follows_what_becomes_of_the_edits`, `a_tab_that_is_not_on_screen_follows_its_row` |
+| It does not in a Session that is not on screen; a Tab closed elsewhere stays there | `a_tab_that_is_not_on_screen_follows_its_row` |
+| One fixed name for the Session of recovered edits | `each_text_has_a_place`, `edits_go_on_their_row_or_apart_from_it` |
+| Discard at Quit ends kept edits at once | `undecided_edits_come_back` and 2 more |
+| No entry before Keep Edits | `a_crash_beside_keep_edits_brings_them_back_once` |
+| The text of a running save is left out | `a_crash_during_a_save_is_no_change_by_others` and 2 more |
+| The same for a Save As | `a_crash_right_after_save_as_is_no_change_by_others` |
+| A save does not wait for its backup | `a_save_waits_for_the_backup`, `a_crash_during_a_save_is_no_change_by_others` |
+| A save does not end its backup at once | `a_change_right_after_a_save_brings_nothing_back` |
+| "Same" while a save writes another text | `the_text_of_a_save_counts_beside_restored_edits` |
+| "Already saved" before the disk has the file | `a_save_counts_once_the_disk_has_it` |
+| Files are compared by size and time | `the_file_on_this_computer_decides_what_the_edits_become`, `the_file_is_compared_before_a_save` and 3 more |
+| No mark on this computer when the file has changed | `the_file_on_this_computer_decides_what_the_edits_become` |
+| No last backup at a signal; or after the flag that stops | `the_end_of_the_terminal_takes_nothing` and 3 more |
+| What still waits is written at the end of Quit | `quit_does_not_wait_for_backups_that_nobody_needs`, which then does not end |
+| The cleaning comes before taking over | `a_damaged_list_is_set_aside`, `taking_over_can_be_interrupted` |
+| The cleaning does not look at the rows | `a_close_right_after_a_crash_asks` and 51 more |
+| The cleaning does not spare a damaged list | `a_damaged_list_is_set_aside` |
+| Nothing is taken over at a start | `unsaved_edits_are_back_after_a_crash` and 31 more |
+| The list goes before the change is confirmed; folders go after a change that failed | `taking_over_can_be_interrupted` |
+| The catalog gets the form of 0.4.0 while edits wait | `ede_0_4_refuses_a_profile_with_edits`, `edits_stay_when_nobody_has_decided` |
+| Other kept edits are displaced on the row | `edits_go_on_their_row_or_apart_from_it` and 7 more |
+| Nothing is taken over before a close | `a_close_right_after_a_crash_asks`, `a_change_comes_after_what_was_left_behind` |
+| A close does not name the kept edits | `a_close_right_after_a_crash_asks`, `kept_edits_follow_their_tab` |
+| A close that was refused is not backed up again | `edits_of_a_refused_close_are_backed_up_at_once` |
+| An older entry counts after "ended" | `an_older_note_does_not_count`, `a_decision_comes_after_a_backup_that_is_under_way` |
+| Only the Tab on screen is compared, as if edits were what starts a backup | `edits_by_replace_all_are_back_in_every_tab` and 4 more |
+| A new interval waits for the end of the old one | `a_shorter_interval_is_heard` |
+| A backup that failed is tried again at once | `a_failing_backup_waits_for_its_time` |
+| Edits get the name of before a rename | `edits_follow_a_rename` |
+| Undone kept edits are named in the entry about what was typed then | `undone_edits_stay_beside_what_was_typed_then` |
+| A damaged last record counts as one that was being written | `a_damaged_note_does_not_take_the_others_with_it` |
+| Quit ends although an entry that failed can be in the list | `quit_ends_what_may_be_in_the_list` |
+| A folder whose sync failed counts as named | `a_failed_sync_is_told_for_its_folder` |
+| A doubt does not reach the second name of a file | `a_refused_file_counts_in_both_folders` |
+| Doubtful text is copied without a look | `files_that_the_disk_may_lack_are_replaced` |
+| A Tab whose history is lost is not loaded from its backup | `a_tab_whose_history_is_lost_comes_back_from_its_backup` |
+| Too many open files count as damage | `edits_that_can_not_be_opened_for_the_moment_are_not_damaged` |
+| A Tab that receives a paste is loaded again | `a_tab_that_receives_a_paste_is_not_loaded_again` |
+| A start checks the files of all Tabs in the Session | `a_start_checks_only_the_files_that_it_names` |
+| It looks for the edits to the first named file only | `a_start_tells_about_edits_to_each_named_file` |
+| Two texts of one file are called two files | `edits_to_one_file_are_not_called_two_files` |
+
+### Before the design
 
 **Measured before the design** (4-core Linux machine, ext4, release of Python, not
 ede's code): appending to three files of a document, syncing them and appending a

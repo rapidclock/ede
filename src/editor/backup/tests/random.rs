@@ -939,7 +939,7 @@ impl Play {
             // before that, they are not in the text, and nobody has decided about them.
             let from = tab.from.as_ref();
             let has_them = |text: &str| from.is_some_and(|from| is_made_from(text, &from.text));
-            let mut is_over = true;
+            let is_over;
             match there[..] {
                 [] if is_saved => {
                     is_over = has_them(&self.files[&name]);
