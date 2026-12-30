@@ -139,7 +139,11 @@ fn a_crash_after_a_save_that_was_cut_off_is_no_change_by_others() {
 
             let mut window = setup.next_window();
             window.connect();
-            let text = if typed { "mine more one\n" } else { "mine one\n" };
+            let text = if typed {
+                "mine more one\n"
+            } else {
+                "mine one\n"
+            };
             assert_eq!(window.text(), text, "{what}");
             let expected = match happened && !typed {
                 true => "notes.txt on web1 already has your kept edits",

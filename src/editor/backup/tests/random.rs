@@ -47,7 +47,10 @@ struct Tab {
 
 impl Tab {
     fn state(&self) -> State {
-        let is_kept = self.from.as_ref().is_some_and(|kept| kept.text == self.text);
+        let is_kept = self
+            .from
+            .as_ref()
+            .is_some_and(|kept| kept.text == self.text);
         match is_kept || self.text == self.base {
             true => State::Same,
             false => State::Text(self.text.clone()),
@@ -250,7 +253,9 @@ impl Play {
         let number = self.open[at].number;
         let session = self.label(at, key.0);
         let name = &key.1;
-        self.log(format!("window {number} has {text:?} in {name} of {session}"));
+        self.log(format!(
+            "window {number} has {text:?} in {name} of {session}"
+        ));
         let old = self.open[at].tabs.get(key);
         if old.is_some_and(|tab| tab.text == text) {
             return;
@@ -304,7 +309,11 @@ impl Play {
         let Some(key) = self.show(at) else { return };
         let is_undo = self.random(3) > 0;
         self.log(format!("undo: {is_undo}"));
-        let command = if is_undo { Command::Undo } else { Command::Redo };
+        let command = if is_undo {
+            Command::Undo
+        } else {
+            Command::Redo
+        };
         let window = &mut self.open[at].window;
         window.command(command);
         let text = contents(&mut window.local);
@@ -586,7 +595,10 @@ impl Play {
         };
         let number = self.open[at].number;
         let session = self.label(at, key.0);
-        self.log(format!("window {number}: {answer:?} for {} of {session}", key.1));
+        self.log(format!(
+            "window {number}: {answer:?} for {} of {session}",
+            key.1
+        ));
         answer
     }
 

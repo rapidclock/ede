@@ -70,7 +70,9 @@ impl Desk {
 
 fn has_backup(profile: &Path) -> bool {
     let instances = instance_folders(profile);
-    instances.iter().any(|folder| folder.join("backup").exists())
+    instances
+        .iter()
+        .any(|folder| folder.join("backup").exists())
 }
 
 #[track_caller]

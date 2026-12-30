@@ -470,9 +470,9 @@ impl Window {
             for event in self.inbox.try_iter() {
                 match event {
                     Event::AskAgain(tab) => return Err(Said::AsksAgain(tab)),
-                    Event::RemoveFailed(_, text) | Event::Failure(text) => {
-                        return Err(Said::Fails(text));
-                    }
+                    Event::RemoveFailed(_, text)
+                    | Event::RemoveKept { reason: text, .. }
+                    | Event::Failure(text) => return Err(Said::Fails(text)),
                     _ => {}
                 }
             }
@@ -1393,6 +1393,24 @@ fn a_window_follows_what_becomes_of_the_edits() {
     }
 }
 
+/// C12: a tab in which the user has just begun to type can not be closed in another
+/// window.
+#[test]
+fn another_window_cannot_close_what_was_just_typed() {
+    let place = Place::new();
+    place.write("a.txt", "file\n");
+    let mut first = place.start(&["a.txt"]);
+    let mut second = first.beside(&place, "a.txt");
+    second.act(Action::Insert("my ".into()));
+    let said = first.close("a.txt", Discard).unwrap_err();
+    assert!(matches!(said, Said::Fails(_)), "{said:?}");
+    second.back_up();
+    second.kill();
+    first.wait();
+    first.until("not taken over", |window| window.is_modified("a.txt"));
+    assert_eq!(first.text("a.txt"), "my file\n");
+}
+
 /// Two windows with changes of their own to the same file, the second with the newer
 /// ones.
 fn both_edited(place: &Place) -> (Window, Window) {
@@ -1491,9 +1509,11 @@ fn the_disk_gets_everything_in_its_order() {
     place.write("a.txt", "file\n");
     let mut window = place.start(&["a.txt"]);
     let done = |window: &Window| {
-        window
-            .profile
-            .set(|state| state.done.retain(|point| format!("{point:?}").starts_with(['B', 'J'])));
+        window.profile.set(|state| {
+            state
+                .done
+                .retain(|point| format!("{point:?}").starts_with(['B', 'J']))
+        });
         std::mem::take(&mut window.profile.state.lock().unwrap().done)
     };
     done(&window);

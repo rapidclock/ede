@@ -533,7 +533,67 @@ Mutation checks:
 
 ## Implementation notes and amendments
 
-To be written while building.
+### Corrections of this specification
+
+- **What the editor still does before it ends.** It was to open, save and ask nothing
+  any more once it is asked to leave. Now it carries out every action that it had
+  accepted, as usual, and then makes the last backup. An action that was dropped could
+  have been the one that a later key depended on, and a save that was asked for may
+  still arrive. Only a Replace All that is running is cut off: what it has changed is
+  backed up.
+- **Scratches when the terminal is closed.** The question was open ("Not included").
+  They are stored once more after the last backup, in the same two seconds. It was as
+  simple as for files.
+- **A rename, a move and new working files** were to be backed up at once. They come with
+  the next comparison, after five seconds at the latest: until then the entry before is
+  still right. The Tab's row has the new name and session and counts, and the working
+  files from before a compaction stay until the disk has the entry about the new ones.
+- **Edits that go on a new Tab** have the name that their file has now, when the Tab
+  that they were made in is still there. The rule was written down only for edits that
+  go on a row. The random test found edits that came back under the name of before a
+  rename.
+- **"Ended" can be followed by an entry at once.** When the user types on while a saved
+  text is written into the list, the new entry takes its place, with the kept edits
+  that are part of it.
+- **Working files that are lost while a document sleeps** (somebody has removed them)
+  end its backup. There is nothing left that an entry could name.
+- ede writes `session` in lower case, so the texts of this stage do, too. A Tab with
+  changes of its own says `Other unsaved edits to app.conf are kept with its tab.
+  Closing it asks about them`.
+- For a file on a server the texts are those of stage 11, also after a crash: `Restored
+  your kept edits to app.conf`. The text of the start tells that ede had ended.
+- `2 kept edits` stands in the Sessions pane for sessions on this computer and for those
+  on a server that are not connected, and not for one that is connected.
+- The dialog for a Tab with kept edits has **Save Copy** only for a file on a server.
+  On this computer Save As does the same.
+- The README has the crash in a section of its own, since it is about files on this
+  computer first. The section of stage 11 stays where the servers are.
+- Before a file is replaced, `Sync` and `Metadata` of the save are done, and then it
+  waits for the backup. It takes no longer this way, because the disk works on both at
+  the same time.
+
+### How it is built
+
+- `src/document/left.rs` and `folder.rs`: where the texts of a document are in its
+  working files, and how another ede reads them. A `Folder` is owned by the document
+  and by everybody who names it, and goes with the last of them. `forget` leaves it on
+  the disk.
+- `src/recovery/catalog/backup.rs`: the list, with the last record of each Tab in
+  memory. What a failed write may have left in the file is `doubtful`: its folders stay
+  until a list is written whole.
+- `src/editor/backup.rs`: the comparison. For each row there is one state (edits with
+  their identity, same, ended, unknown), whether the disk has it, and the last failure.
+  Everything that must make a Tab be looked at again sets it to unknown.
+- `src/recovery/catalog/registry/takeover.rs`: from the lists to the rows, in one change.
+- `src/editor/recovered.rs`: what the user is told, and which session a start shows.
+- A Tab with kept edits on its row is never loaded from its file alone: Find, Replace
+  All, Save All and the check of the named files at a start use the same test
+  (`unread_sources`, `check_startup_files`).
+
+### Not handled
+
+- The numbers of the two seconds and the five seconds are not measured against slow
+  network disks.
 
 ## Validation record
 
