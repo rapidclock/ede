@@ -12908,7 +12908,8 @@ enum Killed {
 
 /// ede killed by SIGKILL cannot clean up. Whatever it was doing, the next start
 /// with the profile shows the Session's Tabs and soon removes what the dead
-/// Instance left. No file of the user is damaged.
+/// Instance left, except for unsaved edits that it had backed up. No file of the user
+/// is damaged.
 #[test]
 fn a_killed_instance_is_cleared_by_the_next_start() {
     const LARGE: usize = 64 << 20;
@@ -13019,6 +13020,9 @@ fn a_killed_instance_is_cleared_by_the_next_start() {
             panic!("{killed:?}: expected the dead Instance: {left:?}");
         };
         assert!(dead.join("work").exists(), "{killed:?}");
+        let has_edits = dead.join("backup").exists();
+        let may_have_edits = matches!(killed, Killed::Saving | Killed::Replacing);
+        assert!(may_have_edits || !has_edits, "{killed:?}");
 
         let started = Instant::now();
         let mut next = PtyChild::editor_with_state(
@@ -13026,16 +13030,27 @@ fn a_killed_instance_is_cleared_by_the_next_start() {
             std::iter::empty::<&str>(),
             Some(&profile),
         );
-        next.expect_status("No open tabs");
-        wait_until(&mut next, "the dead Instance's folder stayed", || {
-            !dead.exists()
-        });
+        if has_edits {
+            next.expect_status("Restored your unsaved edits to file");
+            wait_until(&mut next, "the backup stayed", || {
+                !dead.join("backup").exists()
+            });
+        } else {
+            next.expect_status("No open tabs");
+            wait_until(&mut next, "the dead Instance's folder stayed", || {
+                !dead.exists()
+            });
+        }
         let took = started.elapsed();
         assert!(
             took < Duration::from_secs(5),
             "{killed:?}: gone in {took:?}"
         );
         match killed {
+            _ if has_edits => {
+                next.choose_session("Session 1");
+                next.expect("* file");
+            }
             // The Tab of a followed file ends with its Instance.
             Killed::Idle | Killed::Following => {}
             Killed::TwentyTabs | Killed::Replacing => {
@@ -13063,6 +13078,10 @@ fn a_killed_instance_is_cleared_by_the_next_start() {
             } else {
                 assert_eq!(text, format!("apple {index}\n").as_bytes(), "{killed:?}");
             }
+        }
+        if has_edits {
+            assert!(dead.join("work").exists(), "{killed:?}");
+            continue;
         }
         next.send(b"\x11");
         assert!(next.wait().success(), "{killed:?}");
