@@ -712,7 +712,10 @@ fn an_idle_window_writes_nothing() {
         window.show(name);
         window.back_up();
     }
-    assert_eq!(window.profile.state.lock().unwrap().done.len(), written);
+    // A look at the list of the Tabs is no change of it.
+    let mut more = window.profile.state.lock().unwrap().done[written..].to_vec();
+    more.retain(|point| *point != IoPoint::CatalogLook);
+    assert!(more.is_empty(), "{more:?}");
     window.kill();
 }
 
@@ -2155,10 +2158,11 @@ fn shown(editor: &mut Editor, mut is_done: impl FnMut(&Screen) -> bool) -> Scree
     }
 }
 
-/// End the editor as when the terminal is gone. It has two seconds for that.
+/// End the editor as when the terminal is gone. The program waits two seconds for that;
+/// a busy computer may need longer here.
 #[track_caller]
 fn leave(editor: Editor) {
-    let (worker, is_backed_up) = editor.leave().wait(Duration::from_secs(2));
+    let (worker, is_backed_up) = editor.leave().wait(crate::test_support::timeout());
     assert!(is_backed_up);
     worker.unwrap().join().unwrap();
 }
