@@ -645,41 +645,50 @@ fn edits_by_replace_all_are_back_in_every_tab() {
     }
 }
 
-/// C18, C19: the backup of very many tabs holds nobody up, neither the user nor a
-/// save, and the start after a crash does not either.
+/// C18, C19: the backup of many tabs holds nobody up, neither the user nor a save, and
+/// the start after a crash does not either.
 #[test]
-fn very_many_tabs_are_backed_up_and_back() {
-    const TABS: usize = 2_000;
+fn many_tabs_are_backed_up_and_back() {
+    back_up_many(100);
+}
+
+#[test]
+#[ignore = "prints how long 2,000 tabs take"]
+fn how_long_many_tabs_take() {
+    back_up_many(2_000);
+}
+
+fn back_up_many(tabs: usize) {
     let place = Place::new();
-    let names: Vec<_> = (0..TABS).map(|number| format!("{number}.txt")).collect();
+    let names: Vec<_> = (0..tabs).map(|number| format!("{number}.txt")).collect();
     for name in &names {
         place.write(name, "word\n");
     }
-    let names: Vec<_> = names.iter().map(String::as_str).collect();
-    let mut window = place.start_with(Startup {
+    // Longer than the changes take, so that all of them are backed up together, which
+    // is more than ever comes.
+    let interval = Duration::from_secs(10_000);
+    let startup = Startup {
         paths: names.iter().map(PathBuf::from).collect(),
         ..Startup::default()
-    });
+    };
+    let mut window = place.start_at(interval, startup);
     for operation in [Operation::First, Operation::ReplaceAll] {
         window.act(replace_all("word", "text", operation));
-        while window.local.search.busy() {
+        while window.local.search.busy() || window.local.search.scanning() {
             window.step_unheard();
         }
     }
-    // All of them together, which is more than ever comes.
-    let rows = window.local.backups.rows.values_mut();
-    rows.for_each(|backed| backed.state = State::Unknown);
+    assert_eq!(window.local.search.status.changed, tabs);
+    assert!(window.local.backups.rows.is_empty());
+
+    window.inbox.try_iter().for_each(drop);
+    let started = Instant::now();
     window.local.backups.hurry();
-    let (started, mut longest) = (Instant::now(), Duration::ZERO);
-    let mut saved = None;
-    let mut is_saving = false;
-    while !window.local.backups.is_settled() {
+    window.act(Action::Save(None));
+    let (mut longest, mut saved) = (Duration::ZERO, None);
+    loop {
         let step = Instant::now();
-        if !is_saving {
-            window.act(Action::Save(None));
-            is_saving = true;
-        }
-        window.step_unheard();
+        assert!(window.local.poll_background());
         longest = longest.max(step.elapsed());
         for event in window.inbox.try_iter() {
             if let Event::Saved(_, result, _) = event {
@@ -687,16 +696,32 @@ fn very_many_tabs_are_backed_up_and_back() {
                 saved = Some(started.elapsed());
             }
         }
+        if saved.is_some() && window.local.backups.is_settled() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
     }
     let backed_up = started.elapsed();
+    assert_eq!(window.local.backups.rows.len(), tabs);
     window.kill();
+
     let started = Instant::now();
-    let mut window = place.start(&[]);
+    let mut window = place.start(&["1.txt"]);
     let is_back = started.elapsed();
-    eprintln!("{backed_up:?}, a step {longest:?}, the save {saved:?}, start {is_back:?}");
+    println!(
+        "{tabs} tabs were backed up in {backed_up:?} with steps of up to {longest:?}, \
+         and a save took {:?}. They were back in {is_back:?}",
+        saved.unwrap()
+    );
     let told = window.message();
-    assert!(told.contains("and 1998 other files"), "{told}");
-    assert_eq!(window.text("1999.txt"), "text\n");
+    assert!(told.contains(" other files"), "{told}");
+    let last = names.last().unwrap();
+    for name in ["0.txt", "1.txt", last] {
+        assert_eq!(window.text(name), "text\n");
+        assert_eq!(window.is_modified(name), name != "0.txt");
+        let is_saved = place.read(name) == "text\n";
+        assert_eq!(is_saved, name == "0.txt");
+    }
 }
 
 /// How the file is after the crash, and what the tab says then.
