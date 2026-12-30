@@ -2959,7 +2959,7 @@ impl Coordinator {
                 self.quit_ready = false;
                 self.stream_guard = None;
                 self.waiting_guard = None;
-                self.drop_save_all_guards();
+                self.drop_save_all_guards(|_| true);
                 self.keep_all = None;
                 self.stop_keeping();
                 self.cancel_shared_quit();

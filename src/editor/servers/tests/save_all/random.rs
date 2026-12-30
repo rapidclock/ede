@@ -49,9 +49,21 @@ struct Play {
     /// Keep All was the answer in this quit.
     keeps_all: bool,
     is_away: bool,
+    /// Discard was the last answer.
+    discards: bool,
+    /// The save of the file in question may have reached the server or not, so it is
+    /// asked about once more.
+    uncertain: Option<JobId>,
     sequence: u64,
     count: usize,
     log: Vec<String>,
+}
+
+impl Window {
+    fn name_of(&self, tab: TabId) -> Option<String> {
+        let tab = self.local.tabs.with_id(tab);
+        tab.map(|tab| tab.label.to_string())
+    }
 }
 
 impl Play {
@@ -82,6 +94,8 @@ impl Play {
             kept: HashSet::new(),
             keeps_all: false,
             is_away: false,
+            discards: false,
+            uncertain: None,
             sequence: 0,
             count: 0,
             log: Vec::new(),
@@ -123,10 +137,26 @@ impl Play {
         self.is_left_out(name);
     }
 
-    /// Keeping edits takes the place of a save that waits.
     fn is_left_out(&mut self, name: &str) {
         if let Some(run) = &mut self.run {
             run.remove(name);
+        }
+    }
+
+    /// The question is settled. Edits that are stored take the place of a save that
+    /// waits, and so does Discard. An answer that was taken back does not.
+    fn has_decided(&mut self, asked: Option<TabId>) {
+        let Some(name) = asked.and_then(|tab| self.window.name_of(tab)) else {
+            return;
+        };
+        let name = FIVE.into_iter().find(|own| *own == name).unwrap();
+        if self.discards {
+            self.given_up.insert(name);
+            self.is_settled(name);
+        }
+        let is_stored = |text: &String| self.setup.stored_texts().contains(text);
+        if self.files[name].texts.last().is_some_and(is_stored) {
+            self.is_left_out(name);
         }
     }
 
@@ -149,12 +179,17 @@ impl Play {
                     ended = Some(Ended::Stopped);
                 }
                 Event::Proceed(at, _) | Event::Guard(at, _, false) if at == self.sequence => {
+                    self.has_decided(asked);
                     ended = Some(Ended::GoesOn);
                 }
                 Event::GuardSaveStopped(at) if at == self.sequence => {
                     ended = Some(Ended::Stopped);
                 }
                 Event::Guard(at, _, true) if at == self.sequence => is_asked = true,
+                Event::Uncertain(at, _, job) if at == self.sequence => {
+                    self.uncertain = Some(job);
+                    is_asked = true;
+                }
                 Event::NotKept(_, _, reason) => panic!("{reason}\n{:#?}", self.log),
                 _ => {}
             }
@@ -245,6 +280,11 @@ impl Play {
         if self.window.local.saving.is_some() {
             return;
         }
+        // A tab without edits shows the new text once it was asleep.
+        let file = &self.files[name];
+        if file.theirs.is_none() && file.saved() + 1 == file.texts.len() {
+            return;
+        }
         self.count += 1;
         let text = format!("theirs {}", self.count);
         self.log.push(format!("another program changes {name}"));
@@ -307,11 +347,9 @@ impl Play {
     /// Ask about a tab and answer as a user would.
     fn ask(&mut self, after: After, name: &'static str) -> Ended {
         self.sequence += 1;
+        (self.discards, self.uncertain) = (false, None);
         self.window.local.active_sequence = self.sequence;
         self.log.push(format!("ask about {name}: {after:?}"));
-        if self.keeps_all {
-            self.is_left_out(name);
-        }
         self.window.act(Action::Guard(after));
         let until = deadline();
         loop {
@@ -339,6 +377,16 @@ impl Play {
     }
 
     fn answer(&mut self, after: After, name: &'static str) -> bool {
+        self.discards = false;
+        if let Some(job) = self.uncertain.take() {
+            if self.random(2) == 0 {
+                return false;
+            }
+            self.log.push("answer Discard once more".into());
+            self.discards = true;
+            self.window.act(Action::Discard(after, Some(job)));
+            return true;
+        }
         // The buttons change with the connection, and a click can be too early.
         let quits = matches!(after, After::QuitTab(_));
         let keeps = quits && self.window.away().is_some() && self.random(10) > 0;
@@ -346,7 +394,6 @@ impl Play {
             0..=3 if keeps => {
                 self.log.push("answer Keep All".into());
                 self.keeps_all = true;
-                self.is_left_out(name);
                 self.window.act(Action::KeepAllEdits(after));
             }
             0..=3 => {
@@ -357,7 +404,6 @@ impl Play {
             }
             4..=6 if keeps => {
                 self.log.push("answer Keep Edits".into());
-                self.is_left_out(name);
                 self.window.act(Action::KeepEdits(after));
             }
             4..=6 => {
@@ -367,13 +413,12 @@ impl Play {
             }
             7 | 8 if quits => {
                 self.log.push("answer Discard".into());
-                self.given_up.insert(name);
+                self.discards = true;
                 self.window.act(Action::Discard(after, None));
                 // A save that runs ends first.
                 while self.window.local.saving.is_some() {
                     self.step();
                 }
-                self.is_settled(name);
             }
             _ => return false,
         }

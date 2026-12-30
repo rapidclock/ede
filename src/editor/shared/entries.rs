@@ -474,7 +474,11 @@ impl Coordinator {
         self.tab_path(tab.id).filter(|_| is_there)
     }
 
-    pub(super) fn rename_entry(&mut self, from: &Path, name: &OsStr) -> Result<PathBuf, String> {
+    pub(in crate::editor) fn rename_entry(
+        &mut self,
+        from: &Path,
+        name: &OsStr,
+    ) -> Result<PathBuf, String> {
         if !single_component(name) {
             return Err("Invalid name.".into());
         }

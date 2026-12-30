@@ -467,6 +467,7 @@ impl Coordinator {
         if matches!(self.stream_guard, Some(After::CloseSession(_))) {
             self.stream_guard = None;
         }
+        self.drop_save_all_guards(|after| matches!(after, After::CloseSession(_)));
     }
 
     #[cfg(test)]
@@ -2296,8 +2297,8 @@ impl Coordinator {
     /// for it go with it.
     fn refuse_save(&mut self, id: TabId, message: String) {
         self.saves.retain(|next| next.tab != id);
-        self.waiting_guard.take_if(|guard| guard.tab == id);
         self.report_save(id, SaveResult::Failed, message);
+        self.waiting_guard.take_if(|guard| guard.tab == id);
     }
 
     /// Admit a save that waited for the file-save lock, once it is due.
@@ -2724,7 +2725,7 @@ impl Coordinator {
     /// Start quit as an ordered list of decisions. The UI commits only after all resolve.
     pub(super) fn guard(&mut self, after: After) -> Result<(), Error> {
         self.waiting_guard = None;
-        self.drop_save_all_guards();
+        self.drop_save_all_guards(|_| true);
         self.stop_keeping();
         self.stream_guard = None;
         self.close_beside = None;
@@ -2898,7 +2899,6 @@ impl Coordinator {
             self.event(Event::Proceed(self.active_sequence, after));
             return;
         };
-        self.leave_out_of_save_all(id);
         // As long as the user may go back to the tab, its save goes on waiting.
         let uncertain = self.state(id).and_then(|state| state.uncertain);
         let waits = self.waits_for_server(id);
@@ -2943,6 +2943,7 @@ impl Coordinator {
         {
             self.event(Event::Uncertain(sequence, after, job));
         } else {
+            self.leave_out_of_save_all(id);
             if let Err(error) = self.settle_pending_save(id, true) {
                 self.event(Event::Failure(format!("Could not settle Save As: {error}")));
                 return;
@@ -2989,6 +2990,9 @@ impl Coordinator {
         let sequence = self.active_sequence;
         if self.skip_departed_close(after, sequence) {
             return;
+        }
+        if let Some(id) = after.target() {
+            self.leave_out_of_save_all(id);
         }
         self.approve_close_guard(after);
         self.event(Event::Proceed(sequence, after));

@@ -44,10 +44,16 @@ pub(super) struct SaveAll {
     now: Option<Turn>,
     saved: HashSet<TabId>,
     left: Vec<NotSaved>,
+    /// Tabs whose kept edits could not be read. They have no text to save, and the
+    /// user is told of them nevertheless.
+    unread: HashSet<TabId>,
     /// The question that goes on when this has ended.
     guard: Option<(After, u64)>,
     /// That question started it, so it ends with it.
     is_for_guard: bool,
+    /// Whether it loads and saves kept edits, too. Quit keeps those, and a close has
+    /// told that they go, so a question never means them.
+    takes_kept: bool,
     /// The user wants no more tabs saved.
     is_stopping: bool,
     started: Instant,
@@ -156,8 +162,10 @@ impl SaveAll {
             now: None,
             saved: HashSet::new(),
             left: Vec::new(),
+            unread: HashSet::new(),
             guard: None,
             is_for_guard: false,
+            takes_kept: false,
             is_stopping: false,
             started: Instant::now(),
             crowded: None,
@@ -190,8 +198,7 @@ impl Coordinator {
     fn unsaved_of<'a>(&'a self, run: &'a SaveAll) -> impl Iterator<Item = &'a Tab> {
         let tabs = self.tabs.iter().filter(|tab| tab.scope == run.session);
         let tabs = tabs.filter(|tab| !run.done.contains(&tab.id));
-        // Quit keeps kept edits, and a close has told that they go.
-        tabs.filter(|tab| self.is_unsaved_file(tab) || !run.is_for_guard && self.has_kept_file(tab))
+        tabs.filter(|tab| self.is_unsaved_file(tab) || run.takes_kept && self.has_kept_file(tab))
     }
 
     /// How many tabs `run` still has to save, with the one whose turn it is.
@@ -245,8 +252,11 @@ impl Coordinator {
             run.first = shown;
             run.is_stopping = false;
             run.is_for_guard = false;
+            run.takes_kept = true;
         } else {
-            self.save_all.push(SaveAll::new(session, shown));
+            let mut run = SaveAll::new(session, shown);
+            run.takes_kept = true;
+            self.save_all.push(run);
         }
     }
 
@@ -345,11 +355,12 @@ impl Coordinator {
         }
     }
 
-    /// A quit or close is over, or another one begins: no Save All goes on with it.
-    /// One that its question has started ends.
-    pub(super) fn drop_save_all_guards(&mut self) {
+    /// These quits or closes are over: no Save All goes on with them. One that their
+    /// question has started ends.
+    pub(super) fn drop_save_all_guards(&mut self, is_over: impl Fn(After) -> bool) {
         for run in &mut self.save_all {
-            if run.guard.take().is_some() && run.is_for_guard {
+            let guard = run.guard.take_if(|(after, _)| is_over(*after));
+            if guard.is_some() && run.is_for_guard {
                 run.is_stopping = true;
             }
         }
@@ -375,18 +386,18 @@ impl Coordinator {
         runs.any(|run| run.session == Some(session) && self.awaited_by(run).is_none())
     }
 
-    /// Have the question about tab `id` wait for the Save All that is about to
-    /// save it. Returns whether there is one.
+    /// Have the question about tab `id` wait for the Save All that runs in its
+    /// session. Returns whether there is one.
     pub(super) fn waits_for_save_all(&mut self, after: After, id: TabId, sequence: u64) -> bool {
         if matches!(after, After::Close(_)) {
             return false;
         }
+        let Some(session) = self.tabs.with_id(id).map(|tab| tab.scope) else {
+            return false;
+        };
+        // Also when this tab had its turn: what is left is listed at the end.
         let covers = |run: &SaveAll| {
-            let is_now = |turn: &Turn| turn.tab == id && !turn.is_given_up;
-            !run.is_stopping
-                && self.awaited_by(run).is_none()
-                && (run.now.as_ref().is_some_and(is_now)
-                    || self.unsaved_of(run).any(|tab| tab.id == id))
+            run.session == session && !run.is_stopping && self.awaited_by(run).is_none()
         };
         let Some(place) = self.save_all.iter().position(covers) else {
             return false;
@@ -399,6 +410,7 @@ impl Coordinator {
     fn awaited_by(&self, run: &SaveAll) -> Option<Arc<Server>> {
         let turn = run.now.as_ref()?;
         let waits = self.waits_for_server(turn.tab)
+            || self.is_keeping(turn.tab)
             || self.loads_file(turn.tab) && self.held_up(turn.tab).is_some();
         let tab = self.tabs.with_id(turn.tab).filter(|_| waits)?;
         tab.server.clone()
@@ -422,7 +434,8 @@ impl Coordinator {
         let server = server.as_deref().map(|server| server.name.as_str());
         let mut is_told = false;
         for turn in self.save_all.iter_mut().filter_map(|run| run.now.as_mut()) {
-            if turn.tab == id {
+            // Nobody hears from the run of a text that was given up or is kept.
+            if turn.tab == id && !turn.is_given_up {
                 turn.ended = Some(reason(result, message, server));
                 is_told = true;
             }
@@ -497,16 +510,23 @@ impl Coordinator {
             let label = self.tabs.with_id(id).map(|tab| tab.label.clone());
             let run = &mut self.save_all[place];
             run.now = None;
+            if matches!(outcome, Outcome::Unread(_)) {
+                run.unread.insert(id);
+            }
             match (outcome, label) {
                 (Outcome::Saved, _) => {
                     run.saved.insert(id);
                 }
-                (Outcome::Left(reason), Some(label)) => run.left.push(NotSaved {
-                    tab: id,
-                    label,
-                    reason,
-                }),
-                (Outcome::Nothing | Outcome::Left(_), _) => {}
+                (Outcome::Left(reason) | Outcome::Unread(reason), Some(label)) => {
+                    // It can have been saved in an earlier turn.
+                    run.saved.remove(&id);
+                    run.left.push(NotSaved {
+                        tab: id,
+                        label,
+                        reason,
+                    });
+                }
+                (Outcome::Nothing | Outcome::Left(_) | Outcome::Unread(_), _) => {}
             }
             return Ok(Step::Next);
         }
@@ -516,6 +536,10 @@ impl Coordinator {
         }
         // It would miss what is replaced after a tab had its turn.
         if self.search.is_replacing() {
+            return Ok(Step::Wait);
+        }
+        // Whether these edits are kept or are to be saved is known soon.
+        if self.keeping.is_some() {
             return Ok(Step::Wait);
         }
         let Some(next) = self.next_of(run) else {
@@ -575,11 +599,12 @@ impl Coordinator {
         let is_kept = self.has_kept_file(tab);
         let is_there = tab.scope == self.save_all[place].session;
         let (is_saving, is_waiting) = (self.saving_for(id), self.queued_for(id));
+        let is_keeping = self.is_keeping(id);
         let run = &mut self.save_all[place];
         let Some(turn) = &mut run.now else {
             return Ok(Some(Outcome::Nothing));
         };
-        if is_saving || turn.is_queued && is_waiting {
+        if is_saving || is_keeping || turn.is_queued && is_waiting {
             return Ok(None);
         }
         if turn.is_given_up {
@@ -608,19 +633,29 @@ impl Coordinator {
             self.queue_save(id, None)?;
             return Ok(None);
         }
-        if !is_kept {
-            return Ok(Some(Outcome::Nothing));
-        }
-        // Its kept edits are in its text once it has loaded.
-        if !std::mem::replace(&mut turn.loads, true) {
+        if !turn.loads {
+            if !is_kept {
+                return Ok(Some(Outcome::Nothing));
+            }
+            // Its kept edits are in its text once it has loaded.
+            turn.loads = true;
             self.need(id)?;
             return Ok(None);
         }
         if self.settling(id) {
             return Ok(None);
         }
-        let message = self.state(id).map(|state| state.screen.message.clone());
-        Ok(Some(Outcome::Left(message.unwrap_or_default())))
+        let state = self.state(id);
+        let is_damaged = state.is_some_and(|state| state.unreadable_kept.is_some());
+        let reason = if is_damaged {
+            "its kept edits could not be read".into()
+        } else if is_kept {
+            let message = state.map(|state| state.screen.message.clone());
+            message.unwrap_or_default().trim_end_matches('.').to_owned()
+        } else {
+            return Ok(Some(Outcome::Nothing));
+        };
+        Ok(Some(Outcome::Unread(reason)))
     }
 
     /// Nobody waits for a server that is away in order to quit or to close a
@@ -653,7 +688,10 @@ impl Coordinator {
         // In display order. The user can have closed or saved some of them meanwhile.
         let mut left: HashMap<_, _> = run.left.drain(..).map(|left| (left.tab, left)).collect();
         let tabs = self.tabs.iter();
-        let tabs = tabs.filter(|tab| self.is_unsaved_file(tab) || self.has_kept_file(tab));
+        let tabs = tabs.filter(|tab| {
+            let is_unread = run.unread.contains(&tab.id);
+            is_unread || self.is_unsaved_file(tab) || self.has_kept_file(tab)
+        });
         run.left = tabs.filter_map(|tab| left.remove(&tab.id)).collect();
         if let Some((after, sequence)) = run.guard
             && run.left.is_empty()
@@ -730,6 +768,8 @@ enum Outcome {
     Nothing,
     /// It still has unsaved changes, for this reason.
     Left(String),
+    /// Its kept edits could not be read.
+    Unread(String),
 }
 
 #[cfg(test)]

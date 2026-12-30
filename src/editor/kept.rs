@@ -227,7 +227,6 @@ impl Coordinator {
         match self.store_edits(after, id, sequence) {
             Ok(mut keeping) => {
                 keeping.waited = self.take_waiting_saves(id);
-                self.leave_out_of_save_all(id);
                 self.keeping = Some(keeping);
             }
             Err(error) => {
@@ -242,6 +241,12 @@ impl Coordinator {
         self.keep_all = None;
         self.offer_all(after, sequence);
         self.event(Event::NotKept(sequence, after, reason.to_owned()));
+    }
+
+    /// Whether the edits of tab `id` are being stored.
+    pub(super) fn is_keeping(&self, id: TabId) -> bool {
+        let keeping = self.keeping.as_ref();
+        keeping.is_some_and(|keeping| keeping.tab == id)
     }
 
     /// The edits are not to be kept after all. What waited for the server waits
@@ -316,6 +321,7 @@ impl Coordinator {
                         state.screen.report_news(text);
                     }
                 }
+                self.leave_out_of_save_all(id);
                 self.quit_decided.insert(id);
                 self.event(Event::Proceed(sequence, after));
             }
