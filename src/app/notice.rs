@@ -326,6 +326,31 @@ mod tests {
         assert_eq!(app.status.text(), "Refreshed from disk");
     }
 
+    /// While Save All runs, the row tells how far it is. What the tab says then for
+    /// the first time comes before that until the user goes on.
+    #[test]
+    fn news_come_before_save_all() {
+        const NEWS: &str = "a.txt changed on disk";
+        let (mut app, layout) = window("Saved a.txt");
+        let mut screen = app.screen.clone();
+        screen.save_all = Some(crate::editor::SaveAllProgress {
+            saved: 3,
+            total: 10,
+            waits_for: None,
+        });
+        app.input(Input::Text("x".into()), &layout);
+        app.update(screen.clone(), false);
+        assert_eq!(app.status.text(), "Save All: 3 of 10 saved");
+        screen.message = NEWS.into();
+        for _ in 0..2 {
+            app.update(screen.clone(), false);
+            assert_eq!(app.status.text(), NEWS);
+        }
+        app.input(Input::Text("x".into()), &layout);
+        app.update(screen, false);
+        assert_eq!(app.status.text(), "Save All: 3 of 10 saved");
+    }
+
     /// What became of something on a server stays while the connection drops
     /// and comes back, until the user goes on.
     #[test]

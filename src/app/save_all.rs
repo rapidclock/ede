@@ -525,6 +525,42 @@ mod tests {
         assert_eq!([2, 6, 20, 0].map(|rows| dialog.first(rows)), [6, 4, 0, 7]);
     }
 
+    /// The list came up while the user typed. It takes keys once they paused.
+    #[test]
+    fn a_list_takes_keys_after_a_pause() {
+        let shown = Instant::now();
+        let mut dialog = Dialog {
+            text: String::new(),
+            outcome: String::new(),
+            rows: left(1),
+            highlight: 0,
+            top: 0,
+            click: None,
+            quiet: Some(shown + QUIET),
+        };
+        let mut ignores =
+            |input: Input, after: u64| dialog.ignores(&input, shown + Duration::from_millis(after));
+        let text = || Input::Text("x".into());
+        let enter = Input::Command(Command::Activate);
+        assert!(ignores(text(), 400));
+        assert!(!ignores(Input::Command(Command::Cancel), 500));
+        assert!(ignores(text(), 850));
+        assert!(ignores(enter, 1_300));
+        assert!(!ignores(text(), 1_801));
+    }
+
+    /// What Cancel ends while the window waits: closing one tab is no Quit.
+    #[test]
+    fn what_waits_is_named() {
+        let mut app = AppState::new();
+        assert_eq!(app.guarded_action(), "");
+        app.quit_remaining = Some([(TabId(1), "a.txt".into())].into());
+        assert_eq!(app.guarded_action(), " Quit");
+        app.abort_guard();
+        app.close_plan = Some(1);
+        assert_eq!(app.guarded_action(), " Close Session");
+    }
+
     /// The reason is more important than the end of a name.
     #[test]
     fn a_name_gives_way_to_its_reason() {

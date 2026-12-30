@@ -5321,6 +5321,38 @@ fn replace_all_scope(app: &AppState, request: &crate::editor::search::SearchRequ
 mod tests {
     use super::*;
 
+    /// A question between those with Save All that has none, as that about a stream.
+    /// Discard and Cancel stay where they were.
+    #[test]
+    fn a_question_without_save_all_keeps_the_places() {
+        use crate::editor::{Buttons, Event, Unsaved};
+        for area in [Rect::new(0, 0, 100, 30), Rect::new(0, 0, 40, 8)] {
+            let places = [3, 0].map(|files| {
+                let mut app = AppState::new();
+                app.screen.tab = Some(TabId(1));
+                app.expect_guard(1);
+                let unsaved = Unsaved {
+                    files,
+                    label: "docs".into(),
+                    buttons: Buttons {
+                        for_all: true,
+                        to_keep: false,
+                    },
+                };
+                app.event(Event::Unsaved(1, After::Quit, unsaved));
+                app.event(Event::Guard(1, After::Quit, true));
+                let layout = LayoutSnapshot::for_app(area, &app, 1);
+                assert_eq!(
+                    layout.target_area(Control::ConfirmSaveAll).is_some(),
+                    files > 0
+                );
+                [Control::ConfirmDiscard, Control::ConfirmCancel]
+                    .map(|button| layout.target_area(button).unwrap())
+            });
+            assert_eq!(places[0], places[1]);
+        }
+    }
+
     #[test]
     fn a_long_session_name_leaves_room_for_its_state() {
         let state = "  (reconnecting)";
