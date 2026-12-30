@@ -287,3 +287,42 @@ fn a_tab_that_receives_a_paste_is_not_loaded_again() {
     });
     assert_eq!(second.text("a.txt"), "my file\n");
 }
+
+/// C14: a tab with restored edits follows its row also while its session is not on
+/// screen. Otherwise Quit would ask about edits that another window has discarded, and
+/// Save would write them.
+#[test]
+fn a_tab_that_is_not_on_screen_follows_its_row() {
+    for what in ["quit", "close", "save"] {
+        let place = Place::new();
+        place.write("b.txt", "other\n");
+        let mut first = place.edited_again("a.txt");
+        let mut second = first.beside(&place, "a.txt");
+        let session = second.local.session_scope().unwrap();
+        second.back_up();
+        assert_eq!(second.text("a.txt"), "my file\n");
+        second.act(Action::NewSession("Elsewhere".into()));
+        second.local.open_and_switch(&place.path("b.txt")).unwrap();
+        second.settle();
+
+        match what {
+            "quit" => first.quit(&[("a.txt", Discard)]),
+            "close" => first.close("a.txt", Discard).unwrap(),
+            _ => assert_eq!(first.save(), SaveResult::Saved),
+        }
+        let there = |window: &Window| {
+            let mut tabs = window.local.tabs.iter();
+            let tab = tabs.find(|tab| tab.scope == Some(session))?;
+            Some(window.local.state_of(tab).unwrap().screen.modified)
+        };
+        let expected = (what != "close").then_some(false);
+        second.until(what, |window| there(window) == expected);
+        assert_eq!(second.quit_with(&[]), None, "{what}");
+        let text = if what == "save" {
+            "my file\n"
+        } else {
+            "file\n"
+        };
+        assert_eq!(place.read("a.txt"), text, "{what}");
+    }
+}

@@ -1,10 +1,14 @@
 //! Process-local views of the durable Sessions catalog.
 
-use super::{backup::Writer, session::Rest, *};
+use super::{
+    backup::Writer,
+    session::{Rest, Tab},
+    *,
+};
 use crate::recovery::{
     Id, Options, View as SavedView,
     catalog::{
-        Binding, FolderPanel, Placement, SavedView as BoundView, Session, StreamSource,
+        Binding, FolderPanel, Kept, Placement, SavedView as BoundView, Session, StreamSource,
         Tab as CatalogTab, TabKind, folder,
         registry::{
             CatalogView, Change, CloseBatch, FileBatch, KeptId, NewTab, OtherKept, Recovered,
@@ -225,6 +229,8 @@ struct Observation {
     /// Parked sessions that no longer exist, and the current rows of their
     /// local tabs. Only checked when the catalog changed.
     departed: (Vec<Id>, Vec<CatalogTab>),
+    /// The rows of their local tabs that no longer exist.
+    gone: Vec<Id>,
     /// Only read when the catalog is another one than the last time, and this
     /// window uses a server.
     servers: Option<OnServers>,
@@ -1911,11 +1917,13 @@ impl Coordinator {
                 Ok(Observation {
                     view,
                     departed: (absent, rows),
+                    gone,
                     servers,
                 }) => {
                     shared.failures = 0;
-                    changed |= self.follow_parked_renames(&rows)?;
+                    changed |= self.follow_parked(&rows)?;
                     changed |= self.release_departed(&absent, rows)?;
+                    changed |= self.close_parked(&gone)?;
                     // The tabs of a session that is gone need no server.
                     if let Some((servers, at)) = servers {
                         if let Some(shared) = &mut self.shared {
@@ -2028,6 +2036,11 @@ impl Coordinator {
                 } else {
                     Default::default()
                 };
+                let mut gone = Vec::new();
+                if view.is_some() && !parked.is_empty() {
+                    let there: HashSet<_> = departed.1.iter().map(|row| row.id).collect();
+                    gone.extend(rows.into_iter().filter(|row| !there.contains(row)));
+                }
                 let read = uses_servers && (view.is_some() || is_other);
                 let at = view
                     .as_ref()
@@ -2038,6 +2051,7 @@ impl Coordinator {
                 Ok(Observation {
                     view,
                     departed,
+                    gone,
                     servers: if read {
                         Some((registry.servers()?, at))
                     } else {
@@ -2076,38 +2090,66 @@ impl Coordinator {
         (parked, rows)
     }
 
-    /// Follow renames, made in another window, of files open in sessions
-    /// this window has parked. `rows` are the current catalog rows of its
-    /// parked tabs.
+    /// Follow what another window did to files open in sessions this window has
+    /// parked: renames, and kept edits that came or went. `rows` are the current
+    /// catalog rows of its parked tabs.
     ///
     /// Only the viewed session is reconciled on a poll, so without this a
     /// parked tab would keep its old path until its session is viewed
     /// again, and a Save of it meanwhile (Quit saves parked tabs without
-    /// attaching their sessions) would be refused as renamed every time. A
-    /// row whose membership changed is left for the next attach, as before.
-    /// Returns whether any tab moved.
-    fn follow_parked_renames(&mut self, rows: &[CatalogTab]) -> Result<bool, Error> {
+    /// attaching their sessions) would be refused as renamed every time. Edits
+    /// that another window has discarded would be saved after all. A row whose
+    /// membership changed is left for the next attach, as before. Returns
+    /// whether any tab changed.
+    fn follow_parked(&mut self, rows: &[CatalogTab]) -> Result<bool, Error> {
         if rows.is_empty() {
             return Ok(false);
         }
         let mut changed = false;
         let here = self.tabs.by_row();
+        let id_of = |kept: &Option<Box<Kept>>| kept.as_ref().map(|kept| kept.id());
         for row in rows {
-            let renamed = here.get(&row.id).and_then(|id| {
+            let changed_there = here.get(&row.id).and_then(|id| {
                 let tab = self.tabs.with_id(*id)?;
                 let current = &tab.shared.as_ref()?.row;
                 (current.membership == row.membership
                     && matches!(
                         (&current.kind, &row.kind),
-                        (TabKind::Named { path: old, .. }, TabKind::Named { path: new, .. })
-                            if old != new
+                        (
+                            TabKind::Named { path: old, kept: had, .. },
+                            TabKind::Named { path: new, kept: has, .. },
+                        ) if old != new || id_of(had) != id_of(has)
                     ))
                 .then_some(tab.id)
             });
-            if let Some(id) = renamed {
+            if let Some(id) = changed_there {
                 self.reconcile_existing(id, row.clone())?;
                 changed = true;
             }
+        }
+        Ok(changed)
+    }
+
+    /// Remove the tabs in parked sessions that another window has closed. It can do
+    /// that when nothing was changed here since their edits came back from the profile.
+    fn close_parked(&mut self, gone: &[Id]) -> Result<bool, Error> {
+        let current = self.session_scope();
+        let is_gone = |tab: &&Tab| {
+            let row = tab.shared.as_ref();
+            tab.scope.is_some()
+                && tab.scope != current
+                && row.is_some_and(|tab| !tab.claim && gone.contains(&tab.row.id))
+        };
+        let tabs: Vec<_> = self.tabs.iter().filter(is_gone).map(|tab| tab.id).collect();
+        let mut changed = false;
+        for id in tabs {
+            if !self.save_in_progress(id) {
+                self.remove_tab(id)?;
+                changed = true;
+            }
+        }
+        if changed {
+            self.search.invalidate_documents();
         }
         Ok(changed)
     }
