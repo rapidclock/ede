@@ -263,7 +263,7 @@ fn quit_offers_save_all_for_each_session() {
     fs::write(desk.here().join("y"), "theirs").unwrap();
     ede.clicks_later("[Save All]");
     ede.sees("ede stays open. Saved 2 files. 1 Tab still has unsaved changes:");
-    assert_eq!(ede.dialog()[3], "> y — changed on disk");
+    assert_eq!(ede.dialog()[2], "> y — changed on disk");
     ede.press(KeyCode::Down);
     ede.press(KeyCode::Enter);
     ede.has_closed();
