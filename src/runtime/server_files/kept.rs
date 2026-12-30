@@ -328,6 +328,12 @@ fn a_save_at_quit_that_is_cut_off_can_be_kept() {
         desk.remote.server.go();
         // The question about the save began on Cancel, and so does this one.
         ede.sees_buttons(&["[Keep Edits] [Discard]   >Cancel<"]);
+        // Until the save has ended, the question about it looks the same.
+        ede.sees(if arrives {
+            "was cut off."
+        } else {
+            "waits for web1"
+        });
         ede.press(KeyCode::Tab);
         ede.sees(">Keep Edits<");
         ede.ends_with(KeyCode::Enter);

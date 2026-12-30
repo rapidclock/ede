@@ -118,8 +118,10 @@ files in docs`, `Save All in docs: 10 saved, 3 not saved: …`.
   is closed, the status row goes on saying what was not saved, for somebody who
   did not read it.
 - When two files have the same name, the row names the folder: `mod.rs in
-  search`. In a narrow window the end of the name goes before the reason does,
-  and of a folder its beginning.
+  search`. When the folders have one name too, it names what they do not have in
+  common: `mod.rs in api/…` and `mod.rs in web/…` for `shop/api/src` and
+  `shop/web/src`. In a narrow window the end of the name goes before the reason
+  does, and the folder keeps half of the room.
 - Up, Down, Page Up, Page Down, Home and End choose a row, and so does a click.
   **Show Tab**, Enter on the list, or a double click shows that Tab. Save there asks
   what Save asks: the choices of a conflict, or the name of the file.
@@ -160,9 +162,10 @@ questions have a button more:
   is on a server, Save has as much room as Keep Edits in every question.
 - **The same keys do the same for each file.** The question of stage 11 begins
   with the focus on Keep Edits, all others with the focus on Cancel. Tab and Enter
-  is Save in these and would be Discard in that one. So once a question of this
-  Quit has begun with the focus on Cancel, the questions about other files do so
-  too.
+  is Save in these and would be Discard in that one. So the focus is on Keep Edits
+  only in a Quit in which no file can be saved. In every other one all questions
+  begin with the focus on Cancel, also the one that comes back when the connection
+  ended during a save.
 - Untitled Tabs are not listed: ede keeps their text over a quit.
 - While it saves, the dialog stays and shows `Saving 3 of 12…`; only Cancel
   works. Cancel stops Save All and the quit. What is saved stays saved.
@@ -293,9 +296,9 @@ Mutation checks:
   All had been), the shortcut (it was Ctrl+Alt+S), the half second in which the
   list takes no keys, folders in the list, and `were not saved` for `still have
   unsaved changes`, which was wrong for kept edits that can not be read.
-- After the second look: the keys above the list while `ssh` asks, the folder's end
-  in a narrow window, where the focus is in a Quit that began with Cancel, the short
-  text of the last question, and `Save of … was given up`.
+- After the second and the third look: the keys above the list while `ssh` asks,
+  folders of one name, where the focus is in a Quit in which some files can be saved
+  and others not, the short text of the last question, and `Save of … was given up`.
 
 ### How it is built
 
@@ -314,7 +317,9 @@ Mutation checks:
   ask once more: when a save was cut off, or about kept edits that go with the Tab.
 - A run waits for a server also between two turns, when the server of the next Tab
   is away, and before that Tab's save is in the queue. Otherwise Close Session took
-  the run for one that is at work, and stopped in the moment it began to wait.
+  the run for one that is at work, and stopped in the moment it began to wait. For
+  the same reason a run that has no further Tab holds up no question: a file that it
+  left is asked about like every other one.
 - `Buttons` is what the questions of one Quit, or of one Close Session, have in
   common. The coordinator decides on it, since it knows all Sessions.
 - While the turn of a Tab goes on, `Save of notes.txt waits for web1` is an ordinary
@@ -349,11 +354,17 @@ They were there before, and the tests and the review of this stage found them.
   meanwhile, the save can end with `Document closed`. The text stays in the Tab with
   its mark, and the next Save writes it. Save All lists the Tab with that reason.
   This is older than this stage and concerns only files on this computer.
+- **A server that comes back between two questions of a Quit.** When no file could be
+  saved at first, the focus was on Keep Edits, and the later questions begin on
+  Cancel. The keys that were Discard are Save then.
 
 ## Validation record
 
-Status: built, and checked on Linux on 2026-12-29 (Pacific). The review and the
-checks on GitHub follow.
+Status: built, and checked on Linux on 2026-12-29 (Pacific). Two separate reviewers,
+one for the data and one for the editor and the screen, looked at it three times:
+20 findings (8 of weight), then 10 (2 of weight), then 6 small ones. All are fixed,
+each with a test. No text was lost in the second and the third look. The checks on
+GitHub follow.
 
 ### Tests for each check
 
@@ -361,19 +372,19 @@ checks on GitHub follow.
 | --- | --- |
 | C1 | `every_unsaved_tab_of_the_session_is_saved` |
 | C2 | `sleeping_tabs_are_saved_one_after_the_other`. 2,000 Tabs: `how_long_many_tabs_take`, 64 s in a debug build on 4 cores (60 Tabs: 1.1 s) |
-| C3 | `what_cannot_be_saved_is_listed`, `a_save_that_fails_is_listed_with_its_error`, `what_is_not_saved_can_be_shown` |
+| C3 | `what_cannot_be_saved_is_listed`, `a_save_that_fails_is_listed_with_its_error`, `what_is_not_saved_can_be_shown`, `files_of_one_name_are_listed_with_their_folder`, `a_file_counts_as_in_its_last_turn` |
 | C4 | `save_all_tells_what_it_saved`, `the_status_row_tells_the_result` |
-| C5 | `typing_goes_on_during_save_all`, `what_is_not_saved_can_be_shown` |
+| C5 | `typing_goes_on_during_save_all`, `what_is_not_saved_can_be_shown`, `a_list_takes_keys_after_a_pause`, `a_password_goes_on_over_the_list_of_save_all` |
 | C6 | `save_all_can_be_stopped`, `save_all_goes_on_after_a_drop`, `save_all_says_what_it_waits_for` |
-| C7 | `save_all_leaves_out_what_is_closed_or_moved` |
+| C7 | `save_all_leaves_out_what_is_closed_or_moved`, `a_discard_that_ends_at_kept_edits_leaves_the_file_to_save_all`, `a_discarded_file_says_that_it_is_not_saved` |
 | C8 | `save_all_waits_for_replace_all` |
-| C9 | `quit_saves_all_but_what_was_discarded`, `quit_offers_save_all_for_each_session` |
+| C9 | `quit_saves_all_but_what_was_discarded`, `quit_offers_save_all_for_each_session`, `no_button_takes_the_place_of_another`, `the_same_keys_do_not_discard_the_next_file`, `the_same_keys_do_not_save_what_is_to_be_discarded` |
 | C10 | `quit_stops_when_something_is_left`, `canceling_the_quit_stops_its_save_all`, `quit_waits_for_save_all`, `quit_offers_save_all_for_each_session` |
 | C11 | `a_close_saves_all_but_what_was_discarded`, `a_session_is_not_closed_during_save_all`, `a_close_offers_save_all` |
-| C12 | `save_all_goes_on_after_a_drop`, `a_close_does_not_wait_for_save_all_without_a_server`, `quit_asks_again_when_the_server_goes_away`, `save_all_says_what_it_waits_for` |
+| C12 | `save_all_goes_on_after_a_drop`, `a_close_does_not_wait_for_save_all_without_a_server`, `quit_asks_again_when_the_server_goes_away`, `save_all_says_what_it_waits_for`, `a_close_goes_on_between_two_turns`, `a_file_that_was_left_is_asked_about` |
 | C13 | `keep_all_keeps_the_edits_of_a_session`, `keep_all_ends_with_a_failure_or_a_connection`, `keep_all_is_for_one_session`, `keep_all_takes_the_place_of_save_all` |
-| C14 | `keep_all_keeps_the_edits_of_a_session` |
-| C15 | `keep_all_takes_the_place_of_save_all`, `what_is_not_saved_can_be_shown`, `a_list_keeps_the_chosen_row_on_screen` |
+| C14 | `keep_all_keeps_the_edits_of_a_session`, `damaged_kept_edits_are_listed_until_something_is_saved`, `a_kept_file_is_left_out_of_save_all` |
+| C15 | `keep_all_takes_the_place_of_save_all`, `what_is_not_saved_can_be_shown`, `a_list_keeps_the_chosen_row_on_screen`, `a_last_question_is_whole_in_the_smallest_window` |
 | C16 | `save_all_in_random_orders`: 240 runs with different seeds, no fault. `save_all_in_random_orders_with_drops`, with a real `sshd` that goes and comes back: 144 runs after the last fix |
 | C17 | `save_all_from_the_menu_and_with_its_shortcut`, `quit_saves_all_of_two_sessions`; 20 times beside six busy loops on 4 cores |
 
@@ -391,6 +402,7 @@ as an ordinary user.
 | The Session is not compared: when a Tab is chosen, and in its turn | `every_unsaved_tab_of_the_session_is_saved` and 2 more |
 | Quit goes on although something is left | `quit_stops_when_something_is_left` and 2 more |
 | Save All does not wait for Replace All | `save_all_waits_for_replace_all` |
+| The list opens with the focus on Show Tab | `what_is_not_saved_can_be_shown` |
 | The list comes up over another dialog | `save_all_says_what_it_waits_for` |
 | Nothing tells what is left once the list is closed | `what_is_not_saved_can_be_shown` |
 | Keep All goes on after a failure | `keep_all_ends_with_a_failure_or_a_connection` |
@@ -407,8 +419,33 @@ as an ordinary user.
 | Tabs are woken before others sleep | `sleeping_tabs_are_saved_one_after_the_other` |
 | Kept edits are not loaded | `keep_all_keeps_the_edits_of_a_session` |
 | The end of a connection counts as an answer | `a_connection_that_ends_says_nothing_about_a_file` |
+| Edits that are being kept leave the run at once | `a_keep_that_does_not_happen_leaves_the_file_to_save_all` |
+| Kept edits do not leave it at all; the run goes on while they are stored; it does not count as waiting then | `a_kept_file_is_left_out_of_save_all` |
+| The Save All of a question loads kept edits | `a_question_leaves_kept_edits_alone` |
+| The result of a save that was given up is told | `a_cut_save_is_told_of_after_its_question` |
+| Damaged kept edits are not listed | `damaged_kept_edits_are_listed` |
+| Save All chosen again forgets them, or lists them although the Tab was saved | `damaged_kept_edits_are_listed_until_something_is_saved` |
+| A Tab counts as saved and as left | `a_file_counts_as_in_its_last_turn` |
+| Quit does not wait when its Tab had its turn | `quit_waits_after_a_conflict` |
+| A question waits for a run that has no further Tab | `a_file_that_was_left_is_asked_about` |
+| A run between two turns counts as one at work (three places) | `a_close_goes_on_between_two_turns` |
+| A Tab leaves the run when Discard is pressed, not when it is final | `a_discard_that_ends_at_kept_edits_leaves_the_file_to_save_all` |
+| Nothing tells of a save that was given up | `a_discarded_file_says_that_it_is_not_saved` |
+| A close does not hear of a save of the run | `a_close_hears_of_the_save_of_a_save_all` |
+| A canceled close takes the report with it | `a_canceled_close_leaves_the_report` |
+| `Save of … waits` counts as news of the Tab | `save_all_goes_on_after_a_drop` |
+| News is hidden behind the progress; old news hides it | `news_come_before_save_all`, `save_all_says_what_it_waits_for` |
+| Buttons of an earlier quit; places that follow each question | `quit_offers_save_all_for_each_session`, `no_button_takes_the_place_of_another`, `a_question_without_save_all_keeps_the_places` |
+| The focus is on Keep Edits after a question that began on Cancel, or before one | `a_save_at_quit_that_is_cut_off_can_be_kept`, `the_same_keys_do_not_save_what_is_to_be_discarded` |
+| A key does not extend the half second; a password is taken for one; the half second runs on under it | `a_list_takes_keys_after_a_pause`, `a_password_goes_on_over_the_list_of_save_all` |
+| The first click after Show Tab counts as the second of a double click | `what_is_not_saved_can_be_shown` |
+| The shortcuts replace those of older settings | `the_keys_of_save_all_yield_to_older_shortcuts` |
+| The reason takes the room of the file's name; no short text for the last question | `keep_all_takes_the_place_of_save_all`, `a_last_question_is_whole_in_the_smallest_window` |
+| Closing a Tab is called Quit | `what_waits_is_named` |
+| Folders are not named, or not told apart, or cut off in a narrow window | `files_of_one_name_are_listed_with_their_folder`, `a_name_gives_way_to_its_reason` |
 
-Three planted faults changed nothing that a test could see, because something else
+Four planted faults changed nothing that a test could see, because something else
 has the same effect: a run that goes on when ede ends, a save that ends without a
-result, and the count of an earlier question. The status row was one frame behind:
+result, the count of an earlier question, and the choice of the next Tab while edits
+are being stored. The status row was one frame behind:
 no planted fault showed it, but the test that was written for one of them did.
