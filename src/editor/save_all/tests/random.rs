@@ -3,7 +3,6 @@
 use super::*;
 use crate::command::{Command, Movement};
 
-
 /// What is known about a file and its tab.
 struct Model {
     session: usize,

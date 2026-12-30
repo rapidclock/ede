@@ -90,25 +90,26 @@ would expect it to give up saves.
 | --- | --- |
 | All saved | Status row: `Saved 12 files`, on a server `Saved 12 files to web1` |
 | Nothing had unsaved changes | Status row: `No unsaved changes in this Session` |
-| Only Tabs without a file name are left | Status row: `Saved 3 files. No file name yet: Scratch 1, Scratch 2, Scratch 5 and 4 more`; with nothing saved `Nothing saved. No file name yet: Scratch 1` |
+| Only Tabs without a file name are left | Status row: `Saved 3 files. No file name yet: Untitled 1, Untitled 2, Untitled 5 and 4 more`; with nothing saved `Nothing saved. No file name yet: Untitled 1` |
 | Something could not be saved | The dialog below |
-| The same while another dialog is open, or a question is on its way | Status row: `Save All: 10 saved, 3 not saved: a.txt, b.txt and Scratch 1` |
+| The same while another dialog is open, or a question is on its way | Status row: `Save All: 10 saved, 3 not saved: a.txt, b.txt and Untitled 1` |
 
 When another Session is on screen by then, the text names the Session: `Saved 12
-files in docs`.
+files in docs`, `Save All in docs: 10 saved, 3 not saved: …`.
 
 ```text
 ┌ Not saved ───────────────────────────────────────────────────────────┐
 │Saved 10 files. 3 Tabs still have unsaved changes:                    │
 │ config.toml — changed on disk                                        │
 │ notes.txt — Permission denied (os error 13)                          │
-│ Scratch 2 — no file name yet                                         │
+│ Untitled 2 — no file name yet                                        │
 │ [Show Tab]  >Close<                                                  │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
 - **Close** has the focus: the dialog can come up while the user types, and the
-  next Enter must not lead to another Tab.
+  next Enter must not lead to another Tab. The status row then goes on saying what
+  was not saved, for somebody who closed the dialog that way.
 - Up, Down, Page Up and Page Down choose a row, and so does a click. **Show Tab**,
   Enter on the list, or a double click shows that Tab. Save there asks what Save
   asks: the choices of a conflict, or the name of the file.
@@ -175,8 +176,8 @@ those of the files after it.
   Edits and Keep All, as it does for Save.
 
 In a terminal of 40 columns the four buttons take two rows, and the text is
-shortened to `Save All saves 12 unsaved files.` or `Not connected. Keep All
-keeps 12 files.`
+shortened to `Save All saves 12 unsaved files.` or `Keep All keeps 12 unsaved
+files.`
 
 ## Close Session
 

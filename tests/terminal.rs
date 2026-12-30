@@ -2,6 +2,9 @@
 //!
 //! These exercise terminal protocols and job control, not a graphical terminal emulator.
 
+/// Saving all files of a session.
+#[path = "terminal/save_all.rs"]
+mod save_all;
 /// Logging in to servers from Settings.
 #[path = "terminal/ssh.rs"]
 mod ssh;

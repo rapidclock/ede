@@ -6,6 +6,8 @@ use crate::{
     test_support::FailsAt,
 };
 
+mod random;
+
 impl Setup {
     /// Files of the server with their name as text, open in `window` and edited.
     fn edited(&self, window: &mut Window, names: &[&str]) -> Vec<PathBuf> {

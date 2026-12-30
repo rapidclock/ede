@@ -466,6 +466,7 @@ for a `!` tab, such as one whose file was deleted, offers **Close Tab** too.
 | Previous / next tab | F7 / F8 | Same |
 | Close tab | Ctrl+W | Cmd+W |
 | Save / Save As | Ctrl+S / F4 | Cmd+S / Cmd+Shift+S |
+| [Save All](#save-all) | Ctrl+Alt+S | Option+Cmd+S |
 | Quit | Ctrl+Q | Cmd+Q |
 | Select all | Ctrl+A | Cmd+A |
 | Add a caret | Ctrl+click | Same |
@@ -664,9 +665,11 @@ to `default`. Cancel is selected initially. A session with scratches offers:
   session you choose. They arrive at its end, neither pinned nor in a group. If
   that session lacks room for the whole set, nothing moves and you can pick another.
 
-Unsaved named files in this window ask Save / Discard / Cancel first. Unsaved
+Unsaved named files in this window ask Save / Discard / Cancel first, and **Save All**
+settles them [together](#save-all-when-you-quit-or-close-a-session). Unsaved
 work, a running save, or a live or remote tab in another window blocks the close
-until it is resolved there. Other windows viewing the session switch to `default`
+until it is resolved there. A **Save All** that is still running in the session has to
+end first. Other windows viewing the session switch to `default`
 only after the close succeeds and show which session closed. A later session
 can reuse the closed session's number.
 
@@ -1038,8 +1041,9 @@ writes your edits to a new file. Editing can continue during saving; a save of
 older content leaves newer edits unsaved.
 Close protects every scratch, including empty ones, with Save / Discard / Cancel
 and Cancel selected initially. Quit automatically retains scratches and checks
-modified named tabs in tab order. Canceling a later prompt cancels Quit. For a file
-on a server that is not connected, Quit offers to
+modified named tabs in tab order. Canceling a later prompt cancels Quit. When a session
+has more than one of them, the prompt offers
+[Save All](#save-all-when-you-quit-or-close-a-session) too. For a file on a server that is not connected, Quit offers to
 [keep the edits](#edits-kept-when-you-quit) on this computer.
 An uncertain save explicitly reports that the destination may have changed.
 
@@ -1051,6 +1055,57 @@ and selection. If two windows edit the same scratch version, the first
 checkpoint wins. The other window can keep its edits, retain a separate scratch,
 or save a copy. Excess retained scratches remain in **Menu → File → Recovery**.
 A crash restores the last complete checkpoint.
+
+### Save All
+
+**Menu → File → Save All** (Ctrl+Alt+S, or Option+Cmd+S) saves every tab of the
+current session that has unsaved changes, whether you typed them or **Replace All** made
+them. It works for files on this computer and on a server. Files without changes are not
+written, and other sessions are left alone.
+
+Each save checks what a normal **Save** checks. A tab that needs your decision stays
+as it is, with its unsaved changes, and ede lists it when the others are saved:
+
+```text
+Saved 10 files. 3 Tabs still have unsaved changes:
+  config.toml — changed on disk
+  notes.txt — Permission denied (os error 13)
+  Untitled 2 — no file name yet
+ [Show Tab]  >Close<
+```
+
+Choose a row and **[Show Tab]**, or double-click it, to go to that tab. **Save** there
+asks what it always asks. When only tabs without a file name are left, the status row
+names them and no dialog opens.
+
+- ede saves one tab after the other, first the one on screen. You can go on typing.
+  Each file gets the text that its tab has when its turn comes; what you type into a
+  tab after that stays unsaved.
+- The status row counts along (`Save All: 12 of 300 saved`). **Escape** in the text
+  stops it after the file that is being saved. What is saved stays saved.
+- After **Replace All**, Save All waits until everything is replaced.
+- When a server is away, Save All
+  [waits for it](#when-a-connection-drops) and goes on when it is back.
+
+#### Save All when you quit or close a session
+
+Quit and **Close Session** ask about each file with unsaved changes. When the session of
+that file has more than one, the question has **[Save All]**:
+
+```text
+Quit — /home/me/site/index.html
+Save your changes before continuing? Save All saves the 12 unsaved
+files in site.
+ [Save]  [Save All]  [Discard]  >Cancel<
+```
+
+It saves the files of that session and goes on. When you quit with unsaved files in
+several sessions, each session has its own question. A file that you have already
+answered with **[Discard]** is not saved. When a file can not be saved, ede or the
+session stays open and shows the list above. **[Cancel]** stops the saving and the quit;
+what is saved stays saved.
+
+Closing several tabs at once asks for each file.
 
 Recovery state lives in `$HOME/Library/Application Support/ede` on macOS, or
 `$XDG_STATE_HOME/ede` on Linux (falling back to `$HOME/.local/state/ede`). Set an
@@ -1419,6 +1474,9 @@ What needs the server waits meanwhile and goes on when it is back:
   text that the tab had when you asked for it. When you save the tab again, only
   the newer text is written. When somebody else changed the file meanwhile, you
   get the usual `Save conflict`.
+- **Save All** (`Save All waits for web1: 12 files to go`). The tab whose turn it is
+  waits as with **Save**. The others get the text that they have when the server is back.
+  Escape does not end the waiting.
 - a file that is being opened, and the lists of **Open Remote** and **Save As**
   (`Waiting for web1…`). Closing the tab or the dialog cancels that.
 - the check whether the file on screen changed on the server. It is done at once
@@ -1518,6 +1576,10 @@ web1 is not connected, so this file cannot be saved now. Keep Edits
 stores your text on this computer until you reconnect the Session.
  >Keep Edits<  [Discard]  [Cancel]
 ```
+
+When the session has more than one such file, **[Keep All]** stands beside it. It keeps
+the edits of this file and of all others of the session, without a question for each. When
+one can not be kept, or the server is back meanwhile, ede asks again.
 
 **[Keep Edits]** stores the text, and the file as ede last read it, in ede's profile on
 this computer, where only you can read them. The undo history is not kept. The tab

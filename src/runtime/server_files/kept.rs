@@ -146,13 +146,20 @@ fn edits_are_kept_at_quit() {
         let first = format!("Quit — HOME/{name} on web1");
         ede.until(name, |_| ede.has_dialog() && ede.text()[0] == first);
         assert_eq!(ede.head().0, "Unsaved changes");
-        assert_eq!(ede.text()[1..], rest);
-        assert_eq!(ede.buttons(), [">Keep Edits< [Discard]   [Cancel]"]);
         if name == "notes.txt" {
-            ede.resize(SMALL);
-            assert_eq!(ede.buttons(), [">Keep Edits< [Discard]   [Cancel]"]);
-            ede.resize(WIDE);
+            let all = "Keep All does so for the 2 unsaved files in Session 1 @ web1.";
+            assert_eq!(ede.text()[1..], [rest[0], rest[1], all]);
+            assert_eq!(
+                ede.buttons(),
+                [">Keep Edits< [Keep All] [Discard]   [Cancel]"]
+            );
             ede.press(KeyCode::Enter);
+        } else {
+            assert_eq!(ede.text()[1..], rest);
+            for size in [SMALL, WIDE] {
+                ede.resize(size);
+                assert_eq!(ede.buttons(), [">Keep Edits< [Discard]   [Cancel]"]);
+            }
         }
     }
     assert_eq!(desk.stored(), 2);

@@ -83,13 +83,13 @@ fn saved(report: &SaveAllReport, is_shown: bool) -> String {
 /// What the status row says when a Save All is through.
 fn outcome(report: &SaveAllReport, is_shown: bool) -> String {
     let left: Vec<_> = report.left.iter().chain(&report.unnamed).collect();
+    let place = if is_shown {
+        String::new()
+    } else {
+        format!(" in {}", report.label)
+    };
     if let Some(stopped) = report.stopped {
         let missing = stopped + report.left.len();
-        let place = if is_shown {
-            String::new()
-        } else {
-            format!(" in {}", report.label)
-        };
         return format!(
             "Save All stopped{place}: {} saved, {missing} not saved",
             report.saved
@@ -97,7 +97,7 @@ fn outcome(report: &SaveAllReport, is_shown: bool) -> String {
     }
     if !report.left.is_empty() {
         return format!(
-            "Save All: {} saved, {} not saved: {}",
+            "Save All{place}: {} saved, {} not saved: {}",
             report.saved,
             left.len(),
             names(&left)
@@ -314,5 +314,101 @@ impl AppState {
         self.focus = Some(Control::NotSavedList);
         self.dirty = true;
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::TabId;
+
+    fn left(count: usize) -> Vec<NotSaved> {
+        let tabs = (1..=count as u64).map(|id| NotSaved {
+            tab: TabId(id),
+            label: format!("{id}.txt").into(),
+            reason: "changed on disk".into(),
+        });
+        tabs.collect()
+    }
+
+    fn report(saved: usize) -> SaveAllReport {
+        SaveAllReport {
+            session: None,
+            label: "docs".into(),
+            server: None,
+            saved,
+            left: Vec::new(),
+            unnamed: Vec::new(),
+            stopped: None,
+        }
+    }
+
+    #[test]
+    fn the_status_row_tells_the_result() {
+        let told = |report: &SaveAllReport| [outcome(report, true), outcome(report, false)];
+        assert_eq!(
+            told(&report(0)),
+            [
+                "No unsaved changes in this Session",
+                "No unsaved changes in docs"
+            ]
+        );
+        assert_eq!(told(&report(1)), ["Saved 1 file", "Saved 1 file in docs"]);
+        let mut some = report(12);
+        some.unnamed = left(3);
+        assert_eq!(
+            told(&some),
+            [
+                "Saved 12 files. No file name yet: 1.txt, 2.txt and 3.txt",
+                "Saved 12 files in docs. No file name yet: 1.txt, 2.txt and 3.txt"
+            ]
+        );
+        some.left = left(2);
+        assert_eq!(
+            told(&some),
+            [
+                "Save All: 12 saved, 5 not saved: 1.txt, 2.txt, 1.txt and 2 more",
+                "Save All in docs: 12 saved, 5 not saved: 1.txt, 2.txt, 1.txt and 2 more"
+            ]
+        );
+        // Tabs without a name would not have been saved anyway.
+        some.stopped = Some(286);
+        assert_eq!(
+            told(&some),
+            [
+                "Save All stopped: 12 saved, 288 not saved",
+                "Save All stopped in docs: 12 saved, 288 not saved"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_list_keeps_the_chosen_row_on_screen() {
+        let mut dialog = Dialog {
+            text: String::new(),
+            outcome: String::new(),
+            rows: left(10),
+            highlight: 0,
+            top: 0,
+            click: None,
+        };
+        let mut firsts = Vec::new();
+        for row in [0, 3, 4, 9, 12, 7, 6, 5, 0] {
+            dialog.select(row, 4);
+            firsts.push(dialog.first(4));
+        }
+        assert_eq!(firsts, [0, 0, 1, 6, 6, 6, 6, 5, 0]);
+        // A window that gets smaller, larger, and has no room for a row.
+        dialog.select(7, 4);
+        assert_eq!([2, 6, 20, 0].map(|rows| dialog.first(rows)), [6, 4, 0, 7]);
+    }
+
+    #[test]
+    fn a_server_is_named() {
+        let mut report = report(2);
+        report.server = Some("web1".into());
+        assert_eq!(outcome(&report, true), "Saved 2 files to web1");
+        report.label = "docs @ web1".into();
+        assert_eq!(outcome(&report, false), "Saved 2 files in docs @ web1");
     }
 }
