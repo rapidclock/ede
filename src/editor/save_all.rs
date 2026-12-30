@@ -745,7 +745,7 @@ impl Coordinator {
         } else {
             Vec::new()
         };
-        let report = SaveAllReport {
+        let mut report = SaveAllReport {
             session: run.session,
             label: self.session_label(run.session),
             server,
@@ -754,9 +754,36 @@ impl Coordinator {
             unnamed,
             stopped,
         };
+        self.tell_apart([&mut report.left, &mut report.unnamed]);
         let sequence = run.guard.map(|(_, sequence)| sequence);
         self.event(Event::SavedAll(sequence, Arc::new(report)));
         Ok(())
+    }
+
+    /// Name the folder of files whose names are the same: `main.rs in src`, or the
+    /// whole one where that does not help.
+    fn tell_apart(&self, lists: [&mut Vec<NotSaved>; 2]) {
+        type Named = fn(&str, &Path) -> Option<String>;
+        let short: Named = |name, folder| {
+            let folder = folder.file_name()?.to_string_lossy();
+            Some(format!("{name} in {folder}"))
+        };
+        let whole: Named = |name, folder| Some(format!("{name} in {}", folder.display()));
+        let mut rows: Vec<_> = lists.into_iter().flatten().collect();
+        let names: Vec<_> = rows.iter().map(|row| row.label.clone()).collect();
+        for named in [short, whole] {
+            let mut count = HashMap::new();
+            for row in &rows {
+                *count.entry(row.label.clone()).or_insert(0) += 1;
+            }
+            for (row, name) in rows.iter_mut().zip(&names) {
+                let path = self.tab_path(row.tab).filter(|_| count[&row.label] > 1);
+                let folder = path.as_deref().and_then(Path::parent);
+                if let Some(label) = folder.and_then(|folder| named(name, folder)) {
+                    row.label = label.into();
+                }
+            }
+        }
     }
 
     /// The answer Keep All to the question about a tab whose server is not

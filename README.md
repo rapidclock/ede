@@ -466,7 +466,7 @@ for a `!` tab, such as one whose file was deleted, offers **Close Tab** too.
 | Previous / next tab | F7 / F8 | Same |
 | Close tab | Ctrl+W | Cmd+W |
 | Save / Save As | Ctrl+S / F4 | Cmd+S / Cmd+Shift+S |
-| [Save All](#save-all) | Ctrl+Alt+S | Option+Cmd+S |
+| [Save All](#save-all) | Shift+F4 | Option+Cmd+S |
 | Quit | Ctrl+Q | Cmd+Q |
 | Select all | Ctrl+A | Cmd+A |
 | Add a caret | Ctrl+click | Same |
@@ -1058,7 +1058,7 @@ A crash restores the last complete checkpoint.
 
 ### Save All
 
-**Menu → File → Save All** (Ctrl+Alt+S, or Option+Cmd+S) saves every tab of the
+**Menu → File → Save All** (Shift+F4, or Option+Cmd+S) saves every tab of the
 current session that has unsaved changes, whether you typed them or **Replace All** made
 them. It works for files on this computer and on a server. Files without changes are not
 written, and other sessions are left alone.
@@ -1680,7 +1680,7 @@ that a command starts unbound and is available when its surface permits it.
 | `global` | `retry_highlighting` | — |
 | `global` | `retry_refresh` | — |
 | `global` | `save` | Ctrl+S / Cmd+S |
-| `global` | `save_all` | Ctrl+Alt+S / Alt+Cmd+S |
+| `global` | `save_all` | Shift+F4 / Alt+Cmd+S |
 | `global` | `save_as` | Shift+Cmd+S / F4 |
 | `global` | `save_copy` | — |
 | `global` | `sessions` | — |

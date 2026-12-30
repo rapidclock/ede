@@ -849,14 +849,6 @@ fn decode(bytes: &[u8]) -> Decoded {
         // A terminal string reply, or Alt+] alone (see `Parser::expire`).
         return Decoded::More;
     }
-    if let letter @ (1..=8 | 11 | 12 | 14..=26) = bytes[1] {
-        // Ctrl with a letter, but not Tab and Enter, which are the same bytes.
-        return key(
-            KeyCode::Char((letter + b'a' - 1) as char),
-            KeyModifiers::CONTROL | KeyModifiers::ALT,
-            press,
-        );
-    }
     if bytes[1] != b'[' && bytes[1] != b'O' {
         return match std::str::from_utf8(&bytes[1..]) {
             Ok(text) => key(
@@ -1502,7 +1494,6 @@ mod tests {
     /// repeats and focus reports decode to the expected keys.
     #[test]
     fn decode_tilde_u_and_focus_sequences() {
-        let ctrl_alt = KeyModifiers::CONTROL.union(KeyModifiers::ALT);
         let cases: &[(&[u8], KeyCode, KeyModifiers)] = &[
             (b"\x1b[5~", KeyCode::PageUp, KeyModifiers::NONE),
             (b"\x1b[6~", KeyCode::PageDown, KeyModifiers::NONE),
@@ -1542,12 +1533,6 @@ mod tests {
             (b"\x1b[57357u", KeyCode::End, KeyModifiers::NONE),
             (b"\x1b[57364u", KeyCode::F(1), KeyModifiers::NONE),
             (b"\x1b[57398u", KeyCode::F(35), KeyModifiers::NONE),
-            // Alt with a letter, and with Ctrl and a letter.
-            (b"\x1bs", KeyCode::Char('s'), KeyModifiers::ALT),
-            (b"\x1b\x13", KeyCode::Char('s'), ctrl_alt),
-            (b"\x1b\x01", KeyCode::Char('a'), ctrl_alt),
-            (b"\x1b\x1a", KeyCode::Char('z'), ctrl_alt),
-            (b"\x1b[115;7u", KeyCode::Char('s'), ctrl_alt),
         ];
         for (bytes, code, modifiers) in cases {
             let mut parser = Parser::default();

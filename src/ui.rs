@@ -3512,23 +3512,35 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                         }
                         None => "Save your changes before continuing?".into(),
                     };
-                    let failed = app.keep_failed.as_ref().map_or_else(String::new, |reason| {
-                        format!("Could not keep the edits: {}\n", safe(reason))
-                    });
-                    let question = format!("{failed}{verb} — {label}");
-                    match (app.unsaved_files(*after), app.saving_all()) {
-                        (Some(_), Some(progress)) => format!("{question}\n{progress}"),
-                        (Some(unsaved), None) => {
-                            let keeps = !may_save(app, *after);
-                            let (long, short) = settles_all(unsaved, keeps);
-                            let text = format!("{question}\n{guidance} {long}");
-                            if wrapped_rows(&text, inner.width) <= usize::from(inner.height) {
-                                text
-                            } else {
-                                format!("{question}\n{short}")
-                            }
+                    let asks = format!("{verb} — {label}");
+                    let failed = app.keep_failed.as_ref();
+                    let failed =
+                        failed.map(|reason| format!("Could not keep the edits: {}", safe(reason)));
+                    let unsaved = app.unsaved_files(*after);
+                    // The last file needs no word about others.
+                    let several = unsaved.filter(|unsaved| unsaved.files > 1);
+                    let (long, short) = match (app.saving_all(), several) {
+                        (Some(progress), _) if unsaved.is_some() => (progress.clone(), progress),
+                        (_, Some(unsaved)) => {
+                            let (long, short) = settles_all(unsaved, !may_save(app, *after));
+                            (format!("{guidance} {long}"), short)
                         }
-                        (None, _) => format!("{question}\n{guidance}"),
+                        _ => (guidance.clone(), guidance),
+                    };
+                    let text = |failed: Option<&str>, rest: &str| {
+                        let lines = failed.into_iter().chain([asks.as_str(), rest]);
+                        lines.collect::<Vec<_>>().join("\n")
+                    };
+                    let full = text(failed.as_deref(), &long);
+                    let rows = |text: &str| wrapped_rows(text, inner.width) as u16;
+                    if rows(&full) <= inner.height {
+                        full
+                    } else {
+                        // The file matters more than the end of the reason.
+                        let room = inner.height.saturating_sub(rows(&text(None, &short)));
+                        let failed =
+                            failed.map(|failed| fit_rows(&failed, inner.width, room.max(1)));
+                        text(failed.as_deref(), &short)
                     }
                 }
             }
@@ -3856,13 +3868,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 })
             }
             (Control::NotSavedRow(index), Some(Modal::NotSaved(dialog))) => {
-                dialog.rows.get(index).map(|row| {
-                    let is_chosen = index == dialog.highlight;
-                    let mark = if is_chosen { ">" } else { " " };
-                    let (label, reason) = (safe(&row.label), safe(&row.reason));
-                    let text = format!("{mark} {label} — {reason}");
-                    (fit_cells(&text, target.area.width), is_chosen)
-                })
+                dialog.row(index, target.area.width)
             }
             (Control::RecoveryRow(index), Some(Modal::Recovery(dialog))) => {
                 dialog.page.rows.get(index).map(|row| {
@@ -4106,8 +4112,10 @@ fn footer_messages(app: &AppState, layout: &LayoutSnapshot, width: u16) -> Strin
             .map
             .portable_hint(Context::Dialog, Command::Cancel);
         let waits = app.screen.save_all_status();
-        let waits = waits.as_deref().unwrap_or("Waiting for tab state or save");
-        return format!("{waits} | {cancel} cancels");
+        return match waits {
+            Some(waits) => format!("{waits} | {cancel} cancels {}", app.guarded_action()),
+            None => format!("Waiting for tab state or save | {cancel} cancels"),
+        };
     }
     if app.surface().is_none() && !app.help && app.reports_clipboard() {
         return app.status.text().to_owned();
@@ -6260,6 +6268,11 @@ mod tests {
                     "Waiting for tab state or save | Escape cancels",
                     80,
                 ),
+                (
+                    "guard and save all",
+                    "Save All: 3 of 10 saved | Escape cancels Quit",
+                    80,
+                ),
                 ("paste", paste_hint.as_str(), 80),
                 ("cancelling", "Cancelling paste", 40),
                 ("follow", "Ready", 40),
@@ -6295,6 +6308,14 @@ mod tests {
                         set_status(&mut app, Severity::Info, prefix);
                     }
                     "guard" => app.expect_guard(1),
+                    "guard and save all" => {
+                        app.expect_guard(1);
+                        app.screen.save_all = Some(crate::editor::SaveAllProgress {
+                            saved: 3,
+                            total: 10,
+                            waits_for: None,
+                        });
+                    }
                     "paste" => {
                         let layout = LayoutSnapshot::for_app(area, &app, 1);
                         app.input(Input::PasteStarted(Cancellation::default()), &layout);

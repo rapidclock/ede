@@ -38,6 +38,11 @@ impl Program {
         });
     }
 
+    /// Wait until the list takes keys.
+    fn stops_typing(&self) {
+        thread::sleep(crate::app::save_all::QUIET);
+    }
+
     /// A click that is no part of a double-click.
     #[track_caller]
     fn clicks_later(&mut self, text: &str) {
@@ -112,7 +117,7 @@ fn save_all_tells_what_it_saved() {
     for _ in 0..5 {
         ede.press(KeyCode::Down);
     }
-    ede.sees("Save All  Ctrl+Alt+S / Alt+Cmd+S");
+    ede.sees("Save All  Shift+F4 / Alt+Cmd+S");
     ede.press(KeyCode::Enter);
     ede.sees("Saved 2 files");
     ede.until("still marked", |screen| !screen.contains("* "));
@@ -123,13 +128,11 @@ fn save_all_tells_what_it_saved() {
     ede.sees("Untitled 1");
     ede.has_loaded();
     ede.write("note");
-    let mut key = KeyEvent::new(
-        KeyCode::Char('s'),
-        KeyModifiers::CONTROL | KeyModifiers::ALT,
-    );
+    let key = KeyEvent::new(KeyCode::F(4), KeyModifiers::SHIFT);
     ede.give(Input::Key(key));
     ede.sees("Saved 1 file. No file name yet: Untitled 1");
-    key.modifiers = KeyModifiers::SUPER | KeyModifiers::ALT;
+    let modifiers = KeyModifiers::SUPER | KeyModifiers::ALT;
+    let key = KeyEvent::new(KeyCode::Char('s'), modifiers);
     ede.give(Input::Key(key));
     ede.sees("Nothing saved. No file name yet: Untitled 1");
     assert_eq!(read(&desk, "c"), "mine c");
@@ -161,26 +164,35 @@ fn what_is_not_saved_can_be_shown() {
     };
     ede.command(Command::SaveAll);
     ede.sees("Not saved");
-    assert_eq!(
-        ede.first_line(),
-        "Saved 1 file. 3 Tabs still have unsaved changes:"
-    );
+    assert_eq!(ede.first_line(), "Saved 1 file. 3 Tabs were not saved:");
     assert_eq!(ede.dialog()[2..5], list(0));
     ede.sees("[Show Tab]  >Close<");
     assert_eq!(read(&desk, "c"), "mine c");
-    // The user was typing, and goes on.
+    // The user was typing, and goes on. That gets nowhere: not into the tab below,
+    // and not into one of the list.
+    ede.press(KeyCode::Tab);
     ede.write("more");
+    ede.press(KeyCode::Enter);
+    ede.write("more");
+    ede.sees("[Show Tab]  >Close<");
+    assert_eq!(ede.dialog()[2..5], list(0));
+    ede.stops_typing();
     ede.press(KeyCode::Enter);
     ede.has_closed();
     assert!(ede.screen().contains("1 note "), "{}", ede.screen());
     ede.sees("Save All: 1 saved, 3 not saved: a, b and Untitled 1");
 
     ede.command(Command::SaveAll);
-    ede.sees("Nothing saved. 3 Tabs still have unsaved changes:");
+    ede.sees("│3 Tabs were not saved:");
+    ede.stops_typing();
     ede.press(KeyCode::Down);
     ede.press(KeyCode::Down);
     ede.press(KeyCode::Down);
     ede.sees("> Untitled 1 — no file name yet");
+    ede.press(KeyCode::Home);
+    assert_eq!(ede.dialog()[2..5], list(0));
+    ede.press(KeyCode::End);
+    assert_eq!(ede.dialog()[2..5], list(2));
     ede.press(KeyCode::Up);
     assert_eq!(ede.dialog()[2..5], list(1));
     ede.press(KeyCode::Enter);
@@ -193,24 +205,31 @@ fn what_is_not_saved_can_be_shown() {
 
     // A click chooses, and a double click shows.
     ede.command(Command::SaveAll);
-    ede.sees("Nothing saved. 3 Tabs");
+    ede.sees("│3 Tabs were not saved:");
     ede.click("Untitled 1 — no");
     assert_eq!(ede.dialog()[2..5], list(2));
+    ede.click("a — changed");
+    assert_eq!(ede.dialog()[2..5], list(0));
+    // A key in between makes it two clicks.
+    ede.stops_typing();
+    ede.click("a — changed");
+    ede.press(KeyCode::Up);
     ede.click("a — changed");
     assert_eq!(ede.dialog()[2..5], list(0));
     ede.click("a — changed");
     ede.has_closed();
     ede.sees("1 mine a");
     ede.command(Command::SaveAll);
-    ede.sees("Nothing saved. 3 Tabs");
+    ede.sees("│3 Tabs were not saved:");
     ede.click("Untitled 1 — no");
+    ede.stops_typing();
     ede.press(KeyCode::Tab);
     ede.sees(">Show Tab<");
     ede.press(KeyCode::Enter);
     ede.has_closed();
     ede.sees("1 note");
     ede.command(Command::SaveAll);
-    ede.sees("Nothing saved. 3 Tabs");
+    ede.sees("│3 Tabs were not saved:");
     ede.press(KeyCode::Esc);
     ede.has_closed();
 
@@ -220,16 +239,19 @@ fn what_is_not_saved_can_be_shown() {
     assert_eq!(
         ede.dialog()[1..5],
         [
-            "Nothing saved. 3 Tabs still have",
-            "unsaved changes:",
+            "3 Tabs were not saved:",
             "> a — changed on disk",
+            "  b — changed on disk",
             "[Show Tab]  >Close<",
         ]
     );
-    for row in ["b — changed on disk", "Untitled 1 — no file name yet"] {
-        ede.press(KeyCode::Down);
-        assert_eq!(ede.dialog()[3], format!("> {row}"));
-    }
+    ede.stops_typing();
+    ede.press(KeyCode::Down);
+    ede.press(KeyCode::Down);
+    assert_eq!(
+        ede.dialog()[2..4],
+        ["  b — changed on disk", "> Untitled 1 — no file name yet"]
+    );
 }
 
 /// C9, C10: Quit with two sessions. One answer for each of them ends it, and what
@@ -262,7 +284,7 @@ fn quit_offers_save_all_for_each_session() {
     // Something is left, so ede stays open.
     fs::write(desk.here().join("y"), "theirs").unwrap();
     ede.clicks_later("[Save All]");
-    ede.sees("ede stays open. Saved 2 files. 1 Tab still has unsaved changes:");
+    ede.sees("ede stays open. Saved 2 files. 1 Tab was not saved:");
     assert_eq!(ede.dialog()[2], "> y — changed on disk");
     ede.press(KeyCode::Down);
     ede.press(KeyCode::Enter);
@@ -306,7 +328,7 @@ fn a_close_offers_save_all() {
     ede.asks_about("/x");
     ede.sees("Save All saves the 3 unsaved");
     ede.click("[Save All]");
-    ede.sees("Docs stays open. Saved 2 files. 1 Tab still has unsaved changes:");
+    ede.sees("Docs stays open. Saved 2 files. 1 Tab was not saved:");
     ede.press(KeyCode::Enter);
     ede.has_closed();
     while !ede.screen().contains("1 z ") {
@@ -433,6 +455,15 @@ fn keep_all_takes_the_place_of_save_all() {
     ede.click("[Keep All]");
     ede.sees("Could not keep the edits: ");
     ede.sees("Keep All does so for the 2 unsaved files in Session 1 @ web1.");
+    // Both the reason and the file are there in the smallest window.
+    ede.resize(SMALL);
+    let text = ede.dialog();
+    assert!(
+        text[1].starts_with("Could not keep the edits: "),
+        "{text:?}"
+    );
+    assert!(text[2].ends_with("/b.txt on web1"), "{text:?}");
+    ede.resize(WIDE);
     desk.faults.set(None);
     // A second click as quick as this is none.
     ede.click("[Keep All]");

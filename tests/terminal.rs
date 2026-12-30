@@ -3823,16 +3823,11 @@ fn folder_session_search_lists_and_replaces_in_unopened_files() {
     process.expect_body("N one", support::timeout());
     unchanged("after visiting the tabs");
 
-    // Quit asks about each modified file. Discard comes after Save and, where
-    // there is more than one left, Save All.
+    // Quit asks about each modified file; Tab, Tab, Enter discards it.
     process.send(b"\x11");
-    for (name, keys) in [
-        ("zeta.txt", &b"\t\t\t\r"[..]),
-        ("deep.txt", b"\t\t\t\r"),
-        ("alpha.txt", b"\t\t\r"),
-    ] {
+    for name in ["zeta.txt", "deep.txt", "alpha.txt"] {
         process.expect_quit_confirmation(name);
-        process.send(keys);
+        process.send(b"\t\t\r");
     }
     assert!(process.wait().success());
     process.assert_restored();
@@ -6236,8 +6231,7 @@ fn cancel_quit_preserves_tabs_after_earlier_discard_choice() {
     process.expect_body("second-unsaved", support::timeout());
     process.send(b"\x11");
     process.expect_quit_confirmation("first.txt");
-    // Save, Save All, Discard. The last file has no Save All.
-    process.send(b"\t\t\t\r");
+    process.send(b"\t\t\r");
     process.expect_quit_confirmation("second.txt");
     process.send(b"\r"); // Default Cancel.
     process.expect_absent("Unsaved changes");
@@ -6246,8 +6240,7 @@ fn cancel_quit_preserves_tabs_after_earlier_discard_choice() {
     process.expect_body("first-unsaved", support::timeout());
     process.send(b"\x11");
     process.expect_quit_confirmation("first.txt");
-    // Save, Save All, Discard. The last file has no Save All.
-    process.send(b"\t\t\t\r");
+    process.send(b"\t\t\r");
     process.expect_quit_confirmation("second.txt");
     process.send(b"\t\t\r");
     assert!(process.wait().success());
@@ -11371,7 +11364,7 @@ fn replace_all_current_session_across_two_tabs() {
     }
     process.send(b"\x11");
     process.expect_quit_confirmation("a/same.txt");
-    process.send(b"\t\t\t\r");
+    process.send(b"\t\t\r");
     process.expect_quit_confirmation("b/same.txt");
     process.send(b"\t\t\r");
     assert!(process.wait().success());

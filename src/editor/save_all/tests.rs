@@ -549,6 +549,32 @@ impl Desk {
     }
 }
 
+/// C5: files with one name are told apart by their folder.
+#[test]
+fn files_of_one_name_are_listed_with_their_folder() {
+    let mut desk = Desk::new();
+    for name in ["lib/m.rs", "one/src/m.rs", "other.rs", "two/src/m.rs"] {
+        fs::create_dir_all(desk.path(name).parent().unwrap()).unwrap();
+        desk.open(&[name]);
+        desk.act(Action::Insert("mine ".into()));
+        fs::write(desk.path(name), "theirs").unwrap();
+    }
+    let report = desk.save_all();
+    let [one, two] = ["one/src", "two/src"].map(|folder| {
+        let folder = desk.path(folder);
+        format!("m.rs in {}: changed on disk", folder.display())
+    });
+    assert_eq!(
+        labels(&report.left),
+        [
+            "m.rs in lib: changed on disk",
+            &one,
+            "other.rs: changed on disk",
+            &two
+        ]
+    );
+}
+
 /// C8: chosen while a Replace All runs, it saves everything that is replaced.
 #[test]
 fn save_all_waits_for_replace_all() {

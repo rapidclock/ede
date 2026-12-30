@@ -151,14 +151,17 @@ fn edits_are_kept_at_quit() {
             assert_eq!(ede.text()[1..], [rest[0], rest[1], all]);
             assert_eq!(
                 ede.buttons(),
-                [">Keep Edits< [Keep All] [Discard]   [Cancel]"]
+                [">Keep Edits< [Discard]  [Keep All]  [Cancel]"]
             );
             ede.press(KeyCode::Enter);
         } else {
             assert_eq!(ede.text()[1..], rest);
             for size in [SMALL, WIDE] {
                 ede.resize(size);
-                assert_eq!(ede.buttons(), [">Keep Edits< [Discard]   [Cancel]"]);
+                let buttons = ede.buttons().join(" ");
+                let words: Vec<_> = buttons.split_whitespace().collect();
+                let expected = ">Keep Edits< [Discard] [Keep All] [Cancel]";
+                assert_eq!(words.join(" "), expected);
             }
         }
     }

@@ -56,10 +56,10 @@ fn save_all_from_the_menu_and_with_its_shortcut() {
 
     edit(&mut process, &edits(true));
     std::fs::write(&paths[0], "theirs").unwrap();
-    // What a terminal sends for Ctrl+Alt+S.
-    process.send(b"\x1b\x13");
+    // What a terminal sends for Shift+F4.
+    process.send(b"\x1b[1;2S");
     process.expect("┌ Not saved");
-    process.expect("Saved 1 file. 1 Tab still has unsaved changes:");
+    process.expect("Saved 1 file. 1 Tab was not saved:");
     process.expect("one.txt — changed on disk");
     process.expect(">Close<");
     assert_eq!(read(&paths[0]), "theirs");
