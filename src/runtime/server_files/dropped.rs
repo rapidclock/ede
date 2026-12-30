@@ -323,6 +323,8 @@ fn typing_goes_on_while_a_login_needs_the_user() {
     some(&mut ede, 5);
     ede.lose(&desk);
     some(&mut ede, 5);
+    // Typing began a try. That has to fail before the server is there again.
+    ede.hold().away();
     let known = desk.remote.fixture.home.join("known");
     fs::write(&known, "").unwrap();
     desk.remote.server.come_back();
@@ -730,8 +732,10 @@ fn a_new_tab_that_waits_holds_up_nothing() {
     ede.sees("web1 is not connected. Discard gives up the save and keeps the text.");
     ede.press(KeyCode::Esc);
     ede.has_closed();
+    // Typing began a try. That has to fail before the server is there again.
+    let next = ede.hold().next_try();
     desk.remote.server.come_back();
-    ede.connections.pass(ede.hold().next_try());
+    ede.connections.pass(next);
     ede.sees("Saved captured revision; newer edits unsaved");
     assert_eq!(fs::read(desk.remote.path("new.txt")).unwrap(), b"new");
 }
