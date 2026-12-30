@@ -2,6 +2,9 @@
 //!
 //! These exercise terminal protocols and job control, not a graphical terminal emulator.
 
+/// Unsaved edits after a crash.
+#[path = "terminal/crash.rs"]
+mod crash;
 /// Saving all files of a session.
 #[path = "terminal/save_all.rs"]
 mod save_all;
@@ -21,7 +24,7 @@ use std::{
 };
 
 use nix::{
-    fcntl::{FcntlArg, OFlag, fcntl},
+    fcntl::{FcntlArg, FdFlag, OFlag, fcntl},
     libc,
     pty::{Winsize, openpty},
     sys::{
@@ -2216,6 +2219,9 @@ impl PtyChild {
             None,
         )
         .unwrap();
+        // Who starts there does not hold the terminal's own end, or closing it would
+        // be noticed by nobody.
+        fcntl(&pty.master, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).unwrap();
         let slave = File::from(pty.slave);
         let mut original = termios::tcgetattr(&slave).unwrap();
         original.input_flags.insert(InputFlags::IXON);
@@ -4651,6 +4657,13 @@ fn settings_capture_and_dirty_confirmation_at_minimum_size() {
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
+}
+
+impl PtyChild {
+    /// Close the terminal, as when its window is closed.
+    fn close_terminal(&mut self) {
+        self.master = File::open("/dev/null").unwrap();
+    }
 }
 
 impl Drop for PtyChild {

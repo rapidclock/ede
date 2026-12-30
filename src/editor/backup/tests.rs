@@ -21,6 +21,8 @@ use std::{
     sync::{Condvar, Mutex},
 };
 
+mod random;
+
 /// How often the windows here back up.
 const INTERVAL: Duration = Duration::from_millis(20);
 
@@ -97,6 +99,8 @@ struct Window {
     notices: Vec<String>,
     /// The number of its latest question.
     sequence: u64,
+    /// The test expects failures.
+    may_fail: bool,
 }
 
 impl Place {
@@ -149,7 +153,7 @@ impl Place {
             ..OpenOptions::default()
         };
         let mut local = empty_coordinator(options, Some(&self.profile()));
-        let (events, inbox) = mpsc::sync_channel(1 << 16);
+        let (events, inbox) = mpsc::sync_channel(1 << 12);
         local.events = events;
         local.shared = Some(shared);
         local.start_file_monitor().unwrap();
@@ -163,6 +167,7 @@ impl Place {
             files,
             notices: Vec::new(),
             sequence: 0,
+            may_fail: false,
         };
         window.step();
         window.settle();
@@ -204,7 +209,7 @@ impl Window {
         for event in self.inbox.try_iter() {
             match event {
                 Event::Notice(text) => self.notices.push(text),
-                Event::Failure(text) => panic!("{text}"),
+                Event::Failure(text) if !self.may_fail => panic!("{text}"),
                 _ => {}
             }
         }
@@ -365,6 +370,9 @@ impl Window {
                     }
                     Event::QuitReady(_) => Said::Ready,
                     Event::AskAgain(tab) => Said::AsksAgain(tab),
+                    Event::Saved(_, result, text) if result != SaveResult::Saved => {
+                        Said::Fails(text)
+                    }
                     Event::CloseSurvey(summary) => Said::Survey(summary),
                     Event::Closed(_, Ok(text)) => Said::Closed(text),
                     Event::Closed(_, Err(failure)) => Said::Fails(failure.message),

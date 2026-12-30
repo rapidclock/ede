@@ -583,7 +583,7 @@ mod tests {
 
     /// A profile with a tab of a file in a session of its own.
     struct Work {
-        root: tempfile::TempDir,
+        _root: tempfile::TempDir,
         options: Options,
         faults: Arc<FailsAt>,
         /// The window that takes over.
@@ -617,7 +617,7 @@ mod tests {
             let session = create_session(&mut here, "work".into(), None, server).unwrap();
             let tab = add(&mut here, session, FILE);
             Self {
-                root,
+                _root: root,
                 options,
                 faults,
                 here: Some(here),
