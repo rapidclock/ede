@@ -372,7 +372,8 @@ impl Coordinator {
         } else {
             self.close_buttons = buttons;
         }
-        Some(Unsaved {
+        // Most questions are about one file here, and need nothing of this.
+        (buttons != Buttons::default()).then_some(Unsaved {
             files,
             label,
             buttons,
