@@ -351,6 +351,7 @@ impl Window {
         // What its threads still do comes to nothing.
         self.profile.set(|state| state.is_dead = true);
         self.files.set(|state| state.is_dead = true);
+        self.local.service.abandon();
         std::mem::forget(self);
     }
 

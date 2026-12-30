@@ -237,11 +237,12 @@ impl Coordinator {
         }
         let found = self.with_edits(sought);
         let has_more = startup.source.is_some() || !startup.urls.is_empty();
-        if !has_more && let Some(session) = self.session_to_go_on(&found, &startup.paths) {
-            if self.attach_retrying(Some(session)).is_ok() {
-                return Ok(Vec::new());
-            }
-            // It has just been closed.
+        if !has_more
+            && let Some(session) = self.session_to_go_on(&found, &startup.paths)
+            // Otherwise it has just been closed.
+            && self.attach_retrying(Some(session)).is_ok()
+        {
+            return Ok(Vec::new());
         }
         let is_explicit = has_more || !startup.paths.is_empty();
         self.attach_startup(is_explicit, startup.folder.clone())?;

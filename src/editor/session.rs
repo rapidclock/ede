@@ -1435,7 +1435,7 @@ impl Coordinator {
             let there = self.take_download(tab).map(|there| *there);
             let from = match shared {
                 None => there
-                    .map_or(Ok(request), |there| kept::fetched(there))
+                    .map_or(Ok(request), kept::fetched)
                     .map(|it| (it, None)),
                 Some(_) => self.kept_or_file(tab, there, request),
             };

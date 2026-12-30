@@ -20,6 +20,7 @@ impl Window {
             Ok(())
         };
         shared.profile().call(end).unwrap();
+        self.local.service.abandon();
         std::mem::forget(self);
     }
 

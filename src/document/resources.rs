@@ -93,6 +93,9 @@ pub(super) struct Resources {
     /// The folders of working files that a worker is done with, and how much of
     /// them the disk may not have yet (see [`super::source::Store::leave`]).
     pub left: Mutex<Vec<(Weak<Folder>, u64)>>,
+    /// The storage worker ends and leaves all files as they are.
+    #[cfg(test)]
+    pub abandoned: std::sync::atomic::AtomicBool,
 }
 impl Resources {
     /// Validate all limits before exposing a resource pool.
@@ -113,6 +116,8 @@ impl Resources {
             cleanup,
             asleep: AtomicUsize::new(0),
             left: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            abandoned: Default::default(),
         }))
     }
 }

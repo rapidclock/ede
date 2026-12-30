@@ -746,7 +746,7 @@ mod tests {
             tab: Id(tab),
             session: Id(9),
             path: "/srv/\u{fc}.conf".into(),
-            server: (tab % 2 == 0).then(|| Server {
+            server: tab.is_multiple_of(2).then(|| Server {
                 name: "web1".into(),
                 user: Some("me".into()),
                 port: Some(22),
@@ -760,7 +760,9 @@ mod tests {
                 page_bytes: (65536, 16384),
                 base: text,
                 text: LeftText { page: 8, ..text },
-                cut: (tab % 3 == 0).then_some(LeftText { page: 9, ..text }),
+                cut: tab
+                    .is_multiple_of(3)
+                    .then_some(LeftText { page: 9, ..text }),
                 format: Format {
                     bom: true,
                     newline: Newline::CrLf,

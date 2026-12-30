@@ -577,6 +577,7 @@ mod tests {
                 registry::{
                     Change, NewTab, TabAuthority, TabChange,
                     closing::tests::{batch, create, options},
+                    ede_0_4,
                 },
             },
             profile::{create_session, transact, transact_tab},
@@ -814,6 +815,42 @@ mod tests {
         (id, FILE.into())
     }
 
+    /// C20: ede 0.4 refuses a profile in which unsaved edits wait or are on a row, and
+    /// leaves it as it is. It reads one in which they have ended.
+    #[test]
+    fn ede_0_4_refuses_a_profile_with_edits() {
+        let mut work = Work::new();
+        let options = work.options.clone();
+        let refused = || {
+            let read = || fs::read(options.root.join("catalog")).unwrap();
+            let bytes = read();
+            let error = ede_0_4::upgrade_locked(&options).unwrap_err();
+            assert!(read() == bytes);
+            error.to_string()
+        };
+        let there = work.open();
+        back_up(&there, work.edits(1));
+        there.kill();
+        work.here = None;
+        let left = "Unsupported recovery catalog; existing data retained";
+        assert_eq!(refused(), left);
+        assert_eq!(work.folders(), ["ede-1"]);
+
+        work.here = Some(work.open());
+        assert_eq!(work.kept(), Some(file(1)));
+        work.here = None;
+        assert_eq!(refused(), "Unknown session tab kind");
+        assert_eq!(work.folders(), ["ede-1"]);
+
+        let mut here = work.open();
+        let at = TabAuthority::from(here.saved().tab(work.tab.id).unwrap());
+        let ended = vec![Id(1)];
+        transact_tab(&mut here, TabChange::EndKept { at, ended }).unwrap();
+        drop(here);
+        ede_0_4::upgrade_locked(&options).unwrap();
+        work.wait_for_folders(&[]);
+    }
+
     /// C11, C13, C14: what becomes of edits depends on what the row has by then.
     #[test]
     fn edits_go_on_their_row_or_apart_from_it() {
@@ -853,7 +890,7 @@ mod tests {
         work.here().take_over().unwrap();
         assert_eq!(work.kept(), Some(file(2)));
         let first = ("Recovered edits".to_owned(), vec![file(3)]);
-        assert_eq!(work.apart(), [first.clone()]);
+        assert_eq!(work.apart(), std::slice::from_ref(&first));
         let news = work.here().recovered().unwrap();
         assert!(
             news.edits
@@ -884,7 +921,7 @@ mod tests {
         ended.kill();
         work.here().take_over().unwrap();
         assert_eq!(work.kept(), None);
-        assert_eq!(work.apart(), [first.clone()]);
+        assert_eq!(work.apart(), std::slice::from_ref(&first));
         work.wait_for_folders(&["ede-3"]);
         // The tab is gone.
         let ended = work.open();
@@ -1125,7 +1162,7 @@ mod tests {
         fs::write(&path, &bytes).unwrap();
         work.here().take_over().unwrap();
         let news = work.here().recovered().unwrap();
-        assert_eq!(news.damaged, [directory.clone()]);
+        assert_eq!(news.damaged, std::slice::from_ref(&directory));
         assert_eq!(news.edits.len(), 1);
         assert_eq!(work.kept(), Some(file(1)));
         // Nobody looks at it again, whoever ends the edits.

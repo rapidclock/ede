@@ -1536,6 +1536,8 @@ fn the_mark_is_each_windows_own() {
     let (mut one, mut two) = (setup.next_window(), setup.next_window());
     one.connect();
     two.connect();
+    // Without a text of its own the tab would get that of the first window.
+    two.insert("2 ");
     let (conflict, _) = one.warned();
     assert_eq!(
         one.result_of(Action::Overwrite(conflict)),
@@ -1544,7 +1546,7 @@ fn the_mark_is_each_windows_own() {
     assert_eq!(setup.stored(), [""; 0]);
     let (conflict, warning) = two.warned();
     assert!(warning.again && matches!(warning.found, Found::File { len: 9, .. }));
-    two.insert("2 ");
+    two.insert("3 ");
     let conflict = NamedConflict {
         revision: two.warned().0.revision,
         ..conflict

@@ -992,7 +992,7 @@ mod tests {
             ),
             (
                 "unreadable",
-                |path| fs::set_permissions(path, fs::Permissions::from_mode(0)).unwrap(),
+                |path| fs::set_permissions(path, fs::Permissions::from_mode(0o0)).unwrap(),
                 unclear("Permission denied (os error 13)"),
             ),
         ];

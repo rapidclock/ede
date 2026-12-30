@@ -1127,6 +1127,12 @@ impl StorageService {
             closed.store(true, Ordering::Release);
         }
     }
+    /// Leave all files as they are after `kill -9`. The rest of this has to be
+    /// forgotten then.
+    #[cfg(test)]
+    pub(crate) fn abandon(&self) {
+        self.resources.abandoned.store(true, Ordering::Release);
+    }
     /// Cancel queued/pre-commit work and return join handles for an off-UI wait.
     pub fn shutdown(mut self) -> Shutdown {
         self.cancel_all();
@@ -1423,6 +1429,11 @@ fn worker(
     let mut saving: Vec<PendingSave> = Vec::new();
     let mut checking: Option<PendingRefreshCheck> = None;
     loop {
+        #[cfg(test)]
+        if resources.abandoned.load(Ordering::Acquire) {
+            std::mem::forget((documents, saving, checking));
+            return;
+        }
         if checking
             .as_ref()
             .is_some_and(|checking| checking.worker.is_finished())
