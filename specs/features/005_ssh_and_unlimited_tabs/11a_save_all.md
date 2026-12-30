@@ -26,8 +26,10 @@ specification.
 ## The command
 
 `save_all`, **Save All**, in the File menu after Save As. Its defaults are
-Ctrl+Alt+S and Alt+Cmd+S (Option+Command+S on a Mac keyboard), and both can be
-changed in Settings like every other shortcut.
+Shift+F4, beside F4 for Save As, and Alt+Cmd+S (Option+Command+S on a Mac
+keyboard). Both can be changed in Settings like every other shortcut. A
+configuration that already uses one of them for something else goes on working,
+and Save All has only the other one then.
 
 In a Session that is not connected (stage 11) it is held up like Save: `Not
 connected to web1. Use Reconnect.` The text of such a Session is not loaded.
@@ -66,7 +68,8 @@ question. It stays as it is and is named in the result.
 - Every save is an ordinary save with all its checks. Nothing is ever replaced
   that Save would not replace.
 - When it takes longer than a moment, the status row says `Save All: 12 of 300
-  saved`.
+  saved`. A message that the Tab on screen had before gives way to that. A new
+  one is shown until the user goes on.
 - **Escape** stops it while the text has the focus and no dialog is open. The
   save that is running ends, and the status row says `Save All stopped: 12
   saved, 288 not saved`. What is saved stays saved.
@@ -99,7 +102,7 @@ files in docs`, `Save All in docs: 10 saved, 3 not saved: …`.
 
 ```text
 ┌ Not saved ───────────────────────────────────────────────────────────┐
-│Saved 10 files. 3 Tabs still have unsaved changes:                    │
+│Saved 10 files. 3 Tabs were not saved:                                │
 │ config.toml — changed on disk                                        │
 │ notes.txt — Permission denied (os error 13)                          │
 │ Untitled 2 — no file name yet                                        │
@@ -107,12 +110,16 @@ files in docs`, `Save All in docs: 10 saved, 3 not saved: …`.
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Close** has the focus: the dialog can come up while the user types, and the
-  next Enter must not lead to another Tab. The status row then goes on saying what
-  was not saved, for somebody who closed the dialog that way.
-- Up, Down, Page Up and Page Down choose a row, and so does a click. **Show Tab**,
-  Enter on the list, or a double click shows that Tab. Save there asks what Save
-  asks: the choices of a conflict, or the name of the file.
+- With nothing saved the first line is `3 Tabs were not saved:`.
+- **The dialog can come up while the user types.** So it takes no keys for half a
+  second, and for half a second after each key that it did not take. Escape and
+  the mouse work at once. Close has the focus. Once it is closed, the status row
+  goes on saying what was not saved, for somebody who did not read the dialog.
+- When two files have the same name, the row names the folder: `mod.rs in
+  search`. In a narrow window the end of the name goes before the reason does.
+- Up, Down, Page Up, Page Down, Home and End choose a row, and so does a click.
+  **Show Tab**, Enter on the list, or a double click shows that Tab. Save there asks
+  what Save asks: the choices of a conflict, or the name of the file.
 - Each Tab that could not be saved has the mark `!` and its own message, as after
   a Save.
 - The reasons are those of Save, without its advice: `changed on disk`, `changed
@@ -121,15 +128,15 @@ files in docs`, `Save All in docs: 10 saved, 3 not saved: …`.
 ## Quit
 
 Quit asks about one file after the other, over all Sessions of the window. When
-the Session of the file in question has **more than one** file that Quit would
-still ask about, the question has a button more:
+one of these Sessions has **more than one** file that Quit would ask about, the
+questions have a button more:
 
 ```text
 ┌ Unsaved changes ─────────────────────────────────────────────────────┐
 │Quit — /home/rt/site/index.html                                       │
 │Save your changes before continuing? Save All saves the 12 unsaved    │
 │files in site.                                                        │
-│ [Save]  [Save All]  [Discard]  >Cancel<                              │
+│ [Save]  [Discard]  [Save All]  >Cancel<                              │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -139,6 +146,12 @@ still ask about, the question has a button more:
   chosen each time.
 - **What the user has already decided stays decided.** A file whose edits were
   discarded or kept earlier in the same Quit is neither counted nor saved.
+- **Every button has one place for the whole Quit.** A user who answers several
+  questions presses the same place, or the same keys, each time, and must not
+  meet Discard there. So either all questions of a Quit have Save All or none,
+  also that of the last file, where it does what Save does. Discard is always the
+  second button, as it is without Save All: Tab, Tab, Enter. When one of the files
+  is on a server, Save has as much room as Keep Edits in every question.
 - Untitled Tabs are not listed: ede keeps their text over a quit.
 - While it saves, the dialog stays and shows `Saving 3 of 12…`; only Cancel
   works. Cancel stops Save All and the quit. What is saved stays saved.
@@ -146,7 +159,10 @@ still ask about, the question has a button more:
   dialog [Not saved](#the-result), whose first line begins with `ede stays
   open.` That is what a single Save at Quit does at a conflict.
 - Quit while Save All runs waits until it has ended, and then goes on or stops
-  in the same way. Cancel then stops the quit and not Save All.
+  in the same way. Cancel then stops the quit and not Save All: `Save All: 12 of
+  300 saved | Escape cancels Quit`.
+- The Save All of a question does not touch edits that were kept in an earlier
+  Quit and that nobody has loaded since. Quit keeps them anyway.
 
 ### A server that is not connected
 
@@ -163,7 +179,7 @@ those of the files after it.
 │web1 is not connected, so this file cannot be saved now. Keep Edits   │
 │stores your text on this computer until you reconnect the Session.    │
 │Keep All does so for the 12 unsaved files in site @ web1.             │
-│ >Keep Edits<  [Keep All]  [Discard]  [Cancel]                        │
+│ >Keep Edits<  [Discard]  [Keep All]  [Cancel]                        │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -175,9 +191,10 @@ those of the files after it.
 - When the connection drops during Save All, the question comes back with Keep
   Edits and Keep All, as it does for Save.
 
-In a terminal of 40 columns the four buttons take two rows, and the text is
-shortened to `Save All saves 12 unsaved files.` or `Keep All keeps 12 unsaved
-files.`
+In a terminal of 40 columns the four buttons take two rows, `[Save] [Discard]`
+and below them `[Save All] [Cancel]`, and the text is shortened to `Save All
+saves 12 unsaved files.` or `Keep All keeps 12 unsaved files.` When edits could
+not be kept, the reason is cut before the name of the file is.
 
 ## Close Session
 
@@ -218,11 +235,11 @@ Save All and Keep All.
 | C2 | **Sleeping Tabs.** With 60 changed Tabs and 12 awake at most, all 60 are saved with the right text, never more than the limit and one are awake during it, and Undo in a Tab still steps back afterwards. With 2,000 changed Tabs it ends; the time is recorded. |
 | C3 | **A choice is needed.** A file changed on disk by another program, a file that can not be written, one that is gone: these stay unsaved with their text, their files are as the other program left them, the others are saved, and the dialog lists each with its reason, together with the untitled Tab. Show Tab shows it, and Save there opens the conflict dialog. |
 | C4 | **Only untitled Tabs are left**: no dialog, the text of the table. Nothing to save: the text of the table, and nothing is written. |
-| C5 | **Typing goes on.** Text typed during Save All into a Tab whose turn is over stays unsaved and is not lost; typed before its turn, it is saved. Letters and Enter that arrive when Not saved opens change no document and no Tab. |
+| C5 | **Typing goes on.** Text typed during Save All into a Tab whose turn is over stays unsaved and is not lost; typed before its turn, it is saved. Letters, Tab and Enter that arrive when Not saved opens change no document and lead to no Tab. |
 | C6 | **Stop.** Escape stops it after the running save; the counts are right; the Tabs that are left keep their mark. Escape while it waits for a server stops nothing. |
 | C7 | **Closed, moved, discarded.** A Tab closed with Discard while Save All runs, before its turn or while its save waits, is not written. So is a Tab that moved to another Session before its turn. |
 | C8 | **After Replace All.** Save All chosen while a Replace All runs saves what it replaced. |
-| C9 | **Quit.** Two Sessions with three unsaved files each: two questions with Save All, then ede ends and all six are saved. With Discard for the first file and Save All for the second, the first file is untouched. With one unsaved file in a Session there is no Save All. |
+| C9 | **Quit.** Two Sessions with three unsaved files each: two questions with Save All, then ede ends and all six are saved. With Discard for the first file and Save All for the second, the first file is untouched. With one unsaved file in each Session there is no Save All. In a Quit over Sessions with one and with two files, on this computer and on a server, every button is at the same place in each question, at 100 and at 40 columns. |
 | C10 | **Quit stops when something is left**, with the list, and nothing is lost. Cancel during Save All at Quit stops both. Quit during Save All waits for it. |
 | C11 | **Close Session** with Save All: one question, all saved, the Session is closed. With a conflict it stays open with the list. A Tab discarded earlier in the same close is not saved. While Save All runs it can not be closed. |
 | C12 | **On a server.** Save All of 20 changed files writes all of them. Cut during it: no file is damaged, the status row says that it waits, and after the reconnect all are saved. Closing the Session while the server is away leaves it open and the saves waiting. |
@@ -242,7 +259,7 @@ Mutation checks:
 - With the Session of the run not compared, C1 fails.
 - With Quit going on although something is left, C10 fails.
 - With Save All not waiting for Replace All, C8 fails.
-- With Show Tab in focus when the list opens, C5 fails.
+- With a list that takes keys at once, C5 fails.
 - With Keep All continuing after a failure, C13 fails.
 - With a guard that stays when the server drops, C12 or C13 hangs.
 
@@ -257,9 +274,11 @@ Mutation checks:
   that was meant for the text closes the dialog, and nothing would have told the
   user.
 - The texts for another Session name it also where something is left.
-- The question has the order Save, Save All, Discard, Cancel, with Cancel
-  chosen. With more than one unsaved file in the Session, Tab, Tab, Enter is Save
-  All, and Discard is one Tab further. It was Discard before.
+- After the first review: the order of the buttons (it was Save, Save All, Discard,
+  Cancel, and the last question had no Save All, so that Discard stood where Save
+  All had been), the shortcut (it was Ctrl+Alt+S), the half second in which the
+  list takes no keys, folders in the list, and `were not saved` for `still have
+  unsaved changes`, which was wrong for kept edits that can not be read.
 
 ### How it is built
 
@@ -273,7 +292,11 @@ Mutation checks:
   Close Session had such a list already.
 - Keep Edits takes the place of a save that waits
   ([stage 11](11_quit_and_reopen.md#keeping-edits-at-quit)). In the same way a Tab
-  whose edits are kept is left out of a Save All that waits.
+  whose edits are kept is left out of a Save All that waits, but only once they are
+  stored. Until then the run holds still. The same is true for Discard, which can
+  ask once more when a save was cut off.
+- `Buttons` is what the questions of one Quit, or of one Close Session, have in
+  common. The coordinator decides on it, since it knows all Sessions.
 - While the turn of a Tab goes on, `Save of notes.txt waits for web1` is an ordinary
   message of the Tab, and the status row tells about Save All instead.
 - Before a Tab is woken, those that had their turn go to sleep. When none can for
@@ -281,7 +304,7 @@ Mutation checks:
 
 ### Faults found in other parts
 
-Both were there before, and the tests of this stage found them.
+They were there before, and the tests and the review of this stage found them.
 
 - **A save could give up instead of waiting.** Before ede replaces a file on a server
   it asks a command whether the file has hard links or an access list. When the
@@ -289,17 +312,22 @@ Both were there before, and the tests of this stage found them.
   that for an answer: `Save As required: unable to check hard links and ACLs on
   web1`. The text stayed in the Tab, but the save did not wait for the server. Now
   ede asks for the file once more, which tells whether the server is still there.
-- **Ctrl+Alt with a letter** was not understood in a terminal that sends Escape and
-  the control character for it, which most do. No command had such a shortcut
-  until now.
+- **A closed Tab's question could stay open for ever.** When the user closed a Tab
+  whose save was waiting, chose Save, and that save was refused before it began,
+  nobody told the question.
 
 ### Not handled
 
 - With 2,000 Tabs a Save All takes about a minute in a test build, most of it
   because each file is written safely by itself. Files are not saved side by side.
-- Terminals that do not tell Alt from an ordinary key, such as Apple Terminal with
-  its first settings, do not send either shortcut. The command is in the File menu,
-  and its shortcut can be changed.
+- Ctrl+Alt+S is no default. In tmux before 3.5 an Escape that is followed within
+  half a second by Ctrl+S arrives as the same bytes, and a user who leaves a search
+  and saves would save every file. A terminal that sends neither default leaves the
+  File menu, and other shortcuts in Settings.
+- **A save that waits for another window, and Replace All.** When a plain Save waits
+  because another window holds the lock for saving, and Replace All changes that Tab
+  meanwhile, the save can end with `Document closed`. The text stays in the Tab with
+  its mark, and the next Save writes it. This is older than this stage.
 
 ## Validation record
 
