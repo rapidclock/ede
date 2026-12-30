@@ -872,7 +872,7 @@ impl Play {
         let mut found: Vec<(Key, String, String)> = Vec::new();
         for (name, content) in &self.files {
             let shared = looker.local.shared.as_ref().unwrap();
-            let sought = Sought::File(None, self.path(name));
+            let sought = Sought::Files(None, vec![self.path(name)]);
             let look = move |registry: &mut Registry| registry.with_edits(&sought);
             for with in shared.profile().call(look).unwrap() {
                 looker.act(Action::SelectSession(with.session));

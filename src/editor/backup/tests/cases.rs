@@ -326,3 +326,85 @@ fn a_tab_that_is_not_on_screen_follows_its_row() {
         assert_eq!(place.read("a.txt"), text, "{what}");
     }
 }
+
+/// C24: a start names a file and goes on in the session of before the crash. It says
+/// nothing about the other files there, which nobody has asked for.
+#[test]
+fn a_start_checks_only_the_files_that_it_names() {
+    let place = Place::new();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        place.write(name, "file\n");
+    }
+    let mut window = place.start(&["a.txt", "b.txt", "c.txt"]);
+    window.edit("a.txt", "my ");
+    window.back_up();
+    window.kill();
+    for name in ["b.txt", "c.txt"] {
+        fs::remove_file(place.path(name)).unwrap();
+    }
+
+    for (names, count) in [(&["a.txt"][..], 0), (&["a.txt", "c.txt"], 1)] {
+        let mut window = place.start(names);
+        assert_eq!(window.labels(), ["a.txt", "b.txt", "c.txt"], "{names:?}");
+        assert_eq!(window.text("a.txt"), "my file\n");
+        assert_eq!(window.alerts.len(), count, "{names:?}: {:?}", window.alerts);
+        // The others are loaded when the user looks at them.
+        let rests = |name| window.local.state(window.tab(name)).unwrap().rest;
+        assert_eq!(rests("b.txt"), Rest::NotLoaded);
+        window.kill();
+    }
+}
+
+/// C24: every file that a start names is looked for, whatever session it shows.
+#[test]
+fn a_start_tells_about_edits_to_each_named_file() {
+    let place = Place::new();
+    for name in ["b.txt", "c.txt"] {
+        place.write(name, "other\n");
+    }
+    place.edited("a.txt").kill();
+    // This start tells that they are back.
+    place.start(&[]).kill();
+
+    let window = place.start(&["b.txt", "a.txt"]);
+    let told = "Unsaved edits to a.txt are in the session Session 1";
+    assert_eq!(window.notices, [told]);
+    assert_eq!(window.labels(), ["b.txt", "a.txt"]);
+    window.kill();
+
+    let mut window = place.start(&["c.txt"]);
+    window.edit("c.txt", "my ");
+    window.back_up();
+    window.kill();
+    place.start(&[]).kill();
+    let window = place.start(&["b.txt", "a.txt", "c.txt"]);
+    let [told] = &window.notices[..] else {
+        panic!("{:?}", window.notices);
+    };
+    let start = "Unsaved edits to a.txt, c.txt are in the sessions Session ";
+    assert!(told.starts_with(start), "{told}");
+    window.kill();
+
+    // The first one has the session. What is said of the other one stays true.
+    let mut window = place.start(&["c.txt", "a.txt"]);
+    assert_eq!(window.text("c.txt"), "my other\n");
+    let told = "Unsaved edits to a.txt are in the session Session 1";
+    assert_eq!(window.notices, [told]);
+    window.kill();
+}
+
+/// C13: the message counts tabs when it can not count files.
+#[test]
+fn edits_to_one_file_are_not_called_two_files() {
+    let place = Place::new();
+    let mut first = place.edited("a.txt");
+    first.act(Action::NewSession("Other".into()));
+    first.local.open_and_switch(&place.path("a.txt")).unwrap();
+    first.edit("a.txt", "her ");
+    first.back_up();
+    first.kill();
+    let window = place.start(&["a.txt"]);
+    let told = window.notices.join("\n") + window.message();
+    assert!(told.contains(" and those in 1 other tab"), "{told}");
+    window.kill();
+}

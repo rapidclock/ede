@@ -9,7 +9,7 @@ use crate::{
     },
     ssh::{address::Server, connections::Away, schedule::Cause},
 };
-use std::{collections::HashMap, ffi::OsString, io};
+use std::{collections::HashMap, ffi::{OsStr, OsString}, io};
 mod conflicts;
 mod rest;
 mod tabs;
@@ -512,12 +512,23 @@ impl Coordinator {
     pub(super) fn start(&mut self, directory: PathBuf, paths: Vec<PathBuf>) {
         self.launch_directory = directory;
         let named = paths.first().cloned();
-        self.add_files(paths);
+        let name = |path: &PathBuf| absolute(&self.launch_directory, path).into_os_string();
+        let wanted: HashSet<OsString> = paths.iter().map(name).collect();
+        // The session can be one that had other tabs before. Those of named files are
+        // loaded when the user looks at them, like the new ones.
+        let had = self.session_files().into_keys();
+        let had: HashSet<&OsStr> = had.map(Path::as_os_str).collect();
+        let is_new = |path: &PathBuf| !had.contains(&*name(path));
+        let new = paths.into_iter().filter(is_new).collect();
+        self.add_files(new);
+        let files = self.session_files().into_iter();
+        let files = files.filter(|(path, _)| wanted.contains(path.as_os_str()));
+        let of_named: HashSet<TabId> = files.map(|(_, id)| id).collect();
         for tab in self.tabs.iter_mut() {
-            tab.startup = true;
+            // Nobody has asked what became of the files of other tabs.
+            tab.startup = wanted.is_empty() || of_named.contains(&tab.id);
         }
         self.check_startup_files();
-        // The session can be one that had other tabs before.
         if let Some(named) = named
             && let Err(error) = self.show_file(&named)
         {

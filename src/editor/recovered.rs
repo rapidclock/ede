@@ -27,25 +27,38 @@ pub(super) struct Untold {
     edits: Vec<RecoveredEdits>,
 }
 
-/// The names of the sessions with these edits, and how many there are: `docs, site @
-/// web1`, or `a, b, c and 4 more`.
-fn sessions<'a>(edits: impl Iterator<Item = &'a RecoveredEdits>) -> (usize, String) {
-    let mut labels: Vec<_> = edits.map(|edits| safe(&edits.label)).collect();
-    labels.sort_unstable();
-    labels.dedup();
-    let more = labels.len().saturating_sub(NAMED);
-    let mut names = labels[..labels.len() - more].join(", ");
+/// Some of these names, and how many there are: `docs, site @ web1`, or `a, b, c and 4
+/// more`.
+fn named(mut names: Vec<String>) -> (usize, String) {
+    names.sort_unstable();
+    names.dedup();
+    let more = names.len().saturating_sub(NAMED);
+    let mut text = names[..names.len() - more].join(", ");
     if more != 0 {
-        names += &format!(" and {} more", grouped(more as u64));
+        text += &format!(" and {} more", grouped(more as u64));
     }
-    (labels.len(), names)
+    (names.len(), text)
 }
 
-/// `a.txt` or `3 files`
+/// The names of the sessions with these edits, and how many there are.
+fn sessions<'a>(edits: impl Iterator<Item = &'a RecoveredEdits>) -> (usize, String) {
+    named(edits.map(|edits| safe(&edits.label)).collect())
+}
+
+/// Whether some of them are to the same file, for which each has a tab of its own.
+fn has_file_twice<'a>(edits: impl Iterator<Item = &'a RecoveredEdits>) -> bool {
+    let mut files = HashSet::new();
+    let mut edits = edits.map(|edits| (&edits.path, edits.server.as_ref().map(|it| &it.name)));
+    !edits.all(|file| files.insert(file))
+}
+
+/// `to a.txt`, `to 3 files` or `in 3 tabs`
 fn files(edits: &[RecoveredEdits]) -> String {
+    let count = grouped(edits.len() as u64);
     match edits {
-        [only] => session::path_label(&only.path).to_string(),
-        edits => format!("{} files", grouped(edits.len() as u64)),
+        [only] => format!("to {}", session::path_label(&only.path)),
+        edits if has_file_twice(edits.iter()) => format!("in {count} tabs"),
+        _ => format!("to {count} files"),
     }
 }
 
@@ -53,19 +66,23 @@ fn files(edits: &[RecoveredEdits]) -> String {
 /// screen.
 fn restored_text(edits: &[RecoveredEdits], here: Option<Id>) -> String {
     let your = if edits.len() == 1 { "your " } else { "" };
-    let text = format!("Restored {your}unsaved edits to {}", files(edits));
+    let text = format!("Restored {your}unsaved edits {}", files(edits));
     text + &elsewhere_text(edits, here, edits.len())
 }
 
-/// The same when the tab on screen has the first of them, which is named.
-fn restored_here_text(name: &str, others: &[RecoveredEdits], here: Option<Id>) -> String {
+/// The same when the tab on screen has the first of them, to the file with this name.
+fn restored_here_text(name: &str, edits: &[RecoveredEdits], here: Option<Id>) -> String {
     let text = format!("Restored your unsaved edits to {name}");
-    let others_text = match others.len() {
-        0 => return text,
-        1 => " and 1 other file".to_owned(),
-        count => format!(" and {} other files", grouped(count as u64)),
+    let others = &edits[1..];
+    let more = grouped(others.len() as u64);
+    let others_text = match (others.len(), has_file_twice(edits.iter())) {
+        (0, _) => return text,
+        (1, false) => " and 1 other file".to_owned(),
+        (1, true) => " and those in 1 other tab".to_owned(),
+        (_, false) => format!(" and {more} other files"),
+        (_, true) => format!(" and those in {more} other tabs"),
     };
-    text + &others_text + &elsewhere_text(others, here, others.len() + 1)
+    text + &others_text + &elsewhere_text(others, here, edits.len())
 }
 
 /// Where those of `count` edits are that are not in the session `here`.
@@ -88,8 +105,24 @@ fn elsewhere_text(edits: &[RecoveredEdits], here: Option<Id>, count: usize) -> S
 fn apart_text(edits: &[RecoveredEdits]) -> String {
     let files = files(edits);
     match sessions(edits.iter()) {
-        (1, name) => format!("Other unsaved edits to {files} are in the session {name}"),
-        (_, names) => format!("Other unsaved edits to {files} are in the sessions {names}"),
+        (1, name) => format!("Other unsaved edits {files} are in the session {name}"),
+        (_, names) => format!("Other unsaved edits {files} are in the sessions {names}"),
+    }
+}
+
+/// Where unsaved edits are to files that the user has named.
+fn mention_text(edits: &[&WithEdits]) -> Option<String> {
+    let label = |edits: &&WithEdits| session::path_label(&edits.path).to_string();
+    let (_, files) = named(edits.iter().map(label).collect());
+    let labels = edits.iter().map(|edits| safe(&edits.label));
+    match named(labels.collect()) {
+        (0, _) => None,
+        (1, name) => Some(format!(
+            "Unsaved edits to {files} are in the session {name}"
+        )),
+        (_, names) => Some(format!(
+            "Unsaved edits to {files} are in the sessions {names}"
+        )),
     }
 }
 
@@ -187,7 +220,7 @@ impl Coordinator {
         let untold = self.untold.take_if(|untold| untold.row == row)?;
         Some(restored_here_text(
             name,
-            &untold.edits[1..],
+            &untold.edits,
             self.session_scope(),
         ))
     }
@@ -202,7 +235,7 @@ impl Coordinator {
         let mut texts = Vec::new();
         if is_kept {
             texts.push(format!(
-                "Other unsaved edits to {} are kept with its tab. Closing it asks about them",
+                "Other unsaved edits {} are kept with its tab. Closing it asks about them",
                 files(&untold.edits[..1])
             ));
         }
@@ -219,39 +252,41 @@ impl Coordinator {
     /// not the old text beside it. So a file or folder of this computer goes to the
     /// session with unsaved edits to it, if those come from a crash.
     pub(super) fn attach_for(&mut self, startup: &mut Startup) -> Result<Vec<WithEdits>, Error> {
-        let mut sought = Vec::new();
         if let Some(files) = startup.on_server.take() {
-            let path = files.paths[0].clone();
+            let paths = files.paths.clone();
             self.start_on_server(files)?;
             let server = self.session_server().map(|server| (*server).clone());
-            // Only the server knows which of the two it is.
-            sought.push(Sought::File(server.clone(), path.clone()));
-            sought.push(Sought::Folder(server, path));
-            return Ok(self.with_edits(sought));
+            // Only the server knows which of the two the first one is.
+            let folder = Sought::Folder(server.clone(), paths[0].clone());
+            return Ok(self.with_edits([Sought::Files(server, paths), folder]));
         }
-        if let Some(path) = startup.paths.first() {
-            let path = session::absolute(&self.launch_directory, path);
-            sought.push(Sought::File(None, path));
-        } else if let Some(folder) = &startup.folder {
-            sought.push(Sought::Folder(None, folder.clone()));
-        }
+        let named = startup.paths.iter();
+        let named = named.map(|path| session::absolute(&self.launch_directory, path));
+        let named: Vec<_> = named.collect();
+        // The first one says which session is shown.
+        let first = named.first().cloned();
+        let sought = match (&first, &startup.folder) {
+            (Some(_), _) => Some(Sought::Files(None, named)),
+            (None, Some(folder)) => Some(Sought::Folder(None, folder.clone())),
+            (None, None) => None,
+        };
         let found = self.with_edits(sought);
         let has_more = startup.source.is_some() || !startup.urls.is_empty();
         if !has_more
-            && let Some(session) = self.session_to_go_on(&found, &startup.paths)
+            && let Some(session) = self.session_to_go_on(&found, first.as_deref())
             // Otherwise it has just been closed.
             && self.attach_retrying(Some(session)).is_ok()
         {
-            return Ok(Vec::new());
+            return Ok(found);
         }
-        let is_explicit = has_more || !startup.paths.is_empty();
+        let is_explicit = has_more || first.is_some();
         self.attach_startup(is_explicit, startup.folder.clone())?;
         Ok(found)
     }
 
     /// The sessions with unsaved edits to one of these. They are looked for to help
     /// the user, so nothing fails when that does.
-    fn with_edits(&self, sought: Vec<Sought>) -> Vec<WithEdits> {
+    fn with_edits(&self, sought: impl IntoIterator<Item = Sought>) -> Vec<WithEdits> {
         let Some(shared) = &self.shared else {
             return Vec::new();
         };
@@ -265,10 +300,11 @@ impl Coordinator {
     /// The first of these sessions that a start shows in place of a new one. When a
     /// file is named, its edits have to suit it: what another program has put there
     /// is what the user wants to see.
-    fn session_to_go_on(&mut self, found: &[WithEdits], paths: &[PathBuf]) -> Option<Id> {
+    fn session_to_go_on(&mut self, found: &[WithEdits], file: Option<&Path>) -> Option<Id> {
         let from_crash = found.iter().filter(|edits| edits.time.is_some());
-        for edits in from_crash {
-            if paths.is_empty() || self.suit_their_file(edits).unwrap_or(false) {
+        let to_it = from_crash.filter(|edits| file.is_none_or(|file| edits.path == file));
+        for edits in to_it {
+            if file.is_none() || self.suit_their_file(edits).unwrap_or(false) {
                 return Some(edits.session);
             }
         }
@@ -307,14 +343,9 @@ impl Coordinator {
             told.any(|told| told.session == edits.session)
         };
         let is_other = |edits: &&WithEdits| Some(edits.session) != self.session_scope();
-        let other = elsewhere
-            .iter()
-            .filter(is_other)
-            .find(|edits| !is_told(edits));
-        let mention = other.map(|edits| {
-            let (name, session) = (session::path_label(&edits.path), safe(&edits.label));
-            format!("Unsaved edits to {name} are in the session {session}")
-        });
+        let others = elsewhere.iter().filter(is_other);
+        let others: Vec<_> = others.filter(|edits| !is_told(edits)).collect();
+        let mention = mention_text(&others);
         self.tell_recovered(recovered, mention);
     }
 }

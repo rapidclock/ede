@@ -111,6 +111,8 @@ struct Window {
     files: Arc<Disk>,
     /// What the status row said without a tab.
     notices: Vec<String>,
+    /// Why a tab could not be opened, as the alerts say it.
+    alerts: Vec<String>,
     /// The number of its latest question.
     sequence: u64,
     /// The test expects failures.
@@ -180,6 +182,7 @@ impl Place {
             profile,
             files,
             notices: Vec::new(),
+            alerts: Vec::new(),
             sequence: 0,
             may_fail: false,
         };
@@ -224,6 +227,7 @@ impl Window {
             match event {
                 Event::Notice(text) => self.notices.push(text),
                 Event::Failure(text) if !self.may_fail => panic!("{text}"),
+                Event::TabOpenFailed(_, text) => self.alerts.push(text),
                 _ => {}
             }
         }
@@ -268,7 +272,8 @@ impl Window {
     fn with_kept(&self, name: &str) -> Id {
         let path = self.local.launch_directory.join(name);
         let shared = self.local.shared.as_ref().unwrap();
-        let look = move |registry: &mut Registry| registry.with_edits(&Sought::File(None, path));
+        let look =
+            move |registry: &mut Registry| registry.with_edits(&Sought::Files(None, vec![path]));
         shared.profile().call(look).unwrap()[0].session
     }
 
@@ -679,7 +684,7 @@ fn two_starts_at_the_same_time_find_the_edits_once() {
         let mut window = place.start(&["a.txt"]);
         assert_eq!(window.text("a.txt"), "her file\n");
         let shared = window.local.shared.as_ref().unwrap();
-        let sought = Sought::File(None, place.path("a.txt"));
+        let sought = Sought::Files(None, vec![place.path("a.txt")]);
         let look_for = move |registry: &mut Registry| registry.with_edits(&sought);
         let found = shared.profile().call(look_for).unwrap();
         let mut labels: Vec<_> = found.into_iter().map(|edits| edits.label).collect();

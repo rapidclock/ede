@@ -1411,6 +1411,12 @@ impl AppState {
                 let Some(mut batch) = batch else {
                     // What the user does by now goes first. The tab stays.
                     if self.has_moved_on() {
+                        let entry = self.screen.tabs.iter().find(|entry| entry.id == tab);
+                        if let Some(label) = entry.map(|entry| entry.label.clone()) {
+                            self.message(&format!(
+                                "{label} is still open: other unsaved edits to it have come back"
+                            ));
+                        }
                         return None;
                     }
                     return self.close_tab(tab);

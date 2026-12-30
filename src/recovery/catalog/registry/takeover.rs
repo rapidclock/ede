@@ -68,8 +68,8 @@ pub(crate) struct RecoveredEdits {
 /// What a start of ede names, and a session may have unsaved edits to.
 #[derive(Clone, Debug)]
 pub(crate) enum Sought {
-    /// A file, on this computer when there is no server.
-    File(Option<Server>, PathBuf),
+    /// Files, on this computer when there is no server.
+    Files(Option<Server>, Vec<PathBuf>),
     Folder(Option<Server>, PathBuf),
 }
 
@@ -517,8 +517,9 @@ impl Registry {
             _ => false,
         };
         let is_sought = |session: &Session, path: &Path| match sought {
-            Sought::File(server, file) => {
-                is_on(session, server) && path.as_os_str() == file.as_os_str()
+            Sought::Files(server, files) => {
+                let is_it = |file: &PathBuf| path.as_os_str() == file.as_os_str();
+                is_on(session, server) && files.iter().any(is_it)
             }
             Sought::Folder(server, root) => {
                 let folder = session.folder.as_ref();
