@@ -101,11 +101,22 @@ impl Document {
             was_cut: false,
             mark: self.mark.clone(),
             backup: None,
+            is_noted: false,
         };
         if task.is_to_own_file() {
             self.kept.writing = Some((task.revision, task.state));
         }
         Ok(task)
+    }
+    /// The same for a Save As, which is not only a copy: when ede is killed after it,
+    /// the tab can have the new file already. A save of which nobody knows what became
+    /// of it goes before.
+    pub(super) fn note_save_as(&mut self, mut task: SaveTask) -> SaveTask {
+        if !task.is_to_own_file() && self.kept.writing.is_none() {
+            self.kept.writing = Some((task.revision, task.state));
+            task.is_noted = true;
+        }
+        task
     }
     /// Reconcile precisely the state published by a save, preserving newer edits.
     pub(super) fn finish_save(&mut self, completion: SaveCompletion) -> SaveReport {
@@ -175,6 +186,7 @@ impl Snapshot {
                 was_cut,
                 mark: None,
                 backup: None,
+                is_noted: false,
             })
         })();
         match result {
@@ -207,6 +219,8 @@ pub(super) struct SaveTask {
     /// That the document has kept edits to a file that has changed since.
     mark: Option<Box<Mark>>,
     backup: Option<UntilBackup>,
+    /// The document has noted that this Save As writes its text.
+    is_noted: bool,
 }
 /// Is over, by the other end being dropped, when the text of a save is backed up or
 /// that has failed.
@@ -296,7 +310,7 @@ impl SaveTask {
         SaveCompletion {
             baseline,
             mark,
-            is_known: is_known && self.is_to_own_file(),
+            is_known: is_known && (self.is_to_own_file() || self.is_noted),
             report: SaveReport {
                 document: self.document,
                 revision: self.revision,

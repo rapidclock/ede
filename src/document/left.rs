@@ -14,7 +14,7 @@ use super::{
     folder::Folder,
     history::State,
     index::{self, LineIndex, Validator},
-    model::{Baseline, is_dirty},
+    model::{Baseline, CameBack, is_dirty},
     platform,
     resources::Resources,
     source::{ClosedSource, LINES, Reader, Source, TEXT, TREE},
@@ -78,6 +78,8 @@ pub struct Unsaved {
     noted: Noted,
     /// The text is the one that came back from kept edits.
     pub(crate) is_as_kept: bool,
+    /// The user has undone the text that came back from kept edits.
+    pub(crate) is_without_kept: bool,
     /// The disk may lack something of these files, so no backup in them counts.
     pub(crate) is_doubtful: bool,
 }
@@ -98,7 +100,7 @@ pub(super) struct Edits<'a> {
     pub(super) baseline: Option<&'a Baseline>,
     /// What a save writes, or has written without an answer.
     pub(super) writing: Option<State>,
-    pub(super) came_back: Option<u64>,
+    pub(super) came_back: Option<CameBack>,
     pub(super) attention: bool,
     pub(super) source: ClosedSource,
     pub(super) tree: ClosedTree,
@@ -116,7 +118,10 @@ impl Edits<'_> {
             writing: self.cut().map(|state| state.identity),
             files: self.source.generation.0,
             noted: Noted::of(baseline),
-            is_as_kept: self.came_back == Some(self.current.identity),
+            is_as_kept: self
+                .came_back
+                .is_some_and(|came_back| came_back.text == self.current.identity),
+            is_without_kept: self.came_back.is_some_and(|came_back| came_back.is_undone),
             is_doubtful: self.folder.doubt().is_there(),
         })
     }

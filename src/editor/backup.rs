@@ -12,6 +12,7 @@
 //! anything else follows from it ([`Coordinator::end_backups`]).
 
 use super::{
+    kept::OwnKept,
     session::{Tab, TabState},
     *,
 };
@@ -317,8 +318,9 @@ impl Coordinator {
             return false;
         };
         let mut changed = false;
+        let failed = "ede can not write them any more";
         for note in round.notes {
-            changed |= self.backup_failed(note.note.tab(), "ede can not write them any more");
+            changed |= self.backed_up(note.note.tab(), note.number, Err(failed.into()));
         }
         changed
     }
@@ -331,12 +333,18 @@ impl Coordinator {
         if backed.number != number || backed.state == State::Unknown {
             return false;
         }
+        let has_edits = matches!(backed.state, State::Edits(_));
         match result {
             Ok(()) => {
                 backed.is_there = true;
                 self.forget_backup_failure(row)
             }
-            Err(reason) => self.backup_failed(row, &reason),
+            Err(reason) if has_edits => self.backup_failed(row, &reason),
+            // Nothing is unsaved that is not backed up. It is noted again later.
+            Err(_) => {
+                backed.state = State::Unknown;
+                self.forget_backup_failure(row)
+            }
         }
     }
 
@@ -410,7 +418,8 @@ impl Coordinator {
 
     /// The kept edits of this tab when its text is exactly theirs.
     fn unchanged_kept(&self, id: TabId, unsaved: &Unsaved) -> Option<KeptId> {
-        if !unsaved.is_as_kept {
+        // The file can have the text of a save already.
+        if !unsaved.is_as_kept || unsaved.writing.is_some() {
             return None;
         }
         let mut own = self.state(id)?.own_kept.iter();
@@ -418,12 +427,14 @@ impl Coordinator {
     }
 
     fn edits(&self, id: TabId, unsaved: Unsaved) -> Option<State> {
-        let path = self.state(id)?.screen.path.clone()?;
-        Some(State::Edits(Box::new((
-            unsaved,
-            path,
-            self.all_own_kept(id),
-        ))))
+        let state = self.state(id)?;
+        let path = state.screen.path.clone()?;
+        // Kept edits that the user has undone are not in what was typed since. They
+        // stay where they are until they are saved or discarded.
+        let is_in = |own: &&OwnKept| own.is_over || !own.has_come_back || !unsaved.is_without_kept;
+        let kept = state.own_kept.iter().filter(is_in);
+        let kept = kept.map(|own| own.id).collect();
+        Some(State::Edits(Box::new((unsaved, path, kept))))
     }
 
     /// The unsaved edits of tab `id` as the list has them, with their working files.
@@ -458,12 +469,7 @@ impl Coordinator {
             let Some(unsaved) = unsaved else {
                 let has_ended = matches!(known, None | Some(State::Ended(_)));
                 if !has_ended {
-                    let kept = self.ended_kept(id);
-                    let note = Note::Ended {
-                        tab: row,
-                        kept: kept.clone(),
-                    };
-                    self.note_next(row, note, State::Ended(kept));
+                    self.note_ended(id, row);
                 }
                 continue;
             };
@@ -517,9 +523,19 @@ impl Coordinator {
     fn next_round(&mut self) -> Result<bool, Error> {
         let count = self.backups.queue.len().min(ROUND);
         let tabs: Vec<_> = self.backups.queue.drain(..count).collect();
-        let mut notes = std::mem::take(&mut self.backups.notes);
-        let (entries, mut changed) = self.entries_for(&tabs)?;
-        notes.extend(entries);
+        let mut changed = false;
+        match self.entries_for(&tabs) {
+            Ok((entries, is_told)) => {
+                self.backups.notes.extend(entries);
+                changed |= is_told;
+            }
+            // All of them are still to be written.
+            Err(error) => {
+                self.backups.queue.extend(tabs);
+                return Err(error);
+            }
+        }
+        let notes = std::mem::take(&mut self.backups.notes);
         if !notes.is_empty() {
             changed |= self.send_round(Round {
                 notes,
@@ -640,6 +656,31 @@ impl Coordinator {
         });
     }
 
+    /// Tab `id` was saved. If it has no newer edits, its backup ends without waiting for
+    /// the next comparison: another program can change the file right away.
+    pub(super) fn note_saved(&mut self, id: TabId) {
+        let is_unsaved = self
+            .state(id)
+            .is_none_or(|state| state.screen.modified || state.uncertain.is_some());
+        let Some(row) = self.file_row(id) else {
+            return;
+        };
+        let is_backed_up = !matches!(self.backups.state(row), None | Some(State::Ended(_)));
+        if is_backed_up && !is_unsaved && !self.backups.is_over {
+            self.note_ended(id, row);
+        }
+    }
+
+    /// The next round says that tab `id` has no unsaved edits any more.
+    fn note_ended(&mut self, id: TabId, row: Id) {
+        let kept = self.ended_kept(id);
+        let note = Note::Ended {
+            tab: row,
+            kept: kept.clone(),
+        };
+        self.note_next(row, note, State::Ended(kept));
+    }
+
     /// Back tab `id` up and wait until the disk has it. The kept edits `coming` are
     /// about to be on its row, with this text.
     pub(super) fn back_up_before_keeping(&mut self, id: TabId, coming: KeptId) -> io::Result<()> {
@@ -737,6 +778,10 @@ impl Coordinator {
         });
         let ended = ended.collect();
         self.backups.is_over = true;
+        // Nothing of what waits is written any more. When Quit is given up after all,
+        // everything is compared anew.
+        self.backups.queue.clear();
+        self.backups.notes.clear();
         list.end_all(ended).is_ok()
     }
 
@@ -792,7 +837,11 @@ impl Coordinator {
         if row.is_none_or(|row| self.backups.covers(row, ended)) {
             return Ok(true);
         }
-        self.backups.hurry();
+        // One that has failed is tried again when its time comes.
+        let backed = row.and_then(|row| self.backups.rows.get(&row));
+        if backed.is_none_or(|backed| backed.failure.is_empty()) {
+            self.backups.hurry();
+        }
         Ok(false)
     }
 }

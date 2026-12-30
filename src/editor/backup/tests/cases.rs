@@ -1,0 +1,289 @@
+//! Backups at moments that seldom come: beside a save, a paste, a disk that is slow or
+//! full, and what the user does to restored edits.
+
+use super::*;
+
+/// A window with an edited `a.txt` that is backed up, and that compares again after an
+/// hour or when it is told to.
+fn seldom(place: &Place, edited_before: bool) -> Window {
+    if edited_before {
+        place.edited("a.txt").kill();
+    } else {
+        place.write("a.txt", "file\n");
+    }
+    let startup = Startup {
+        paths: vec!["a.txt".into()],
+        ..Startup::default()
+    };
+    let mut window = place.start_at(Duration::from_secs(3600), startup);
+    window.show("a.txt");
+    if !edited_before {
+        window.act(Action::Insert("my ".into()));
+    }
+    window.back_up();
+    assert_eq!(window.text("a.txt"), "my file\n");
+    window
+}
+
+impl Window {
+    /// All sessions of the profile.
+    fn sessions(&self) -> Vec<Id> {
+        let shared = self.local.shared.as_ref().unwrap();
+        let page = shared.profile().call(|registry| registry.page(None));
+        page.unwrap().iter().map(|session| session.id).collect()
+    }
+}
+
+/// C6: a save ends the backup right away. What another program writes after it is no
+/// reason to bring the saved text back.
+#[test]
+fn a_change_right_after_a_save_brings_nothing_back() {
+    for edited_before in [false, true] {
+        let place = Place::new();
+        let mut window = seldom(&place, edited_before);
+        window.act(Action::Insert("own ".into()));
+        assert_eq!(window.save(), SaveResult::Saved);
+        window.until("not ended", |window| window.local.backups.is_settled());
+        place.write("a.txt", "formatted\n");
+        window.kill();
+        assert_eq!(place.after_start("a.txt"), saved("formatted\n"));
+        place.is_clean();
+    }
+}
+
+/// C6: Save As, and a crash at any step of it, before the backup knows what was typed
+/// last. The edits are in one of the two files or come back, and ede does not take its
+/// own text for a change by somebody else.
+#[test]
+fn a_crash_during_save_as_is_no_change_by_others() {
+    use IoPoint::*;
+    for edited_before in [false, true] {
+        for point in [Some(Publish), Some(DirectorySync), Some(Verify), None] {
+            for typed in [false, true] {
+                let what = format!("{edited_before} {point:?} {typed}");
+                let place = Place::new();
+                let mut window = seldom(&place, edited_before);
+                window.act(Action::Insert("own ".into()));
+                if let Some(point) = point {
+                    window.files.hold(point);
+                }
+                window.inbox.try_iter().for_each(drop);
+                window.act(Action::Save(Some(place.path("b.txt"))));
+                match point {
+                    Some(_) => window.until(&what, |window| window.files.is_held()),
+                    None => assert_eq!(window.saved(), SaveResult::Saved, "{what}"),
+                }
+                if typed {
+                    window.act(Action::Insert("more ".into()));
+                    window.back_up();
+                }
+                window.kill();
+
+                let is_there = place.path("b.txt").exists();
+                assert_eq!(is_there, point != Some(Publish), "{what}");
+                let window = place.start(&["a.txt", "b.txt"]);
+                let told = window.notices.join("\n") + window.message();
+                assert!(!told.contains("meanwhile"), "{what}: {told}");
+                window.kill();
+                assert_eq!(place.read("a.txt"), "file\n", "{what}");
+                let text = if typed {
+                    "my own more file\n"
+                } else {
+                    "my own file\n"
+                };
+                // The tab has its new name with the last step.
+                let of_which = if point.is_none() { "b.txt" } else { "a.txt" };
+                let expected = match (of_which, typed) {
+                    ("b.txt", false) => saved(text),
+                    _ => unsaved(text),
+                };
+                assert_eq!(place.after_start(of_which), expected, "{what}");
+            }
+        }
+    }
+}
+
+/// C6: a save writes other text while Undo leads back to the restored edits. That these
+/// are on the row does not say what is in the file.
+#[test]
+fn the_text_of_a_save_counts_beside_restored_edits() {
+    for point in [IoPoint::Publish, IoPoint::DirectorySync] {
+        let place = Place::new();
+        let mut window = place.edited_again("a.txt");
+        window.back_up();
+        window.act(Action::Insert("new ".into()));
+        window.files.hold(point);
+        window.act(Action::Save(None));
+        window.until("no save", |window| window.files.is_held());
+        window.command(Command::Undo);
+        window.back_up();
+        window.kill();
+        let mut window = place.start(&["a.txt"]);
+        assert_eq!(window.text("a.txt"), "my file\n");
+        assert_eq!(window.message(), "Restored your unsaved edits to a.txt");
+        assert_eq!(window.save(), SaveResult::Saved, "{}", window.message());
+    }
+}
+
+/// C7: the user undoes restored edits and types something else. After a crash there
+/// are both: nobody has saved or discarded the old ones.
+#[test]
+fn undone_edits_stay_beside_what_was_typed_then() {
+    for redone in [false, true] {
+        let place = Place::new();
+        let mut window = place.edited_again("a.txt");
+        window.command(Command::Undo);
+        if redone {
+            window.command(Command::Redo);
+        }
+        window.act(Action::Insert("x ".into()));
+        window.back_up();
+        window.kill();
+        let mut window = place.start(&[]);
+        let mut texts = Vec::new();
+        for session in window.sessions() {
+            window.act(Action::SelectSession(session));
+            window.settle();
+            if window.labels().iter().any(|label| label == "a.txt") {
+                texts.push(window.text("a.txt"));
+            }
+        }
+        texts.sort();
+        let expected: &[&str] = match redone {
+            false => &["filx e\n", "my file\n"],
+            true => &["my x file\n"],
+        };
+        assert_eq!(texts, expected);
+        window.kill();
+    }
+
+    // To save what was typed then ends both.
+    let place = Place::new();
+    let mut window = place.edited_again("a.txt");
+    window.command(Command::Undo);
+    window.act(Action::Insert("x ".into()));
+    window.back_up();
+    assert_eq!(window.save(), SaveResult::Saved);
+    window.act(Action::Insert("y ".into()));
+    window.back_up();
+    window.until("the row has them", |window| {
+        window.local.kept_on_row(window.tab("a.txt")).is_none()
+    });
+    window.kill();
+    assert_eq!(place.after_start("a.txt"), unsaved("filx y e\n"));
+}
+
+/// C8: Quit while tabs still wait for their turn in the backup.
+#[test]
+fn quit_does_not_wait_for_backups_that_nobody_needs() {
+    let place = Place::new();
+    let names: Vec<_> = (0..2 * ROUND)
+        .map(|number| format!("{number}.txt"))
+        .collect();
+    for name in &names {
+        place.write(name, "word\n");
+    }
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    let startup = Startup {
+        paths: names.iter().map(PathBuf::from).collect(),
+        ..Startup::default()
+    };
+    let mut window = place.start_at(Duration::from_secs(3600), startup);
+    for operation in [Operation::First, Operation::ReplaceAll] {
+        window.act(replace_all("word", "text", operation));
+        window.until("nothing replaced", |window| !window.local.search.busy());
+    }
+    // The first of them wait for a slow disk.
+    window.profile.hold(IoPoint::BackupFiles);
+    window.local.backups.hurry();
+    window.step();
+    window.until("no round", |window| window.profile.is_held());
+    let answers: Vec<_> = names.iter().map(|name| (*name, Discard)).collect();
+    assert_eq!(window.quit_with(&answers), None);
+    assert!(!window.local.backups.queue.is_empty() || window.local.backups.is_over);
+    window.profile.release();
+    window.local.last_backup();
+    window.local.close();
+    assert_eq!(place.left(), (0, 0));
+}
+
+/// C16: only what is unsaved is worth a message. That the list can not say that a tab
+/// was saved is none.
+#[test]
+fn a_saved_tab_does_not_say_that_it_is_not_backed_up() {
+    let place = Place::new();
+    let mut window = place.edited("a.txt");
+    window.profile.fail(IoPoint::BackupWrite);
+    assert_eq!(window.save(), SaveResult::Saved);
+    for _ in 0..200 {
+        window.step();
+    }
+    assert_eq!(window.message(), "Saved");
+    let tab = window.local.tabs.with_id(window.tab("a.txt")).unwrap();
+    assert_eq!(window.local.backup_warning(tab), None);
+    // It is said once that is possible.
+    window.profile.fail(None);
+    window.back_up();
+    place.write("a.txt", "formatted\n");
+    window.kill();
+    assert_eq!(place.after_start("a.txt"), saved("formatted\n"));
+}
+
+/// C16: a backup that failed is tried again after the interval, also when the kept
+/// edits on the row wait for it.
+#[test]
+fn a_failing_backup_waits_for_its_time() {
+    let place = Place::new();
+    let mut window = seldom(&place, true);
+    window.may_fail = true;
+    window.profile.fail(IoPoint::BackupWrite);
+    window.files.hold(IoPoint::Publish);
+    window.act(Action::Save(None));
+    window.until("no save", |window| window.files.is_held());
+    window.act(Action::Insert("more ".into()));
+    window.files.release();
+    window.saved();
+    window.profile.set(|state| state.done.clear());
+    let end = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < end {
+        window.step();
+    }
+    let done = window.profile.state.lock().unwrap().done.clone();
+    assert!(!done.contains(&IoPoint::BackupWrite), "{done:?}");
+}
+
+/// C18: a shorter interval counts from the moment when it is set.
+#[test]
+fn a_shorter_interval_is_heard() {
+    let place = Place::new();
+    let mut window = seldom(&place, false);
+    window.act(Action::Insert("own ".into()));
+    window.local.set_shared_interval(INTERVAL);
+    let row = window.local.file_row(window.tab("a.txt")).unwrap();
+    let before = window.local.backups.rows[&row].number;
+    window.until("not backed up", |window| {
+        let backed = &window.local.backups.rows[&row];
+        backed.number != before && backed.is_there
+    });
+    window.kill();
+    assert_eq!(place.after_start("a.txt"), unsaved("my own file\n"));
+}
+
+/// C12: a paste that is on its way into a tab goes into the text that the user sees.
+/// The edits of another window come after it.
+#[test]
+fn a_tab_that_receives_a_paste_is_not_loaded_again() {
+    let place = Place::new();
+    let first = place.edited("a.txt");
+    let mut second = first.beside(&place, "a.txt");
+    let tab = second.tab("a.txt");
+    *second.local.view_cancel.receiving.lock().unwrap() = Some(tab);
+    first.kill();
+    second.wait();
+    assert_eq!(second.text("a.txt"), "file\n");
+    *second.local.view_cancel.receiving.lock().unwrap() = None;
+    second.until("not restored", |window| {
+        window.message().starts_with("Restored")
+    });
+    assert_eq!(second.text("a.txt"), "my file\n");
+}

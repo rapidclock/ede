@@ -2226,8 +2226,8 @@ impl Coordinator {
             // Before it replaces the file, a save waits for the backup of what it
             // writes. So ede knows this text when it finds it there after a crash.
             let (gate, backup) = mpsc::channel();
-            let is_of_file = intent.destination.is_none();
-            let backup = is_of_file.then_some(backup);
+            let is_of_tab = intent.copy.is_none();
+            let backup = is_of_tab.then_some(backup);
             let result = captured
                 .map_or_else(|| self.text_to_save(document, intent.kept), Ok)
                 .and_then(|snapshot| {
@@ -2302,7 +2302,7 @@ impl Coordinator {
                         reservation,
                         in_place,
                     });
-                    if is_of_file {
+                    if is_of_tab {
                         self.back_up_for_save(tab, gate);
                     }
                 }
@@ -2722,6 +2722,7 @@ impl Coordinator {
         self.report_save(id, result.clone(), message);
         if result == SaveResult::Saved {
             self.end_saved_kept(id, completion.document, revision);
+            self.note_saved(id);
         }
         if let Some(guard) = self.waiting_guard.take_if(|guard| guard.tab == id) {
             match guard.decision {

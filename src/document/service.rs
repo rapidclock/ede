@@ -1608,7 +1608,13 @@ fn worker(
             } else {
                 documents
                     .open(envelope.document)
-                    .and_then(|document| document.prepare_save(&snapshot, target))
+                    .and_then(|document| {
+                        let task = document.prepare_save(&snapshot, target)?;
+                        Ok(match envelope.save_copy {
+                            true => task,
+                            false => document.note_save_as(task),
+                        })
+                    })
                     .map(|task| task.on_server(files, was_cut).after(backup))
             };
             if let Ok(task) = task {

@@ -26,7 +26,7 @@ use super::{
     history::{ClosedHistory, History, State},
     kept::Mark,
     left::Edits,
-    model::{Baseline, Kept, SaveTexts, is_dirty},
+    model::{Baseline, CameBack, Kept, SaveTexts, is_dirty},
     platform,
     resources::Resources,
     source::{
@@ -62,7 +62,7 @@ pub(super) struct Sleeping {
     /// What a save wrote of which nobody knows whether it arrived. No save of a
     /// document that sleeps waits.
     writing: Option<Kept>,
-    came_back: Option<u64>,
+    came_back: Option<CameBack>,
     attention: bool,
     mark: Option<Box<Mark>>,
     id: DocumentId,

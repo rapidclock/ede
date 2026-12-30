@@ -121,8 +121,16 @@ pub(super) struct SaveTexts {
     /// What the latest save of the document's own file writes, until it is known
     /// what became of that.
     pub(super) writing: Option<Kept>,
-    /// Which text came back from kept edits (see [`State::identity`]).
-    pub(super) came_back: Option<u64>,
+    /// The text that came back from kept edits.
+    pub(super) came_back: Option<CameBack>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct CameBack {
+    /// Which one it is (see [`State::identity`]).
+    pub(super) text: u64,
+    /// The user has undone it. What is typed then does not have these edits.
+    pub(super) is_undone: bool,
 }
 impl SaveTexts {
     pub(super) fn iter(&self) -> impl Iterator<Item = &Kept> {
@@ -754,9 +762,19 @@ impl Document {
             .tree
             .check_root(state.root)?;
         self.history.cursor = previous;
+        self.step_over_kept(self.current, true);
         self.current = state;
         self.revision = revision;
         Ok(revision)
+    }
+    /// Undo leaves `text`, or Redo comes to it: that decides whether the kept edits
+    /// that came back are in the text if it is theirs.
+    fn step_over_kept(&mut self, text: State, is_undone: bool) {
+        if let Some(came_back) = &mut self.kept.came_back
+            && came_back.text == text.identity
+        {
+            came_back.is_undone = is_undone;
+        }
     }
     /// Redo one retained transaction without assigning an old revision number.
     pub fn redo(&mut self, expected: Revision) -> Result<Revision, Error> {
@@ -775,6 +793,7 @@ impl Document {
             .tree
             .check_root(state.root)?;
         self.history.cursor = next;
+        self.step_over_kept(state, false);
         self.current = state;
         self.revision = revision;
         Ok(revision)

@@ -189,6 +189,7 @@ impl Coordinator {
         {
             shared.checkpoint_due = shared.checkpoint_due - shared.checkpoint_interval + interval;
             shared.checkpoint_interval = interval;
+            self.backups.hurry();
         }
     }
 

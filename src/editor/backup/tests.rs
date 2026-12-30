@@ -22,6 +22,7 @@ use std::{
     sync::{Condvar, Mutex},
 };
 
+mod cases;
 mod random;
 
 /// How often the windows here back up.

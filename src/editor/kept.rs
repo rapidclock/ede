@@ -655,8 +655,18 @@ impl Coordinator {
     /// come back later as a second one.
     pub(super) fn poll_following(&mut self) -> Result<bool, Error> {
         let mut changed = false;
-        for id in std::mem::take(&mut self.following) {
-            match self.follow_kept(id)? {
+        let mut ids = std::mem::take(&mut self.following).into_iter();
+        while let Some(id) = ids.next() {
+            let follows = match self.follow_kept(id) {
+                Ok(follows) => follows,
+                // All of them are still to be looked at.
+                Err(error) => {
+                    self.following.insert(id);
+                    self.following.extend(ids);
+                    return Err(error);
+                }
+            };
+            match follows {
                 Following::Waits => {
                     self.following.insert(id);
                 }
@@ -681,7 +691,10 @@ impl Coordinator {
         let Some(document) = state.screen.document else {
             return Ok(Following::Stays);
         };
-        if state.pending_edit.is_some() || state.input.pending.load(Ordering::Acquire) != 0 {
+        if state.pending_edit.is_some()
+            || state.input.pending.load(Ordering::Acquire) != 0
+            || self.view_cancel.receiving_for(id)
+        {
             return Ok(Following::Waits);
         }
         let own = state.own_kept.iter().rfind(|own| !own.is_over);

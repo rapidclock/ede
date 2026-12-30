@@ -255,6 +255,11 @@ impl Play {
     #[track_caller]
     fn look(&mut self, at: usize, key: &Key) -> bool {
         let window = &mut self.open[at].window;
+        // Another window has just renamed it, and this one does not know yet.
+        if !window.labels().contains(&key.1) {
+            self.log("it has another name here");
+            return false;
+        }
         let text = window.text(&key.1);
         let shown = window.local.tab.screen.tab;
         let shown = shown.and_then(|tab| window.local.tabs.with_id(tab));

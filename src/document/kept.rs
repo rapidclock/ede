@@ -11,7 +11,7 @@ use super::{
     Cancellation, Document, Error, Fetched, Format, OpenLeft, OpenOptions, OpenProgress, Revision,
     Snapshot, TextRange,
     left::{Serialized, is_whole},
-    model::{Baseline, Place},
+    model::{Baseline, CameBack, Place},
     platform::{self, Unsynced, Version},
     resources::Resources,
     source::Original,
@@ -650,7 +650,10 @@ impl Document {
         let all = TextRange::new(0, document.current.root.entry.bytes)?;
         transaction.replace(all, &mut text.read_plain(), cancel)?;
         document.apply_staged(transaction, cancel)?;
-        document.kept.came_back = Some(document.current.identity);
+        document.kept.came_back = Some(CameBack {
+            text: document.current.identity,
+            is_undone: false,
+        });
         document.leave(cancel)?;
         Ok((document, restored))
     }
