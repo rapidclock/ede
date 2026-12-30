@@ -4618,7 +4618,7 @@ impl AppState {
                 feedback.message.as_str()
             });
         // What a tab says by itself is no news beside that.
-        match self.save_all_status().filter(|_| screen.is_routine()) {
+        match screen.save_all_status().filter(|_| screen.is_routine()) {
             Some(progress) => self.input_status(&progress),
             None => self.input_status(message),
         }

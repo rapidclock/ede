@@ -259,6 +259,34 @@ fn keep_all_keeps_the_edits_of_a_session() {
     window.close();
 }
 
+/// C13: Keep All is for one session. The files of another one on the same server
+/// are asked about.
+#[test]
+fn keep_all_is_for_one_session() {
+    let Some(setup) = Setup::new() else { return };
+    let mut window = setup.window();
+    setup.edited(&mut window, &["a.txt", "b.txt"]);
+    let first = window.session();
+    window.act(Action::SelectSession(window.other_session()));
+    window.act(Action::NewSession("there".into()));
+    window.settled();
+    setup.edited(&mut window, &["c.txt", "d.txt"]);
+    let [c, d] = ["c.txt", "d.txt"].map(|name| After::QuitTab(window.tab(name)));
+    assert_ne!(window.session(), first);
+    window.act(Action::SelectSession(first));
+    let [a, b] = ["a.txt", "b.txt"].map(|name| After::QuitTab(window.tab(name)));
+    window.lose(&setup);
+    window.hear(Action::Guard(After::Quit));
+    assert_eq!(window.hear(Action::Guard(a)), Heard::Question(Some(2)));
+    assert_eq!(window.hear(Action::KeepAllEdits(a)), Heard::GoesOn);
+    assert_eq!(window.hear(Action::Guard(b)), Heard::GoesOn);
+    assert_eq!(window.hear(Action::Guard(c)), Heard::Question(Some(2)));
+    assert_eq!(window.hear(Action::KeepEdits(c)), Heard::GoesOn);
+    assert_eq!(window.hear(Action::Guard(d)), Heard::Question(None));
+    assert_eq!(setup.stored_texts().len(), 6);
+    window.close();
+}
+
 /// C13: edits that can not be kept are asked about with the reason, and so are
 /// those after them. So is a file whose server is back.
 #[test]

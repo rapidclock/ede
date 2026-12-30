@@ -5,7 +5,7 @@
 use super::{AppState, Control, Intent, LayoutSnapshot, Modal};
 use crate::{
     command::{Command, Movement},
-    editor::{Action, After, NotSaved, SaveAllReport, search::folder::plural},
+    editor::{Action, After, NotSaved, SaveAllReport, Screen, search::folder::plural},
     input::CLICK_INTERVAL,
     status::{Severity, StatusMessage},
 };
@@ -114,6 +114,21 @@ fn outcome(report: &SaveAllReport, is_shown: bool) -> String {
     }
 }
 
+impl Screen {
+    /// What the status row says while a Save All goes on.
+    pub(crate) fn save_all_status(&self) -> Option<String> {
+        let progress = self.save_all.as_ref()?;
+        let to_go = progress.total.saturating_sub(progress.saved);
+        Some(match &progress.waits_for {
+            Some(server) => format!(
+                "Save All waits for {server}: {} to go",
+                count_of(to_go, "file", "files")
+            ),
+            None => format!("Save All: {} of {} saved", progress.saved, progress.total),
+        })
+    }
+}
+
 impl AppState {
     /// A Save All is through. `sequence` is that of the question that goes on after
     /// it, and does not.
@@ -166,19 +181,6 @@ impl AppState {
         }
         self.dirty = true;
         is_guard.then_some(Intent::Editor(Action::CancelGuard))
-    }
-
-    /// What the status row says while a Save All goes on.
-    pub(crate) fn save_all_status(&self) -> Option<String> {
-        let progress = self.screen.save_all.as_ref()?;
-        let to_go = progress.total.saturating_sub(progress.saved);
-        Some(match &progress.waits_for {
-            Some(server) => format!(
-                "Save All waits for {server}: {} to go",
-                count_of(to_go, "file", "files")
-            ),
-            None => format!("Save All: {} of {} saved", progress.saved, progress.total),
-        })
     }
 
     /// What the question about unsaved changes says while its Save All goes on.

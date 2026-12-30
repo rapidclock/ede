@@ -440,9 +440,27 @@ fn save_all_says_what_it_waits_for() {
     ede.press(KeyCode::Esc);
     desk.remote.server.come_back();
     ede.sees_after_tries("Saved 2 files to web1");
+    let read = |name| fs::read_to_string(desk.remote.path(name)).unwrap();
     for name in ["a.txt", "b.txt"] {
-        let text = fs::read_to_string(desk.remote.path(name)).unwrap();
-        assert_eq!(text, format!("mine {name}"));
+        assert_eq!(read(name), format!("mine {name}"));
     }
-    ede.quits();
+
+    // The list does not come up over another dialog.
+    ede.write("more ");
+    ede.lose(&desk);
+    ede.sees("Connection to web1 lost");
+    ede.command(Command::SaveAll);
+    ede.sees("Save All waits for web1: 1 file to go");
+    fs::write(desk.remote.path("b.txt"), "theirs").unwrap();
+    ede.command(Command::Menu);
+    ede.sees("Actions");
+    desk.remote.server.come_back();
+    ede.sees_after_tries("Save All: 0 saved, 1 not saved: b.txt");
+    ede.sees("Actions");
+    ede.press(KeyCode::Esc);
+    ede.has_closed();
+    ede.command(Command::Quit);
+    ede.asks_about("/b.txt on web1");
+    ede.ends_with_click("[Discard]");
+    assert_eq!(read("b.txt"), "theirs");
 }

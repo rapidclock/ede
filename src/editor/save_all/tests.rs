@@ -480,17 +480,18 @@ fn save_all_leaves_out_what_is_closed_or_moved() {
     }
     desk.start(&gate);
 
+    let moved = desk.tab("moved");
+    desk.move_to(other, moved);
     let discarded = desk.tab("discarded");
     let after = After::Close(discarded);
     assert_eq!(desk.guard(after, 1), Asked::Question(None));
     desk.inbox.try_iter().for_each(drop);
     assert_eq!(desk.answer(Action::Discard(after, None), 1), Asked::GoesOn);
-    desk.act(Action::RemoveTab(discarded));
-    let moved = desk.tab("moved");
-    desk.move_to(other, moved);
     gate.release();
+    // The interface can take its time until it closes the tab.
     let report = desk.report();
     assert_eq!((report.saved, report.left.len()), (2, 0));
+    desk.act(Action::RemoveTab(discarded));
     assert_eq!(desk.read("discarded"), "discarded");
     assert_eq!(desk.read("moved"), "moved");
     assert_eq!(desk.read("kept"), "mine kept");

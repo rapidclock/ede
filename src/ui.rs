@@ -4103,7 +4103,7 @@ fn footer_messages(app: &AppState, layout: &LayoutSnapshot, width: u16) -> Strin
             .applied
             .map
             .portable_hint(Context::Dialog, Command::Cancel);
-        let waits = app.save_all_status();
+        let waits = app.screen.save_all_status();
         let waits = waits.as_deref().unwrap_or("Waiting for tab state or save");
         return format!("{waits} | {cancel} cancels");
     }

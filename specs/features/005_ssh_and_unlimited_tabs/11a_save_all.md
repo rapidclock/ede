@@ -248,7 +248,58 @@ Mutation checks:
 
 ## Implementation notes and amendments
 
-To be written while building.
+### Corrections of this specification
+
+- A Tab without a file name is called `Untitled 1` on screen, not `Scratch 1`.
+- In 40 columns Keep All says only `Keep All keeps 12 unsaved files.` With `Not
+  connected.` before it the text took two rows, and the buttons say the rest.
+- When Not saved closes, the status row goes on naming what is left. An Enter
+  that was meant for the text closes the dialog, and nothing would have told the
+  user.
+- The texts for another Session name it also where something is left.
+- The question has the order Save, Save All, Discard, Cancel, with Cancel
+  chosen. With more than one unsaved file in the Session, Tab, Tab, Enter is Save
+  All, and Discard is one Tab further. It was Discard before.
+
+### How it is built
+
+- `src/editor/save_all.rs` has one run for each Session. A run has at most one Tab
+  whose turn it is, and that Tab at most one save in the queue. So every rule about
+  waiting saves, sleeping Tabs and conflicts is that of a single save.
+- A question that waits for a run is kept with the run and not with the question
+  of a single save. It is let go when the server goes away, when the question is
+  canceled and when another one begins.
+- What the user decided on during a Quit is remembered per Tab (`quit_decided`).
+  Close Session had such a list already.
+- Keep Edits takes the place of a save that waits
+  ([stage 11](11_quit_and_reopen.md#keeping-edits-at-quit)). In the same way a Tab
+  whose edits are kept is left out of a Save All that waits.
+- While the turn of a Tab goes on, `Save of notes.txt waits for web1` is an ordinary
+  message of the Tab, and the status row tells about Save All instead.
+- Before a Tab is woken, those that had their turn go to sleep. When none can for
+  two seconds, because each has something under way, one more is awake.
+
+### Faults found in other parts
+
+Both were there before, and the tests of this stage found them.
+
+- **A save could give up instead of waiting.** Before ede replaces a file on a server
+  it asks a command whether the file has hard links or an access list. When the
+  connection ended while that command ran, the command ended first, and ede took
+  that for an answer: `Save As required: unable to check hard links and ACLs on
+  web1`. The text stayed in the Tab, but the save did not wait for the server. Now
+  ede asks for the file once more, which tells whether the server is still there.
+- **Ctrl+Alt with a letter** was not understood in a terminal that sends Escape and
+  the control character for it, which most do. No command had such a shortcut
+  until now.
+
+### Not handled
+
+- With 2,000 Tabs a Save All takes about a minute in a test build, most of it
+  because each file is written safely by itself. Files are not saved side by side.
+- Terminals that do not tell Alt from an ordinary key, such as Apple Terminal with
+  its first settings, do not send either shortcut. The command is in the File menu,
+  and its shortcut can be changed.
 
 ## Validation record
 
