@@ -715,10 +715,11 @@ From the third review, of that:
 ## Validation record
 
 Status: built, and checked on Linux on 2026-12-30 (Pacific). Two separate reviewers, one
-for the data and one for the editor and the screen, looked at it. They found 8 faults of
-weight and about 20 smaller ones, which are corrected or stated
-[above](#corrections-of-this-specification). Their second look, at the corrections, and
-the checks on GitHub follow.
+for the data and one for the editor and the screen, looked at it three times, and one of
+them a fourth time. First they found 8 faults of weight and about 20 smaller ones, then
+three rare ones of weight and about ten smaller ones, and at last gaps in the corrections
+for a sleeping Tab whose files are damaged. All of them are corrected or stated
+[above](#corrections-of-this-specification). The checks on GitHub follow.
 
 ### Tests for each check
 
@@ -727,13 +728,13 @@ the checks on GitHub follow.
 | C1 | `working_files_have_both_texts`, `unsaved_edits_are_back_after_a_crash`, `edits_by_replace_all_are_back_in_every_tab` |
 | C2 | `edits_to_a_file_of_a_server_come_back`, `a_file_that_changed_since_the_crash_is_not_written_over`, `a_renamed_file_keeps_its_edits` |
 | C3 | `the_file_on_this_computer_decides_what_the_edits_become`, `the_file_is_compared_before_a_save` |
-| C4 | `edits_discarded_with_their_tab_stay_away`, `a_close_needs_the_list`, `edits_discarded_with_their_session_stay_away`, `discarded_edits_stay_away_when_their_row_does_not_know`, `edits_discarded_at_quit_stay_away`, `a_quit_without_its_rows_is_completed_at_the_next_start`, `a_window_follows_what_becomes_of_the_edits`, `edits_of_a_refused_close_are_backed_up_at_once`, `quit_ends_everything`, `quit_ends_what_may_be_in_the_list` |
-| C5 | `undecided_edits_come_back`, `a_quit_that_was_given_up_ends_nothing`, `a_quit_that_failed_backs_up_again`, `a_crash_beside_keep_edits_brings_them_back_once` |
-| C6 | `a_save_counts_once_the_disk_has_it`, `the_text_of_a_running_save_is_backed_up`, `the_file_on_this_computer_decides_what_the_edits_become`, `a_save_that_arrived_before_the_crash_is_the_base`, `a_save_waits_for_the_backup`, `a_crash_during_a_save_is_no_change_by_others`, `saved_edits_stay_away`, `edits_saved_as_another_file_stay_away`, `a_save_does_not_depend_on_its_backup`, `a_change_right_after_a_save_brings_nothing_back`, `a_crash_during_save_as_is_no_change_by_others`, `a_crash_right_after_save_as_is_no_change_by_others`, `the_text_of_a_save_counts_beside_restored_edits`, `a_crash_after_a_save_that_was_cut_off_is_no_change_by_others` |
-| C7 | `edits_that_were_undone_stay_away`, `undone_edits_stay_beside_what_was_typed_then`, `undone_edits_stay_away_when_another_window_closes_their_tab` |
+| C4 | `edits_discarded_with_their_tab_stay_away`, `a_close_needs_the_list`, `edits_discarded_with_their_session_stay_away`, `discarded_edits_stay_away_when_their_row_does_not_know`, `edits_discarded_at_quit_stay_away`, `a_quit_without_its_rows_is_completed_at_the_next_start`, `a_window_follows_what_becomes_of_the_edits`, `edits_of_a_refused_close_are_backed_up_at_once`, `restored_edits_of_a_lost_tab_end_with_it`, `quit_ends_everything`, `quit_ends_what_may_be_in_the_list` |
+| C5 | `undecided_edits_come_back`, `a_quit_that_was_given_up_ends_nothing`, `a_quit_that_failed_backs_up_again`, `a_crash_beside_keep_edits_brings_them_back_once`, `what_is_kept_ends_undone_edits` |
+| C6 | `a_save_counts_once_the_disk_has_it`, `the_text_of_a_running_save_is_backed_up`, `the_file_on_this_computer_decides_what_the_edits_become`, `a_save_that_arrived_before_the_crash_is_the_base`, `a_save_waits_for_the_backup`, `a_crash_during_a_save_is_no_change_by_others`, `saved_edits_stay_away`, `edits_saved_as_another_file_stay_away`, `a_save_does_not_depend_on_its_backup`, `a_change_right_after_a_save_brings_nothing_back`, `a_crash_during_save_as_is_no_change_by_others`, `a_crash_right_after_save_as_is_no_change_by_others`, `the_text_of_a_save_counts_beside_restored_edits`, `typing_beside_a_save_is_backed_up`, `restored_edits_of_a_lost_tab_end_with_it`, `a_crash_after_a_save_that_was_cut_off_is_no_change_by_others` |
+| C7 | `edits_that_were_undone_stay_away`, `undone_edits_stay_beside_what_was_typed_then`, `undone_edits_stay_away_when_another_window_closes_their_tab`, `undone_edits_of_a_lost_tab_stay`, `what_is_kept_ends_undone_edits` |
 | C8 | `the_end_of_the_terminal_takes_nothing`, `the_end_of_the_terminal_takes_nothing_beside_a_stream`, `the_end_of_the_terminal_takes_nothing_from_many_tabs`, `a_disk_that_hangs_does_not_hold_the_end_up`, `a_quit_leaves_nothing`, `quit_does_not_wait_for_backups_that_nobody_needs`, `edits_stay_when_nobody_has_decided`, `unsaved_edits_come_back_after_the_terminal_was_closed` |
 | C9 | `the_disk_gets_everything_in_its_order`, `a_note_that_was_written_in_part_is_left_out` |
-| C10 | `working_files_have_both_texts`, `a_compaction_leaves_backed_up_files_alone`, `a_sleeping_document_is_backed_up` |
+| C10 | `working_files_have_both_texts`, `a_compaction_leaves_backed_up_files_alone`, `a_sleeping_document_is_backed_up`, `older_edits_are_not_saved_unasked`, `restored_edits_of_a_lost_tab_stay_without_newer_ones`, `the_newest_edits_of_a_lost_tab_come_back`, `a_lost_tab_says_that_its_newest_edits_are_missing`, `a_lost_tab_comes_back_from_the_files_of_before`, `a_lost_tab_is_saved_from_its_backup`, `restored_edits_of_a_lost_tab_come_from_its_row`, `a_lost_tab_waits_for_its_server` |
 | C11 | `two_starts_at_the_same_time_find_the_edits_once`, `edits_go_on_their_row_or_apart_from_it`, `taking_over_can_be_interrupted` |
 | C12 | `another_window_takes_the_edits_over`, `a_tab_with_changes_keeps_its_own`, `a_close_right_after_a_crash_asks`, `another_window_cannot_close_what_was_just_typed`, `a_tab_that_receives_a_paste_is_not_loaded_again`, `a_change_comes_after_what_was_left_behind` |
 | C13 | `a_second_text_gets_its_own_session`, `edits_to_one_file_are_not_called_two_files`, `edits_go_on_their_row_or_apart_from_it`, `each_text_has_a_place` |
@@ -745,13 +746,14 @@ the checks on GitHub follow.
 | C19 | `many_tabs_are_backed_up_and_back`. With 2,000 Tabs the edits are there 0.07 s after the start |
 | C20 | `ede_0_4_refuses_a_profile_with_edits`, `edits_stay_when_nobody_has_decided` |
 | C21 | `only_working_files_are_opened`, `what_is_left_is_private` |
-| C22 | `edits_in_random_orders`: 1,280 runs with different seeds, the last 480 of them at the final code, no fault. Many processes ran at the same time, for rare moments |
+| C22 | `edits_in_random_orders`: 1,520 runs with different seeds, the last 240 of them at the final code, no fault. Many processes ran at the same time, for rare moments |
 | C23 | `a_tab_that_was_not_shown_is_searched_and_saved_with_its_edits`, `delete_asks_about_kept_edits` |
-| C24 | `the_same_command_shows_the_session_with_the_edits`, `another_start_says_where_the_edits_are`, `a_start_checks_only_the_files_that_it_names`, `a_start_tells_about_edits_to_each_named_file` |
+| C24 | `the_same_command_shows_the_session_with_the_edits`, `another_start_says_where_the_edits_are`, `a_start_checks_only_the_files_that_it_names`, `a_start_tells_about_edits_to_each_named_file`, `a_start_with_a_folder_says_nothing_about_other_files`, `a_start_names_older_edits_beside_newer_ones` |
 | C25 | `unsaved_edits_come_back_after_a_crash`, `a_file_that_was_changed_after_the_crash_is_not_overwritten`, `unsaved_edits_come_back_after_the_terminal_was_closed` |
 
-The whole unit test suite passed but for one run of `a_banner_decides_nothing`, a test of
-the login that this stage does not touch, which then passed five times alone. All terminal
+The whole unit test suite passed but for `a_banner_decides_nothing`, a test of the login.
+On this machine it fails in whole runs of the code before this stage as well, and passes
+alone. All terminal
 tests passed, also those with tmux, except `tmux_mouse_copy_reaches_attached_client`,
 which GitHub leaves out on Linux too. The new terminal tests passed 21 times beside six
 busy programs on four cores. The tests of this stage also passed as an ordinary user, and
@@ -814,6 +816,23 @@ with the limit of 256 open files that a shell on a Mac sets.
 | A start checks the files of all Tabs in the Session | `a_start_checks_only_the_files_that_it_names` |
 | It looks for the edits to the first named file only | `a_start_tells_about_edits_to_each_named_file` |
 | Two texts of one file are called two files | `edits_to_one_file_are_not_called_two_files` |
+| A sleeping Tab whose history is lost gets no last backup | `the_newest_edits_of_a_lost_tab_come_back` and 4 more |
+| Its older edits come back without a word | `a_lost_tab_says_that_its_newest_edits_are_missing`, `older_edits_are_not_saved_unasked` |
+| They count as lost while it is loaded | `a_lost_tab_is_saved_from_its_backup` |
+| Its restored edits are not taken from its row | `restored_edits_of_a_lost_tab_come_from_its_row` |
+| It forgets which kept edits are part of its text; or names undone ones again | `restored_edits_of_a_lost_tab_end_with_it`; `undone_edits_of_a_lost_tab_stay` |
+| The last good entry goes for one that can not be read | `a_lost_tab_comes_back_from_the_files_of_before` |
+| A failed Save As stays noted as running | `the_text_of_a_running_save_is_backed_up` |
+| A save ends newer edits, too | `typing_beside_a_save_is_backed_up` |
+| A start with a folder checks all files of the Session | `a_start_with_a_folder_says_nothing_about_other_files` |
+| Older edits are not named beside newer ones in the same Session | `a_start_names_older_edits_beside_newer_ones` |
+| With too many files open the user's file counts as one that can not be compared | `a_save_counts_once_the_disk_has_it` |
+| Older edits are saved without a word | `older_edits_are_not_saved_unasked` |
+| A save is refused although the user has seen it | `older_edits_are_not_saved_unasked` |
+| Edits undone after the Tab came back count as part of its text; undone ones are named, or forgotten | `undone_edits_of_a_lost_tab_stay` |
+| Restored edits are left out when the newer ones are lost | `restored_edits_of_a_lost_tab_stay_without_newer_ones` |
+| Keep Edits says `Storage busy` | `a_lost_tab_waits_for_its_server` |
+| Piped input does not count as named by the user | `a_start_is_about_what_the_user_has_named` |
 
 ### Before the design
 
