@@ -63,9 +63,12 @@ From the user's message of 2026-12-22.
 
 Not in `0.5.0`: a terminal inside ede; port forwarding; saving with `sudo`;
 Windows servers; files of two places in one Session; reconnecting by
-itself after ede is reopened; installing anything on a server; protecting
-unsaved edits to named files against a crash of ede (unchanged from
-`0.4.0`).
+itself after ede is reopened; installing anything on a server.
+
+The approved plan had one more point here: "protecting unsaved edits to named
+files against a crash of ede (unchanged from `0.4.0`)". The user took it back
+on 2026-12-29 (decision 28); it is [stage
+11b](11b_unsaved_edits_after_a_crash.md) now.
 
 ## Terms
 
@@ -183,7 +186,8 @@ Approved by the user on 2026-12-22, with the decisions and corrections of
   seconds, other server Tabs when they are shown.
 - Working copies are readable only by the user and are deleted when the
   Tab closes, when ede quits, and after a crash at the next start, except
-  kept edits.
+  kept edits. *(Since decision 28 those of Tabs with unsaved edits stay
+  after a crash, as kept edits, until the user saves or discards them.)*
 
 ### Commands and addresses
 
@@ -234,6 +238,18 @@ Approved by the user on 2026-12-22, with the decisions and corrections of
 - Tabs that need a choice stay unsaved and are listed: a Tab without a
   file name, and a file that changed outside ede.
 - It works for files on a server, too.
+
+### Unsaved edits after a crash
+
+*Added on 2026-12-29 with the user's decision 28.*
+
+- ede backs up unsaved edits to every file with a name, on this computer
+  and on servers, as it does with scratches. After a crash they come back
+  as unsaved changes.
+- When the file changed meanwhile, ede warns before anything is written
+  over it.
+- The save that Keep Edits takes the place of at Quit is still not made
+  later.
 
 ### File systems and the server
 
@@ -345,6 +361,8 @@ Measured on `0.4.0` with its limits raised, on a 4-core Linux machine:
 | A Session with more than 150 Tabs | Ordinary rows | 04 | `Session has too many ordinary tabs`. |
 | A Session on a target, and a folder Session on a target | Record kinds `7` and `8` | 07, 09 | `Unknown session record kind`. |
 | A Tab with kept edits | Tab kind `5`, two or three files in the recovery store | 11 | Only inside kinds `7` and `8`. |
+| The same after a crash, also in a local Session | Tab kind `6`, with an entry of a backup list; the working files stay in `instances/<instance id>/work/` of the Instance that ended | 11b | `Unknown session tab kind`. |
+| Which working files have unsaved edits | `instances/<instance id>/backup` | 11b | Not read. While edits of an Instance that ended wait, the catalog stays `EDECAT03`, which it refuses. |
 | Targets, Global options, the drop time | `config.toml`, `[ssh]` | 05 | Rejects the file's unknown table: shows `Settings error`, runs on defaults and leaves the file as it is. |
 | ede's ssh folder (generated ssh files, sockets) | `instances/<instance id>/s`, or a folder with a short plain path named in `instances/<instance id>/ssh-folder` | 05 | Not read. |
 | Passwords, passphrases, codes | Nowhere on disk | 06 | |
@@ -375,6 +393,7 @@ and the user's approval; the user merges into `main`.
 | [10 — Folder search on the server, and Follow Remote File](10_server_search_and_follow.md) | `0.5.0-dev.10` | Find across a server's folder uses the server's grep to pick files, or reads them. Follow Remote File follows a growing file. | [10 results](10_server_search_and_follow.md#validation-record) |
 | [11 — Quit and reopen](11_quit_and_reopen.md) | `0.5.0-dev.11` | After reopening, server Sessions are dimmed with a Reconnect button each. Unsaved edits can be kept at Quit and return after Reconnect. | [11 results](11_quit_and_reopen.md#validation-record) |
 | [11a — Save All](11a_save_all.md) | `0.5.0-dev.11.1` | One command saves every unsaved file of the current Session, and Quit and Close Session offer it. What needs a choice is listed. | [11a results](11a_save_all.md#validation-record) |
+| [11b — Unsaved edits after a crash](11b_unsaved_edits_after_a_crash.md) | `0.5.0-dev.11.2` | Unsaved edits to files with a name, here and on servers, are backed up every five seconds and come back after a crash. | [11b results](11b_unsaved_edits_after_a_crash.md#validation-record) |
 | [12 — Final checks](12_final_checks.md) | `0.5.0-dev.12`, then `0.5.0` | The whole feature passes live checks in real terminals against Linux and Mac servers, and the README describes it. | [12 results](12_final_checks.md#validation-record) |
 
 ### Implementer handoff
@@ -418,6 +437,7 @@ removes.
 | 13 | 2026-12-24 | The staged plan, its proposals (the drop-time setting, the 5-second check, private working copies, moves, no switch for SSH, one place per launch, Follow File in a server's Session, the Session names) and its two corrections to the rules. One pull request per stage into the feature branch after checks and a separate review. All stages are written out first; stage 01 follows without a reading by the user. |
 | 25 | 2026-12-24 | Kept edits may be put over a file that changed on the server meanwhile. Asked "Allow overwriting a server file that changed while your edits were kept?", the user chose "Add an Overwrite button" at 12:32 Pacific: one step puts the text over the file, and the change made meanwhile is lost. After Reconnect the status line reads `Restored your kept edits to app.conf. The file changed on web1 meanwhile, Save asks before it replaces it.` The dialog at Save has Keep Editing, Open Saved Version, Save As and Overwrite. Save on this computer has no such button and gets none. Specified in [stage 11](11_quit_and_reopen.md#save-after-the-file-changed). |
 | 26 | 2026-12-25 | **Save All**, for one Session. The user was asked whether to add a Save All in a later stage and answered "Sure. Will this be for all files everywhere regardless of the change or just the files changed with the Replace?" The answer proposed: every Tab with unsaved changes in the current Session, whether typing or Replace made the change; unchanged files and other Sessions are not touched; Quit and closing a Session offer it too, so that there is no question per file; Tabs that need a choice (no file name yet, or the file changed outside ede) stay unsaved and are listed; server files too. The user: "No lets do the per-Session specific save all like you suggested." Specified in [stage 11a](11a_save_all.md). |
+| 28 | 2026-12-29 | **Unsaved edits survive a crash.** The user was told that a crash still loses unsaved edits to files on a server and answered: "hmm that does not seem to align with the resilience & reliability core principle of ede right?" The proposal then: "ede backs up unsaved edits to every named file the same way [as scratches], local and on servers, and brings them back as unsaved changes after a crash. If the file changed meanwhile, it warns you before anything is overwritten." It is built before the final checks, and the save that Keep Edits takes the place of at Quit stays left out. The user: "Ok lets do what you suggest." This changes a point of the approved plan ("Out of scope"). Specified in [stage 11b](11b_unsaved_edits_after_a_crash.md). |
 
 ### Made in these specifications
 
@@ -439,6 +459,7 @@ finds one of them wrong amends the stage and lists it under Amendments.
 | 23 | 10 | The server's `find` and `grep` only name candidate files; ede reads those and decides every match itself, so results equal a local search (hidden names and `.git` are judged by the names on the way, as locally), except that the server follows longer chains of links. With Match case off and a query outside ASCII, ede reads all files. Follow asks once a second over SFTP; when the answers differ it opens the path anew and compares the last 4 KiB, and only a mismatch means a replaced file. *Added when the stage was built:* chains of links are followed to any length on a server also where ede reads the files itself. The `find` of the server follows no links, because it would walk a folder once for each way that leads there; it names the links, and ede asks it to walk where they lead and works out the order and the paths of a local search. A file with two names (hard links) is found under both. When a program of the server is ended or fails, the Summary says that files may be missing, and Replace All asks for a new search. A follower compares the 4 KiB again whenever the file changed; after a rotation it stays with the old file until that stands still for a second, five at most. Export Retained Copy of a followed file on a server writes to that server, not to this computer (decision 20 said otherwise), and never to the path of the followed file. |
 | 24 | 11 | Kept edits are complete files in the recovery store (the file as last read, the text, and the text of a save that was cut off), without the undo history. They stay until the Tab is saved by a window that restored them, or discarded, so a crash after they came back does not lose them. **The details of Overwrite (decision 25):** Keep Editing has the focus and Overwrite has no key of its own; it replaces only the version its dialog named, through every step of a server save; a file that changed again asks again, with Overwrite for the newer version; a file that is gone or can not be read gets no Overwrite, and Save As writes it; an Overwrite cut by a drop is never made later by itself; no other conflict, on a server or on this computer, gets the button. Everything in a Session that is not connected waits, untitled Tabs included; Save Copy to This Computer still works there for kept edits and untitled Tabs, so that text on this computer never depends on a server. Keeping is offered only at Quit. *Added when the stage was built:* a Session is connected in a window when the user has reconnected it there, made it there, or opened a file of its server in it. Keep Edits is refused when another window has kept edits to the same file already; edits that can not be read are replaced by newer ones. A missing stored file does not refuse the profile. The space bar presses Overwrite, but no other button of that dialog. **Not handled:** when another window keeps edits to a file, a Tab of it that is closed here within the next quarter of a second goes without the question about them. |
 | 27 | 11a | How decision 26 is built. **At Quit the button saves the files of one Session**, that of the file in question, so that a window with several Sessions asks once for each; all questions of a Quit offer it when one of its Sessions has more than one file to ask about, and every button keeps its place; it never saves a file whose edits were discarded or kept earlier in the same quit, and stops the quit when something could not be saved. **Keep All** is its counterpart for a server that is not connected. Save All goes through the Tabs one after the other and never has more of them awake; each file gets the text of its turn; Escape stops it. It waits for a server that is away, as Save does. The result is a line in the status row, and a dialog only when a save met a conflict or failed; Tabs that merely have no file name are named in the row. That dialog takes no keys for half a second, because it can come up while the user types. The shortcuts are Shift+F4 and Alt+Cmd+S (Ctrl+Alt+S can arrive as Escape and Ctrl+S in `tmux`). In a Quit in which some file can be saved, every question begins with the focus on Cancel, also those with Keep Edits, so that the same keys do the same for each file (stage 11 has the focus on Keep Edits, which stays so when no file can be saved). Closing several Tabs at once still asks per file, and there is no Discard All. The stage's number and version stand between those of stages 11 and 12, which stay as they were. |
+| 29 | 11b | How decision 28 is built. **No copies:** the working files already have every edit; every five seconds (the setting of the scratches) ede waits until the disk has them and notes in a small file where the texts are, so that the cost does not depend on the size of a file. After a crash these files become kept edits of the Tab as in stage 11, now also for files on this computer, and everything about kept edits applies: they stay until saved or discarded, one Undo gives the file, Overwrite only on a server. **A closed terminal window counts as a crash** and loses nothing. **Another window that is open takes the edits over** within seconds, otherwise the next start does. A second text for the same file, from another window, goes in a Session `Recovered edits`. **The same command again** (`ede a.txt`) shows the Session with the edits after a crash and not a new one, unless another program has changed the file. Only a decision of the user ends a backup, and a discard is on the disk before the Tab goes; discards at Quit and Close Session count when all questions are answered. The undo history does not survive a crash. There is no switch to turn it off. |
 
 ### Open
 
@@ -543,4 +564,9 @@ Nothing is open.
   2026-12-25, after the stages were written, and no stage had it. It became
   [stage 11a](11a_save_all.md), so that stage 12 stays a stage without new
   behaviour.
+- Unsaved edits after a crash, 2026-12-29: the user took back a point of the
+  approved plan (decision 28). It became [stage
+  11b](11b_unsaved_edits_after_a_crash.md), after Save All and before stage 12,
+  which stays a stage without new behaviour. It replaces what stage 11 says
+  about a crash.
 - Stages: see each stage's validation record.

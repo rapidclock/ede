@@ -11,6 +11,7 @@
 
 use super::{
     DocumentId, Error, IoPoint, OpenOptions, Revision, Snapshot,
+    folder::Folder,
     history::State,
     platform,
     resources::Resources,
@@ -23,7 +24,6 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::AtomicUsize},
 };
-use tempfile::TempDir;
 
 /// One revision of a text, in files that are closed.
 pub struct ClosedText {
@@ -98,7 +98,7 @@ enum Held {
     Open(Box<Snapshot>),
     Closed {
         text: Box<ClosedText>,
-        _folder: TempDir,
+        _folder: Arc<Folder>,
     },
     /// Only while the text goes from open to closed.
     Between,
@@ -141,7 +141,7 @@ impl KeptText {
 /// Close the files of `snapshot`, which has its text for itself. It comes back
 /// when it has not, or when one of its files has lost its name and could not be
 /// opened again.
-fn closed(mut snapshot: Snapshot) -> Result<(Box<ClosedText>, TempDir), Box<Snapshot>> {
+fn closed(mut snapshot: Snapshot) -> Result<(Box<ClosedText>, Arc<Folder>), Box<Snapshot>> {
     let Some(store) = snapshot.store.take() else {
         return Err(Box::new(snapshot));
     };

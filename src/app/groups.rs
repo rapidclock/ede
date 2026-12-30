@@ -1830,6 +1830,32 @@ pub(crate) mod tests {
         assert_eq!(app.status.text(), ONE);
     }
 
+    /// Other unsaved edits have come back to a tab that is being closed. The user is
+    /// asked once more, or hears that the tab is still open when they do something else.
+    #[test]
+    fn a_tab_with_other_edits_does_not_stay_open_in_silence() {
+        for is_busy in [false, true] {
+            let mut app = session("a b", "a");
+            app.screen.message = "Ready".into();
+            if is_busy {
+                app.modal = Some(Modal::Details("news".into(), None));
+            }
+            let next = app.event(Event::AskAgain(TabId(2)));
+            if is_busy {
+                assert!(next.is_none());
+                assert_eq!(
+                    app.status.text(),
+                    "b is still open: other unsaved edits to it have come back"
+                );
+            } else {
+                let Some(Intent::Editor(Action::Guard(After::Close(tab)))) = next else {
+                    panic!("not asked");
+                };
+                assert_eq!(tab, TabId(2));
+            }
+        }
+    }
+
     /// Close Tab in the Actions menu does nothing while no tab is shown. A later
     /// Cancel does not go back to the menu then.
     #[test]

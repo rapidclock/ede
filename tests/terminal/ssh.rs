@@ -907,7 +907,12 @@ fn ssh_ede_ends_in_every_state() {
                 process.expect("Save of notes.txt waits for web1");
             }
             let mut expected = before.clone();
+            // What a crash leaves stays in the folder of the ede that ended.
+            let is_left = is_killed && is_edited;
             if is_killed {
+                if is_left {
+                    super::crash::wait_for_next_backup(&desk.path("state"));
+                }
                 kill(process.editor_pid(), Signal::SIGKILL).unwrap();
                 let _ = process.wait();
             } else {
@@ -941,11 +946,12 @@ fn ssh_ede_ends_in_every_state() {
             process.expect("New Scratch");
             process.click_label_until("[default]", "[Back]");
             process.expect("not connected");
-            if has_kept {
+            if has_kept || is_left {
                 process.expect("1 kept edit");
             }
             let instances = super::instance_folders(&desk.path("state"));
-            assert_eq!(instances.len(), 1, "{what}: {instances:?}");
+            let count = 1 + usize::from(is_left);
+            assert_eq!(instances.len(), count, "{what}: {instances:?}");
             assert_eq!(server.logins(), logins, "{what}");
             let is_next_connected = !matches!(
                 (state, is_killed),
@@ -957,7 +963,7 @@ fn ssh_ede_ends_in_every_state() {
                 continue;
             }
             connect(&mut process);
-            if has_kept {
+            if has_kept || is_left {
                 process.expect("Restored your kept edits to notes.txt");
                 process.send(b"\x13");
                 process.expect("Saved notes.txt to web1");

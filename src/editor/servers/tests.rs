@@ -30,6 +30,7 @@ use crate::{
 };
 use std::{fs, os::unix::fs::PermissionsExt, sync::mpsc::Receiver};
 
+mod crashed;
 mod entries;
 mod kept;
 mod removals;
@@ -357,7 +358,10 @@ impl Window {
         results.collect()
     }
 
-    fn close(self) {
+    /// End as after a Quit that has asked everything. What it asked about and nobody
+    /// kept is discarded.
+    fn close(mut self) {
+        let _ = self.local.finish_shared_quit(0);
         self.local.close();
     }
 }

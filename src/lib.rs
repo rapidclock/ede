@@ -59,7 +59,10 @@ use terminal::{Signals, TerminalDriver, TerminalSession, UnixTerminal};
 /// The few Tabs in use hold four files each, and Tabs at rest hold none, so a
 /// window needs far less than this. It leaves room for snapshots, I/O and
 /// workers when many Tabs have to stay awake at once.
-const DESCRIPTOR_TARGET: nix::libc::rlim_t = 4096;
+///
+/// All tests are one process. A window that a test has killed keeps its files open
+/// there.
+const DESCRIPTOR_TARGET: nix::libc::rlim_t = if cfg!(test) { 10_240 } else { 4096 };
 
 /// Outcome of an interactive session, including externally requested termination.
 pub struct Exit {

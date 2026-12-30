@@ -769,8 +769,12 @@ pub(super) mod tests {
         work.grouped("ab", "One");
         for (name, groups) in [("a", 1), ("b", 0)] {
             let at = TabAuthority::from(&work.row(name));
-            work.change(Change::Tab(TabChange::Remove { at, content: None }))
-                .unwrap();
+            work.change(Change::Tab(TabChange::Remove {
+                at,
+                content: None,
+                kept: Vec::new(),
+            }))
+            .unwrap();
             assert_eq!(work.groups().len(), groups);
         }
         assert_eq!(work.shown(), "c");
@@ -1069,7 +1073,11 @@ pub(super) mod tests {
         peer.release(at, Work::Dirty).unwrap();
         transact(
             &mut peer,
-            Change::Tab(TabChange::Remove { at, content: None }),
+            Change::Tab(TabChange::Remove {
+                at,
+                content: None,
+                kept: Vec::new(),
+            }),
         )
         .unwrap();
         assert_eq!(work.shown(), "a");

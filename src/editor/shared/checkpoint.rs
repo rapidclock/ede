@@ -180,6 +180,7 @@ impl Coordinator {
         if let Some(shared) = &mut self.shared {
             shared.quitting = None;
         }
+        self.go_on_after_quit();
     }
 
     pub(in crate::editor) fn set_shared_interval(&mut self, interval: Duration) {
@@ -188,6 +189,7 @@ impl Coordinator {
         {
             shared.checkpoint_due = shared.checkpoint_due - shared.checkpoint_interval + interval;
             shared.checkpoint_interval = interval;
+            self.backups.hurry();
         }
     }
 
@@ -199,6 +201,23 @@ impl Coordinator {
             && !shared.checkpoint_waits
         {
             shared.checkpoint_due = Instant::now();
+        }
+    }
+
+    /// Store all scratches that have changed, and wait for that. ede ends then.
+    pub(in crate::editor) fn last_checkpoints(&mut self) {
+        self.hasten_checkpoints();
+        while !self.stop.load(Ordering::Acquire) {
+            let Ok(has_changed) = self.poll_checkpoints() else {
+                return;
+            };
+            let is_done = self.shared.as_ref().is_none_or(|shared| {
+                shared.checkpoint.is_none() && Instant::now() < shared.checkpoint_due
+            });
+            if is_done && !has_changed {
+                return;
+            }
+            thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -676,7 +695,7 @@ impl Coordinator {
         })
     }
 
-    fn finish_shared_quit(&mut self, sequence: u64) -> Result<(), Error> {
+    pub(in crate::editor) fn finish_shared_quit(&mut self, sequence: u64) -> Result<(), Error> {
         let Some(session) = self.session_scope() else {
             return Err(Error::Closed);
         };
@@ -708,12 +727,13 @@ impl Coordinator {
         }
         self.publish_session_view(session, self.tab.screen.tab)?;
         self.save_all_collapsed();
-        self.end_kept_at_quit();
         let shared = self.shared.as_mut().ok_or(Error::Closed)?;
         shared
             .profile
             .call(move |registry| registry.presence(None, None))?;
         shared.quitting = None;
+        // Nothing can fail any more, so all that was discarded goes now.
+        self.end_edits_at_quit();
         self.quit_ready = true;
         self.event(Event::QuitReady(sequence));
         Ok(())
@@ -1144,7 +1164,14 @@ mod tests {
         let profile = &local.shared.as_ref().unwrap().profile;
         profile
             .call(move |registry| {
-                transact(registry, Change::Tab(TabChange::Remove { at, content }))
+                transact(
+                    registry,
+                    Change::Tab(TabChange::Remove {
+                        at,
+                        content,
+                        kept: Vec::new(),
+                    }),
+                )
             })
             .unwrap();
         checkpointed(&mut local, kept);

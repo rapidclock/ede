@@ -15,15 +15,18 @@
 //! still is the file that is open, and refuses otherwise. So a document whose
 //! folder somebody else has emptied stays open, and nothing in it is lost.
 //!
-//! Nothing is synced to the disk here. Working files are of no use after the
-//! program that made them, so they have to outlive only their handles.
+//! Nothing is synced to the disk here. That is done for a backup of the unsaved
+//! edits (see [`super::left`]), which reads no file and does not wake the document.
 
 use super::{
-    ClosedText, Document, DocumentId, DocumentInfo, Error, IoPoint, OpenOptions, Revision,
+    Backup, ClosedText, Document, DocumentId, DocumentInfo, Error, IoPoint, OpenOptions, Revision,
+    StorageLimits, Unsaved,
     closed::{Access, working_file},
+    folder::Folder,
     history::{ClosedHistory, History, State},
     kept::Mark,
-    model::{Baseline, is_dirty},
+    left::Edits,
+    model::{Baseline, CameBack, Kept, SaveTexts, is_dirty},
     platform,
     resources::Resources,
     source::{
@@ -41,7 +44,6 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-use tempfile::TempDir;
 
 /// The name of the file with the editor's state, which is there only while the
 /// document sleeps.
@@ -49,7 +51,7 @@ const VIEW: &str = "view";
 
 /// A document whose files are closed. Dropping it removes them.
 pub(super) struct Sleeping {
-    directory: TempDir,
+    directory: Arc<Folder>,
     source: ClosedSource,
     tree: ClosedTree,
     history: ClosedHistory,
@@ -57,6 +59,10 @@ pub(super) struct Sleeping {
     cloned: bool,
     current: State,
     baseline: Option<Baseline>,
+    /// What a save wrote of which nobody knows whether it arrived. No save of a
+    /// document that sleeps waits.
+    writing: Option<Kept>,
+    came_back: Option<CameBack>,
     attention: bool,
     mark: Option<Box<Mark>>,
     id: DocumentId,
@@ -117,6 +123,8 @@ impl Document {
             cloned,
             current: self.current,
             baseline: self.baseline,
+            writing: self.kept.writing,
+            came_back: self.kept.came_back,
             attention: self.attention,
             mark: self.mark,
             id: self.id,
@@ -173,6 +181,34 @@ impl Document {
 }
 
 impl Sleeping {
+    fn edits(&self) -> Edits<'_> {
+        Edits {
+            current: self.current,
+            baseline: self.baseline.as_ref(),
+            writing: self.writing.map(|(_, state)| state),
+            came_back: self.came_back,
+            attention: self.attention,
+            source: self.source,
+            tree: self.tree,
+            folder: &self.directory,
+        }
+    }
+
+    /// The same as [`Document::unsaved`].
+    pub(super) fn unsaved(&self) -> Option<Unsaved> {
+        self.edits().unsaved()
+    }
+
+    /// Where the unsaved edits are in the closed files. Only an open document can
+    /// get other files, so it fails when the disk may lack something of these.
+    pub(super) fn back_up(&self, limits: &StorageLimits) -> Result<Option<Backup>, Error> {
+        if self.directory.doubt().is_there() {
+            return Err(Error::Asleep);
+        }
+        let page_bytes = (limits.text_page_bytes, limits.node_page_bytes);
+        self.edits().back_up(page_bytes)
+    }
+
     /// Open the files again.
     ///
     /// The record comes back as it was when that is not possible now, such as
@@ -191,9 +227,11 @@ impl Sleeping {
         let state = fs::read(&view).ok();
         let _ = fs::remove_file(view);
         let limits = &options.limits;
+        let mut source = self.source.open(text, lines, options, resources.clone());
+        source.doubt = self.directory.doubt().clone();
         let store = Store::new(StoreData {
             _permit,
-            source: self.source.open(text, lines, options, resources.clone()),
+            source,
             tree: self
                 .tree
                 .open(tree, limits.node_page_bytes, resources.nodes.clone()),
@@ -206,8 +244,11 @@ impl Sleeping {
             store: Arc::new(Mutex::new(store)),
             current: self.current,
             baseline: self.baseline,
-            // No save of a document that sleeps waits.
-            kept: Vec::new(),
+            kept: SaveTexts {
+                waiting: Vec::new(),
+                writing: self.writing,
+                came_back: self.came_back,
+            },
             attention: self.attention,
             mark: self.mark,
             history: History::open(history, self.history),

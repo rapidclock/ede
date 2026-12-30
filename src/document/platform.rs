@@ -1,6 +1,7 @@
 //! Small Unix filesystem boundary: nonblocking regular-file opens and metadata policy.
 
 use super::Error;
+use crate::recovery::catalog::NamedVersion;
 use nix::{libc, sys::statvfs::fstatvfs};
 use std::{
     fs::{self, File, Metadata, OpenOptions},
@@ -32,6 +33,12 @@ pub(super) fn check_descriptors() -> io::Result<()> {
         return Err(io::Error::from_raw_os_error(libc::EMFILE));
     }
     Ok(())
+}
+
+/// Whether a file could not be opened because this program or the system has too many
+/// open at the moment.
+pub(crate) fn is_short_of_files(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
 }
 
 /// Whether `path` is the file that `file` holds open. A path that cannot be
@@ -89,6 +96,30 @@ impl Unsynced {
     pub(super) fn bytes(&self) -> u64 {
         self.0
     }
+}
+
+/// Give what was written to `file` to the disk, and wait for that. On macOS the
+/// disk can still have it in its cache, which [`File::sync_all`] on any file
+/// empties. That takes long, so many files need it once.
+pub(super) fn pass_to_disk(file: &File) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    return Ok(nix::unistd::fsync(file)?);
+    #[cfg(not(target_os = "macos"))]
+    file.sync_data()
+}
+
+/// Wait until the disk has this file, and that it is the one at `path`.
+pub(super) fn confirm(
+    file: &File,
+    path: &Path,
+    faults: Option<&dyn super::FaultInjector>,
+) -> io::Result<()> {
+    if let Some(faults) = faults {
+        faults.check(super::IoPoint::DirectorySync)?;
+    }
+    file.sync_all()?;
+    let parent = path.parent().unwrap_or(Path::new("/"));
+    File::open(parent)?.sync_all()
 }
 
 /// Copy a captured immutable prefix without holding an owner or shared cache
@@ -185,6 +216,16 @@ impl Version {
     /// when the server does not say.
     pub(super) fn modified_on_server(&self) -> i64 {
         self.modified.0
+    }
+    /// What is stored of it in the profile.
+    pub(super) fn named(&self) -> NamedVersion {
+        NamedVersion {
+            device: self.dev,
+            inode: self.ino,
+            len: self.len,
+            modified: (self.modified.0, self.modified.1 as u32),
+            changed: (self.changed.0, self.changed.1 as u32),
+        }
     }
     /// Whether two observations refer to the same filesystem object.
     pub fn same_object(&self, other: &Self) -> bool {

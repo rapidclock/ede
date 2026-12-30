@@ -346,10 +346,7 @@ impl Records {
             Record::Tab(tab) => {
                 let session = self.session(tab.session);
                 session.map_or(!self.uses.tabs.contains_key(&tab.session), |session| {
-                    // `tab` can be what was there before.
-                    let is_there = self.tab(tab.id) == Some(tab);
-                    let has_kept = is_there && tab.kind.kept().is_some();
-                    self.has_focus(session) && (!has_kept || session.server.is_some())
+                    self.has_focus(session)
                 }) && match tab.placement {
                     Placement::Group(group) => self.is_whole(tab.session, group),
                     _ => true,
@@ -378,7 +375,7 @@ impl Records {
 }
 
 /// Whether a record is possible in a catalog with this generation.
-fn is_valid(row: &Record, generation: u64, first: bool) -> bool {
+pub(super) fn is_valid(row: &Record, generation: u64, first: bool) -> bool {
     let revision = |value| (1..=generation).contains(&value);
     match row {
         Record::Session(session) => {

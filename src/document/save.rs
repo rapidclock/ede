@@ -13,10 +13,13 @@ use super::{
 };
 use crate::ssh::files::Files;
 use std::{
+    convert::Infallible,
     fs::{self, File},
     io::{self, Write},
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
+    sync::mpsc::{Receiver, RecvTimeoutError},
+    time::Duration,
 };
 
 /// Explicit destination intent; no unconditional force-overwrite operation exists.
@@ -77,7 +80,7 @@ impl Document {
     }
     /// Capture the destination baseline without holding the mutation lock during I/O.
     pub(super) fn prepare_save(
-        &self,
+        &mut self,
         snapshot: &Snapshot,
         target: SaveTarget,
     ) -> Result<SaveTask, Error> {
@@ -85,7 +88,7 @@ impl Document {
             return Err(Error::Closed);
         }
         let store = self.store.lock().map_err(|_| Error::CorruptStorage)?;
-        Ok(SaveTask {
+        let task = SaveTask {
             document: self.id(),
             revision: snapshot.revision(),
             state: *snapshot.state,
@@ -97,16 +100,37 @@ impl Document {
             files: None,
             was_cut: false,
             mark: self.mark.clone(),
-        })
+            backup: None,
+            is_noted: false,
+        };
+        if task.is_to_own_file() {
+            self.kept.writing = Some((task.revision, task.state));
+        }
+        Ok(task)
+    }
+    /// The same for a Save As, which is not only a copy: when ede is killed after it,
+    /// the tab can have the new file already. A save of which nobody knows what became
+    /// of it goes before.
+    pub(super) fn note_save_as(&mut self, mut task: SaveTask) -> SaveTask {
+        if !task.is_to_own_file() && self.kept.writing.is_none() {
+            self.kept.writing = Some((task.revision, task.state));
+            task.is_noted = true;
+        }
+        task
     }
     /// Reconcile precisely the state published by a save, preserving newer edits.
     pub(super) fn finish_save(&mut self, completion: SaveCompletion) -> SaveReport {
+        if completion.is_known {
+            self.kept.writing = None;
+        }
         match completion.baseline {
             Some(baseline) => {
                 self.baseline = Some(baseline);
+                self.kept.writing = None;
                 let saved = completion.report.revision;
-                let kept = self.kept.iter().position(|(kept, _)| *kept == saved);
-                kept.map(|at| self.kept.remove(at));
+                let waiting = &mut self.kept.waiting;
+                let kept = waiting.iter().position(|(kept, _)| *kept == saved);
+                kept.map(|at| waiting.remove(at));
                 self.attention = false;
                 self.mark = None;
             }
@@ -161,6 +185,8 @@ impl Snapshot {
                 files: files?,
                 was_cut,
                 mark: None,
+                backup: None,
+                is_noted: false,
             })
         })();
         match result {
@@ -192,6 +218,33 @@ pub(super) struct SaveTask {
     was_cut: bool,
     /// That the document has kept edits to a file that has changed since.
     mark: Option<Box<Mark>>,
+    backup: Option<UntilBackup>,
+    /// The document has noted that this Save As writes its text.
+    is_noted: bool,
+}
+/// Is over, by the other end being dropped, when the text of a save is backed up or
+/// that has failed.
+///
+/// The save puts nothing in the place of the file before. So after a crash at any
+/// moment ede knows its own text when it finds that in the file.
+pub(crate) type UntilBackup = Receiver<Infallible>;
+
+/// Wait for the end of a backup, for as long as `check` does not fail.
+pub(super) fn wait_for_backup(
+    backup: Option<&UntilBackup>,
+    check: impl Fn() -> Result<(), Error>,
+) -> Result<(), Error> {
+    let Some(backup) = backup else {
+        return Ok(());
+    };
+    loop {
+        check()?;
+        match backup.recv_timeout(Duration::from_millis(20)) {
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            Ok(never) => match never {},
+        }
+    }
 }
 /// Worker result, reconciled on the mutable document owner before acknowledgement.
 pub(super) struct SaveCompletion {
@@ -199,6 +252,9 @@ pub(super) struct SaveCompletion {
     /// What the user is warned about from now on, when the file was looked at
     /// for that.
     mark: Option<Box<Mark>>,
+    /// It was a save of the document's own file, and it is known whether that has
+    /// the text now.
+    is_known: bool,
     report: SaveReport,
 }
 
@@ -206,16 +262,27 @@ impl SaveCompletion {
     /// A confirmed copy leaves the source document's path and dirty baseline intact.
     pub(super) fn keep_source(mut self) -> Self {
         self.baseline = None;
+        self.is_known = false;
         self
     }
 }
 
 impl SaveTask {
+    fn is_to_own_file(&self) -> bool {
+        !matches!(self.target, SaveTarget::New(_))
+    }
+
     /// Save to the server with these files, when there are any.
     /// `was_cut` if an earlier try can have put the text there already.
     pub(super) fn on_server(mut self, files: Option<Files>, was_cut: bool) -> Self {
         self.files = files;
         self.was_cut = was_cut;
+        self
+    }
+
+    /// Wait for this backup before the last steps.
+    pub(super) fn after(mut self, backup: Option<UntilBackup>) -> Self {
+        self.backup = backup;
         self
     }
 
@@ -231,9 +298,19 @@ impl SaveTask {
             }
             Err(error) => (None, SaveOutcome::NotCommitted, Some(error)),
         };
+        let is_known = match (outcome, &error) {
+            (SaveOutcome::Saved, _) => true,
+            (SaveOutcome::CommittedDurabilityUncertain, _) => false,
+            // Whoever could not look does not know what became of an earlier try.
+            (_, Some(Error::SaveConflict | Error::ChangedMeanwhile(_) | Error::NotOverwritten)) => {
+                true
+            }
+            _ => !self.was_cut,
+        };
         SaveCompletion {
             baseline,
             mark,
+            is_known: is_known && (self.is_to_own_file() || self.is_noted),
             report: SaveReport {
                 document: self.document,
                 revision: self.revision,
@@ -275,6 +352,7 @@ impl SaveTask {
                 profile,
                 was_cut: self.was_cut,
                 excluded: &self.excluded,
+                backup: self.backup.as_ref(),
             };
             return match (target, expected, &self.mark) {
                 (SaveTarget::Current | SaveTarget::Overwrite(_), Some(baseline), Some(mark)) => {
@@ -291,6 +369,10 @@ impl SaveTask {
         }
         if expected.is_some_and(|baseline| baseline.place == Place::Server) {
             return Err(Error::Disconnected);
+        }
+        // Nothing on this computer can say yet that the file is to be replaced.
+        if expected.is_some() && self.mark.is_some() {
+            return Err(Error::SaveConflict);
         }
         let supplied = match target {
             SaveTarget::Current | SaveTarget::Overwrite(_) => expected
@@ -368,6 +450,7 @@ impl SaveTask {
         if let Some(baseline) = expected {
             check_destination(baseline, store, cancel)?;
         }
+        wait_for_backup(self.backup.as_ref(), || cancel.check())?;
         store.source.check(IoPoint::Publish)?;
         // Cooperating editors share this lock from the final baseline check through verification.
         let publication = profile

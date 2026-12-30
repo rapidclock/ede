@@ -1,7 +1,7 @@
 //! Membership and content transactions for active profile sessions.
 
 use super::{
-    Group, KeptElsewhere, Placement, Records, Registry, Session, Tab, TabUpdate, Update,
+    Group, KeptElsewhere, OtherKept, Placement, Records, Registry, Session, Tab, TabUpdate, Update,
     closing::read_elsewhere,
     instance_is_live, invalid,
     kept::{KeptCheckpoint, KeptId},
@@ -142,6 +142,8 @@ pub(crate) enum TabChange {
     Remove {
         at: TabAuthority,
         content: Option<u64>,
+        /// The kept edits that may go with it.
+        kept: Vec<KeptId>,
     },
     Reap(TabAuthority, Id),
     Convert {
@@ -583,6 +585,12 @@ impl Registry {
                     return Err(KeptElsewhere::error(read_elsewhere(label)));
                 }
                 self.peers(rows)?.check_work(at.id, true)?;
+                if let TabChange::Remove { kept, .. } = &change
+                    && let Some(there) = old.kind.kept()
+                    && !kept.contains(&there.id())
+                {
+                    return Err(OtherKept::error(old));
+                }
                 let mut session = require_session(rows, at.session)?;
                 session.focus = session.focus.filter(|id| *id != at.id);
                 session.membership = generation;
@@ -1034,7 +1042,13 @@ mod tests {
                 kind: NewTab::Stream(StreamSource::Stdin, "Stdin".into()),
             };
             let at = TabAuthority::from(&transact_tab(owner, add).unwrap());
-            move || Change::Tab(TabChange::Remove { at, content: None })
+            move || {
+                Change::Tab(TabChange::Remove {
+                    at,
+                    content: None,
+                    kept: Vec::new(),
+                })
+            }
         };
         let (first, second) = (stream(&mut owner), stream(&mut owner));
         let refused = transact(&mut peer, first()).unwrap_err();
@@ -1070,6 +1084,7 @@ mod tests {
             Change::Tab(TabChange::Remove {
                 at: TabAuthority::from(&closed),
                 content: None,
+                kept: Vec::new(),
             }),
         )
         .unwrap();

@@ -12,10 +12,10 @@
 
 use super::{session::TabState, *};
 use crate::{
-    document::{Found, OpenKept, Restored, There, Warning},
+    document::{Found, KeptTexts, OpenKept, Restored, There, Unsaved, Warning},
     recovery::{
         catalog::{
-            TabKind,
+            KeptIn, TabKind,
             registry::{KeptCheckpoint, KeptId, TabAuthority, TabChange},
         },
         profile::transact_tab_made,
@@ -28,6 +28,8 @@ use unicode_width::UnicodeWidthStr;
 
 /// How long to wait before kept edits that are over are taken off their row again.
 const RETRY: Duration = Duration::from_secs(1);
+/// The same while they only wait for the backup of newer edits.
+const SOON: Duration = Duration::from_millis(20);
 
 /// Edits on their way into the profile. When they are there, the quit goes on.
 /// Dropping it cancels the work.
@@ -52,6 +54,52 @@ pub(super) struct OwnKept {
     text: Option<(DocumentId, document::Revision)>,
     /// They are saved or discarded, and the row may still have them.
     pub(super) is_over: bool,
+    pub(super) part: Part,
+}
+
+/// How kept edits are part of the text of a tab.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Part {
+    /// The tab got them back when it was loaded. The document knows whether its text is
+    /// exactly theirs, or whether the user has undone them.
+    CameBack,
+    /// This window has stored them.
+    Stored,
+    /// The tab was opened again from its backup, which has them and more.
+    InBackup,
+    /// It was, and the user had undone them before. What is decided about the text counts
+    /// for them too.
+    Undone,
+}
+
+impl OwnKept {
+    /// The same when the text of the tab is opened again from its backup, which names
+    /// the kept edits `named` as part of it. It is another document then.
+    pub(super) fn in_backup(self, named: &[KeptId]) -> Self {
+        let part = match self.is_over || named.contains(&self.id) {
+            true => Part::InBackup,
+            false => Part::Undone,
+        };
+        Self {
+            text: None,
+            part,
+            ..self
+        }
+    }
+
+    /// Whether the text of the tab can be exactly theirs.
+    pub(super) fn is_whole(&self) -> bool {
+        self.part == Part::CameBack
+    }
+
+    /// Whether they are in the text that is described there.
+    pub(super) fn is_in_text(&self, unsaved: &Unsaved) -> bool {
+        match self.part {
+            Part::CameBack | Part::InBackup => !unsaved.is_without_kept,
+            Part::Stored => true,
+            Part::Undone => false,
+        }
+    }
 }
 
 impl Drop for Keeping {
@@ -60,8 +108,22 @@ impl Drop for Keeping {
     }
 }
 
-/// What the tab says when it has its kept edits back, or not.
-pub(super) fn restored_message(outcome: &Restored, name: &str, server: &str) -> String {
+/// What a tab does whose row has other kept edits.
+enum Following {
+    /// Something is under way in it. It is looked at again then.
+    Waits,
+    /// Changes were made in it here, or it has what the row has.
+    Stays,
+    Reloads,
+}
+
+/// What the tab says when it has its kept edits back, or not. Those to a file on
+/// this computer, which has no `server`, were never kept by the user. They come from
+/// an ede that ended without a Quit.
+pub(super) fn restored_message(outcome: &Restored, name: &str, server: Option<&str>) -> String {
+    let Some(server) = server else {
+        return recovered_message(outcome, name);
+    };
     let done = format!("Restored your kept edits to {name}");
     match outcome {
         Restored::Unchanged => done,
@@ -78,6 +140,31 @@ pub(super) fn restored_message(outcome: &Restored, name: &str, server: &str) -> 
         ),
         Restored::Damaged => {
             format!("The kept edits to {name} could not be read and were left in the profile")
+        }
+    }
+}
+
+/// The first sentence of that when the edits are back.
+pub(super) fn restored_alone(name: &str, server: Option<&Server>) -> String {
+    let server = server.map(|server| safe(&server.name));
+    restored_message(&Restored::Unchanged, name, server.as_deref())
+}
+
+fn recovered_message(outcome: &Restored, name: &str) -> String {
+    let done = format!("Restored your unsaved edits to {name}");
+    match outcome {
+        Restored::Unchanged => done,
+        Restored::AlreadyThere => format!("Your edits to {name} are already saved"),
+        Restored::Changed => {
+            format!("{done}. The file changed on disk meanwhile, so Save will not write over it.")
+        }
+        Restored::Gone => format!("{done}. The file is gone, Save As writes it again."),
+        Restored::Unclear(reason) => format!(
+            "{done}. The file could not be compared ({}), so Save will not write over it.",
+            safe(reason.trim_end_matches('.'))
+        ),
+        Restored::Damaged => {
+            format!("The unsaved edits to {name} could not be read and were left in the profile")
         }
     }
 }
@@ -165,6 +252,24 @@ fn with_commas(number: u64) -> String {
     text
 }
 
+/// What opens a file that came from its server.
+pub(super) fn fetched(there: There) -> Result<Request, Error> {
+    match there {
+        There::File(file) => Ok(Request::OpenFetched(file)),
+        There::Gone => Err(io::Error::from(io::ErrorKind::NotFound).into()),
+        There::Unclear(reason) => Err(Error::Server(reason)),
+    }
+}
+
+impl TabState {
+    /// The tab gets another text. Kept edits that are saved or discarded are still to
+    /// be taken off its row.
+    pub(super) fn forget_own_kept(&mut self) {
+        self.own_kept.retain(|own| own.is_over);
+        self.unreadable_kept = None;
+    }
+}
+
 impl Coordinator {
     /// Whether the row of tab `id` has kept edits that this window has not got in
     /// its own text.
@@ -185,7 +290,7 @@ impl Coordinator {
     }
 
     /// Which kept edits the row of tab `id` has.
-    fn kept_on_row(&self, id: TabId) -> Option<KeptId> {
+    pub(super) fn kept_on_row(&self, id: TabId) -> Option<KeptId> {
         let row = self.tabs.with_id(id)?.shared.as_ref()?.row();
         Some(row.kind.kept()?.id())
     }
@@ -267,8 +372,11 @@ impl Coordinator {
     /// Write the texts of tab `id` on a thread of its own.
     fn store_edits(&mut self, after: After, id: TabId, sequence: u64) -> Result<Keeping, Error> {
         let document = self.state(id).and_then(|state| state.screen.document);
-        let document = document.ok_or(Error::Busy)?;
-        self.need_document(document)?;
+        let document = document.ok_or_else(|| self.opened_again(id))?;
+        self.need_newest(id)?;
+        if self.state(id).and_then(|state| state.screen.document) != Some(document) {
+            return Err(self.opened_again(id));
+        }
         let request = Request::KeptEdits {
             document,
             cut: self.cut_off_text(id),
@@ -362,8 +470,10 @@ impl Coordinator {
         let state = self.state(id).ok_or_else(closed)?;
         let own = state.own_kept.iter().map(|own| own.id);
         let own = own.chain(state.unreadable_kept).collect();
-        let profile = self.shared.as_ref().ok_or_else(closed)?.profile();
         let kept = edits.id();
+        // After a crash between the two, the edits are not to come back twice.
+        self.back_up_before_keeping(id, kept)?;
+        let profile = self.shared.as_ref().ok_or_else(closed)?.profile();
         let change = TabChange::Keep {
             at,
             edits: Box::new(edits),
@@ -380,6 +490,7 @@ impl Coordinator {
                 id: kept,
                 text: Some(text),
                 is_over: false,
+                part: Part::Stored,
             });
         }
         let (row, unconfirmed) = made?;
@@ -429,9 +540,15 @@ impl Coordinator {
         for (id, due) in std::mem::take(&mut self.ending_kept) {
             if due > now {
                 later.push((id, due));
-            } else if let Err(error) = self.try_end_kept(id) {
-                later.push((id, now + RETRY));
-                self.say_that_they_stay(id, &error);
+                continue;
+            }
+            match self.try_end_kept(id) {
+                Ok(true) => {}
+                Ok(false) => later.push((id, now + SOON)),
+                Err(error) => {
+                    later.push((id, now + RETRY));
+                    self.say_that_they_stay(id, &error);
+                }
             }
         }
         self.ending_kept = later;
@@ -455,25 +572,45 @@ impl Coordinator {
         }
     }
 
-    /// The last chance to take kept edits off that are over.
-    pub(super) fn end_kept_at_quit(&mut self) {
-        let now = Instant::now();
+    /// Quit has asked everything. Unsaved edits that were not kept are over, and so
+    /// are the kept edits in these texts.
+    ///
+    /// The backup list says that first. Should ede end before the rows say it, or
+    /// should they not be written, the next start completes them from there.
+    pub(super) fn end_edits_at_quit(&mut self) {
+        for id in std::mem::take(&mut self.quit_discarded) {
+            if let Some(state) = self.state_mut(id) {
+                state.own_kept.iter_mut().for_each(|own| own.is_over = true);
+                self.ending_kept.push((id, Instant::now()));
+            }
+        }
+        let is_noted = self.end_all_backups();
         for (_, due) in &mut self.ending_kept {
-            *due = now;
+            *due = Instant::now();
         }
         self.poll_ending_kept();
+        if !is_noted || self.ending_kept.is_empty() {
+            self.remove_backups();
+        }
     }
 
-    /// Nothing is left to do for tab `id` after this, unless it fails.
-    fn try_end_kept(&mut self, id: TabId) -> io::Result<()> {
+    /// Whether nothing is left to do for tab `id`. Edits that the user has made
+    /// since have to be backed up first.
+    fn try_end_kept(&mut self, id: TabId) -> io::Result<bool> {
         let own = self.state(id).into_iter().flat_map(|state| &state.own_kept);
         let ended = own.filter(|own| own.is_over).map(|own| own.id);
         let ended: Vec<_> = ended.collect();
         if ended.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
-        let (Some(at), Some(shared)) = (self.kept_authority(id), &self.shared) else {
-            return Ok(());
+        let Some(at) = self.kept_authority(id) else {
+            return Ok(true);
+        };
+        if !self.may_leave_row(id, &ended)? {
+            return Ok(false);
+        }
+        let Some(shared) = &self.shared else {
+            return Ok(true);
         };
         let change = TabChange::EndKept { at, ended };
         let change = move |registry: &mut _| transact_tab_made(registry, change);
@@ -487,27 +624,46 @@ impl Coordinator {
             state.own_kept.retain(|own| !own.is_over);
             state.kept_told.clear();
         }
-        Ok(())
+        Ok(true)
     }
 
-    /// What tab `id` is opened from: the file that came from its server, or its
-    /// kept edits together with that. The second value tells which edits.
-    pub(super) fn kept_or_fetched(
+    /// The file of tab `id` as its row has it.
+    fn row_path(&self, id: TabId) -> Option<PathBuf> {
+        let row = self.tabs.with_id(id)?.shared.as_ref()?.row();
+        match &row.kind {
+            TabKind::Named { path, .. } => Some(path.clone()),
+            _ => None,
+        }
+    }
+
+    /// What tab `id` is opened from: its kept edits together with what is `there` on
+    /// its server, or its file, which `file` asks for on this computer. The second
+    /// value tells which edits.
+    pub(super) fn kept_or_file(
         &mut self,
         id: TabId,
-        there: There,
+        there: Option<There>,
+        file: Request,
     ) -> Result<(Request, Option<KeptId>), Error> {
-        if self.awaits_kept(id) {
+        let is_in_backup = self.state(id).is_some_and(|state| state.is_in_backup);
+        if is_in_backup && let Some((entry, texts)) = self.backup_of(id)? {
+            let path = self.row_path(id).ok_or(Error::Closed)?;
+            let request = Request::OpenKept(Box::new(OpenKept {
+                noted: entry.noted_at(&path),
+                path,
+                texts: Ok(KeptTexts::Left(texts)),
+                format: entry.texts.format,
+                there,
+            }));
+            return Ok((request, None));
+        }
+        if self.kept_to_load(id).is_some() {
             let at = self.kept_authority(id).ok_or(Error::Closed)?;
             let shared = self.shared.as_ref().ok_or(Error::Closed)?;
             let pinned = shared.profile().call(move |registry| registry.pin_kept(at));
             match pinned {
                 Ok(pinned) => {
-                    let row = self.tabs.with_id(id).and_then(|tab| tab.shared.as_ref());
-                    let path = match row.map(|tab| &tab.row().kind) {
-                        Some(TabKind::Named { path, .. }) => path.clone(),
-                        _ => return Err(Error::Closed),
-                    };
+                    let path = self.row_path(id).ok_or(Error::Closed)?;
                     let kept = pinned.kept.id();
                     let request = Request::OpenKept(Box::new(OpenKept {
                         path,
@@ -523,18 +679,117 @@ impl Coordinator {
                 Err(error) => return Err(error.into()),
             }
         }
-        match there {
-            There::File(file) => Ok((Request::OpenFetched(file), None)),
-            There::Gone => Err(io::Error::from(io::ErrorKind::NotFound).into()),
-            There::Unclear(reason) => Err(Error::Server(reason)),
+        Ok((there.map_or(Ok(file), fetched)?, None))
+    }
+
+    /// Look at the tabs whose rows have other kept edits than before.
+    ///
+    /// A tab in which nothing was changed here follows its row: it is loaded again,
+    /// with the edits from a window that has ended, or without those that another
+    /// one has saved or discarded. Otherwise an older text would stay in it and
+    /// come back later as a second one.
+    pub(super) fn poll_following(&mut self) -> bool {
+        let mut changed = false;
+        for id in std::mem::take(&mut self.following) {
+            match self.follow_kept(id) {
+                Following::Waits => {
+                    self.following.insert(id);
+                }
+                Following::Stays => self.tell_without(id, true),
+                Following::Reloads => {
+                    self.load_anew(id);
+                    self.search.invalidate_documents();
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    fn follow_kept(&mut self, id: TabId) -> Following {
+        if self.settling(id) || self.save_in_progress(id) {
+            return Following::Waits;
+        }
+        let Some(state) = self.state(id) else {
+            return Following::Stays;
+        };
+        let Some(document) = state.screen.document else {
+            return Following::Stays;
+        };
+        if state.pending_edit.is_some()
+            || state.input.pending.load(Ordering::Acquire) != 0
+            || self.view_cancel.receiving_for(id)
+        {
+            return Following::Waits;
+        }
+        let own = state.own_kept.iter().rfind(|own| !own.is_over);
+        let own = own.map(|own| (own.id, own.part));
+        let is_unsaved = state.screen.modified || state.uncertain.is_some();
+        let unreadable = state.unreadable_kept;
+        let is_unchanged = match own {
+            // The text of its backup is not only theirs.
+            Some((_, Part::InBackup | Part::Undone)) => false,
+            Some((own, _)) if self.kept_on_row(id) != Some(own) => {
+                match self.is_as_kept(document) {
+                    Some(is_as_kept) => is_as_kept,
+                    None => return Following::Waits,
+                }
+            }
+            Some(_) => false,
+            // Those that another window has kept at Quit are not taken unasked.
+            None => {
+                let there = self.kept_from_crash(id);
+                let is_new = |kept| Some(kept) != unreadable && !self.is_over(id, kept);
+                !is_unsaved && there.is_some_and(is_new)
+            }
+        };
+        match is_unchanged {
+            true => Following::Reloads,
+            false => Following::Stays,
         }
     }
 
-    /// Whether tab `id` gets kept edits when it is loaded.
+    /// The kept edits on the row of tab `id` if they come from an ede that ended
+    /// without a Quit.
+    fn kept_from_crash(&self, id: TabId) -> Option<KeptId> {
+        let row = self.tabs.with_id(id)?.shared.as_ref()?.row();
+        let kept = row.kind.kept()?;
+        matches!(kept.texts, KeptIn::Left(_)).then(|| kept.id())
+    }
+
+    /// Whether the text of `document` is exactly that of the kept edits it came from.
+    /// `None` when that can not be asked at the moment.
+    fn is_as_kept(&mut self, document: DocumentId) -> Option<bool> {
+        let Ok(Response::Unsaved(unsaved)) = self.call_background(Request::Unsaved) else {
+            return None;
+        };
+        let mut unsaved = unsaved.iter();
+        let of_it = unsaved.find(|(id, _)| *id == document);
+        Some(of_it.is_some_and(|(_, unsaved)| unsaved.is_as_kept))
+    }
+
+    /// Whether tab `id` is to be loaded, or loaded again, and gets kept edits then.
     pub(super) fn awaits_kept(&self, id: TabId) -> bool {
+        let tab = self.tabs.with_id(id).and_then(|tab| tab.shared.as_ref());
+        let is_due = tab.is_some_and(|tab| tab.pending_load);
+        let is_new = |state: &TabState| {
+            state.reopen.is_none() && (is_due || state.screen.document.is_none())
+        };
+        let is_in_backup = |state: &TabState| state.is_in_backup;
+        self.state(id).is_some_and(is_new)
+            && (self.kept_to_load(id).is_some() || self.state(id).is_some_and(is_in_backup))
+    }
+
+    /// Whether tab `id` has no text now and gets unsaved edits with it.
+    pub(super) fn gets_edits_back(&self, id: TabId) -> bool {
         let state = self.state(id);
-        let is_new = |state: &TabState| state.reopen.is_none() && state.screen.document.is_none();
-        state.is_some_and(is_new) && self.kept_on_row(id).is_some()
+        let is_empty = state.is_some_and(|state| state.screen.document.is_none());
+        is_empty && self.awaits_kept(id)
+    }
+
+    /// The kept edits that belong to the text of tab `id` when its row is loaded.
+    fn kept_to_load(&self, id: TabId) -> Option<KeptId> {
+        self.kept_on_row(id).filter(|kept| !self.is_over(id, *kept))
     }
 
     /// Tab `id` is there with its kept edits, or without them.
@@ -543,7 +798,18 @@ impl Coordinator {
             return;
         };
         let server = tab.server.as_ref().map(|server| safe(&server.name));
-        let text = restored_message(outcome, &tab.label, &server.unwrap_or_default());
+        let label = tab.label.clone();
+        let mut text = restored_message(outcome, &label, server.as_deref());
+        // The others that came back with it are named in the same sentence.
+        let alone = restored_alone(&label, tab.server.as_deref());
+        match text.strip_prefix(&alone).map(str::to_owned) {
+            Some(rest) => {
+                if let Some(all) = self.restored_with_others(id, &label) {
+                    text = all + &rest;
+                }
+            }
+            None => self.tell_without(id, false),
+        }
         let Some(state) = self.state_mut(id) else {
             return;
         };
@@ -552,12 +818,12 @@ impl Coordinator {
             state.unreadable_kept = kept;
             return;
         }
-        let own = kept.map(|id| OwnKept {
+        state.own_kept.extend(kept.map(|id| OwnKept {
             id,
             text: None,
             is_over: false,
-        });
-        state.own_kept = own.into_iter().collect();
+            part: Part::CameBack,
+        }));
         if *outcome == Restored::AlreadyThere {
             self.end_kept(id);
         }

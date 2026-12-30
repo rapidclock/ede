@@ -806,7 +806,7 @@ mod tests {
         collapse(&mut local, one, true);
         switch(&mut local, "e");
         let failed = tab(&local, "e");
-        local.start(root.path().into(), Vec::new());
+        local.start(root.path().into(), vec!["e".into()]);
         local.tab.screen.document = None;
         local.shared_open_failed(failed, &Error::Binary);
         assert_eq!(active(&local), "d");

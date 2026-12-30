@@ -1,6 +1,6 @@
 //! Bounded profile registry worker with independent scratch object preparation.
 
-use super::catalog::{Tab, registry::TabChange};
+use super::catalog::{Tab, backup::List, registry::TabChange};
 use super::{
     Id, Options,
     catalog::registry::{Change, ChangeStatus, DeadStream, FileBatch, ObjectWriter, Registry},
@@ -10,7 +10,10 @@ use std::{
     collections::HashSet,
     io,
     path::PathBuf,
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, SyncSender},
+    },
     thread::{self, JoinHandle},
 };
 
@@ -25,6 +28,8 @@ pub(crate) struct Profile {
     /// The Instance's folder for working files. It exists until
     /// [`Self::shutdown`] removes it with everything in it.
     pub(crate) work: PathBuf,
+    /// The list of the unsaved edits in these that are backed up.
+    pub(crate) backup: Arc<List>,
 }
 
 impl Profile {
@@ -34,6 +39,7 @@ impl Profile {
         let objects = registry.writer();
         let instance = registry.instance();
         let work = registry.work();
+        let backup = registry.backup().clone();
         let (inbox, jobs) = mpsc::sync_channel::<Operation>(2);
         let worker = thread::Builder::new()
             .name("ede-profile".into())
@@ -48,6 +54,7 @@ impl Profile {
             objects,
             instance,
             work,
+            backup,
         })
     }
 

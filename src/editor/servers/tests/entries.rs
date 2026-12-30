@@ -158,7 +158,7 @@ impl Window {
 
     /// Do this and get the answer.
     #[track_caller]
-    fn entry(&mut self, kind: EntryKind) -> Result<PathBuf, String> {
+    pub(super) fn entry(&mut self, kind: EntryKind) -> Result<PathBuf, String> {
         self.request(kind);
         let (answer, told) = self.answer();
         assert_eq!(told, [""; 0]);

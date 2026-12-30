@@ -9,7 +9,11 @@ use crate::{
     },
     ssh::{address::Server, connections::Away, schedule::Cause},
 };
-use std::{collections::HashMap, ffi::OsString, io};
+use std::{
+    collections::HashMap,
+    ffi::{OsStr, OsString},
+    io,
+};
 mod conflicts;
 mod rest;
 mod tabs;
@@ -211,6 +215,14 @@ pub(super) struct TabState {
     /// The kept edits on the row that this window could not read. They stay there
     /// until the user keeps newer ones.
     pub(super) unreadable_kept: Option<KeptId>,
+    /// The document is lost with its working files. Its unsaved edits are opened again
+    /// from what the backup list names of them.
+    pub(super) is_in_backup: bool,
+    /// What the tab is opened from again does not have the newest edits. Its status text
+    /// says so when it has loaded.
+    pub(super) lacks_newest: bool,
+    /// The user has not been told of that yet. See [`Coordinator::need_newest`].
+    pub(super) is_loss_untold: bool,
     /// Why the row still has some that are over, as far as the user was told.
     pub(super) kept_told: String,
     /// While no tab is shown, the status text that says so. Any other message
@@ -508,11 +520,31 @@ impl Coordinator {
     /// Establish startup order before admitting the first named preparation.
     pub(super) fn start(&mut self, directory: PathBuf, paths: Vec<PathBuf>) {
         self.launch_directory = directory;
-        self.add_files(paths);
+        let named = paths.first().cloned();
+        let name = |path: &PathBuf| absolute(&self.launch_directory, path).into_os_string();
+        let wanted: HashSet<OsString> = paths.iter().map(name).collect();
+        // The session can be one that had other tabs before. Those of named files are
+        // loaded when the user looks at them, like the new ones.
+        let had = self.session_files().into_keys();
+        let had: HashSet<&OsStr> = had.map(Path::as_os_str).collect();
+        let is_new = |path: &PathBuf| !had.contains(&*name(path));
+        let new = paths.into_iter().filter(is_new).collect();
+        self.add_files(new);
+        let files = self.session_files().into_iter();
+        let others = files.filter(|(path, _)| !wanted.contains(path.as_os_str()));
+        let others: HashSet<TabId> = others.map(|(_, id)| id).collect();
         for tab in self.tabs.iter_mut() {
-            tab.startup = true;
+            // Nobody has asked what became of the other files of the session. Input and
+            // what is downloaded or followed were asked for.
+            let is_live = |state: &TabState| state.live.is_some();
+            tab.startup = !others.contains(&tab.id) || tab.state.as_deref().is_some_and(is_live);
         }
         self.check_startup_files();
+        if let Some(named) = named
+            && let Err(error) = self.show_file(&named)
+        {
+            self.event(Event::Failure(error.to_string()));
+        }
         let opens = |tab: &&Tab| {
             let state = self.state_of(tab);
             self.visible(tab) && state.is_some_and(|state| !state.open_failed)
@@ -529,6 +561,19 @@ impl Coordinator {
         }
         if self.tab.screen.tab.is_none() {
             self.tab = self.nothing_shown();
+        }
+    }
+
+    /// Show the file of this computer in the session on screen, if it opens.
+    fn show_file(&mut self, path: &Path) -> Result<(), Error> {
+        let path = absolute(&self.launch_directory, path);
+        let mut files = self.session_files().into_iter();
+        let Some((_, id)) = files.find(|(open, _)| same_path(open, &path)) else {
+            return Ok(());
+        };
+        match self.state(id) {
+            Some(state) if !state.open_failed => self.switch_tab(id),
+            _ => Ok(()),
         }
     }
 
@@ -625,7 +670,15 @@ impl Coordinator {
         ) {
             return Ok(());
         }
+        let has_document = |this: &Self| {
+            let state = this.state(id);
+            state.is_some_and(|state| state.screen.document.is_some())
+        };
+        let had_document = has_document(self);
         self.need(id)?;
+        if had_document && !has_document(self) {
+            return Err(self.opened_again(id));
+        }
         let Some(index) = self.tabs.place(id) else {
             return Ok(());
         };
@@ -699,6 +752,7 @@ impl Coordinator {
                         .and_then(|scratch| scratch.warning.as_deref())
                         .or(state.watch.warning.as_deref())
                         .map(Arc::from)
+                        .or_else(|| self.backup_warning(tab).map(Arc::from))
                         .or_else(|| {
                             (state.attention || state.uncertain.is_some())
                                 .then(|| Arc::from(state.screen.message.as_str()))
@@ -1090,6 +1144,8 @@ impl Coordinator {
             .tabs
             .iter()
             .filter(|tab| tab.startup)
+            // Unsaved edits come back whatever became of their file.
+            .filter(|tab| !tab.shared.as_ref().is_some_and(|tab| tab.is_kept()))
             .filter_map(|tab| Some((tab.id, tab.state.as_deref()?)))
             .filter(|(_, state)| state.rest == Rest::NotLoaded)
             .filter_map(|(id, state)| Some((id, state.screen.path.clone()?)))
@@ -1409,15 +1465,19 @@ impl Coordinator {
                 )
             };
             // Its path is one of the server, where the file came from.
-            let (request, kept) = match self.take_download(tab) {
-                None => (request, None),
-                Some(there) => match self.kept_or_fetched(tab, *there) {
-                    Ok(from) => from,
-                    Err(error) => {
-                        self.shared_open_failed(tab, &error);
-                        return Ok(true);
-                    }
-                },
+            let there = self.take_download(tab).map(|there| *there);
+            let from = match shared {
+                None => there
+                    .map_or(Ok(request), kept::fetched)
+                    .map(|it| (it, None)),
+                Some(_) => self.kept_or_file(tab, there, request),
+            };
+            let (request, kept) = match from {
+                Ok(from) => from,
+                Err(error) => {
+                    self.shared_open_failed(tab, &error);
+                    return Ok(true);
+                }
             };
             match self.service.submit(self.counter, request) {
                 Ok(job) => {
@@ -1672,9 +1732,7 @@ impl Coordinator {
         if state.capability == crate::search::Capability::ReadOnly {
             return Err(Error::ReadOnly);
         }
-        if state.rest != Rest::Awake {
-            self.need(id)?;
-        }
+        self.need_newest(id)?;
         let loads = self.settling(id);
         let server = self.tabs.with_id(id).and_then(|tab| tab.server.clone());
         // The file of a Save As that was cut off is that of the tab.
@@ -1938,7 +1996,7 @@ impl Coordinator {
             return Err(Error::ReadOnly);
         }
         // The user picks a path meanwhile.
-        self.need(id)?;
+        self.need_newest(id)?;
         let state = self.state(id).ok_or(Error::Closed)?;
         if path.is_none()
             && state.screen.path.is_none()
@@ -2193,6 +2251,11 @@ impl Coordinator {
             let mut in_place = None;
             let mut waiting = None;
             let captured = intent.captured.take();
+            // Before it replaces the file, a save waits for the backup of what it
+            // writes. So ede knows this text when it finds it there after a crash.
+            let (gate, backup) = mpsc::channel();
+            let is_of_tab = intent.copy.is_none();
+            let backup = is_of_tab.then_some(backup);
             let result = captured
                 .map_or_else(|| self.text_to_save(document, intent.kept), Ok)
                 .and_then(|snapshot| {
@@ -2228,18 +2291,14 @@ impl Coordinator {
                             intent.was_cut,
                         );
                     }
-                    if let Some(files) = files {
-                        return self.service.submit_save_on_server(
-                            self.counter,
-                            snapshot,
-                            target,
-                            files,
-                            intent.was_cut,
-                        );
-                    }
-                    self.service
-                        .submit(self.counter, Request::Save { snapshot, target })
-                        .map_err(|error| error.error)
+                    self.service.submit_save(
+                        self.counter,
+                        snapshot,
+                        target,
+                        files,
+                        intent.was_cut,
+                        backup,
+                    )
                 });
             if let Some(snapshot) = waiting {
                 // The document keeps the text of a save to a server. That can
@@ -2260,7 +2319,8 @@ impl Coordinator {
             }
             match result {
                 Ok(job) => {
-                    if let Some(state) = self.state_mut(intent.tab) {
+                    let tab = intent.tab;
+                    if let Some(state) = self.state_mut(tab) {
                         state.screen.report_routine("Saving");
                     }
                     self.saving.0.push(RunningSave {
@@ -2270,6 +2330,9 @@ impl Coordinator {
                         reservation,
                         in_place,
                     });
+                    if is_of_tab {
+                        self.back_up_for_save(tab, gate);
+                    }
                 }
                 Err(Error::Closed) => return Err(Error::Closed),
                 Err(error) => {
@@ -2687,6 +2750,7 @@ impl Coordinator {
         self.report_save(id, result.clone(), message);
         if result == SaveResult::Saved {
             self.end_saved_kept(id, completion.document, revision);
+            self.note_saved(id);
         }
         if let Some(guard) = self.waiting_guard.take_if(|guard| guard.tab == id) {
             match guard.decision {
@@ -2739,7 +2803,11 @@ impl Coordinator {
         }
         if after == After::Quit {
             self.quit_decided.clear();
+            self.quit_discarded.clear();
+        } else if let After::QuitTab(id) = after {
+            self.quit_discarded.remove(&id);
         }
+        self.go_on_after_quit();
         self.begin_questions(after);
         if let After::Close(id) = after
             && !self.close_target_in_scope(id)
@@ -2798,7 +2866,7 @@ impl Coordinator {
     }
 
     /// Whether a save of tab `id` is running or waits for its turn.
-    fn save_in_progress(&self, id: TabId) -> bool {
+    pub(super) fn save_in_progress(&self, id: TabId) -> bool {
         self.saving_for(id) || self.queued_for(id)
     }
 
@@ -2862,7 +2930,7 @@ impl Coordinator {
             if let After::Close(id) = after
                 && self.would_lose_kept(id, false)
             {
-                self.event(Event::KeptGuard(sequence, after));
+                self.ask_about_kept(id, after, sequence);
                 return Ok(());
             }
             self.approve_close_guard(after);
@@ -2976,7 +3044,7 @@ impl Coordinator {
             if matches!(after, After::Close(_)) {
                 // The text that was given up is not that of the kept edits.
                 if self.would_lose_kept(id, true) {
-                    self.event(Event::KeptGuard(sequence, after));
+                    self.ask_about_kept(id, after, sequence);
                     return;
                 }
                 if self.retire_before_close(id, after, sequence) {
@@ -2986,7 +3054,9 @@ impl Coordinator {
             // The text is given up for good only now.
             self.give_up_in_save_all(id);
             if after.quits() {
-                self.end_kept(id);
+                // The user can still cancel. The kept edits in this text stay until
+                // all is asked.
+                self.quit_discarded.insert(id);
                 self.quit_decided.insert(id);
             }
             self.approve_close_guard(after);

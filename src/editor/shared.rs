@@ -1,14 +1,18 @@
 //! Process-local views of the durable Sessions catalog.
 
-use super::{session::Rest, *};
+use super::{
+    backup::Writer,
+    session::{Rest, Tab},
+    *,
+};
 use crate::recovery::{
     Id, Options, View as SavedView,
     catalog::{
-        Binding, FolderPanel, Placement, SavedView as BoundView, Session, StreamSource,
+        Binding, FolderPanel, Kept, Placement, SavedView as BoundView, Session, StreamSource,
         Tab as CatalogTab, TabKind, folder,
         registry::{
-            CatalogView, Change, CloseBatch, FileBatch, KeptId, NewTab, TabAuthority, TabChange,
-            ViewBatch, Work,
+            CatalogView, Change, CloseBatch, FileBatch, KeptId, NewTab, OtherKept, Recovered,
+            TabAuthority, TabChange, ViewBatch, Work,
         },
     },
     profile::{
@@ -16,7 +20,10 @@ use crate::recovery::{
         transact_tab_made,
     },
 };
-use crate::ssh::address::Server;
+use crate::{
+    document::{NEWER_EDITS_LOST, Restored},
+    ssh::address::Server,
+};
 use std::{
     collections::{HashMap, HashSet},
     io,
@@ -27,7 +34,7 @@ use std::{
 use crate::recovery::profile::{transact, transact_tab};
 
 mod checkpoint;
-mod delete;
+pub(in crate::editor) mod delete;
 pub(super) use delete::failed_message;
 pub(crate) use delete::{
     Confirmed, Count, DeleteReply, DeleteRequest, Deletion, Identity, ROOT_NOT_DELETED,
@@ -52,6 +59,8 @@ mod shown;
 pub(super) use save::{PendingSave, SaveReservation, SaveSettlement};
 
 const POLL: Duration = Duration::from_millis(250);
+/// How often to look whether another ede has ended and left unsaved edits.
+const TAKE_OVER: Duration = Duration::from_secs(2);
 
 /// User-visible identity of a session without transferring its tabs into the terminal loop.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -187,6 +196,8 @@ struct CloseGuard {
     authority: LoadAuthority,
     /// The section the tab has to stay in for the close to go on.
     section: Option<Placement>,
+    /// The kept edits on its row that the user was asked about.
+    asked: Option<KeptId>,
 }
 
 /// A remote copy's catalog claim on its destination path, held from before
@@ -221,6 +232,8 @@ struct Observation {
     /// Parked sessions that no longer exist, and the current rows of their
     /// local tabs. Only checked when the catalog changed.
     departed: (Vec<Id>, Vec<CatalogTab>),
+    /// The rows of their local tabs that no longer exist.
+    gone: Vec<Id>,
     /// Only read when the catalog is another one than the last time, and this
     /// window uses a server.
     servers: Option<OnServers>,
@@ -239,6 +252,8 @@ pub(super) fn unusable(root: &Path, error: impl std::fmt::Display) -> String {
 /// One pending asynchronous catalog observation and local focus for each visited session.
 pub(super) struct Shared {
     profile: Profile,
+    /// Writes down which unsaved edits are where.
+    pub(super) backup: Writer,
     /// The profile directory, for the lock that file saves publish under.
     root: PathBuf,
     selected: Option<Session>,
@@ -251,6 +266,11 @@ pub(super) struct Shared {
     groups: HashMap<Id, placement::SessionGroups>,
     observation: Option<Receiver<io::Result<Observation>>>,
     due: Instant,
+    /// When to look for another ede that has ended and left unsaved edits.
+    take_over_due: Instant,
+    /// The unsaved edits that were found. They wait here until they are told,
+    /// whatever becomes of the observation that has found them.
+    recovered: (mpsc::Sender<Recovered>, Receiver<Recovered>),
     failures: u8,
     quitting: Option<u64>,
     checkpoint_due: Instant,
@@ -311,9 +331,12 @@ impl Shared {
 
     pub(super) fn new(options: Options) -> io::Result<Self> {
         let checkpoint_interval = options.interval;
+        let root = options.root.clone();
+        let profile = Profile::new(options)?;
         Ok(Self {
-            root: options.root.clone(),
-            profile: Profile::new(options)?,
+            root,
+            backup: Writer::new(profile.backup.clone())?,
+            profile,
             selected: None,
             generation: None,
             servers_at: None,
@@ -321,6 +344,8 @@ impl Shared {
             groups: HashMap::new(),
             observation: None,
             due: Instant::now(),
+            take_over_due: Instant::now(),
+            recovered: mpsc::channel(),
             failures: 0,
             quitting: None,
             checkpoint_due: Instant::now() + checkpoint_interval,
@@ -364,7 +389,26 @@ impl Shared {
             checkpoint.cancel.cancel();
             let _ = checkpoint.worker.join();
         }
+        drop(self.backup);
         self.profile.shutdown();
+    }
+
+    /// How often unsaved edits are backed up. It is what scratches have, too.
+    pub(super) fn backup_interval(&self) -> Duration {
+        self.checkpoint_interval
+    }
+
+    /// Whether another ede has ended is looked for at once.
+    #[cfg(test)]
+    pub(super) fn look_for_ended_now(&mut self) {
+        self.take_over_due = Instant::now();
+        self.due = Instant::now();
+    }
+
+    /// It is not looked for in the time of a test.
+    #[cfg(test)]
+    pub(super) fn look_for_ended_late(&mut self) {
+        self.take_over_due = Instant::now() + Duration::from_secs(3600);
     }
 
     /// Observe the catalog again soon, and follow all of it even if its
@@ -575,7 +619,7 @@ impl Coordinator {
 
     /// Attach to `target`, retrying while a peer's commit between the
     /// snapshot and the attach makes the catalog answer `WouldBlock`.
-    fn attach_retrying(&mut self, target: Option<Id>) -> Result<(), Error> {
+    pub(super) fn attach_retrying(&mut self, target: Option<Id>) -> Result<(), Error> {
         for _ in 0..4 {
             match self.attach_session(target) {
                 Err(Error::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => continue,
@@ -958,12 +1002,36 @@ impl Coordinator {
         };
         let (label, current) = (entry.label.clone(), tab.authority());
         let shared = self.shared.as_mut().expect("attached tab has a profile");
-        let LoadAuthority(at, content) = shared
-            .close_guard
-            .take_if(|guard| guard.tab == id)
-            .map_or(current, |guard| guard.authority);
+        let guard = shared.close_guard.take_if(|guard| guard.tab == id);
+        let LoadAuthority(at, content) = guard.map_or(current, |guard| guard.authority);
+        let asked = guard.and_then(|guard| guard.asked);
+        let kept = self.kept_to_close(id, asked);
+        // The backup is to be void before anything goes from the profile.
+        if let Err(error) = self.end_backups(vec![(id, kept.clone())]) {
+            self.go_on_backing_up([id]);
+            return Err(error.into());
+        }
+        let result = self.remove_row(at, content, kept);
+        if let Err(error) = &result {
+            self.go_on_backing_up([id]);
+            // The user is asked about those on this row next.
+            if let Some(row) = OtherKept::row(error) {
+                self.adopt_row(id, row.clone());
+            }
+        }
+        self.tell_unconfirmed(&format!("Closed {label}"), result?);
+        Ok(())
+    }
+
+    fn remove_row(
+        &mut self,
+        at: TabAuthority,
+        content: Option<u64>,
+        kept: Vec<KeptId>,
+    ) -> io::Result<Option<io::Error>> {
+        let shared = self.shared.as_mut().expect("attached tab has a profile");
         let result = shared.profile.call(move |registry| {
-            let change = Change::Tab(TabChange::Remove { at, content });
+            let change = Change::Tab(TabChange::Remove { at, content, kept });
             let (_, unconfirmed) = transact_made(registry, Id::fresh()?, change)?;
             // Peers look at the claims of rows only. One that cannot be taken
             // back now protects nothing, and is no reason to keep the tab.
@@ -971,8 +1039,18 @@ impl Coordinator {
             Ok(unconfirmed)
         });
         shared.refresh_after_publication();
-        self.tell_unconfirmed(&format!("Closed {label}"), result?);
-        Ok(())
+        result
+    }
+
+    /// The user is asked whether the kept edits of tab `id` go with it.
+    pub(super) fn ask_about_kept(&mut self, id: TabId, after: After, sequence: u64) {
+        let asked = self.kept_on_row(id);
+        if let Some(shared) = &mut self.shared
+            && let Some(guard) = shared.close_guard.as_mut().filter(|guard| guard.tab == id)
+        {
+            guard.asked = asked;
+        }
+        self.event(Event::KeptGuard(sequence, after));
     }
 
     pub(super) fn capture_shared_close(&mut self, after: Option<After>) -> Result<(), Error> {
@@ -993,6 +1071,7 @@ impl Coordinator {
                 tab: id,
                 authority: tab.authority(),
                 section: None,
+                asked: None,
             };
             Some(guard)
         } else {
@@ -1095,6 +1174,8 @@ impl Coordinator {
             sources.push(match row.map(|row| (row, &row.kind)) {
                 // It comes from the server first.
                 _ if entry.is_some_and(|tab| self.file_on_server(tab).is_some()) => None,
+                // The text is that of the kept edits.
+                Some((_, TabKind::Named { kept: Some(_), .. })) => None,
                 Some((_, TabKind::Named { path, .. })) => Some(Source::File(path.clone())),
                 Some((row, TabKind::Scratch { content, .. })) => {
                     stored.push((sources.len(), TabAuthority::from(row), *content));
@@ -1185,6 +1266,7 @@ impl Coordinator {
     }
 
     pub(super) fn retry_shared_open(&mut self, id: TabId) -> bool {
+        let is_opening = self.is_opening(id);
         let Some(attached) = self
             .tabs
             .with_id_mut(id)
@@ -1196,6 +1278,10 @@ impl Coordinator {
             || matches!(attached.row.kind, TabKind::Stream { .. })
         {
             return false;
+        }
+        // Its text is on the way.
+        if is_opening && !attached.pending_load {
+            return true;
         }
         attached.pending_load = true;
         let state = self.state(id);
@@ -1263,6 +1349,11 @@ impl Coordinator {
         }
     }
 
+    /// Where the user is in the text of tab `id`.
+    pub(super) fn view_of(&self, id: TabId) -> Option<SavedView> {
+        Some(self.shared_mark(id)?.view)
+    }
+
     fn shared_mark(&self, id: TabId) -> Option<ContentMark> {
         let state = self.state(id)?;
         let info = state.info.as_ref()?;
@@ -1282,6 +1373,7 @@ impl Coordinator {
     }
 
     pub(super) fn shared_open_failed(&mut self, id: TabId, error: &Error) {
+        self.tell_without(id, false);
         match self.give_up_new(id, error) {
             Ok(true) => return,
             Ok(false) => {}
@@ -1425,6 +1517,10 @@ impl Coordinator {
             {
                 view.view
             }
+            // It was noted together with these edits.
+            (None, Some(view)) if outcome.as_ref().is_some_and(|it| *it != Restored::Damaged) => {
+                view.view
+            }
             _ => Default::default(),
         };
         let mapped = (|| {
@@ -1494,6 +1590,14 @@ impl Coordinator {
         state.attention = false;
         state.undo_views.clear();
         state.apply_info(info);
+        // Those that it had before are not in this text, unless it is from the backup of
+        // the one that had them.
+        let was_in_backup = std::mem::take(&mut state.is_in_backup);
+        let lacks_newest = std::mem::take(&mut state.lacks_newest);
+        let is_damaged = outcome == Some(Restored::Damaged);
+        if !was_in_backup || is_damaged {
+            state.forget_own_kept();
+        }
         // One file is shown, so a later failure moves nobody away.
         for tab in self.tabs.iter_mut() {
             tab.startup = false;
@@ -1501,12 +1605,31 @@ impl Coordinator {
         if let Some(outcome) = &outcome {
             self.kept_came_back(id, kept, outcome);
         }
+        let restored = self
+            .state(id)
+            .and_then(|state| state.loaded_message.as_deref());
+        let lost = if was_in_backup && is_damaged {
+            let name = self.shared_name(id);
+            Some(format!("{name}: {}", Error::WorkingCopyLost))
+        } else if lacks_newest {
+            let with = |restored: &str| {
+                let restored = restored.trim_end_matches('.');
+                format!("{restored}. {NEWER_EDITS_LOST}")
+            };
+            Some(restored.map_or_else(|| NEWER_EDITS_LOST.to_owned(), with))
+        } else {
+            None
+        };
+        if lost.is_some() {
+            self.state_mut(id).ok_or(Error::Closed)?.loaded_message = lost;
+        }
         let state = self.state_mut(id).ok_or(Error::Closed)?;
         match state.loaded_message.take() {
             Some(message) => state.screen.report_news(message),
             None if old.is_some() => state.screen.report_routine("Refreshed from session"),
             None => state.screen.message = READY.into(),
         }
+        self.has_told_loss();
         self.acknowledge_shared_open(id);
         // A rename this window observed while the open was under way: the
         // open read the file at its old path, and the row names the new
@@ -1671,12 +1794,15 @@ impl Coordinator {
         let entry = self.tabs.with_id_mut(id).ok_or(Error::Closed)?;
         let current = entry.shared.as_mut().ok_or(Error::Closed)?;
         current.adopt_placement(&row);
-        // Another window has kept edits there, or has ended them. The text here
-        // stays what it is.
+        // Another window has kept edits there, or has ended them, or has ended itself.
+        let is_other =
+            current.row.kind.kept().map(|kept| kept.id()) != row.kind.kept().map(|kept| kept.id());
         if let (TabKind::Named { kept: old, .. }, TabKind::Named { kept: new, .. }) =
             (&mut current.row.kind, &row.kind)
+            && is_other
         {
             old.clone_from(new);
+            self.following.insert(id);
         }
         // Another window renamed this tab's file or a folder containing it:
         // the row keeps its membership and only its path changes. Follow it
@@ -1810,11 +1936,13 @@ impl Coordinator {
                 Ok(Observation {
                     view,
                     departed: (absent, rows),
+                    gone,
                     servers,
                 }) => {
                     shared.failures = 0;
-                    changed |= self.follow_parked_renames(&rows)?;
+                    changed |= self.follow_parked(&rows)?;
                     changed |= self.release_departed(&absent, rows)?;
+                    changed |= self.close_parked(&gone)?;
                     // The tabs of a session that is gone need no server.
                     if let Some((servers, at)) = servers {
                         if let Some(shared) = &mut self.shared {
@@ -1836,6 +1964,13 @@ impl Coordinator {
                             result => result?,
                         }
                         self.list_sessions_again()?;
+                        changed = true;
+                    }
+                    // The tabs have what the profile has by now.
+                    while let Some(shared) = &self.shared
+                        && let Ok(recovered) = shared.recovered.1.try_recv()
+                    {
+                        self.tell_recovered(recovered, None);
                         changed = true;
                     }
                 }
@@ -1895,6 +2030,12 @@ impl Coordinator {
             let uses_servers = self.servers.are_used();
             let is_other = generation != shared.servers_at;
             let events = self.events.clone();
+            let now = Instant::now();
+            let looks_for_ended = now >= shared.take_over_due;
+            if looks_for_ended {
+                shared.take_over_due = now + TAKE_OVER;
+            }
+            let recovered = shared.recovered.0.clone();
             shared.observation = Some(shared.profile.submit(move |registry| {
                 if !settle(registry)? {
                     let _ = events.try_send(Event::Notice(NOT_KEPT.into()));
@@ -1904,19 +2045,32 @@ impl Coordinator {
                 if has_streams && let Some(session) = scope {
                     reap_streams(registry, session)?;
                 }
+                if looks_for_ended {
+                    // It is tried again, and what fails is told with the rest.
+                    let _ = registry.take_over();
+                }
                 let view = registry.snapshot(scope, generation)?;
                 let departed = if view.is_some() && !parked.is_empty() {
                     registry.departed(&parked, &rows)?
                 } else {
                     Default::default()
                 };
+                let mut gone = Vec::new();
+                if view.is_some() && !parked.is_empty() {
+                    let there: HashSet<_> = departed.1.iter().map(|row| row.id).collect();
+                    gone.extend(rows.into_iter().filter(|row| !there.contains(row)));
+                }
                 let read = uses_servers && (view.is_some() || is_other);
                 let at = view
                     .as_ref()
                     .map_or(generation, |view| Some(view.generation));
+                if let Some(news) = registry.recovered() {
+                    let _ = recovered.send(news);
+                }
                 Ok(Observation {
                     view,
                     departed,
+                    gone,
                     servers: if read {
                         Some((registry.servers()?, at))
                     } else {
@@ -1955,38 +2109,66 @@ impl Coordinator {
         (parked, rows)
     }
 
-    /// Follow renames, made in another window, of files open in sessions
-    /// this window has parked. `rows` are the current catalog rows of its
-    /// parked tabs.
+    /// Follow what another window did to files open in sessions this window has
+    /// parked: renames, and kept edits that came or went. `rows` are the current
+    /// catalog rows of its parked tabs.
     ///
     /// Only the viewed session is reconciled on a poll, so without this a
     /// parked tab would keep its old path until its session is viewed
     /// again, and a Save of it meanwhile (Quit saves parked tabs without
-    /// attaching their sessions) would be refused as renamed every time. A
-    /// row whose membership changed is left for the next attach, as before.
-    /// Returns whether any tab moved.
-    fn follow_parked_renames(&mut self, rows: &[CatalogTab]) -> Result<bool, Error> {
+    /// attaching their sessions) would be refused as renamed every time. Edits
+    /// that another window has discarded would be saved after all. A row whose
+    /// membership changed is left for the next attach, as before. Returns
+    /// whether any tab changed.
+    fn follow_parked(&mut self, rows: &[CatalogTab]) -> Result<bool, Error> {
         if rows.is_empty() {
             return Ok(false);
         }
         let mut changed = false;
         let here = self.tabs.by_row();
+        let id_of = |kept: &Option<Box<Kept>>| kept.as_ref().map(|kept| kept.id());
         for row in rows {
-            let renamed = here.get(&row.id).and_then(|id| {
+            let changed_there = here.get(&row.id).and_then(|id| {
                 let tab = self.tabs.with_id(*id)?;
                 let current = &tab.shared.as_ref()?.row;
                 (current.membership == row.membership
                     && matches!(
                         (&current.kind, &row.kind),
-                        (TabKind::Named { path: old, .. }, TabKind::Named { path: new, .. })
-                            if old != new
+                        (
+                            TabKind::Named { path: old, kept: had, .. },
+                            TabKind::Named { path: new, kept: has, .. },
+                        ) if old != new || id_of(had) != id_of(has)
                     ))
                 .then_some(tab.id)
             });
-            if let Some(id) = renamed {
+            if let Some(id) = changed_there {
                 self.reconcile_existing(id, row.clone())?;
                 changed = true;
             }
+        }
+        Ok(changed)
+    }
+
+    /// Remove the tabs in parked sessions that another window has closed. It can do
+    /// that when nothing was changed here since their edits came back from the profile.
+    fn close_parked(&mut self, gone: &[Id]) -> Result<bool, Error> {
+        let current = self.session_scope();
+        let is_gone = |tab: &&Tab| {
+            let row = tab.shared.as_ref();
+            tab.scope.is_some()
+                && tab.scope != current
+                && row.is_some_and(|tab| !tab.claim && gone.contains(&tab.row.id))
+        };
+        let tabs: Vec<_> = self.tabs.iter().filter(is_gone).map(|tab| tab.id).collect();
+        let mut changed = false;
+        for id in tabs {
+            if !self.save_in_progress(id) {
+                self.remove_tab(id)?;
+                changed = true;
+            }
+        }
+        if changed {
+            self.search.invalidate_documents();
         }
         Ok(changed)
     }

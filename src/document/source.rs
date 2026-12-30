@@ -2,6 +2,7 @@
 use super::{
     Cancellation, Error, FaultInjector, IoPoint, Newline, OpenOptions, SourceId, StorageLimits,
     cache::Key,
+    folder::{Doubt, Folder},
     history::State,
     index::LineIndex,
     platform,
@@ -12,10 +13,9 @@ use super::{
 use std::{
     fs::{File, OpenOptions as FsOpenOptions},
     os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt},
-    path::{Path, PathBuf},
-    sync::Arc,
+    path::Path,
+    sync::{Arc, Weak},
 };
-use tempfile::TempDir;
 
 /// The name of a document's text in its own folder.
 ///
@@ -43,8 +43,28 @@ pub(super) struct Source {
     pub resources: Arc<Resources>,
     pub faults: Option<Arc<dyn FaultInjector>>,
     pub(super) uncached: bool,
+    /// What the disk said about these files.
+    pub(super) doubt: Doubt,
 }
 impl Source {
+    /// Whether `bytes`, which were read from this page of the text, are what was
+    /// written there, as far as that can be told when the disk may have lost some of
+    /// it: the lines were counted before the disk was asked.
+    pub(super) fn check_lines(&self, page: u64, bytes: &[u8]) -> Result<(), Error> {
+        if !self.doubt.is_there() {
+            return Ok(());
+        }
+        let after = if bytes.len() == self.limits.text_page_bytes {
+            self.index.prefix(page + 1, self.length)?
+        } else {
+            self.index.total()
+        };
+        let lines = memchr::memchr_iter(b'\n', bytes).count() as u64;
+        match self.index.prefix(page, self.length)?.checked_add(lines) {
+            Some(lines) if lines == after => Ok(()),
+            _ => Err(Error::CorruptStorage),
+        }
+    }
     /// New source; all file handles remain open for the lifetime of its generation.
     pub(super) fn new(
         file: File,
@@ -62,6 +82,7 @@ impl Source {
             resources,
             faults: options.faults.clone(),
             uncached: false,
+            doubt: Doubt::default(),
         })
     }
     /// Duplicate immutable-prefix handles without retaining the document mutation lock.
@@ -76,6 +97,7 @@ impl Source {
             resources: self.resources.clone(),
             faults: self.faults.clone(),
             uncached: self.uncached,
+            doubt: self.doubt.clone(),
         })
     }
     /// What is needed besides the two files to have this source again.
@@ -139,9 +161,10 @@ impl Source {
         Ok(())
     }
     /// Wait for the disk.
-    fn sync(&mut self) -> Result<(), Error> {
-        self.check(IoPoint::Sync)?;
-        self.file.sync_data()?;
+    pub(super) fn sync(&mut self) -> Result<(), Error> {
+        let synced = self.check(IoPoint::Sync);
+        let synced = synced.and_then(|()| Ok(self.file.sync_data()?));
+        self.doubt.note(synced)?;
         self.dirty_bytes = 0;
         Ok(())
     }
@@ -273,7 +296,7 @@ impl Source {
 #[derive(Clone, Copy)]
 pub(super) struct ClosedSource {
     pub(super) length: u64,
-    lines: u64,
+    pub(super) lines: u64,
     pub(super) generation: SourceId,
     uncached: bool,
 }
@@ -303,6 +326,7 @@ impl ClosedSource {
             resources,
             faults: options.faults.clone(),
             uncached: self.uncached,
+            doubt: Doubt::default(),
         }
     }
 }
@@ -310,12 +334,13 @@ impl ClosedSource {
 /// What every open generation of working files reserves of the buffer pool.
 pub(super) const GENERATION_CHARGE: usize = 32 << 10;
 
-/// A generation of private working files. Dropping the last reference removes only its directory.
+/// A generation of private working files. Dropping the last reference gives up
+/// its folder, which goes unless somebody else needs it.
 pub(super) struct StoreData {
     pub(super) _permit: Permit,
     pub source: Source,
     pub tree: Tree,
-    pub directory: TempDir,
+    pub directory: Arc<Folder>,
     pub original_longest: u64,
     pub cloned: bool,
     pub(super) captured: Option<super::live::Payload>,
@@ -403,8 +428,13 @@ impl Store {
         let _permit = resources
             .buffers
             .acquire(options.limits.text_page_bytes * 2)?;
-        let original = Original::Copy(reader.source.file.try_clone()?);
-        let (mut fresh, cloned) = Self::empty(options, resources, Some(original))?;
+        // A clone has what the disk has. Of doubtful files that is not all.
+        let is_doubtful = reader.source.doubt.is_there();
+        let original = match is_doubtful {
+            true => None,
+            false => Some(Original::Copy(reader.source.file.try_clone()?)),
+        };
+        let (mut fresh, cloned) = Self::empty(options, resources, original)?;
         fresh.source.uncached = true;
         fresh
             .source
@@ -418,6 +448,8 @@ impl Store {
             cancel.check()?;
             let count = (reader.source.length - offset).min(bytes.len() as u64) as usize;
             reader.source.read(offset, &mut bytes[..count])?;
+            let block = offset / options.limits.text_page_bytes as u64;
+            reader.source.check_lines(block, &bytes[..count])?;
             fresh.source.append(&bytes[..count], cloned)?;
             offset += count as u64;
             progress(offset, reader.source.length);
@@ -437,7 +469,7 @@ impl Store {
     /// comes to [`platform::LEFT_BYTES`] waits here until the disk has it.
     ///
     /// After an error nothing of these files can be used. One of the files of
-    /// another document changes nothing here, and is not noticed.
+    /// another document changes nothing here, and its folder remembers it.
     pub(super) fn leave(&mut self, cancel: &Cancellation) -> Result<(), Error> {
         let bytes = self.source.dirty_bytes + self.tree.unsynced();
         if !cfg!(target_os = "linux") || bytes == 0 {
@@ -447,15 +479,15 @@ impl Store {
         let lock = || resources.left.lock().map_err(|_| Error::CorruptStorage);
         let mut others = {
             let mut left = lock()?;
-            let is_much = |left: &[(PathBuf, u64)]| {
+            let is_much = |left: &[(Weak<Folder>, u64)]| {
                 bytes + left.iter().map(|(_, bytes)| bytes).sum::<u64>() >= platform::LEFT_BYTES
             };
             if is_much(&left) {
                 // Files that are gone need no disk any more.
-                left.retain(|(folder, _)| folder.exists());
+                left.retain(|(folder, _)| folder.strong_count() != 0);
             }
             if !is_much(&left) {
-                left.push((self.directory.path().to_owned(), bytes));
+                left.push((Arc::downgrade(&self.directory), bytes));
                 return Ok(());
             }
             // Whoever else ends now does not wait for this one.
@@ -471,16 +503,19 @@ impl Store {
     /// which loses the ones that are done.
     fn sync_with(
         &mut self,
-        others: &mut Vec<(PathBuf, u64)>,
+        others: &mut Vec<(Weak<Folder>, u64)>,
         cancel: &Cancellation,
     ) -> Result<(), Error> {
         let data = self.data.as_mut().expect("live generation");
         data.source.sync()?;
         data.tree.sync(&data.source)?;
         while let Some((folder, _)) = others.last() {
-            for name in [TEXT, TREE] {
-                cancel.check()?;
-                let _ = File::open(folder.join(name)).and_then(|file| file.sync_data());
+            if let Some(folder) = folder.upgrade() {
+                for name in [TEXT, TREE] {
+                    cancel.check()?;
+                    let file = File::open(folder.path().join(name));
+                    let _ = file.and_then(|file| folder.doubt().note(file.sync_data()));
+                }
             }
             others.pop();
         }
@@ -498,7 +533,7 @@ impl Store {
         // can be opened by others in between.
         let mut folder = tempfile::Builder::new();
         folder
-            .prefix("ede-")
+            .prefix(super::left::FOLDER)
             .permissions(PermissionsExt::from_mode(0o700));
         let directory = match &options.working_directory {
             Some(parent) => folder.tempdir_in(parent)?,
@@ -529,6 +564,8 @@ impl Store {
             resources.clone(),
         )?;
         source.dirty_bytes = unsynced;
+        let directory = Arc::new(Folder::new(directory));
+        source.doubt = directory.doubt().clone();
         let tree = Tree::new(
             private_file(&directory.path().join(TREE))?,
             options.limits.node_page_bytes,
@@ -547,6 +584,10 @@ impl Store {
             }),
             is_clone,
         ))
+    }
+    /// Whether somebody besides the document needs these files where they are.
+    pub(super) fn is_held(&self) -> bool {
+        Arc::strong_count(&self.directory) > 1
     }
     /// Capture immutable source/index/tree prefixes for lock-independent reads.
     pub(super) fn reader(&self) -> Result<Reader, Error> {

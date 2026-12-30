@@ -201,11 +201,14 @@ impl Coordinator {
         if self.is_stored_only(tab) {
             return self.copy_stored(tab, path, false);
         }
-        self.need(tab)?;
+        self.need_newest(tab)?;
         let path = absolute(&self.launch_directory, &path);
         let state = self.state(tab).ok_or(Error::Closed)?;
         let is_here = state.live.as_ref().map(|live| live.snapshot.is_some());
         let refusal = if !is_here.unwrap_or_else(|| !self.settling(tab)) {
+            if self.gets_edits_back(tab) {
+                return Err(self.opened_again(tab));
+            }
             Some(super::remote_copy::WAIT_FOR_DOWNLOAD)
         } else if self.reserved(None, &path) {
             Some(super::remote_copy::DESTINATION_BUSY)
@@ -289,24 +292,12 @@ impl Coordinator {
         let row = row.ok_or(Error::Closed)?.row();
         let at = TabAuthority::from(row);
         let profile = self.shared.as_ref().ok_or(Error::Closed)?.profile();
-        if let TabKind::Scratch {
-            content, format, ..
-        } = row.kind
-        {
+        if let TabKind::Scratch { content, .. } = row.kind {
             let (file, _) = profile.call(move |registry| registry.pin_scratch(at, content))?;
-            return Ok(StoredCopy {
-                file,
-                check: None,
-                format,
-            });
+            return Ok(StoredCopy::Scratch(file));
         }
         let pinned = profile.call(move |registry| registry.pin_kept(at))?;
-        let (_, text, _) = pinned.texts?;
-        Ok(StoredCopy {
-            file: text.file,
-            check: Some((text.len, text.check)),
-            format: pinned.kept.format,
-        })
+        Ok(StoredCopy::Kept(pinned.texts?, pinned.kept.format))
     }
 
     /// Copy a stopped source's retained bytes to a new `path` on a worker.
@@ -951,6 +942,10 @@ impl Coordinator {
             return snapshot.duplicate_live();
         }
         self.need(id)?;
+        // Another one is loaded in place of a document that is lost.
+        if self.state(id).and_then(|state| state.screen.document) != Some(document) {
+            return Err(Error::WorkingCopyLost);
+        }
         match self.call_background(Request::BackgroundSnapshot(document))? {
             Response::Snapshot(snapshot) => Ok(snapshot),
             _ => Err(Error::CorruptStorage),

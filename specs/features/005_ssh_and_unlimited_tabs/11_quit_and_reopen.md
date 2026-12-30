@@ -203,7 +203,8 @@ removes them, when:
 Until one of these, the stored files stay. If ede crashes after the
 edits came back, the next Reconnect brings back the text as it was last
 kept. Edits made after that and never kept are lost with the crash, as
-unsaved edits to any named file are.
+unsaved edits to any named file are. *(No longer: [stage
+11b](11b_unsaved_edits_after_a_crash.md) backs them up.)*
 
 **Several windows.** Kept edits belong to the Tab's row. Each Instance
 that loads the Tab while the row has them restores them into its own
@@ -401,6 +402,9 @@ itself: the press was given for one version at one moment.
   to.
 
 ## Quit and kill in every state
+
+*Since [stage 11b](11b_unsaved_edits_after_a_crash.md) no unsaved edits are lost
+in the last column: they become kept edits.*
 
 | State of the Connection | Quit | `kill -9` or a crash |
 | --- | --- | --- |

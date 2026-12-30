@@ -22,7 +22,7 @@ impl Setup {
 
     /// The next window, which shows the session of the server and waits.
     #[track_caller]
-    fn next_window(&self) -> Window {
+    pub(super) fn next_window(&self) -> Window {
         let mut window = self.window();
         if window.local.session_server().is_none() {
             window.act(Action::SelectSession(window.other_session()));
@@ -39,7 +39,7 @@ impl Window {
         self.keep_of(tab)
     }
 
-    fn keep_of(&mut self, tab: TabId) -> Result<(), String> {
+    pub(super) fn keep_of(&mut self, tab: TabId) -> Result<(), String> {
         let after = After::QuitTab(tab);
         // The answer to an earlier question can still be there.
         self.inbox.try_iter().count();
@@ -442,8 +442,18 @@ fn kept_edits_can_be_discarded() {
     assert_eq!(window.question(), "unsaved");
     window.act(Action::Discard(quit, None));
     assert_eq!(window.question(), "nothing");
+    // The user can still cancel, so they go with the end of Quit.
+    assert_eq!(setup.stored(), ["mine one\n", "one\n"]);
+    assert!(window.has_kept());
+    window.close();
     assert_eq!(setup.stored(), [""; 0]);
+    setup.remote.server.come_back();
+    let mut window = setup.next_window();
     assert!(!window.has_kept());
+    window.connect();
+    assert_eq!(window.text(), "one\n");
+    window.lose(&setup);
+    window.insert("mine ");
     assert_eq!(window.keep(), Ok(()));
     window.close();
 
@@ -1526,6 +1536,8 @@ fn the_mark_is_each_windows_own() {
     let (mut one, mut two) = (setup.next_window(), setup.next_window());
     one.connect();
     two.connect();
+    // Without a text of its own the tab would get that of the first window.
+    two.insert("2 ");
     let (conflict, _) = one.warned();
     assert_eq!(
         one.result_of(Action::Overwrite(conflict)),
@@ -1534,7 +1546,7 @@ fn the_mark_is_each_windows_own() {
     assert_eq!(setup.stored(), [""; 0]);
     let (conflict, warning) = two.warned();
     assert!(warning.again && matches!(warning.found, Found::File { len: 9, .. }));
-    two.insert("2 ");
+    two.insert("3 ");
     let conflict = NamedConflict {
         revision: two.warned().0.revision,
         ..conflict

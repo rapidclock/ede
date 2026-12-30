@@ -10,7 +10,7 @@ use crate::{
         OpenProgress, Request, Response, SaveOutcome, SaveTarget, Snapshot, StorageService,
         TextRange,
     },
-    recovery::catalog::registry::KeptElsewhere,
+    recovery::catalog::registry::{KeptElsewhere, OtherKept},
     spool::Spool,
     ssh::{address::Server, connections::Hold, schedule::Cause},
     syntax,
@@ -30,10 +30,12 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+mod backup;
 mod carets;
 mod clipboard;
 mod kept;
 pub(crate) mod polling;
+mod recovered;
 mod recovery;
 mod refresh;
 pub(crate) mod remote_copy;
@@ -109,6 +111,8 @@ struct ViewControl {
     search_navigation: Arc<AtomicU64>,
     search_replacing: AtomicBool,
     streamed: AtomicBool,
+    /// The coordinator has backed up what is unsaved, and goes.
+    has_left: AtomicBool,
     export: Mutex<Option<Cancellation>>,
     clipboard: Mutex<Option<ClipboardTransfer>>,
     /// Serializes successful copies with admission to the terminal clipboard transport.
@@ -714,6 +718,9 @@ pub(crate) enum Event {
         name: String,
         reason: String,
     },
+    /// This tab was to be closed, and has kept edits by now that the user was not
+    /// asked about.
+    AskAgain(TabId),
     /// An approved removal was not made. `true`: the tab is still open.
     RemoveSkipped(TabId, bool),
     /// What became of the window rather than of a tab, for the status row. The
@@ -1377,13 +1384,44 @@ impl Editor {
         acknowledged < self.sequence
     }
     /// Stop new work and hand orderly joining to the caller after terminal restoration.
+    /// Unsaved edits are left as they are in their latest backup.
     pub fn shutdown(mut self) -> Option<JoinHandle<()>> {
         self.stop.store(true, Ordering::Release);
         self.cancel();
         self.sender.take();
         self.worker.take()
     }
+
+    /// Accept no more actions and listen to nothing. What was accepted is done, all
+    /// that is unsaved is backed up, and then the editor ends by itself.
+    pub(crate) fn leave(mut self) -> Leaving {
+        self.sender.take();
+        self.events = mpsc::sync_channel(1).1;
+        Leaving(self)
+    }
 }
+
+/// An editor that is about to end.
+pub(crate) struct Leaving(Editor);
+
+impl Leaving {
+    /// Wait for the last backup, and end the editor without it when that takes longer
+    /// than `limit`. The second value says whether it was done, or had not to be.
+    pub(crate) fn wait(self, limit: Duration) -> (Option<JoinHandle<()>>, bool) {
+        let Self(editor) = self;
+        let until = Instant::now() + limit;
+        let has_left = || {
+            editor.view_cancel.has_left.load(Ordering::Acquire)
+                || editor.worker.as_ref().is_none_or(JoinHandle::is_finished)
+        };
+        while !has_left() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(2));
+        }
+        let is_done = has_left();
+        (editor.shutdown(), is_done)
+    }
+}
+
 impl Drop for Editor {
     /// Panic/error paths request cancellation without waiting in raw terminal mode.
     fn drop(&mut self) {
@@ -1434,6 +1472,8 @@ struct Coordinator {
     save_all: Vec<save_all::SaveAll>,
     /// Tabs whose edits the user has given up or kept since Quit began.
     quit_decided: HashSet<TabId>,
+    /// Those of them whose edits were given up.
+    quit_discarded: HashSet<TabId>,
     /// What the questions of this quit have in common, and those of the close of a
     /// session.
     quit_buttons: Buttons,
@@ -1445,6 +1485,12 @@ struct Coordinator {
     /// Tabs whose kept edits are over and still on their rows, and when to take
     /// them off.
     ending_kept: Vec<(TabId, Instant)>,
+    /// Tabs whose rows have other kept edits than their texts, to look at.
+    following: HashSet<TabId>,
+    /// Unsaved edits that came back, to be told once the tab on screen has its.
+    untold: Option<recovered::Untold>,
+    /// The unsaved edits that would survive a crash now.
+    backups: backup::Backups,
     acknowledged: u64,
     active_open_admission: Option<(TabId, u64)>,
     summaries: Arc<[TabSummary]>,
@@ -1567,11 +1613,15 @@ impl Coordinator {
             waiting_guard: None,
             save_all: Vec::new(),
             quit_decided: HashSet::new(),
+            quit_discarded: HashSet::new(),
             quit_buttons: Buttons::default(),
             close_buttons: Buttons::default(),
             keep_all: None,
             keeping: None,
             ending_kept: Vec::new(),
+            following: HashSet::new(),
+            untold: None,
+            backups: backup::Backups::default(),
             acknowledged: 0,
             active_open_admission: None,
             summaries: Arc::default(),
@@ -1612,27 +1662,30 @@ impl Coordinator {
         }
     }
     /// Process lifecycle commands and asynchronous results in admission order.
-    fn run(mut self, launch_directory: PathBuf, startup: crate::stream::Startup) {
+    /// Show what ede was started with, in a session of the profile.
+    fn start_with(
+        &mut self,
+        launch_directory: PathBuf,
+        mut startup: crate::stream::Startup,
+    ) -> Result<(), Error> {
         self.launch_directory = launch_directory.clone();
-        let attached = match startup.on_server {
-            Some(files) => self.start_on_server(files),
-            None => self.attach_startup(
-                startup.source.is_some() || !startup.paths.is_empty() || !startup.urls.is_empty(),
-                startup.folder,
-            ),
-        };
-        if let Err(error) = attached {
-            self.event(Event::ProfileUnavailable(error.to_string()));
-            self.stop.store(true, Ordering::Release);
-            self.close();
-            return;
-        }
+        let elsewhere = self.attach_for(&mut startup)?;
         if let Some(source) = startup.source
             && let Err(error) = self.add_stream(source, false)
         {
             self.event(Event::OpenFailed(error.to_string()));
         }
         self.start(launch_directory, startup.paths);
+        self.tell_at_start(elsewhere);
+        Ok(())
+    }
+    fn run(mut self, launch_directory: PathBuf, startup: crate::stream::Startup) {
+        if let Err(error) = self.start_with(launch_directory, startup) {
+            self.event(Event::ProfileUnavailable(error.to_string()));
+            self.stop.store(true, Ordering::Release);
+            self.close();
+            return;
+        }
         self.syntax.reload();
         self.publish();
         let mut pending = None;
@@ -1685,7 +1738,22 @@ impl Coordinator {
                 Err(_) => break,
             }
         }
+        self.back_up_and_leave();
         self.close();
+    }
+    /// ede ends. When the user has not decided about something, that is stored now, as
+    /// in the backups before.
+    fn back_up_and_leave(&mut self) {
+        if !self.stop.load(Ordering::Acquire) {
+            self.last_backup();
+        }
+        self.view_cancel.has_left.store(true, Ordering::Release);
+        self.stop.store(true, Ordering::Release);
+        for cancel in [&self.activity, &self.view_cancel.active] {
+            if let Ok(cancel) = cancel.lock() {
+                cancel.cancel();
+            }
+        }
     }
     /// End every worker, in an order that lets each hand its working files
     /// to the next, and close the profile last. Closing it removes the
@@ -1779,6 +1847,11 @@ impl Coordinator {
                 name: self.shared_name(tab),
                 reason: message,
             });
+        }
+        if let Subject::Closing(tab) = subject
+            && matches!(error, Error::Io(error) if OtherKept::row(error).is_some())
+        {
+            return self.event(Event::AskAgain(tab));
         }
         if subject == Subject::Tab {
             if self.tab.pending_edit.is_some() {
@@ -2191,6 +2264,7 @@ impl Coordinator {
                 | self.poll_remote()?
                 | self.poll_export()?
                 | self.poll_keeping()
+                | self.poll_following()
                 | self.poll_servers()?
                 | self.poll_opens()?
                 | self.poll_retention()?
@@ -2199,7 +2273,8 @@ impl Coordinator {
                 | self.poll_search()?
                 | self.poll_save_all()?
                 | self.settle_shown()?
-                | self.poll_shown();
+                | self.poll_shown()
+                | self.poll_backups()?;
             self.rest_unused();
             #[cfg(test)]
             self.check_awake();
@@ -3350,6 +3425,15 @@ mod tests {
     /// A coordinator whose saves publish under `profile`'s file-save lock,
     /// as a window attached to that profile does in production.
     pub(super) fn coordinator_with_profile(
+        options: OpenOptions,
+        profile: Option<&std::path::Path>,
+    ) -> Coordinator {
+        let mut worker = empty_coordinator(options, profile);
+        worker.add_new().unwrap();
+        worker
+    }
+    /// One without a tab, as the program has it before it starts.
+    pub(super) fn empty_coordinator(
         mut options: OpenOptions,
         profile: Option<&std::path::Path>,
     ) -> Coordinator {
@@ -3375,7 +3459,6 @@ mod tests {
             Arc::new(ViewControl::default()),
         );
         worker.begin();
-        worker.add_new().unwrap();
         worker
     }
     /// Read small test contents with the same bounded snapshot interface as production.

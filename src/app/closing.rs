@@ -79,10 +79,13 @@ impl Dialog {
                 // The dialog is about one session, so one server has them all.
                 if summary.kept > 0 {
                     let have = if summary.kept == 1 { "has" } else { "have" };
+                    let place = match &self.server {
+                        Some(server) => format!("on {server}"),
+                        None => "saved".into(),
+                    };
                     text.push_str(&format!(
-                        "{} {have} kept edits that are not on {}. Closing discards them. ",
+                        "{} {have} kept edits that are not {place}. Closing discards them. ",
                         count(summary.kept, "Tab", "Tabs"),
-                        self.server.as_deref().unwrap_or("the server"),
                     ));
                 }
                 let mut details = Vec::new();

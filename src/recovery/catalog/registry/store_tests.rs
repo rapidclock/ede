@@ -323,7 +323,11 @@ fn history(rounds: usize) -> (Fixture, Vec<u8>, Vec<Step>) {
         });
         change(|work, _| {
             let at = TabAuthority::from(&work.row("y"));
-            let remove = Change::Tab(TabChange::Remove { at, content: None });
+            let remove = Change::Tab(TabChange::Remove {
+                at,
+                content: None,
+                kept: Vec::new(),
+            });
             work.change(remove).unwrap();
         });
     }
@@ -655,6 +659,7 @@ fn a_change_that_cannot_be_taken_back_stays_open() {
         let remove = Change::Tab(TabChange::Remove {
             at: TabAuthority::from(&tab),
             content: Some(content),
+            kept: Vec::new(),
         });
         let status = one.change(request, remove).unwrap();
         assert!(matches!(status, ChangeStatus::Uncertain { .. }));
@@ -1165,7 +1170,11 @@ fn ede_0_4_refuses_a_session_with_too_many_tabs() {
         let view = registry.snapshot(Some(session), None).unwrap().unwrap();
         for tab in &view.tabs[..close] {
             let (at, content) = (tab.into(), None);
-            let remove = Change::Tab(TabChange::Remove { at, content });
+            let remove = Change::Tab(TabChange::Remove {
+                at,
+                content,
+                kept: Vec::new(),
+            });
             transact(&mut registry, remove).unwrap();
         }
         let tabs = view.tabs.len() - close;
@@ -1474,6 +1483,7 @@ fn changes_cost_the_same_with_many_tabs() {
             let remove = TabChange::Remove {
                 at: TabAuthority::from(&tab),
                 content: None,
+                kept: Vec::new(),
             };
             transact(&mut one, Change::Tab(remove)).unwrap();
             changes.push(start.elapsed() / 2);

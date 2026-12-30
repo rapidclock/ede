@@ -113,13 +113,44 @@ pub(super) fn is_dirty(current: &State, baseline: Option<&Baseline>, attention: 
 /// A text of a document, and the revision that had it.
 pub(super) type Kept = (Revision, State);
 
+/// The texts of a document that saves have, besides the one that it has now.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct SaveTexts {
+    /// Those that wait, for as long as it takes.
+    pub(super) waiting: Vec<Kept>,
+    /// What the latest save of the document's own file writes, until it is known
+    /// what became of that.
+    pub(super) writing: Option<Kept>,
+    /// The text that came back from kept edits.
+    pub(super) came_back: Option<CameBack>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct CameBack {
+    /// Which one it is (see [`State::identity`]).
+    pub(super) text: u64,
+    /// The user has undone it. What is typed then does not have these edits.
+    pub(super) is_undone: bool,
+}
+impl SaveTexts {
+    pub(super) fn iter(&self) -> impl Iterator<Item = &Kept> {
+        self.waiting.iter().chain(&self.writing)
+    }
+    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = &mut Kept> {
+        self.waiting.iter_mut().chain(&mut self.writing)
+    }
+    pub(super) fn waiting(&self, revision: Revision) -> Result<Kept, Error> {
+        let kept = self.waiting.iter().find(|kept| kept.0 == revision);
+        kept.copied().ok_or(Error::StaleRevision)
+    }
+}
+
 /// Mutable document owner. All methods performing I/O must run on a storage worker.
 pub struct Document {
     pub(super) store: Arc<Mutex<Store>>,
     pub(super) current: State,
     pub(super) baseline: Option<Baseline>,
-    /// Texts that saves wait with, for as long as it takes.
-    pub(super) kept: Vec<Kept>,
+    pub(super) kept: SaveTexts,
     pub(super) attention: bool,
     /// That the document has kept edits to a file that has changed since.
     pub(super) mark: Option<Box<Mark>>,
@@ -351,7 +382,7 @@ impl Document {
             store: Arc::new(Mutex::new(store)),
             current,
             baseline,
-            kept: Vec::new(),
+            kept: SaveTexts::default(),
             attention: false,
             mark: None,
             history,
@@ -434,17 +465,16 @@ impl Document {
     /// them have the same text. A [`Snapshot`] would do for a moment. Held for
     /// longer it keeps the document from compacting, and so from editing.
     pub(super) fn keep_text(&mut self, mut beside: Vec<Revision>) -> Revision {
-        self.kept.retain(|(revision, _)| {
+        self.kept.waiting.retain(|(revision, _)| {
             let wanted = beside.iter().position(|beside| beside == revision);
             wanted.map(|at| beside.swap_remove(at)).is_some()
         });
-        self.kept.push((self.revision, self.current));
+        self.kept.waiting.push((self.revision, self.current));
         self.revision
     }
     /// The text of `revision`, which was [kept](Self::keep_text).
     pub(super) fn kept_text(&self, revision: Revision) -> Result<Snapshot, Error> {
-        let kept = self.kept.iter().find(|kept| kept.0 == revision);
-        self.capture(*kept.ok_or(Error::StaleRevision)?, true)
+        self.capture(self.kept.waiting(revision)?, true)
     }
     pub(super) fn capture(
         &self,
@@ -732,9 +762,19 @@ impl Document {
             .tree
             .check_root(state.root)?;
         self.history.cursor = previous;
+        self.step_over_kept(self.current, true);
         self.current = state;
         self.revision = revision;
         Ok(revision)
+    }
+    /// Undo leaves `text`, or Redo comes to it: that decides whether the kept edits
+    /// that came back are in the text if it is theirs.
+    fn step_over_kept(&mut self, text: State, is_undone: bool) {
+        if let Some(came_back) = &mut self.kept.came_back
+            && came_back.text == text.identity
+        {
+            came_back.is_undone = is_undone;
+        }
     }
     /// Redo one retained transaction without assigning an old revision number.
     pub fn redo(&mut self, expected: Revision) -> Result<Revision, Error> {
@@ -753,6 +793,7 @@ impl Document {
             .tree
             .check_root(state.root)?;
         self.history.cursor = next;
+        self.step_over_kept(state, false);
         self.current = state;
         self.revision = revision;
         Ok(revision)

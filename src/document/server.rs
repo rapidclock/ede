@@ -11,7 +11,7 @@ use super::{
     kept::{Found, Mark, There, Warned, Warning, are_same, leads_to},
     model::{Baseline, Place},
     platform::{self, Version},
-    save::SaveTarget,
+    save::{SaveTarget, UntilBackup, wait_for_backup},
     source::Reader,
 };
 use crate::ssh::{
@@ -249,6 +249,8 @@ pub(super) struct ServerSave<'a> {
     /// The paths of files that it must not take the names of, even while
     /// nothing is there.
     pub excluded: &'a [Option<PathBuf>],
+    /// What it waits for before it puts the new file in the place of the old one.
+    pub backup: Option<&'a UntilBackup>,
 }
 
 impl ServerSave<'_> {
@@ -552,6 +554,7 @@ impl ServerSave<'_> {
         files.step(Step::Sync)?;
         new.finish(stop)?;
 
+        wait_for_backup(self.backup, || self.check_goes_on())?;
         let lock = self
             .profile
             .map(crate::recovery::open_server_save_lock)
@@ -585,15 +588,21 @@ impl ServerSave<'_> {
     /// what is removed before the next one is there.
     fn wait_for<'b>(&self, lock: &'b File) -> Result<crate::recovery::Lock<'b>, Error> {
         loop {
-            self.cancel.check()?;
-            if self.files.are_gone() {
-                return Err(files::Error::Gone.into());
-            }
+            self.check_goes_on()?;
             if let Some(held) = crate::recovery::try_lock_file(lock)? {
                 return Ok(held);
             }
             thread::sleep(LOCK_RETRY);
         }
+    }
+
+    /// Whether a wait still makes sense.
+    fn check_goes_on(&self) -> Result<(), Error> {
+        self.cancel.check()?;
+        if self.files.are_gone() {
+            return Err(files::Error::Gone.into());
+        }
+        Ok(())
     }
 
     /// Save to a path where nothing is.
@@ -2104,7 +2113,14 @@ pub(super) mod tests {
         fn save_there(&mut self, snapshot: Snapshot, files: Files) -> Job {
             self.request += 1;
             self.service
-                .submit_save_on_server(self.request, snapshot, SaveTarget::Current, files, false)
+                .submit_save(
+                    self.request,
+                    snapshot,
+                    SaveTarget::Current,
+                    Some(files),
+                    false,
+                    None,
+                )
                 .unwrap()
         }
 

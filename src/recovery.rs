@@ -894,7 +894,7 @@ pub(crate) fn open_object(path: &Path) -> io::Result<File> {
     private_open(path, false)
 }
 
-fn private_open(path: &Path, create: bool) -> io::Result<File> {
+pub(crate) fn private_open(path: &Path, create: bool) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)

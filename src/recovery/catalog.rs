@@ -6,7 +6,7 @@ use super::{
 };
 #[cfg(test)]
 use crate::document::Cancellation;
-use crate::document::{Format, IoPoint, Noted};
+use crate::document::{Format, IoPoint, LeftTexts, Noted};
 use crate::ssh::address::Server;
 use codec::{MAGIC, truncated};
 pub(crate) use groups::{Group, Placement};
@@ -19,6 +19,7 @@ use std::{
 use unicase::UniCase;
 
 mod audit;
+pub(crate) mod backup;
 mod codec;
 pub(crate) mod folder;
 pub(crate) mod groups;
@@ -144,8 +145,7 @@ pub(crate) enum TabKind {
     Named {
         path: PathBuf,
         diagnostic: String,
-        /// Edits that were kept when ede was quit. Only a tab whose file is on
-        /// a server can have them.
+        /// Unsaved edits that ede had when it ended.
         kept: Option<Box<Kept>>,
     },
     Scratch {
@@ -167,21 +167,44 @@ pub(crate) enum TabKind {
     },
 }
 
-/// Edits to a file on a server that could not be saved when ede was quit. They
-/// are in the recovery store until they are saved or discarded.
+/// Edits to a file that were not saved when ede ended. They are in the profile
+/// until they are saved or discarded.
+///
+/// There are always the file as ede had read or saved it last, and the text with
+/// the edits. When a save was under way of which nobody knew yet what had become
+/// of it, there is also what that wrote.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Kept {
-    /// The file as ede had read or saved it last.
-    pub(crate) base: Stored,
-    /// The text with the edits.
-    pub(crate) text: Stored,
-    /// The text that a save was writing when the connection ended, if nobody
-    /// could look since whether it arrived.
-    pub(crate) cut: Option<Stored>,
+    pub(crate) texts: KeptIn,
     /// Of all of them.
     pub(crate) format: Format,
-    /// What the server had said about the file.
+    /// What was known about the file.
     pub(crate) noted: Noted,
+}
+
+/// Where the texts of kept edits are.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum KeptIn {
+    /// Whole in the recovery store. The user had them kept at Quit, because the
+    /// server could not be reached.
+    Stored {
+        base: Stored,
+        text: Stored,
+        cut: Option<Stored>,
+    },
+    /// In the working files of an Instance that ended without a Quit.
+    Left(Left),
+}
+
+/// Edits in the working files of an Instance that has ended (see [`backup`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Left {
+    /// The number that they had in the backup list.
+    pub(crate) id: Id,
+    pub(crate) instance: Id,
+    pub(crate) texts: LeftTexts,
+    /// When they were backed up, in milliseconds since 1970.
+    pub(crate) time: u64,
 }
 
 /// A complete text in the recovery store, stored as a scratch's is, and how to
@@ -197,9 +220,21 @@ pub(crate) struct Stored {
 }
 
 impl Kept {
-    /// The two or three texts.
-    pub(crate) fn texts(&self) -> impl Iterator<Item = Stored> {
-        [self.base, self.text].into_iter().chain(self.cut)
+    /// The two or three texts that are in the recovery store.
+    pub(crate) fn stored(&self) -> impl Iterator<Item = Stored> {
+        let texts = match self.texts {
+            KeptIn::Stored { base, text, cut } => [Some(base), Some(text), cut],
+            KeptIn::Left(_) => [None; 3],
+        };
+        texts.into_iter().flatten()
+    }
+
+    /// Where the edits are when an Instance has left them behind.
+    pub(crate) fn left(&self) -> Option<&Left> {
+        match &self.texts {
+            KeptIn::Left(left) => Some(left),
+            KeptIn::Stored { .. } => None,
+        }
     }
 }
 

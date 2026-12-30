@@ -1,17 +1,20 @@
-//! Edits to files on servers that are kept when ede is quit (see
-//! [`Kept`]).
+//! Edits that were not saved when ede ended (see [`Kept`]).
 //!
-//! Their texts are prepared on a worker, outside of the registry lock, as those
-//! of scratches are. [`TabChange::Keep`](super::TabChange::Keep) puts them on
-//! the tab's row, which has the two or three files from then on, and
+//! The texts of those that are kept at Quit are prepared on a worker, outside of
+//! the registry lock, as those of scratches are.
+//! [`TabChange::Keep`](super::TabChange::Keep) puts them on the tab's row, which has
+//! the two or three files from then on, and
 //! [`TabChange::EndKept`](super::TabChange::EndKept) takes them off.
 
-use super::{ObjectWriter, Records, Registry, ScratchCheckpoint, Tab, TabAuthority, invalid, tabs};
+use super::{
+    ObjectWriter, Records, Registry, ScratchCheckpoint, Tab, TabAuthority, instance_directory,
+    invalid, maintenance, tabs,
+};
 use crate::{
-    document::{Cancellation, KeptEdits, Noted, StoredText},
+    document::{Cancellation, KeptEdits, KeptTexts, Noted, StoredText},
     recovery::{
         Id,
-        catalog::{Kept, Stored, TabKind},
+        catalog::{Kept, KeptIn, Stored, TabKind},
         private_open,
     },
 };
@@ -29,16 +32,20 @@ pub(crate) struct KeptCheckpoint {
 /// text and the text of the save that was cut off.
 pub(crate) struct PinnedKept {
     pub(crate) kept: Kept,
-    pub(crate) texts: io::Result<(StoredText, StoredText, Option<StoredText>)>,
+    pub(crate) texts: io::Result<KeptTexts>,
 }
 
 /// Which of several kept edits, as a tab can get others later.
 pub(crate) type KeptId = Id;
 
 impl Kept {
-    /// Every checkpoint gets a new object, so its text tells them apart.
+    /// Every checkpoint gets a new object, so its text tells them apart. Edits that
+    /// were left behind have a number of their own.
     pub(crate) fn id(&self) -> KeptId {
-        self.text.object
+        match &self.texts {
+            KeptIn::Stored { text, .. } => text.object,
+            KeptIn::Left(left) => left.id,
+        }
     }
 }
 
@@ -93,13 +100,20 @@ impl Registry {
                 check: text.check,
             })
         };
-        let texts = (|| {
-            Ok((
-                open(kept.base)?,
-                open(kept.text)?,
-                kept.cut.map(open).transpose()?,
-            ))
-        })();
+        let texts = match &kept.texts {
+            KeptIn::Stored { base, text, cut } => (|| {
+                Ok(KeptTexts::Stored(
+                    open(*base)?,
+                    open(*text)?,
+                    cut.map(open).transpose()?,
+                ))
+            })(),
+            KeptIn::Left(left) => {
+                let instances = self.options.root.join("instances");
+                let work = maintenance::work_folder(&instance_directory(&instances, left.instance));
+                left.texts.open(&work).map(KeptTexts::Left)
+            }
+        };
         Ok(PinnedKept { kept, texts })
     }
 
@@ -154,9 +168,11 @@ impl Registry {
             return Err(error);
         }
         *kept = Some(Box::new(Kept {
-            base: stored[0],
-            text: stored[1],
-            cut: stored.get(2).copied(),
+            texts: KeptIn::Stored {
+                base: stored[0],
+                text: stored[1],
+                cut: stored.get(2).copied(),
+            },
             format,
             noted,
         }));
@@ -192,7 +208,8 @@ mod tests {
         recovery::{
             Options,
             catalog::{
-                Placement, Reader, Record, codec, publish,
+                Placement, Record, codec,
+                registry::OtherKept,
                 registry::{
                     Approved, Change, CloseBatch, MoveBatch, MoveItem, NewTab, TabChange,
                     closing::tests::{create, named, options},
@@ -227,6 +244,7 @@ mod tests {
             modified: -1,
             mode: 0o100640,
             owner: (1000, u32::MAX),
+            here: None,
         }
     }
 
@@ -334,9 +352,11 @@ mod tests {
                         path: FILE.into(),
                         diagnostic: String::new(),
                         kept: Some(Box::new(Kept {
-                            base: stored(10, 0),
-                            text: stored(11, 5),
-                            cut,
+                            texts: KeptIn::Stored {
+                                base: stored(10, 0),
+                                text: stored(11, 5),
+                                cut,
+                            },
                             format: Format {
                                 bom,
                                 ..Format::default()
@@ -398,14 +418,16 @@ mod tests {
         assert_eq!(work.stored(), ["base", "cut", "text"]);
         assert_eq!(work.tab.membership, membership);
         assert_eq!(first.noted, noted());
-        for text in first.texts() {
+        for text in first.stored() {
             let path = work.options.object_path(text.creator, text.object);
             let mode = fs::metadata(path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
         let pinned = work.registry.pin_kept(work.at()).unwrap();
         assert_eq!(pinned.kept, first);
-        let (base, text, cut) = pinned.texts.unwrap();
+        let KeptTexts::Stored(base, text, cut) = pinned.texts.unwrap() else {
+            panic!("not in stored files");
+        };
         for (stored, text) in [(base, "base"), (text, "text"), (cut.unwrap(), "cut")] {
             assert_eq!(io::read_to_string(stored.file).unwrap(), text);
             assert_eq!(stored.len, text.len() as u64);
@@ -423,7 +445,7 @@ mod tests {
             .keep(edits("base", "more", None), Some(first.id()))
             .unwrap();
         assert_ne!(second.id(), first.id());
-        assert_eq!(second.cut, None);
+        assert_eq!(second.stored().count(), 2);
         assert_eq!(work.stored(), ["base", "more"]);
 
         // Those that ended already do not take the newer ones along.
@@ -463,11 +485,12 @@ mod tests {
         assert_eq!(work.stored(), ["base", "text"]);
     }
 
-    /// C14: only a tab whose file is on a server can have kept edits.
+    /// At Quit only edits to a file on a server are kept. Those of this computer can
+    /// be saved then.
     #[test]
-    fn a_tab_of_this_computer_has_no_kept_edits() {
+    fn quit_keeps_no_edits_of_this_computer() {
         let mut work = Work::new();
-        let kept = work.keep(edits("base", "text", None), None).unwrap();
+        work.keep(edits("base", "text", None), None).unwrap();
         let local = create(&mut work.registry, "Here").id;
         work.tab = named(&mut work.registry, local, Path::new("/tmp/here"));
         let error = work.keep(edits("one", "two", None), None).unwrap_err();
@@ -476,26 +499,6 @@ mod tests {
             "Only edits to a file on a server are kept"
         );
         assert_eq!(work.stored(), ["base", "text"]);
-
-        // Nor does a catalog with such a row open.
-        let id = work.tab.id;
-        drop(work.registry);
-        let path = work.options.root.join("catalog");
-        let generation = Reader::open(&path).unwrap().generation + 1;
-        let mut rows: Vec<_> = Reader::open(&path).unwrap().collect();
-        for row in rows.iter_mut().flatten() {
-            if let Record::Tab(tab) = row
-                && tab.id == id
-                && let TabKind::Named { kept: of_tab, .. } = &mut tab.kind
-            {
-                *of_tab = Some(Box::new(kept.clone()));
-            }
-        }
-        let error = publish(&work.options, generation, rows).err().unwrap();
-        assert_eq!(
-            error.to_string(),
-            "Session catalog has an invalid reference"
-        );
     }
 
     /// Kept edits follow their tab: a rename of the file or of a folder in its
@@ -569,11 +572,24 @@ mod tests {
         transact(&mut work.registry, close).unwrap();
         assert!(work.stored().is_empty());
 
+        // A close of the tab names them, too. Otherwise it tells which there are.
         let mut work = Work::new();
-        work.keep(edits("base", "text", None), None).unwrap();
+        let there = work.keep(edits("base", "text", None), None).unwrap().id();
         let at = work.at();
-        let remove = TabChange::Remove { at, content: None };
-        transact(&mut work.registry, Change::Tab(remove)).unwrap();
+        let remove = |kept| {
+            Change::Tab(TabChange::Remove {
+                at,
+                content: None,
+                kept,
+            })
+        };
+        for known in [vec![], vec![Id::fresh().unwrap()]] {
+            let refused = transact(&mut work.registry, remove(known)).unwrap_err();
+            let row = OtherKept::row(&refused).unwrap();
+            assert_eq!(row.kind.kept().unwrap().id(), there);
+        }
+        assert_eq!(work.stored(), ["base", "text"]);
+        transact(&mut work.registry, remove(vec![there])).unwrap();
         assert!(work.stored().is_empty());
     }
 
@@ -582,9 +598,8 @@ mod tests {
     fn a_missing_text_is_noticed() {
         let mut work = Work::new();
         let kept = work.keep(edits("base", "text", None), None).unwrap();
-        let path = work
-            .options
-            .object_path(kept.base.creator, kept.base.object);
+        let base = kept.stored().next().unwrap();
+        let path = work.options.object_path(base.creator, base.object);
         fs::remove_file(path).unwrap();
         let pinned = work.registry.pin_kept(work.at()).unwrap();
         assert_eq!(pinned.kept, kept);

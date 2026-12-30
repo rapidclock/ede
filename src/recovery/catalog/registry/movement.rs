@@ -619,7 +619,11 @@ mod tests {
         const GONE: &str = "That group no longer exists.";
         fn close(work: &mut Fixture, name: &str) {
             let at = TabAuthority::from(&work.row(name));
-            let remove = TabChange::Remove { at, content: None };
+            let remove = TabChange::Remove {
+                at,
+                content: None,
+                kept: Vec::new(),
+            };
             work.change(Change::Tab(remove)).unwrap();
         }
         let changes: [(&str, Peer, &str); 8] = [
