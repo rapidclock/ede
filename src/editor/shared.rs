@@ -27,7 +27,7 @@ use std::{
 use crate::recovery::profile::{transact, transact_tab};
 
 mod checkpoint;
-mod delete;
+pub(in crate::editor) mod delete;
 pub(super) use delete::failed_message;
 pub(crate) use delete::{
     Confirmed, Count, DeleteReply, DeleteRequest, Deletion, Identity, ROOT_NOT_DELETED,
@@ -1165,6 +1165,8 @@ impl Coordinator {
             sources.push(match row.map(|row| (row, &row.kind)) {
                 // It comes from the server first.
                 _ if entry.is_some_and(|tab| self.file_on_server(tab).is_some()) => None,
+                // The text is that of the kept edits.
+                Some((_, TabKind::Named { kept: Some(_), .. })) => None,
                 Some((_, TabKind::Named { path, .. })) => Some(Source::File(path.clone())),
                 Some((row, TabKind::Scratch { content, .. })) => {
                     stored.push((sources.len(), TabAuthority::from(row), *content));

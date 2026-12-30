@@ -1778,16 +1778,18 @@ impl LayoutSnapshot {
                     x += width + 2;
                 }
             }
-            Some(Modal::DiscardKept(_)) => {
+            Some(Modal::DiscardKept(dialog)) => {
                 // Beside each other where they fit, else the copy above.
-                let (_, copy) = button(Control::SaveKeptCopy);
-                let above = kept_buttons_wrap(overlay);
-                let x = overlay.x + 1;
-                result.add(
-                    Control::SaveKeptCopy,
-                    Rect::new(x, y - u16::from(above), copy, 1),
-                );
-                let x = if above { x } else { x + copy + 1 };
+                let mut x = overlay.x + 1;
+                if app.may_copy_kept(dialog) {
+                    let (_, copy) = button(Control::SaveKeptCopy);
+                    let above = kept_buttons_wrap(app, dialog, overlay);
+                    result.add(
+                        Control::SaveKeptCopy,
+                        Rect::new(x, y - u16::from(above), copy, 1),
+                    );
+                    x += if above { 0 } else { copy + 1 };
+                }
                 result.add(Control::ConfirmDiscard, Rect::new(x, y, 10, 1));
                 result.add(Control::ConfirmCancel, Rect::new(x + 12, y, 10, 1));
             }
@@ -2791,8 +2793,8 @@ fn conflict_buttons_wrap(overlay: Rect, may_overwrite: bool) -> bool {
 }
 
 /// Whether the buttons of the question about kept edits need two rows.
-fn kept_buttons_wrap(overlay: Rect) -> bool {
-    overlay.width < button(Control::SaveKeptCopy).1 + 25
+fn kept_buttons_wrap(app: &AppState, dialog: &crate::app::kept::Dialog, overlay: Rect) -> bool {
+    app.may_copy_kept(dialog) && overlay.width < button(Control::SaveKeptCopy).1 + 25
 }
 
 /// Lines from elsewhere as they can be shown.
@@ -3391,8 +3393,8 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                             if confirm_buttons_wrap(app.question_buttons(*after), overlay))
                         || matches!(app.surface(), Some(Modal::SaveConflict(_, _, short))
                             if conflict_buttons_wrap(overlay, short.is_some()))
-                        || (matches!(app.surface(), Some(Modal::DiscardKept(_)))
-                            && kept_buttons_wrap(overlay))
+                        || matches!(app.surface(), Some(Modal::DiscardKept(dialog))
+                            if kept_buttons_wrap(app, dialog, overlay))
                         || (matches!(app.surface(), Some(Modal::ScratchConflict(..)))
                             && overlay.width < 64)
                         || matches!(app.surface(), Some(Modal::CloseSession(_))
@@ -3943,7 +3945,19 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                         }
                         render_beside(frame.buffer_mut(), area, label_width, &text, style);
                     }
-                    None => render_session_folder(frame.buffer_mut(), area, label_width, row),
+                    None => {
+                        let kept = app.kept_on_this_computer(row).filter(|text| {
+                            let cells = area.width.saturating_sub(label_width + 2);
+                            text.width() <= usize::from(cells)
+                        });
+                        if let Some(text) = kept {
+                            let x = area.right() - text.width() as u16;
+                            let buffer = frame.buffer_mut();
+                            buffer.set_stringn(x, area.y, &text, text.len(), dim);
+                            area.width = x.saturating_sub(area.x + 2);
+                        }
+                        render_session_folder(frame.buffer_mut(), area, label_width, row);
+                    }
                 }
             }
             continue;

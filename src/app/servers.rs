@@ -35,14 +35,27 @@ impl Absence {
     pub(crate) fn text(&self) -> String {
         match self {
             Self::NotConnected { kept: 0 } => "not connected".into(),
-            Self::NotConnected { kept: 1 } => "not connected · 1 kept edit".into(),
-            Self::NotConnected { kept } => format!("not connected · {kept} kept edits"),
+            Self::NotConnected { kept } => format!("not connected · {}", kept_edits(*kept)),
             Self::Away(away) => away.text(),
         }
     }
 }
 
+fn kept_edits(count: usize) -> String {
+    match count {
+        1 => "1 kept edit".into(),
+        count => format!("{count} kept edits"),
+    }
+}
+
 impl AppState {
+    /// How many tabs of a session on this computer have edits that ede keeps, which
+    /// are there after a crash.
+    pub(crate) fn kept_on_this_computer(&self, session: &SessionRow) -> Option<String> {
+        let is_here = session.server.is_none() && session.kept != 0;
+        is_here.then(|| kept_edits(session.kept))
+    }
+
     /// Why this session, which can be on a server, can not be used now.
     pub(crate) fn absence(&self, session: &SessionRow) -> Option<Absence> {
         let server = session.server.as_ref()?;

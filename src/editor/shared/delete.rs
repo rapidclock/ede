@@ -831,7 +831,7 @@ impl Coordinator {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::editor) mod tests {
     use super::*;
     use crate::{
         command::Command,
@@ -878,7 +878,11 @@ mod tests {
         }
     }
 
-    fn request(path: &Path, root: &Path, confirmed: Option<Vec<PathBuf>>) -> DeleteRequest {
+    pub(in crate::editor) fn request(
+        path: &Path,
+        root: &Path,
+        confirmed: Option<Vec<PathBuf>>,
+    ) -> DeleteRequest {
         DeleteRequest {
             id: 1,
             path: path.to_path_buf(),

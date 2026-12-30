@@ -172,10 +172,17 @@ impl AppState {
         }
     }
 
+    /// Whether the question offers to write the text to a file of this computer.
+    pub(crate) fn may_copy_kept(&self, dialog: &Dialog) -> bool {
+        self.tab_server(Some(dialog.tab)).is_some()
+    }
+
     /// What the question about kept edits says.
     pub(crate) fn kept_question_text(&self, dialog: &Dialog) -> Vec<String> {
-        let server = self.tab_server(Some(dialog.tab));
-        let server = server.map_or("the server", |server| &server.name);
+        let place = match self.tab_server(Some(dialog.tab)) {
+            Some(server) => format!("on {}", server.name),
+            None => "saved".into(),
+        };
         let name = self.tab_label(Some(dialog.tab));
         let mut lines = vec![
             match &self.tab_close {
@@ -184,7 +191,7 @@ impl AppState {
                 }
                 _ => format!("Close — {name}"),
             },
-            format!("This Tab has kept edits that are not on {server}. Discard them?"),
+            format!("This Tab has kept edits that are not {place}. Discard them?"),
         ];
         if dialog.copying {
             lines.push("Saving the copy…".into());

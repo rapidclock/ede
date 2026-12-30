@@ -6,10 +6,13 @@ use crate::{
     document::{FaultInjector, IoPoint},
     editor::{
         search::{Operation, SearchRequest},
-        shared::{CloseChoice, CloseCommand, CloseSummary, Shared},
+        shared::{CloseChoice, CloseCommand, CloseSummary, DeleteReply, DeleteRequest, Shared},
         tests::{contents, empty_coordinator},
     },
-    recovery::{Options, catalog::registry::Registry},
+    recovery::{
+        Options,
+        catalog::registry::{Registry, Sought},
+    },
     search::Query,
     stream::Startup,
 };
@@ -241,6 +244,22 @@ impl Window {
         tabs.map(|tab| tab.label.to_string()).collect()
     }
 
+    /// The session with kept edits to this file.
+    #[track_caller]
+    fn with_kept(&self, name: &str) -> Id {
+        let path = self.local.launch_directory.join(name);
+        let shared = self.local.shared.as_ref().unwrap();
+        let look = move |registry: &mut Registry| registry.with_edits(&Sought::File(None, path));
+        shared.profile().call(look).unwrap()[0].session
+    }
+
+    /// The labels of the tabs in this session.
+    fn left_of(mut self, session: &str) -> Vec<String> {
+        let session = self.session(session);
+        self.act(Action::SelectSession(session));
+        self.labels()
+    }
+
     /// The session with this name.
     #[track_caller]
     fn session(&self, label: &str) -> Id {
@@ -372,12 +391,9 @@ impl Window {
     fn answer(&mut self, mut said: Said, answer: Answer) -> Said {
         loop {
             said = match (said, answer) {
-                (Said::Asks(after), Answer::Discard) => self.ask(Action::Discard(after, None)),
-                (Said::Asks(after), Answer::Save) => self.ask(Action::SaveGuard(after, None)),
-                (Said::Asks(after), Answer::Keep) => self.ask(Action::KeepEdits(after)),
-                (Said::AsksAboutKept(after), Answer::Discard) => {
-                    self.ask(Action::DiscardKept(after))
-                }
+                (Said::Asks(after), Discard) => self.ask(Action::Discard(after, None)),
+                (Said::Asks(after), Save) => self.ask(Action::SaveGuard(after, None)),
+                (Said::AsksAboutKept(after), Discard) => self.ask(Action::DiscardKept(after)),
                 (said, _) => return said,
             };
         }
@@ -480,6 +496,18 @@ impl Window {
         }
     }
 
+    #[track_caller]
+    fn delete(&mut self, request: DeleteRequest) -> DeleteReply {
+        self.inbox.try_iter().for_each(drop);
+        self.act(Action::FolderDelete(request));
+        let mut answers = self.inbox.try_iter();
+        let answer = answers.find_map(|event| match event {
+            Event::FolderDelete(_, reply) => Some(reply),
+            _ => None,
+        });
+        answer.expect("an answer")
+    }
+
     fn command(&mut self, command: Command) {
         self.act(Action::Command(command));
     }
@@ -487,6 +515,7 @@ impl Window {
 
 /// What the interface hears about a question.
 #[derive(Debug)]
+#[expect(dead_code, reason = "a test that fails prints them")]
 enum Said {
     /// About a tab with unsaved changes.
     Asks(After),
@@ -507,9 +536,8 @@ enum Said {
 enum Answer {
     Save,
     Discard,
-    Keep,
 }
-use Answer::Discard;
+use Answer::{Discard, Save};
 
 fn replace_all(from: &str, to: &str, operation: Operation) -> Action {
     Action::Search(SearchRequest {
@@ -765,7 +793,7 @@ impl Place {
     fn edited(&self, name: &str) -> Window {
         self.write(name, "file\n");
         let mut window = self.start(&[name]);
-        window.edit(name, "my ");
+        window.edit(name.rsplit('/').next().unwrap(), "my ");
         window.back_up();
         window
     }
@@ -1268,4 +1296,327 @@ fn a_window_follows_what_becomes_of_the_edits() {
             place.is_clean();
         }
     }
+}
+
+/// Two windows with changes of their own to the same file, the second with the newer
+/// ones.
+fn both_edited(place: &Place) -> (Window, Window) {
+    let first = place.edited("a.txt");
+    let mut second = first.beside(place, "a.txt");
+    second.edit("a.txt", "her ");
+    // The times of the backups tell which is newer.
+    thread::sleep(Duration::from_millis(5));
+    second.back_up();
+    (first, second)
+}
+
+/// C13: of two texts for one file the newer comes into the tab, and the older one
+/// into a session of its own. Each ends by itself.
+#[test]
+fn a_second_text_gets_its_own_session() {
+    for discards in [true, false] {
+        let place = Place::new();
+        let (first, second) = both_edited(&place);
+        first.kill();
+        second.kill();
+
+        let mut window = place.start(&["a.txt"]);
+        let apart = "Other unsaved edits to a.txt are in the session Recovered edits";
+        assert_eq!(window.notices, [apart]);
+        assert_eq!(window.message(), "Restored your unsaved edits to a.txt");
+        assert_eq!(window.text("a.txt"), "her file\n");
+        let session = window.session("Recovered edits");
+        window.act(Action::SelectSession(session));
+        assert_eq!(window.text("a.txt"), "my file\n");
+        let text = if discards {
+            window.close("a.txt", Discard).unwrap();
+            "file\n"
+        } else {
+            window.close("a.txt", Save).unwrap();
+            "my file\n"
+        };
+        window.back_up();
+        window.kill();
+        assert_eq!(place.read("a.txt"), text);
+        assert_eq!(place.start(&[]).left_of("Recovered edits"), [""; 0]);
+
+        let mut window = place.start(&["a.txt"]);
+        if !discards {
+            // The file has another text by now, so this starts a new session.
+            let told = window.notices.join("\n");
+            assert!(
+                told.starts_with("Unsaved edits to a.txt are in the session "),
+                "{told}"
+            );
+            return;
+        }
+        assert_eq!(window.text("a.txt"), "her file\n");
+        window.quit(&[("a.txt", Discard)]);
+        assert_eq!(place.after_start("a.txt"), saved("file\n"));
+        place.is_clean();
+    }
+}
+
+/// C15: the text in the working files is damaged. The tab shows its file and says so,
+/// and nothing is removed.
+#[test]
+fn damaged_edits_are_left_where_they_are() {
+    let place = Place::new();
+    place.edited("a.txt").kill();
+    let mut texts = Vec::new();
+    for instance in fs::read_dir(place.profile().join("instances")).unwrap() {
+        let Ok(folders) = fs::read_dir(instance.unwrap().path().join("work")) else {
+            continue;
+        };
+        texts.extend(folders.map(|folder| folder.unwrap().path().join("tree")));
+    }
+    texts.retain(|tree| tree.exists());
+    assert_eq!(texts.len(), 1);
+    fs::write(&texts[0], b"").unwrap();
+    for _ in 0..2 {
+        let mut window = place.start(&[]);
+        let session = window.with_kept("a.txt");
+        window.act(Action::SelectSession(session));
+        assert_eq!(window.text("a.txt"), "file\n");
+        assert_eq!(
+            window.message(),
+            "The unsaved edits to a.txt could not be read and were left in the profile"
+        );
+        window.kill();
+        assert!(texts[0].exists());
+    }
+}
+
+/// C16: a backup that fails is told once for each reason, and tried again.
+#[test]
+fn a_failing_backup_is_told_until_it_works() {
+    let place = Place::new();
+    place.write("a.txt", "file\n");
+    let mut window = place.start(&["a.txt"]);
+    let failure = "Unsaved edits are not backed up: No space left on device";
+    for point in [
+        IoPoint::BackupFiles,
+        IoPoint::BackupWrite,
+        IoPoint::BackupSync,
+    ] {
+        window.profile.fail(point);
+        window.act(Action::Insert("x".into()));
+        window.until("not told", |window| window.message() == failure);
+        window.local.publish();
+        let tab = window.tab("a.txt");
+        let tabs = window.local.tab.screen.tabs.clone();
+        let listed = tabs.iter().find(|listed| listed.id == tab).unwrap();
+        assert!(format!("{listed:?}").contains(failure), "{listed:?}");
+
+        // The same reason is no news.
+        window.local.tab.screen.message = "Something else".into();
+        for _ in 0..100 {
+            window.step();
+        }
+        assert_eq!(window.message(), "Something else");
+        window.local.tab.screen.message = failure.into();
+        window.profile.fail(None);
+        window.until("not backed up", |window| window.message() == READY);
+        window.back_up();
+    }
+    window.kill();
+    assert_eq!(place.after_start("a.txt"), unsaved("xxxfile\n"));
+}
+
+/// C17: what the user decides while a backup is under way comes after it.
+#[test]
+fn a_decision_comes_after_a_backup_that_is_under_way() {
+    for what in ["close", "save", "undo"] {
+        let place = Place::new();
+        place.write("a.txt", "file\n");
+        let mut window = place.start(&["a.txt"]);
+        window.profile.hold(IoPoint::BackupFiles);
+        window.edit("a.txt", "my ");
+        window.until("no backup", |window| window.profile.is_held());
+        match what {
+            "close" => window.close("a.txt", Discard).unwrap(),
+            "save" => {
+                window.profile.release();
+                assert_eq!(window.save(), SaveResult::Saved);
+            }
+            _ => window.command(Command::Undo),
+        }
+        window.profile.release();
+        window.back_up();
+        window.kill();
+        let text = if what == "save" {
+            "my file\n"
+        } else {
+            "file\n"
+        };
+        assert_eq!(place.after_start("a.txt"), saved(text), "{what}");
+        place.is_clean();
+    }
+}
+
+/// C21: nobody else can read what a crash has left.
+#[test]
+fn what_is_left_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let place = Place::new();
+    place.edited("a.txt").kill();
+    let mut folders = vec![place.profile()];
+    let mut files = 0;
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let entry = entry.unwrap();
+            let about = entry.metadata().unwrap();
+            let mode = about.permissions().mode() & 0o777;
+            let expected = if about.is_dir() { 0o700 } else { 0o600 };
+            assert_eq!(mode, expected, "{:?}", entry.path());
+            if about.is_dir() {
+                folders.push(entry.path());
+            }
+            files += 1;
+        }
+    }
+    assert!(files > 8);
+}
+
+/// C23: Find and Replace All see the text with the edits in tabs that nobody has
+/// shown yet, and Save All saves it.
+#[test]
+fn a_tab_that_was_not_shown_is_searched_and_saved_with_its_edits() {
+    let place = Place::new();
+    let mut window = place.edited("a.txt");
+    place.write("b.txt", "file\n");
+    window.local.open_and_switch(&place.path("b.txt")).unwrap();
+    window.edit("b.txt", "my ");
+    window.back_up();
+    window.kill();
+
+    let mut window = place.start(&["b.txt"]);
+    window.act(replace_all("my", "our", Operation::First));
+    window.until("not searched", |window| !window.local.search.busy());
+    assert_eq!(window.local.search.status.rows.count, 2);
+    window.act(replace_all("my", "our", Operation::ReplaceAll));
+    window.until("not replaced", |window| !window.local.search.busy());
+    for name in ["a.txt", "b.txt"] {
+        assert_eq!(window.text(name), "our file\n");
+        assert_eq!(place.read(name), "file\n");
+    }
+    window.back_up();
+    window.kill();
+
+    let mut window = place.start(&["b.txt"]);
+    window.act(Action::SaveAll);
+    window.until("not saved", |window| window.local.save_all.is_empty());
+    for name in ["a.txt", "b.txt"] {
+        assert_eq!(place.read(name), "our file\n");
+        assert!(!window.is_modified(name));
+    }
+    window.quit(&[]);
+    place.is_clean();
+}
+
+/// C23: a file with kept edits is one with unsaved edits for Delete.
+#[test]
+fn delete_asks_about_kept_edits() {
+    let place = Place::new();
+    fs::create_dir(place.path("folder")).unwrap();
+    place.edited("folder/a.txt").kill();
+    let mut window = place.start_with(Startup {
+        folder: Some(place.path("folder")),
+        ..Startup::default()
+    });
+    let mut request = crate::editor::shared::delete::tests::request(
+        &place.path("folder/a.txt"),
+        &place.path("folder"),
+        None,
+    );
+    let DeleteReply::Unsaved(files) = window.delete(request.clone()) else {
+        panic!("not asked");
+    };
+    assert_eq!(files.len(), 1);
+    request.confirmed = Some(files.into_iter().map(|file| file.path).collect());
+    let reply = window.delete(request);
+    assert!(!matches!(
+        reply,
+        DeleteReply::Unsaved(_) | DeleteReply::Refused(_)
+    ));
+}
+
+/// C24: the same command as before the crash shows the session of before.
+#[test]
+fn the_same_command_shows_the_session_with_the_edits() {
+    let place = Place::new();
+    fs::create_dir(place.path("folder")).unwrap();
+    place.write("a.txt", "file\n");
+    place.write("b.txt", "file\n");
+    place.write("folder/a.txt", "file\n");
+    let start = |names: &[&str]| match names {
+        ["folder"] => place.start_with(Startup {
+            folder: Some(place.path("folder")),
+            ..Startup::default()
+        }),
+        names => place.start(names),
+    };
+    for (names, labels) in [
+        (&["a.txt"][..], &["a.txt"][..]),
+        (&["a.txt", "b.txt"], &["a.txt", "b.txt"]),
+        (&["folder"], &["a.txt"]),
+    ] {
+        let mut window = start(names);
+        let session = window.local.session_scope();
+        if names == ["folder"] {
+            window
+                .local
+                .open_and_switch(&place.path("folder/a.txt"))
+                .unwrap();
+        }
+        window.edit("a.txt", "my ");
+        window.back_up();
+        window.kill();
+
+        let mut window = start(names);
+        assert_eq!(window.local.session_scope(), session, "{names:?}");
+        assert_eq!(window.labels(), labels);
+        assert_eq!(window.local.tab.screen.tab, Some(window.tab("a.txt")));
+        assert_eq!(window.text("a.txt"), "my file\n");
+        assert_eq!(window.notices, [""; 0]);
+        window.close("a.txt", Discard).unwrap();
+        window.quit(&[]);
+
+        // Without edits it is a new one.
+        let window = start(names);
+        assert_ne!(window.local.session_scope(), session, "{names:?}");
+        assert_eq!(window.notices, [""; 0]);
+        window.quit(&[]);
+    }
+}
+
+/// C24: what the user wants beside the file needs a new session, which says where the
+/// edits are.
+#[test]
+fn another_start_says_where_the_edits_are() {
+    let place = Place::new();
+    let mut window = place.edited("a.txt");
+    let session = window.local.session_scope();
+    window.act(Action::RenameSession(session.unwrap(), None, "docs".into()));
+    window.kill();
+    let (source, _writer) = std::io::pipe().unwrap();
+    let mut window = place.start_with(Startup {
+        paths: vec!["a.txt".into()],
+        source: Some(crate::stream::Source::Stdin(fs::File::from(
+            std::os::fd::OwnedFd::from(source),
+        ))),
+        ..Startup::default()
+    });
+    assert_ne!(window.local.session_scope(), session);
+    let told = "Restored your unsaved edits to a.txt in the session docs";
+    assert_eq!(window.notices, [told]);
+    assert_eq!(window.text("a.txt"), "file\n");
+    window.kill();
+
+    place.write("a.txt", "other\n");
+    let mut window = place.start(&["a.txt"]);
+    assert_ne!(window.local.session_scope(), session);
+    let told = "Unsaved edits to a.txt are in the session docs";
+    assert_eq!(window.notices, [told]);
+    assert_eq!(window.text("a.txt"), "other\n");
 }
