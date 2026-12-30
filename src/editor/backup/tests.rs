@@ -44,6 +44,8 @@ struct DiskState {
     /// How often that point works before.
     passes: usize,
     holds: Option<IoPoint>,
+    /// ede is killed there: nothing is done any more, from this point on.
+    dies: Option<IoPoint>,
     /// Somebody waits there.
     is_held: bool,
     /// The window was killed.
@@ -86,6 +88,7 @@ impl FaultInjector for Disk {
             state = self.changed.wait(state).unwrap();
         }
         state.is_held = false;
+        state.is_dead |= state.dies == Some(point);
         let is_over = state.passes == 0;
         if state.fails == Some(point) && !is_over {
             state.passes -= 1;
@@ -1070,6 +1073,35 @@ fn edits_discarded_with_their_session_stay_away() {
         window.kill();
         assert_eq!(place.after_start("a.txt"), saved("file\n"));
         place.is_clean();
+    }
+}
+
+/// C4: a crash between the list, which says what was discarded, and the change of the
+/// saved tab, which still names it.
+#[test]
+fn discarded_edits_stay_away_when_their_row_does_not_know() {
+    let close_tab = |window: &mut Window| {
+        window.close("a.txt", Discard).unwrap_err();
+    };
+    let close_session = |window: &mut Window| {
+        let session = window.local.session_scope().unwrap();
+        let said = window.close_session(session, &[("a.txt", Discard)]);
+        assert!(!matches!(said, Said::Closed(_)), "{said:?}");
+    };
+    let closes: [&dyn Fn(&mut Window); 2] = [&close_tab, &close_session];
+    for edited in EDITED {
+        for close in closes {
+            let place = Place::new();
+            let mut window = edited(&place, "a.txt");
+            window
+                .profile
+                .set(|state| state.dies = Some(IoPoint::JournalWrite));
+            close(&mut window);
+            assert!(window.profile.state.lock().unwrap().is_dead);
+            window.kill();
+            assert_eq!(place.after_start("a.txt"), saved("file\n"));
+            place.is_clean();
+        }
     }
 }
 
