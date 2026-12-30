@@ -1,17 +1,20 @@
-//! Edits to files on servers that are kept when ede is quit (see
-//! [`Kept`]).
+//! Edits that were not saved when ede ended (see [`Kept`]).
 //!
-//! Their texts are prepared on a worker, outside of the registry lock, as those
-//! of scratches are. [`TabChange::Keep`](super::TabChange::Keep) puts them on
-//! the tab's row, which has the two or three files from then on, and
+//! The texts of those that are kept at Quit are prepared on a worker, outside of
+//! the registry lock, as those of scratches are.
+//! [`TabChange::Keep`](super::TabChange::Keep) puts them on the tab's row, which has
+//! the two or three files from then on, and
 //! [`TabChange::EndKept`](super::TabChange::EndKept) takes them off.
 
-use super::{ObjectWriter, Records, Registry, ScratchCheckpoint, Tab, TabAuthority, invalid, tabs};
+use super::{
+    ObjectWriter, Records, Registry, ScratchCheckpoint, Tab, TabAuthority, instance_directory,
+    invalid, maintenance, tabs,
+};
 use crate::{
     document::{Cancellation, KeptEdits, KeptTexts, Noted, StoredText},
     recovery::{
         Id,
-        catalog::{Kept, Stored, TabKind},
+        catalog::{Kept, KeptIn, Stored, TabKind},
         private_open,
     },
 };
@@ -36,9 +39,13 @@ pub(crate) struct PinnedKept {
 pub(crate) type KeptId = Id;
 
 impl Kept {
-    /// Every checkpoint gets a new object, so its text tells them apart.
+    /// Every checkpoint gets a new object, so its text tells them apart. Edits that
+    /// were left behind have a number of their own.
     pub(crate) fn id(&self) -> KeptId {
-        self.text.object
+        match &self.texts {
+            KeptIn::Stored { text, .. } => text.object,
+            KeptIn::Left(left) => left.id,
+        }
     }
 }
 
@@ -93,13 +100,20 @@ impl Registry {
                 check: text.check,
             })
         };
-        let texts = (|| {
-            Ok(KeptTexts::Stored(
-                open(kept.base)?,
-                open(kept.text)?,
-                kept.cut.map(open).transpose()?,
-            ))
-        })();
+        let texts = match &kept.texts {
+            KeptIn::Stored { base, text, cut } => (|| {
+                Ok(KeptTexts::Stored(
+                    open(*base)?,
+                    open(*text)?,
+                    cut.map(open).transpose()?,
+                ))
+            })(),
+            KeptIn::Left(left) => {
+                let instances = self.options.root.join("instances");
+                let work = maintenance::work_folder(&instance_directory(&instances, left.instance));
+                left.texts.open(&work).map(KeptTexts::Left)
+            }
+        };
         Ok(PinnedKept { kept, texts })
     }
 
@@ -154,9 +168,11 @@ impl Registry {
             return Err(error);
         }
         *kept = Some(Box::new(Kept {
-            base: stored[0],
-            text: stored[1],
-            cut: stored.get(2).copied(),
+            texts: KeptIn::Stored {
+                base: stored[0],
+                text: stored[1],
+                cut: stored.get(2).copied(),
+            },
             format,
             noted,
         }));
@@ -335,9 +351,11 @@ mod tests {
                         path: FILE.into(),
                         diagnostic: String::new(),
                         kept: Some(Box::new(Kept {
-                            base: stored(10, 0),
-                            text: stored(11, 5),
-                            cut,
+                            texts: KeptIn::Stored {
+                                base: stored(10, 0),
+                                text: stored(11, 5),
+                                cut,
+                            },
                             format: Format {
                                 bom,
                                 ..Format::default()
@@ -399,7 +417,7 @@ mod tests {
         assert_eq!(work.stored(), ["base", "cut", "text"]);
         assert_eq!(work.tab.membership, membership);
         assert_eq!(first.noted, noted());
-        for text in first.texts() {
+        for text in first.stored() {
             let path = work.options.object_path(text.creator, text.object);
             let mode = fs::metadata(path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
@@ -426,7 +444,7 @@ mod tests {
             .keep(edits("base", "more", None), Some(first.id()))
             .unwrap();
         assert_ne!(second.id(), first.id());
-        assert_eq!(second.cut, None);
+        assert_eq!(second.stored().count(), 2);
         assert_eq!(work.stored(), ["base", "more"]);
 
         // Those that ended already do not take the newer ones along.
@@ -585,9 +603,8 @@ mod tests {
     fn a_missing_text_is_noticed() {
         let mut work = Work::new();
         let kept = work.keep(edits("base", "text", None), None).unwrap();
-        let path = work
-            .options
-            .object_path(kept.base.creator, kept.base.object);
+        let base = kept.stored().next().unwrap();
+        let path = work.options.object_path(base.creator, base.object);
         fs::remove_file(path).unwrap();
         let pinned = work.registry.pin_kept(work.at()).unwrap();
         assert_eq!(pinned.kept, kept);

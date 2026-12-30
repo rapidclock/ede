@@ -310,6 +310,16 @@ pub enum IoPoint {
     Cleanup,
     /// Observe atomic edit publication before acknowledgement; errors are ignored.
     EditCommitted,
+    /// Wait for the disk to have the working files of a backup of unsaved edits.
+    BackupFiles,
+    /// Write in the list of the backups; an error comes after a part of it.
+    BackupWrite,
+    /// Wait for the disk to have what was written in the list.
+    BackupSync,
+    /// Wait for the disk to have the name of a new list.
+    BackupNames,
+    /// Remove the list.
+    BackupRemoval,
     /// Tests only: install a finished capture as a document, before its
     /// buffer permit is acquired.
     #[cfg(test)]

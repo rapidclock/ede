@@ -5,7 +5,7 @@
 //! the file as it was read last can be read from them by another ede as well, when
 //! it knows where in them they are. [`Document::back_up`] says that, as a
 //! [`LeftTexts`] for the list of the unsaved edits that are backed up (see
-//! [`crate::recovery::backup`]), and [`LeftTexts::open`] reads it again.
+//! [`crate::recovery::catalog::backup`]), and [`LeftTexts::open`] reads it again.
 //!
 //! Nothing here waits for the disk. Whoever writes the list does that first.
 
@@ -222,7 +222,7 @@ impl Document {
 }
 
 /// The working files that the disk must have before an entry names them.
-pub(crate) const LEFT_FILES: [&str; 3] = [TEXT, LINES, TREE];
+pub(super) const LEFT_FILES: [&str; 3] = [TEXT, LINES, TREE];
 
 /// What the names of folders with working files start with.
 pub(super) const FOLDER: &str = "ede-";
@@ -690,8 +690,7 @@ mod tests {
             let folder = third.texts.folder.clone();
             drop(document);
             work.becomes(&[&folder]);
-            third.folder.stay();
-            drop(third.folder);
+            std::mem::forget(third.folder);
             assert_eq!(work.left(), [folder]);
             assert_eq!(work.read(&third.texts).0, TEXTS[3]);
         }
@@ -974,7 +973,7 @@ mod tests {
                 let mut document = work.open(original);
                 insert(&mut document, 0, "new ");
                 let backup = back_up(&mut document);
-                backup.folder.stay();
+                std::mem::forget(backup.folder.clone());
                 let format = document.current.format;
                 drop(document);
                 change(&work.file());

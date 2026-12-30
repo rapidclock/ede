@@ -1,6 +1,9 @@
 //! The folder of one generation of working files.
 
+use super::{left::LEFT_FILES, platform};
 use std::{
+    fs::File,
+    io,
     path::Path,
     sync::{
         Arc,
@@ -13,14 +16,11 @@ use tempfile::TempDir;
 ///
 /// The document that works in it needs it, and so does the list of the unsaved
 /// edits that are backed up, as long as an entry of it names this folder (see
-/// [`crate::recovery::backup`]). Nothing in a folder that both have is
+/// [`crate::recovery::catalog::backup`]). Nothing in a folder that both have is
 /// removed, renamed or shortened.
 #[derive(Debug)]
 pub(crate) struct Folder {
-    /// `None` only while it is dropped.
-    directory: Option<TempDir>,
-    /// It outlives ede, for whoever reads the list.
-    stays: AtomicBool,
+    directory: TempDir,
     doubt: Doubt,
     /// The disk has the names of the files and of the folder.
     is_named: AtomicBool,
@@ -46,22 +46,34 @@ impl Doubt {
 }
 
 impl Folder {
-    pub(super) fn new(directory: TempDir) -> Self {
+    pub(crate) fn new(directory: TempDir) -> Self {
         Self {
-            directory: Some(directory),
-            stays: AtomicBool::new(false),
+            directory,
             doubt: Doubt::default(),
             is_named: AtomicBool::new(false),
         }
     }
 
     pub(crate) fn path(&self) -> &Path {
-        self.directory.as_ref().expect("a living folder").path()
+        self.directory.path()
     }
 
-    /// Leave the folder on the disk when this ede ends.
-    pub(crate) fn stay(&self) {
-        self.stays.store(true, Ordering::Release);
+    /// Wait until the disk has the files that a backup needs, and their names.
+    /// Answers whether it can still lack the name of the folder, which is so
+    /// before [`Self::set_named`].
+    pub(crate) fn sync(&self) -> io::Result<bool> {
+        for name in LEFT_FILES {
+            let file = File::open(self.path().join(name))?;
+            self.doubt.note(platform::pass_to_disk(&file))?;
+        }
+        if self.doubt.is_there() {
+            return Err(io::Error::other("The disk did not take a working file"));
+        }
+        let is_new = !self.is_named();
+        if is_new {
+            platform::pass_to_disk(&File::open(self.path())?)?;
+        }
+        Ok(is_new)
     }
 
     /// Whether the disk may lack something of these files.
@@ -77,15 +89,5 @@ impl Folder {
 
     pub(crate) fn set_named(&self) {
         self.is_named.store(true, Ordering::Release);
-    }
-}
-
-impl Drop for Folder {
-    fn drop(&mut self) {
-        if self.stays.load(Ordering::Acquire)
-            && let Some(directory) = self.directory.take()
-        {
-            let _ = directory.keep();
-        }
     }
 }

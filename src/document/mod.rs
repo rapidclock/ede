@@ -35,7 +35,7 @@ pub(crate) use folder::Folder;
 pub use kept::{Found, KeptEdits, Noted, OpenKept, Restored, Warning};
 pub(crate) use kept::{KeptTexts, StoredText, There};
 pub use left::{Backup, Unsaved};
-pub(crate) use left::{LEFT_FILES, LeftText, LeftTexts, OpenLeft};
+pub(crate) use left::{LeftText, LeftTexts, OpenLeft};
 #[doc(hidden)]
 pub use live::CaptureAdoption;
 pub(crate) use live::{Capture, CaptureFactory, StoredCopy};

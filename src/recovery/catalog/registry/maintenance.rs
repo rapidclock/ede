@@ -21,7 +21,7 @@ use std::{
 /// The recovery-store objects a row keeps alive: a scratch's text, a remote
 /// tab's cached body, or the texts of kept edits.
 pub(super) fn objects_of(tab: &Tab) -> impl Iterator<Item = (Id, Id)> {
-    let kept = tab.kind.kept().into_iter().flat_map(Kept::texts);
+    let kept = tab.kind.kept().into_iter().flat_map(Kept::stored);
     let kept = kept.map(|text| (text.creator, text.object));
     let one = match &tab.kind {
         TabKind::Scratch {

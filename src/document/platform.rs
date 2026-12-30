@@ -92,6 +92,16 @@ impl Unsynced {
     }
 }
 
+/// Give what was written to `file` to the disk, and wait for that. On macOS the
+/// disk can still have it in its cache, which [`File::sync_all`] on any file
+/// empties. That takes long, so many files need it once.
+pub(super) fn pass_to_disk(file: &File) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    return Ok(nix::unistd::fsync(file)?);
+    #[cfg(not(target_os = "macos"))]
+    file.sync_data()
+}
+
 /// Copy a captured immutable prefix without holding an owner or shared cache
 /// lock, and tell what of it the disk may not have yet.
 pub(super) fn copy_prefix(

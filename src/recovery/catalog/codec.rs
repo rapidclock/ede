@@ -5,11 +5,11 @@
 //! [`journal`].
 
 use super::{
-    Binding, Folder, FolderPanel, Group, Kept, NamedVersion, Placement, Receipt, Record,
-    RemoteCache, RemoteDetails, RemoteRow, SavedView, Session, Stored, StreamSource, Tab, TabKind,
-    journal,
+    Binding, Folder, FolderPanel, Group, Kept, KeptIn, Left, NamedVersion, Placement, Receipt,
+    Record, RemoteCache, RemoteDetails, RemoteRow, SavedView, Session, Stored, StreamSource, Tab,
+    TabKind, journal,
 };
-use crate::document::{Format, Newline, Noted};
+use crate::document::{Format, LeftText, LeftTexts, Newline, Noted};
 use crate::recovery::{Id, View, invalid};
 use crate::ssh::address::{Kind, Server};
 use std::{
@@ -200,14 +200,7 @@ pub(super) fn write_record(output: &mut impl Write, record: Record) -> io::Resul
                 }
             }
             if let Some(server) = session.server {
-                bytes.string(server.name)?;
-                bytes.string(server.user.unwrap_or_default())?;
-                bytes.word(server.port.unwrap_or(0).into());
-                bytes.byte(match server.kind {
-                    Kind::Target => 1,
-                    Kind::Host => 2,
-                    Kind::Other => 3,
-                });
+                bytes.server(server)?;
             }
         }
         Record::Tab(tab) => {
@@ -354,19 +347,30 @@ fn decode_tab(data: &mut &[u8], placement: Placement) -> io::Result<Tab> {
             path: data.path()?,
             diagnostic: data.string()?,
             kept: Some(Box::new(Kept {
-                base: data.stored()?,
-                text: data.stored()?,
-                cut: data.optional(Decoder::stored)?,
-                format: data.format()?,
-                noted: Noted {
-                    resolved: data.path()?,
-                    moved: data.flag()?,
-                    len: data.word()?,
-                    modified: data.word()?.cast_signed(),
-                    mode: data.number()?,
-                    owner: (data.number()?, data.number()?),
-                    here: None,
+                texts: KeptIn::Stored {
+                    base: data.stored()?,
+                    text: data.stored()?,
+                    cut: data.optional(Decoder::stored)?,
                 },
+                format: data.format()?,
+                noted: data.noted()?,
+            })),
+        },
+        6 => TabKind::Named {
+            path: data.path()?,
+            diagnostic: data.string()?,
+            kept: Some(Box::new({
+                let left = Left {
+                    id: data.id()?,
+                    instance: data.id()?,
+                    texts: data.left()?,
+                    time: data.word()?,
+                };
+                Kept {
+                    format: left.texts.format,
+                    texts: KeptIn::Left(left),
+                    noted: data.noted_with_version()?,
+                }
             })),
         },
         2 => TabKind::Scratch {
@@ -430,26 +434,27 @@ fn read_u32(reader: &mut impl Read) -> io::Result<u32> {
     Ok(u32::from_le_bytes(value))
 }
 
-struct Encoder(Vec<u8>);
+#[derive(Default)]
+pub(super) struct Encoder(pub(super) Vec<u8>);
 
 impl Encoder {
-    fn byte(&mut self, value: u8) {
+    pub(super) fn byte(&mut self, value: u8) {
         self.0.push(value);
     }
 
-    fn flag(&mut self, value: bool) {
+    pub(super) fn flag(&mut self, value: bool) {
         self.byte(u8::from(value));
     }
 
-    fn word(&mut self, value: u64) {
+    pub(super) fn word(&mut self, value: u64) {
         self.0.extend_from_slice(&value.to_le_bytes());
     }
 
-    fn id(&mut self, value: Id) {
+    pub(super) fn id(&mut self, value: Id) {
         self.0.extend_from_slice(&value.0.to_le_bytes());
     }
 
-    fn bytes(&mut self, value: &[u8]) -> io::Result<()> {
+    pub(super) fn bytes(&mut self, value: &[u8]) -> io::Result<()> {
         if value.len() > MAX_RECORD_BYTES {
             return Err(invalid("Session metadata field exceeds storage limit"));
         }
@@ -459,11 +464,11 @@ impl Encoder {
         Ok(())
     }
 
-    fn string(&mut self, value: String) -> io::Result<()> {
+    pub(super) fn string(&mut self, value: String) -> io::Result<()> {
         self.bytes(value.as_bytes())
     }
 
-    fn optional<T>(
+    pub(super) fn optional<T>(
         &mut self,
         value: Option<T>,
         write: impl FnOnce(&mut Self, T) -> io::Result<()>,
@@ -491,6 +496,78 @@ impl Encoder {
         self.number(text.check);
     }
 
+    pub(super) fn server(&mut self, server: Server) -> io::Result<()> {
+        self.string(server.name)?;
+        self.string(server.user.unwrap_or_default())?;
+        self.word(server.port.unwrap_or(0).into());
+        self.byte(match server.kind {
+            Kind::Target => 1,
+            Kind::Host => 2,
+            Kind::Other => 3,
+        });
+        Ok(())
+    }
+
+    pub(super) fn ids(&mut self, ids: &[Id]) {
+        self.number(ids.len() as u32);
+        for id in ids {
+            self.id(*id);
+        }
+    }
+
+    fn noted(&mut self, noted: &Noted) -> io::Result<()> {
+        self.bytes(noted.resolved.as_os_str().as_bytes())?;
+        self.flag(noted.moved);
+        self.word(noted.len);
+        self.word(noted.modified.cast_unsigned());
+        self.number(noted.mode);
+        self.number(noted.owner.0);
+        self.number(noted.owner.1);
+        Ok(())
+    }
+
+    pub(super) fn noted_with_version(&mut self, noted: &Noted) -> io::Result<()> {
+        self.noted(noted)?;
+        self.optional(noted.here, |bytes, version| {
+            bytes.version(version);
+            Ok(())
+        })
+    }
+
+    fn version(&mut self, version: NamedVersion) {
+        self.word(version.device);
+        self.word(version.inode);
+        self.word(version.len);
+        for time in [version.modified, version.changed] {
+            self.word(time.0 as u64);
+            self.word(u64::from(time.1));
+        }
+    }
+
+    pub(super) fn left(&mut self, texts: &LeftTexts) -> io::Result<()> {
+        self.bytes(texts.folder.as_bytes())?;
+        for count in [texts.bytes, texts.lines, texts.pages] {
+            self.word(count);
+        }
+        self.number(texts.page_bytes.0);
+        self.number(texts.page_bytes.1);
+        self.left_text(texts.base);
+        self.left_text(texts.text);
+        self.optional(texts.cut, |bytes, cut| {
+            bytes.left_text(cut);
+            Ok(())
+        })?;
+        self.format(texts.format);
+        Ok(())
+    }
+
+    fn left_text(&mut self, text: LeftText) {
+        self.word(text.page);
+        self.number(text.height.into());
+        self.word(text.bytes);
+        self.word(text.lines);
+    }
+
     /// Every field of a tab record after its kind and placement.
     fn tab(&mut self, tab: Tab) -> io::Result<()> {
         self.id(tab.id);
@@ -503,27 +580,35 @@ impl Encoder {
                 diagnostic,
                 kept,
             } => {
-                // Kind 5 came with 0.5.0. Only a session on a server has it,
-                // and older versions refuse a catalog with one of those.
-                self.byte(if kept.is_some() { 5 } else { 1 });
+                // Kinds 5 and 6 came with 0.5.0. Older versions refuse a catalog
+                // with one of those.
+                self.byte(match kept.as_deref().map(|kept| &kept.texts) {
+                    None => 1,
+                    Some(KeptIn::Stored { .. }) => 5,
+                    Some(KeptIn::Left(_)) => 6,
+                });
                 self.bytes(path.as_os_str().as_bytes())?;
                 self.string(diagnostic)?;
                 if let Some(kept) = kept {
-                    self.stored(kept.base);
-                    self.stored(kept.text);
-                    self.optional(kept.cut, |bytes, cut| {
-                        bytes.stored(cut);
-                        Ok(())
-                    })?;
-                    self.format(kept.format);
-                    let noted = kept.noted;
-                    self.bytes(noted.resolved.as_os_str().as_bytes())?;
-                    self.flag(noted.moved);
-                    self.word(noted.len);
-                    self.word(noted.modified.cast_unsigned());
-                    self.number(noted.mode);
-                    self.number(noted.owner.0);
-                    self.number(noted.owner.1);
+                    match kept.texts {
+                        KeptIn::Stored { base, text, cut } => {
+                            self.stored(base);
+                            self.stored(text);
+                            self.optional(cut, |bytes, cut| {
+                                bytes.stored(cut);
+                                Ok(())
+                            })?;
+                            self.format(kept.format);
+                            self.noted(&kept.noted)?;
+                        }
+                        KeptIn::Left(left) => {
+                            self.id(left.id);
+                            self.id(left.instance);
+                            self.left(&left.texts)?;
+                            self.word(left.time);
+                            self.noted_with_version(&kept.noted)?;
+                        }
+                    }
                 }
             }
             TabKind::Scratch {
@@ -589,7 +674,7 @@ impl Encoder {
         Ok(())
     }
 
-    fn view(&mut self, saved: SavedView) -> io::Result<()> {
+    pub(super) fn view(&mut self, saved: SavedView) -> io::Result<()> {
         match saved.binding {
             Binding::Scratch(content) => {
                 self.byte(1);
@@ -597,13 +682,7 @@ impl Encoder {
             }
             Binding::Named(version) => {
                 self.byte(2);
-                self.word(version.device);
-                self.word(version.inode);
-                self.word(version.len);
-                for time in [version.modified, version.changed] {
-                    self.word(time.0 as u64);
-                    self.word(u64::from(time.1));
-                }
+                self.version(version);
             }
         }
         let View {
@@ -625,7 +704,7 @@ impl Encoder {
 }
 
 /// Read the fields of a session record that are about its server.
-fn decode_server(data: &mut &[u8]) -> io::Result<Server> {
+pub(super) fn decode_server(data: &mut &[u8]) -> io::Result<Server> {
     Ok(Server {
         name: data.string()?,
         user: Some(data.string()?).filter(|user| !user.is_empty()),
@@ -673,7 +752,7 @@ fn decode_panel(data: &mut &[u8]) -> io::Result<FolderPanel> {
 }
 
 /// A decoder consumes a single bounded record and never reads into the next record.
-trait Decoder {
+pub(super) trait Decoder {
     fn byte(&mut self) -> io::Result<u8>;
     fn word(&mut self) -> io::Result<u64>;
     fn optional_id(&mut self) -> io::Result<Option<Id>>;
@@ -690,6 +769,10 @@ trait Decoder {
     fn id(&mut self) -> io::Result<Id> {
         self.optional_id()?
             .ok_or_else(|| invalid("Missing session metadata identity"))
+    }
+
+    fn ids(&mut self) -> io::Result<Vec<Id>> {
+        (0..self.number()?).map(|_| self.id()).collect()
     }
 
     fn string(&mut self) -> io::Result<String> {
@@ -730,6 +813,63 @@ trait Decoder {
         })
     }
 
+    fn noted(&mut self) -> io::Result<Noted> {
+        Ok(Noted {
+            resolved: self.path()?,
+            moved: self.flag()?,
+            len: self.word()?,
+            modified: self.word()?.cast_signed(),
+            mode: self.number()?,
+            owner: (self.number()?, self.number()?),
+            here: None,
+        })
+    }
+
+    fn noted_with_version(&mut self) -> io::Result<Noted> {
+        let noted = self.noted()?;
+        let here = self.optional(Self::version)?;
+        Ok(Noted { here, ..noted })
+    }
+
+    fn version(&mut self) -> io::Result<NamedVersion> {
+        Ok(NamedVersion {
+            device: self.word()?,
+            inode: self.word()?,
+            len: self.word()?,
+            modified: self.timestamp()?,
+            changed: self.timestamp()?,
+        })
+    }
+
+    fn left(&mut self) -> io::Result<LeftTexts> {
+        let texts = LeftTexts {
+            folder: self.string()?,
+            bytes: self.word()?,
+            lines: self.word()?,
+            pages: self.word()?,
+            page_bytes: (self.number()?, self.number()?),
+            base: self.left_text()?,
+            text: self.left_text()?,
+            cut: self.optional(Self::left_text)?,
+            format: self.format()?,
+        };
+        if texts.has_plain_name() {
+            Ok(texts)
+        } else {
+            Err(invalid("Invalid name of a folder with working files"))
+        }
+    }
+
+    fn left_text(&mut self) -> io::Result<LeftText> {
+        Ok(LeftText {
+            page: self.word()?,
+            height: u16::try_from(self.number()?)
+                .map_err(|_| invalid("Invalid height of a text"))?,
+            bytes: self.word()?,
+            lines: self.word()?,
+        })
+    }
+
     fn optional<T>(
         &mut self,
         read: impl FnOnce(&mut Self) -> io::Result<T>,
@@ -756,13 +896,7 @@ trait Decoder {
     {
         let binding = match self.byte()? {
             1 => Binding::Scratch(self.word()?),
-            2 => Binding::Named(NamedVersion {
-                device: self.word()?,
-                inode: self.word()?,
-                len: self.word()?,
-                modified: self.timestamp()?,
-                changed: self.timestamp()?,
-            }),
+            2 => Binding::Named(self.version()?),
             _ => return Err(invalid("Unknown saved view binding")),
         };
         Ok(SavedView {
