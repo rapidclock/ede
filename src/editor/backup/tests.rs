@@ -41,11 +41,15 @@ struct Disk {
 #[derive(Debug, Default)]
 struct DiskState {
     fails: Option<IoPoint>,
+    /// How often that point works before.
+    passes: usize,
     holds: Option<IoPoint>,
     /// Somebody waits there.
     is_held: bool,
     /// The window was killed.
     is_dead: bool,
+    /// What was done, one thing after the other.
+    done: Vec<IoPoint>,
 }
 
 impl Disk {
@@ -76,12 +80,17 @@ impl Disk {
 impl FaultInjector for Disk {
     fn check(&self, point: IoPoint) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
+        state.done.push(point);
         while state.holds == Some(point) && !state.is_dead {
             state.is_held = true;
             state = self.changed.wait(state).unwrap();
         }
         state.is_held = false;
-        match state.is_dead || state.fails == Some(point) {
+        let is_over = state.passes == 0;
+        if state.fails == Some(point) && !is_over {
+            state.passes -= 1;
+        }
+        match state.is_dead || state.fails == Some(point) && is_over {
             true => Err(io::Error::other("No space left on device")),
             false => Ok(()),
         }
@@ -636,6 +645,60 @@ fn edits_by_replace_all_are_back_in_every_tab() {
     }
 }
 
+/// C18, C19: the backup of very many tabs holds nobody up, neither the user nor a
+/// save, and the start after a crash does not either.
+#[test]
+fn very_many_tabs_are_backed_up_and_back() {
+    const TABS: usize = 2_000;
+    let place = Place::new();
+    let names: Vec<_> = (0..TABS).map(|number| format!("{number}.txt")).collect();
+    for name in &names {
+        place.write(name, "word\n");
+    }
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    let mut window = place.start_with(Startup {
+        paths: names.iter().map(PathBuf::from).collect(),
+        ..Startup::default()
+    });
+    for operation in [Operation::First, Operation::ReplaceAll] {
+        window.act(replace_all("word", "text", operation));
+        while window.local.search.busy() {
+            window.step_unheard();
+        }
+    }
+    // All of them together, which is more than ever comes.
+    let rows = window.local.backups.rows.values_mut();
+    rows.for_each(|backed| backed.state = State::Unknown);
+    window.local.backups.hurry();
+    let (started, mut longest) = (Instant::now(), Duration::ZERO);
+    let mut saved = None;
+    let mut is_saving = false;
+    while !window.local.backups.is_settled() {
+        let step = Instant::now();
+        if !is_saving {
+            window.act(Action::Save(None));
+            is_saving = true;
+        }
+        window.step_unheard();
+        longest = longest.max(step.elapsed());
+        for event in window.inbox.try_iter() {
+            if let Event::Saved(_, result, _) = event {
+                assert_eq!(result, SaveResult::Saved);
+                saved = Some(started.elapsed());
+            }
+        }
+    }
+    let backed_up = started.elapsed();
+    window.kill();
+    let started = Instant::now();
+    let mut window = place.start(&[]);
+    let is_back = started.elapsed();
+    eprintln!("{backed_up:?}, a step {longest:?}, the save {saved:?}, start {is_back:?}");
+    let told = window.message();
+    assert!(told.contains("and 1998 other files"), "{told}");
+    assert_eq!(window.text("1999.txt"), "text\n");
+}
+
 /// How the file is after the crash, and what the tab says then.
 #[derive(Clone, Copy, Debug)]
 enum Since {
@@ -932,6 +995,36 @@ fn a_quit_that_was_given_up_ends_nothing() {
         window.kill();
         assert_eq!(place.after_start("a.txt"), unsaved("my file\n"));
     }
+}
+
+/// C4: the profile can not be written any more at the end of Quit. What was discarded
+/// goes at the next start.
+#[test]
+fn a_quit_without_its_rows_is_completed_at_the_next_start() {
+    let mut was_left = false;
+    for passes in 0..6 {
+        let place = Place::new();
+        let mut window = place.edited_again("a.txt");
+        window.profile.set(|state| {
+            (state.fails, state.passes) = (Some(IoPoint::JournalWrite), passes);
+        });
+        let said = window.ask(Action::Guard(After::Quit));
+        window.answer(said, Discard);
+        match window.ask(Action::FinishQuit) {
+            Said::Ready => window.local.close(),
+            said => {
+                assert!(matches!(said, Said::Fails(_)), "{said:?}");
+                window.kill();
+                assert_eq!(place.after_start("a.txt"), unsaved("my file\n"));
+                continue;
+            }
+        }
+        // The folder is that of the kept edits, which the row still has.
+        was_left |= place.left() == (1, 1);
+        assert_eq!(place.after_start("a.txt"), saved("file\n"), "{passes}");
+        place.is_clean();
+    }
+    assert!(was_left);
 }
 
 /// C5: Quit fails at its last step and the user goes on.
@@ -1389,6 +1482,42 @@ fn damaged_edits_are_left_where_they_are() {
     }
 }
 
+/// C9: the disk has the working files before the note about them, and the note before
+/// anybody counts on it. An end is written before the row changes, and a new list has
+/// its name only when all is in it.
+#[test]
+fn the_disk_gets_everything_in_its_order() {
+    let place = Place::new();
+    place.write("a.txt", "file\n");
+    let mut window = place.start(&["a.txt"]);
+    let done = |window: &Window| {
+        window
+            .profile
+            .set(|state| state.done.retain(|point| format!("{point:?}").starts_with(['B', 'J'])));
+        std::mem::take(&mut window.profile.state.lock().unwrap().done)
+    };
+    done(&window);
+    window.edit("a.txt", "my ");
+    window.back_up();
+    let new = [
+        IoPoint::BackupFiles,
+        IoPoint::BackupWrite,
+        IoPoint::BackupSync,
+        IoPoint::BackupNames,
+    ];
+    let first = done(&window);
+    assert!(first.ends_with(&new), "{first:?}");
+    window.edit("a.txt", "own ");
+    window.back_up();
+    assert_eq!(done(&window), new[..3]);
+
+    window.close("a.txt", Discard).unwrap();
+    let closed = done(&window);
+    let at = |point| closed.iter().position(|done| *done == point);
+    let (ended, row) = (at(IoPoint::BackupSync), at(IoPoint::JournalWrite));
+    assert!(ended.is_some() && ended < row, "{closed:?}");
+}
+
 /// C16: a backup that fails is told once for each reason, and tried again.
 #[test]
 fn a_failing_backup_is_told_until_it_works() {
@@ -1626,10 +1755,20 @@ fn another_start_says_where_the_edits_are() {
 impl Place {
     /// The editor as the program has it, whose backups do not come during a test.
     fn editor(&self, startup: Startup) -> Editor {
+        self.editor_with(startup, Options::default().interval * 1000, None)
+    }
+
+    fn editor_with(
+        &self,
+        startup: Startup,
+        interval: Duration,
+        profile: Option<Arc<Disk>>,
+    ) -> Editor {
         crate::provide_descriptor_headroom();
         let options = Options {
             root: self.profile(),
-            interval: Duration::from_secs(3600),
+            interval,
+            faults: profile.map(|disk| disk as Arc<dyn FaultInjector>),
             ..Options::default()
         };
         let mut editor = Editor::new(
@@ -1727,6 +1866,64 @@ fn the_end_of_the_terminal_takes_nothing_beside_a_stream() {
     assert!(editor.submit(Action::Insert("my ".into())));
     leave(editor);
     assert_eq!(place.after_start("a.txt"), unsaved("my file\n"));
+}
+
+/// C8: the same with many tabs, most of them asleep.
+#[test]
+fn the_end_of_the_terminal_takes_nothing_from_many_tabs() {
+    let place = Place::new();
+    let names: Vec<_> = (0..200).map(|number| format!("{number}.txt")).collect();
+    for name in &names {
+        place.write(name, "word\n");
+    }
+    let mut editor = place.editor(Startup {
+        paths: names.iter().map(PathBuf::from).collect(),
+        ..Startup::default()
+    });
+    for operation in [Operation::First, Operation::ReplaceAll] {
+        assert!(editor.submit(replace_all("word", "text", operation)));
+        shown(&mut editor, |screen| {
+            let is_done = screen.tabs.iter().all(|tab| tab.modified);
+            is_done || operation == Operation::First && screen.search.current.is_some()
+        });
+    }
+    let (worker, is_backed_up) = editor.leave().wait(Duration::from_secs(20));
+    assert!(is_backed_up);
+    worker.unwrap().join().unwrap();
+
+    let window = place.start(&["0.txt"]);
+    let told = "Restored your unsaved edits to 0.txt and 199 other files";
+    assert_eq!(window.message(), told);
+}
+
+/// C8: the disk hangs. ede ends after its time is over, and the backup before that is
+/// there.
+#[test]
+fn a_disk_that_hangs_does_not_hold_the_end_up() {
+    let place = Place::new();
+    place.write("a.txt", "file\n");
+    let disk = Arc::<Disk>::default();
+    let startup = Startup {
+        paths: vec!["a.txt".into()],
+        ..Startup::default()
+    };
+    let mut editor = place.editor_with(startup, INTERVAL, Some(disk.clone()));
+    assert!(editor.submit(Action::Insert("my ".into())));
+    shown(&mut editor, |_| place.left().0 == 1);
+    disk.hold(IoPoint::BackupWrite);
+    assert!(editor.submit(Action::Insert("last ".into())));
+    let started = Instant::now();
+    let (worker, is_backed_up) = editor.leave().wait(Duration::from_millis(300));
+    assert!(!is_backed_up);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    // The process ends here, and what it still wanted to do does not happen.
+    disk.set(|state| state.is_dead = true);
+    if let Some(worker) = worker {
+        worker.join().unwrap();
+    }
+    let (text, is_unsaved) = place.after_start("a.txt");
+    assert!(is_unsaved);
+    assert_eq!(text, "my file\n");
 }
 
 /// C8: after a Quit nothing is left, and nothing is backed up any more.
