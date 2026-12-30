@@ -2,7 +2,7 @@
 
 use super::{
     Folder, FolderPanel, Group, Id, Options, Placement, Publication, Receipt, Record, Session, Tab,
-    folder,
+    backup, folder,
     image::Image,
     invalid,
     journal::{Key, Operation},
@@ -16,13 +16,13 @@ use crate::{
     ssh::address::Server,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, DirBuilder, File},
     io,
     ops::{Deref, DerefMut},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard},
     thread,
     time::{Duration, Instant},
 };
@@ -34,6 +34,7 @@ mod deletion;
 mod kept;
 pub(crate) use kept::{KeptCheckpoint, KeptId};
 mod maintenance;
+use maintenance::Held;
 pub(super) use maintenance::refuse_older;
 mod movement;
 pub(crate) use movement::{MoveBatch, MoveItem, MovedGroup, blocked_move};
@@ -42,6 +43,8 @@ pub(crate) use placement::{PlaceBatch, PlaceTab, PlaceTo, PlacementError, Sectio
 mod retarget;
 pub(crate) use retarget::{Renamed, Resolved, Spellings, rebase};
 mod tabs;
+mod takeover;
+pub(crate) use takeover::{Recovered, RecoveredEdits};
 mod work;
 pub(crate) use tabs::{
     CatalogView, DeadStream, FileBatch, NewTab, ObjectWriter, ScratchCheckpoint, TabAuthority,
@@ -128,12 +131,16 @@ pub(crate) struct Registry {
     created_group: Option<(Id, Id)>,
     /// What the last publication did to the group it moved, by request.
     moved_group: Option<(Id, MovedGroup)>,
-    obsolete_objects: Vec<(Id, Id)>,
+    obsolete_objects: Vec<Held>,
     protected_receipt: Option<Id>,
     /// A rename on disk that stands although its change is open or lost (see
     /// [`Self::stand_by_rename`]).
     renamed: Option<(Spellings, Option<Server>)>,
     state: work::State,
+    /// The list of the unsaved edits in this Instance.
+    backup: Arc<backup::List>,
+    /// What became of those of Instances that have ended.
+    news: takeover::News,
 }
 
 /// A session-list cursor is stable across metadata updates and ordinal reuse.
@@ -260,15 +267,23 @@ impl Registry {
         // From here on older versions refuse the catalog.
         image.start_journal(&options);
         if let Err(error) = image.confirm(&options) {
-            let _ = maintenance::remove_work(&options, &directory);
+            let _ = maintenance::remove_work(&options, &directory, &HashSet::new());
             let _ = maintenance::remove_instance(&options, instance);
             return Err(error);
         }
+        // Before anything is cleaned up. What is left of an Instance after that is
+        // found below.
+        let mut news = takeover::News::default();
+        takeover::take_over(&options, &mut image, instance, &mut news);
         // A cleanup error preserves the verified catalog and can be retried on next attach.
         let mut dead = Vec::new();
-        let _ = maintenance::sweep(&options, image.records(), instance, &mut dead);
+        // Not when the disk can still lose what was taken over.
+        if image.is_confirmed() {
+            let _ = maintenance::sweep(&options, image.records(), instance, &mut dead);
+        }
         drop(guard);
         maintenance::remove_dead(options.clone(), dead);
+        let backup = Arc::new(backup::List::new(options.clone(), directory));
         Ok(Self {
             catalog: Catalog {
                 options: options.clone(),
@@ -287,6 +302,8 @@ impl Registry {
             protected_receipt: None,
             renamed: None,
             state: work::State::default(),
+            backup,
+            news,
         })
     }
 
@@ -323,6 +340,13 @@ impl Registry {
         self.uncertain = None;
         self.protected_receipt = None;
         self.obsolete_objects.clear();
+        let news = &mut self.news;
+        let rest = takeover::take_over(&self.options, &mut catalog, self.instance, news);
+        maintenance::remove_dead(self.options.clone(), rest.dead);
+        if let Some(error) = rest.stuck {
+            return Err(error);
+        }
+        catalog.confirm(&self.options)?;
         let generation = next_generation(catalog.generation())?;
         let rows = catalog.records();
         let update = match change {
@@ -378,7 +402,9 @@ impl Registry {
                     .tabs
                     .iter()
                     .filter_map(|tab| tab.replacement.as_ref());
-                let texts = texts.flat_map(maintenance::objects_of).collect();
+                let texts = texts.flat_map(maintenance::objects_of);
+                let texts = texts.map(|(creator, object)| Held::Object(creator, object));
+                let texts = texts.collect();
                 maintenance::reclaim(&self.options, catalog.records(), texts);
                 return Err(error);
             }
@@ -523,6 +549,18 @@ impl Registry {
     pub(crate) fn work(&self) -> PathBuf {
         maintenance::work_folder(&self.directory())
     }
+
+    /// The list of the unsaved edits in this Instance that are backed up.
+    pub(crate) fn backup(&self) -> &Arc<backup::List> {
+        &self.backup
+    }
+
+    /// End as after `kill -9`: nothing is removed.
+    #[cfg(test)]
+    pub(crate) fn kill(self) {
+        let ended = std::mem::ManuallyDrop::new(self);
+        unlock(&ended.lease);
+    }
 }
 
 impl Drop for Registry {
@@ -536,8 +574,16 @@ impl Drop for Registry {
     /// The last Instance to end leaves the catalog in the form that older
     /// versions read. Without the lock, or after a crash, it keeps the other
     /// one until ede has been started and quit again.
+    ///
+    /// When there are unsaved edits about which nobody has decided, they stay with
+    /// their list until another Instance takes them over.
     fn drop(&mut self) {
-        let _ = maintenance::remove_work(&self.options, &self.directory());
+        let left = self.backup.close();
+        if left.is_none() {
+            let _ = self.backup.remove();
+        }
+        let spared = left.as_ref().cloned().unwrap_or_default();
+        let _ = maintenance::remove_work(&self.options, &self.directory(), &spared);
         let deadline = Instant::now() + EXIT_WAIT;
         while let Ok(lock) = try_lock_file(&self.catalog.lock) {
             let Some(lock) = lock else {
@@ -550,13 +596,16 @@ impl Drop for Registry {
             let instances = self.options.root.join("instances");
             // After a panic part way through a change the Image may be neither
             // what was before nor after it.
-            if let Ok(image) = self.catalog.image.get_mut()
+            if left.is_none()
+                && let Ok(image) = self.catalog.image.get_mut()
                 && maintenance::is_alone(&instances, self.instance)
                 && image.catch_up(&self.options).is_ok()
             {
                 let _ = image.put_to_rest(&self.options);
             }
-            let _ = maintenance::remove_instance(&self.options, self.instance);
+            if left.is_none() {
+                let _ = maintenance::remove_instance(&self.options, self.instance);
+            }
             drop(lock);
             break;
         }
@@ -666,15 +715,14 @@ impl Update {
         operations
     }
 
-    /// The objects of the recovery store that the replaced tabs have and their
-    /// replacements do not.
-    fn obsolete_objects(&self, rows: &Records) -> Vec<(Id, Id)> {
+    /// What the replaced tabs keep in the profile and their replacements do not.
+    fn obsolete_objects(&self, rows: &Records) -> Vec<Held> {
         self.tabs
             .iter()
             .filter_map(|tab| Some((rows.tab(tab.replaces?)?, tab.replacement.as_ref())))
             .flat_map(|(old, new)| {
-                let new: Vec<_> = new.into_iter().flat_map(maintenance::objects_of).collect();
-                maintenance::objects_of(old).filter(move |old| !new.contains(old))
+                let new: Vec<_> = new.into_iter().flat_map(maintenance::held_by).collect();
+                maintenance::held_by(old).filter(move |old| !new.contains(old))
             })
             .collect()
     }

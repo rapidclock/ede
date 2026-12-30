@@ -6,11 +6,12 @@ use super::{
 #[cfg(test)]
 use crate::document::IoPoint;
 use crate::{
-    recovery::catalog::{Kept, TabKind},
+    recovery::catalog::{Kept, TabKind, backup},
     ssh,
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
+    ffi::OsString,
     fs::{self, DirBuilder},
     io::{self, Read, Write},
     os::unix::fs::DirBuilderExt,
@@ -39,18 +40,46 @@ pub(super) fn objects_of(tab: &Tab) -> impl Iterator<Item = (Id, Id)> {
     one.into_iter().chain(kept)
 }
 
-/// Remove those of the `objects` that no tab has any more. One that cannot be
-/// removed is left to the next start.
-pub(super) fn reclaim(options: &Options, rows: &Records, objects: Vec<(Id, Id)>) {
-    if objects.is_empty() {
+/// What a row keeps in the profile.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) enum Held {
+    /// A text in the recovery store: who has written it, and its own number.
+    Object(Id, Id),
+    /// A folder with working files, and the Instance that left it behind.
+    Folder(Id, OsString),
+}
+
+/// All that this row keeps.
+pub(super) fn held_by(tab: &Tab) -> impl Iterator<Item = Held> {
+    let left = tab.kind.kept().and_then(Kept::left);
+    let folder = left.map(|left| Held::Folder(left.instance, left.texts.folder.clone().into()));
+    let objects = objects_of(tab).map(|(creator, object)| Held::Object(creator, object));
+    objects.chain(folder)
+}
+
+/// Remove what of this no tab has any more. What cannot be removed is left to the
+/// next start.
+pub(super) fn reclaim(options: &Options, rows: &Records, unused: Vec<Held>) {
+    if unused.is_empty() {
         return;
     }
-    let used: HashSet<_> = rows.tabs().flat_map(objects_of).collect();
-    for object in objects {
-        if !used.contains(&object) {
-            let _ = remove_file(&options.object_path(object.0, object.1));
+    let used: HashSet<_> = rows.tabs().flat_map(held_by).collect();
+    let mut folders = Vec::new();
+    for held in unused {
+        if used.contains(&held) {
+            continue;
+        }
+        match held {
+            Held::Object(creator, object) => {
+                let _ = remove_file(&options.object_path(creator, object));
+            }
+            Held::Folder(instance, folder) => {
+                let directory = instance_directory(&options.root.join("instances"), instance);
+                folders.push(Dead::Folder(directory, folder));
+            }
         }
     }
+    remove_dead(options.clone(), folders);
 }
 
 /// The version of the profile that this ede writes, in the file `format` of
@@ -95,13 +124,16 @@ pub(in crate::recovery::catalog) fn refuse_older(instances: &Path) -> io::Result
     Ok(())
 }
 
-/// Whether no other Instance runs with this profile. One that cannot be
-/// checked counts as running.
+/// Whether no other Instance runs with this profile, and none has left unsaved
+/// edits that wait to be taken over. One that cannot be checked counts as running.
 pub(super) fn is_alone(instances: &Path, current: Id) -> bool {
     let is_dead = |entry: io::Result<fs::DirEntry>| {
         let instance = entry?.file_name().to_str().and_then(parse_id);
         match instance.filter(|instance| *instance != current) {
-            Some(instance) => instance_is_live(instances, instance).map(|live| !live),
+            Some(instance) => {
+                let waits = backup::waits(&instance_directory(instances, instance));
+                instance_is_live(instances, instance).map(|live| !live && !waits)
+            }
             None => Ok(true),
         }
     };
@@ -123,7 +155,8 @@ pub(super) fn create_work(_options: &Options, directory: &Path) -> io::Result<()
     DirBuilder::new().mode(0o700).create(work_folder(directory))
 }
 
-/// Remove the working files of the Instance whose own folder is `directory`.
+/// Remove the working files of the Instance whose own folder is `directory`, but
+/// for the `spared` folders.
 ///
 /// This can take seconds when there is much to remove, so the caller must
 /// not hold the registry lock: every other Instance would wait for it. Nobody
@@ -131,34 +164,99 @@ pub(super) fn create_work(_options: &Options, directory: &Path) -> io::Result<()
 /// ends, and a dead one's belongs to whoever removed its lease.
 ///
 /// Links in it are removed, never followed.
-pub(super) fn remove_work(_options: &Options, directory: &Path) -> io::Result<()> {
+pub(super) fn remove_work(
+    _options: &Options,
+    directory: &Path,
+    spared: &HashSet<OsString>,
+) -> io::Result<()> {
     #[cfg(test)]
     _options.check(IoPoint::WorkRemoval)?;
-    match fs::remove_dir_all(work_folder(directory)) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
+    let work = work_folder(directory);
+    if spared.is_empty() {
+        return match fs::remove_dir_all(work) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        };
     }
+    let mut first = Ok(());
+    for entry in fs::read_dir(work)? {
+        let entry = entry?;
+        if spared.contains(&entry.file_name()) {
+            continue;
+        }
+        let removed = match entry.file_type() {
+            Ok(kind) if kind.is_dir() => fs::remove_dir_all(entry.path()),
+            _ => fs::remove_file(entry.path()),
+        };
+        first = first.and(removed);
+    }
+    first
 }
 
-/// Remove what `sweep` found of dead Instances, on a thread of its own, so
-/// that the start goes on meanwhile. What cannot be removed now, also because
-/// ede ends first, is left to the next start.
-pub(super) fn remove_dead(_options: Options, dead: Vec<PathBuf>) {
+/// What is left of an Instance that has ended, and that nobody needs.
+pub(super) enum Dead {
+    /// All of its folder but for these folders with working files, which tabs have.
+    Instance(PathBuf, HashSet<OsString>),
+    /// One folder with working files that a tab had.
+    Folder(PathBuf, OsString),
+}
+
+/// The folders with working files that rows name, by the Instance that left them.
+fn folders_of(rows: &Records) -> HashMap<Id, HashSet<OsString>> {
+    let mut folders: HashMap<_, HashSet<_>> = HashMap::new();
+    for held in rows.tabs().flat_map(held_by) {
+        if let Held::Folder(instance, folder) = held {
+            folders.entry(instance).or_default().insert(folder);
+        }
+    }
+    folders
+}
+
+/// Remove what is quick to remove of these Instances. They have ended, and nothing
+/// of them waits to be taken over. The rest is the answer.
+pub(super) fn remove_instances(options: &Options, rows: &Records, ended: Vec<Id>) -> Vec<Dead> {
+    let mut folders = folders_of(rows);
+    let instances = options.root.join("instances");
+    let ended = ended.into_iter();
+    let ended = ended.filter(|instance| remove_instance(options, *instance).is_err());
+    ended
+        .map(|instance| {
+            let spared = folders.remove(&instance).unwrap_or_default();
+            Dead::Instance(instance_directory(&instances, instance), spared)
+        })
+        .collect()
+}
+
+/// Remove what nobody needs of dead Instances, on a thread of its own, so that
+/// ede goes on meanwhile. What cannot be removed now, also because ede ends first,
+/// is left to the next start.
+pub(super) fn remove_dead(_options: Options, dead: Vec<Dead>) {
     if dead.is_empty() {
         return;
     }
     let _ = thread::Builder::new()
         .name("ede-sweep".into())
         .spawn(move || {
-            for directory in dead {
+            for dead in dead {
                 #[cfg(test)]
                 if _options.check(IoPoint::WorkRemoval).is_err() {
                     continue;
                 }
+                let (directory, spared) = match dead {
+                    Dead::Instance(directory, spared) => (directory, spared),
+                    Dead::Folder(directory, folder) => {
+                        let work = work_folder(&directory);
+                        let _ = fs::remove_dir_all(work.join(folder));
+                        // Unless something else is still in them.
+                        let _ = fs::remove_dir(work);
+                        let _ = fs::remove_dir(directory);
+                        continue;
+                    }
+                };
                 // It can be outside the profile, and only a file in here
                 // tells where. That file stays until the folder is gone.
-                if ssh::folder::remove(&directory).is_err() {
-                    let _ = fs::remove_dir_all(work_folder(&directory));
+                if ssh::folder::remove(&directory).is_err() || !spared.is_empty() {
+                    let _ = remove_work(&_options, &directory, &spared);
                     continue;
                 }
                 // Not only `work`: an Instance that was killed while it
@@ -190,9 +288,9 @@ pub(super) fn remove_instance(options: &Options, instance: Id) -> io::Result<()>
 /// that lock too, so a catalog stage found here was left by a process that
 /// stopped part way through publishing, and is removed.
 ///
-/// The folders of dead Instances that still have working files are added to
-/// `dead`. Removing those can take long, so it is left to [`remove_dead`],
-/// once the lock is released.
+/// What is left of dead Instances and can take long to remove, such as working
+/// files, is added to `dead`. That is left to [`remove_dead`], once the lock is
+/// released. An Instance whose unsaved edits wait to be taken over is not touched.
 ///
 /// An entry that cannot be removed or checked does not stop the sweep: the
 /// rest is still cleaned, and the first error is returned at the end.
@@ -200,7 +298,7 @@ pub(super) fn sweep(
     options: &Options,
     rows: &Records,
     current: Id,
-    dead: &mut Vec<PathBuf>,
+    dead: &mut Vec<Dead>,
 ) -> io::Result<()> {
     let instances = options.root.join("instances");
     let mut unused = Vec::new();
@@ -250,10 +348,11 @@ pub(super) fn sweep(
         } else if let Some((owner, object)) = name.split_once('-')
             && let (Some(owner), Some(object)) = (parse_id(owner), parse_id(object))
         {
-            unused.push((owner, object));
+            unused.push(Held::Object(owner, object));
         }
     }
     reclaim(options, rows, unused);
+    let mut ended = Vec::new();
     for entry in fs::read_dir(&instances)? {
         let entry = match entry {
             Ok(entry) => entry,
@@ -270,18 +369,20 @@ pub(super) fn sweep(
             match instance_is_live(&instances, instance) {
                 Ok(true) => {}
                 Ok(false) => {
-                    if remove_instance(options, instance).is_err() {
-                        dead.push(entry.path());
+                    let directory = entry.path();
+                    if !backup::waits(&directory) && !backup::was_damaged(&directory) {
+                        ended.push(instance);
                     }
                 }
                 Err(error) => note(Err(error)),
             }
         }
     }
+    dead.extend(remove_instances(options, rows, ended));
     first
 }
 
-fn parse_id(name: &str) -> Option<Id> {
+pub(super) fn parse_id(name: &str) -> Option<Id> {
     (name.len() == 32
         && name
             .bytes()

@@ -27,6 +27,7 @@ use super::{
 use crate::document::{Folder, IoPoint, LeftTexts, Noted};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, Read, Write},
     os::unix::ffi::OsStrExt,
@@ -41,6 +42,9 @@ use std::{
 pub(super) const FILE: &str = "backup";
 /// The name of a new one until it is complete.
 const STAGE: &str = "backup.new";
+/// The name of a list of which only a part could be read, once that part has been
+/// taken over.
+const DAMAGED: &str = "backup.damaged";
 /// The last character is the version. Another one is left alone.
 const MAGIC: &[u8; 8] = b"EDEBACK1";
 /// What each note begins with.
@@ -435,10 +439,17 @@ impl List {
         self.inner().is_over = false;
     }
 
-    /// Whether a crash now would leave something to be done.
-    pub(crate) fn matters(&self) -> bool {
-        let inner = self.inner();
-        !inner.doubtful.is_empty() || inner.last.values().any(|last| last.matters)
+    /// Write nothing any more. When the list leaves something to be done, these are
+    /// the names of the folders that it needs for that.
+    pub(super) fn close(&self) -> Option<HashSet<OsString>> {
+        let mut inner = self.inner();
+        inner.is_over = true;
+        let named = inner.last.values().filter_map(|last| last.folder.as_ref());
+        let named = named.chain(&inner.doubtful);
+        let named = named.filter_map(|folder| folder.path().file_name());
+        inner
+            .matters()
+            .then(|| named.map(OsStr::to_owned).collect())
     }
 
     /// Remove the list. Everything that it says is done, or the user has decided
@@ -464,13 +475,42 @@ impl List {
 /// Remove the list in the folder of an Instance, and wait until the disk has done
 /// that: it would be followed again.
 pub(super) fn remove(directory: &Path) -> io::Result<()> {
+    let mut is_new = false;
     for name in [STAGE, FILE] {
         match fs::remove_file(directory.join(name)) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
+            Ok(()) => is_new = true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
     }
+    if is_new {
+        File::open(directory)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Give a damaged list a name under which nobody follows it again.
+pub(super) fn set_aside(directory: &Path) -> io::Result<()> {
+    fs::rename(directory.join(FILE), directory.join(DAMAGED))?;
     File::open(directory)?.sync_all()
+}
+
+/// Whether there is a list in the folder of an Instance that nobody has taken over
+/// yet.
+pub(super) fn waits(directory: &Path) -> bool {
+    has(directory, FILE)
+}
+
+/// Whether there is a list that was damaged. What it did not say may be all that
+/// is left of the text in the working files beside it.
+pub(super) fn was_damaged(directory: &Path) -> bool {
+    has(directory, DAMAGED)
+}
+
+/// Something that can not be looked at is there.
+fn has(directory: &Path, name: &str) -> bool {
+    let is_gone = |error: io::Error| error.kind() == io::ErrorKind::NotFound;
+    !fs::symlink_metadata(directory.join(name)).is_err_and(is_gone)
 }
 
 impl Drop for List {
@@ -488,6 +528,11 @@ impl Drop for List {
 }
 
 impl Inner {
+    /// Whether a crash now would leave something to be done.
+    fn matters(&self) -> bool {
+        !self.doubtful.is_empty() || self.last.values().any(|last| last.matters)
+    }
+
     /// Write what is newer than what there is. Answers with the folders that
     /// nothing in the list names any more.
     fn add(&mut self, list: &List, notes: Vec<Numbered>) -> io::Result<Vec<Arc<Folder>>> {
@@ -775,7 +820,7 @@ mod tests {
     fn the_last_note_about_each_tab_comes_back() {
         let work = Work::new();
         assert!(matches!(Found::read(&work.directory()), Ok(Found::Nothing)));
-        assert!(!work.list().matters());
+        assert!(!work.list().inner().matters());
         let notes = [
             entry(1, "a"),
             entry(2, "b"),
@@ -787,7 +832,7 @@ mod tests {
             work.add(note.clone(), None).unwrap();
         }
         assert_eq!(work.newest(), notes);
-        assert!(work.list().matters());
+        assert!(work.list().inner().matters());
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&work.list().path()), 0o600);
         assert!(!work.directory().join(STAGE).exists());
@@ -806,7 +851,7 @@ mod tests {
         for tab in [3, 4, 5] {
             work.add(ended(tab, &[]), None).unwrap();
         }
-        assert!(!work.list().matters());
+        assert!(!work.list().inner().matters());
     }
 
     /// C17: a note about what was so before is not taken any more, also not from
@@ -923,7 +968,7 @@ mod tests {
             }
             drop(c);
             assert_eq!(work.folders(), ["ede-a", "ede-b", "ede-c", "ede-d"]);
-            assert!(work.list().matters());
+            assert!(work.list().inner().matters());
 
             // The next one is written together with all that counts.
             work.add(entry(3, "d"), Some(&d)).unwrap();
@@ -1005,7 +1050,10 @@ mod tests {
             assert_eq!(work.newest().len(), 200);
         }
         // 80 times 200 notes are more than twice as long.
-        assert!((LONG_BYTES / 2..=LONG_BYTES).contains(&longest), "{longest}");
+        assert!(
+            (LONG_BYTES / 2..=LONG_BYTES).contains(&longest),
+            "{longest}"
+        );
         // Not when all of it counts.
         round(8000);
         let before = fs::metadata(&path).unwrap().len();

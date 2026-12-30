@@ -484,11 +484,12 @@ mod tests {
         assert_eq!(work.stored(), ["base", "text"]);
     }
 
-    /// C14: only a tab whose file is on a server can have kept edits.
+    /// At Quit only edits to a file on a server are kept. Those of this computer can
+    /// be saved then.
     #[test]
-    fn a_tab_of_this_computer_has_no_kept_edits() {
+    fn quit_keeps_no_edits_of_this_computer() {
         let mut work = Work::new();
-        let kept = work.keep(edits("base", "text", None), None).unwrap();
+        work.keep(edits("base", "text", None), None).unwrap();
         let local = create(&mut work.registry, "Here").id;
         work.tab = named(&mut work.registry, local, Path::new("/tmp/here"));
         let error = work.keep(edits("one", "two", None), None).unwrap_err();
@@ -497,26 +498,6 @@ mod tests {
             "Only edits to a file on a server are kept"
         );
         assert_eq!(work.stored(), ["base", "text"]);
-
-        // Nor does a catalog with such a row open.
-        let id = work.tab.id;
-        drop(work.registry);
-        let path = work.options.root.join("catalog");
-        let generation = Reader::open(&path).unwrap().generation + 1;
-        let mut rows: Vec<_> = Reader::open(&path).unwrap().collect();
-        for row in rows.iter_mut().flatten() {
-            if let Record::Tab(tab) = row
-                && tab.id == id
-                && let TabKind::Named { kept: of_tab, .. } = &mut tab.kind
-            {
-                *of_tab = Some(Box::new(kept.clone()));
-            }
-        }
-        let error = publish(&work.options, generation, rows).err().unwrap();
-        assert_eq!(
-            error.to_string(),
-            "Session catalog has an invalid reference"
-        );
     }
 
     /// Kept edits follow their tab: a rename of the file or of a folder in its
