@@ -514,7 +514,7 @@ impl Coordinator {
                         texts: pinned.texts,
                         format: pinned.kept.format,
                         noted: pinned.kept.noted,
-                        there,
+                        there: Some(there),
                     }));
                     return Ok((request, Some(kept)));
                 }

@@ -82,7 +82,7 @@ pub(super) struct Tree {
 /// A [`Tree`] whose file is closed.
 #[derive(Clone, Copy)]
 pub(super) struct ClosedTree {
-    pages: u64,
+    pub(super) pages: u64,
     generation: u64,
     uncached: bool,
     stream_reader: bool,
@@ -118,8 +118,9 @@ impl Tree {
     }
     /// Wait for the disk.
     pub(super) fn sync(&mut self, source: &Source) -> Result<(), Error> {
-        source.check(IoPoint::Sync)?;
-        self.file.sync_data()?;
+        let synced = source.check(IoPoint::Sync);
+        let synced = synced.and_then(|()| Ok(self.file.sync_data()?));
+        source.doubt.note(synced)?;
         self.unsynced = Unsynced::default();
         Ok(())
     }
@@ -307,7 +308,8 @@ impl Tree {
         if self.uncached {
             let bytes = self.page_size as u64;
             let faults = source.faults.as_deref();
-            self.unsynced.wrote(bytes, &self.file, faults)?;
+            let synced = self.unsynced.wrote(bytes, &self.file, faults);
+            source.doubt.note(synced)?;
         }
         Ok(Root {
             entry,

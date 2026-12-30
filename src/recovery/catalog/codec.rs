@@ -365,6 +365,7 @@ fn decode_tab(data: &mut &[u8], placement: Placement) -> io::Result<Tab> {
                     modified: data.word()?.cast_signed(),
                     mode: data.number()?,
                     owner: (data.number()?, data.number()?),
+                    here: None,
                 },
             })),
         },

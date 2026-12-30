@@ -1,30 +1,32 @@
-//! Edits to a file on a server that could not be saved when ede was quit.
+//! Unsaved edits that a document had when ede ended.
 //!
-//! [`Document::kept_edits`] gives what has to be stored for them, and
-//! [`Document::open_kept`] makes the document again from what was stored and
-//! from what the server has now. When that is another file than the one that the
-//! edits were made to, the document is *marked*: from then on a save asks the
-//! user first (see [`Mark`]).
+//! [`Document::kept_edits`] gives what has to be stored of edits that could not be
+//! saved when ede was quit, and [`Document::back_up`] says where those are that a
+//! crash can leave behind. [`Document::open_kept`] makes the document again from
+//! either, and from what the file is now. When that is another one than the one
+//! that the edits were made to, the document is *marked*: from then on a save on a
+//! server asks the user first (see [`Mark`]), and one on this computer refuses.
 
 use super::{
-    Cancellation, Document, Error, Fetched, Format, OpenOptions, OpenProgress, Revision, Snapshot,
-    TextRange,
+    Cancellation, Document, Error, Fetched, Format, OpenLeft, OpenOptions, OpenProgress, Revision,
+    Snapshot, TextRange,
+    left::{Serialized, is_whole},
     model::{Baseline, Place},
-    platform::Version,
+    platform::{self, Unsynced, Version},
     resources::Resources,
     source::Original,
 };
-use crate::recovery::catalog::registry::rebase;
+use crate::recovery::catalog::{NamedVersion, registry::rebase};
 use std::{
     fs::File,
-    io::{self, Read},
+    io::{self, Read, Write},
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::Arc,
 };
 use tempfile::TempPath;
 
-/// What a server had said about a file when ede read or saved it last.
+/// What was known about a file when ede read or saved it last.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Noted {
     /// Where the path led to, with every link in it followed.
@@ -37,10 +39,14 @@ pub struct Noted {
     pub(crate) mode: u32,
     /// The numbers of the user and of the group.
     pub(crate) owner: (u32, u32),
+    /// The same and more of a file on this computer. Whoever finds this again
+    /// can take the file for the same one without reading it, as long as nothing
+    /// is written on the strength of that.
+    pub(crate) here: Option<NamedVersion>,
 }
 
 impl Noted {
-    fn of(baseline: &Baseline) -> Self {
+    pub(super) fn of(baseline: &Baseline) -> Self {
         let version = &baseline.version;
         Self {
             resolved: baseline.resolved.clone(),
@@ -49,6 +55,7 @@ impl Noted {
             modified: version.modified_on_server(),
             mode: version.mode,
             owner: (version.uid, version.gid),
+            here: (baseline.place == Place::Here).then(|| version.named()),
         }
     }
 
@@ -95,6 +102,22 @@ pub(crate) struct StoredText {
     pub(crate) check: u32,
 }
 
+/// The texts of kept edits.
+#[derive(Debug)]
+pub(crate) enum KeptTexts {
+    /// The base, the text, and the text of a save that was cut off, each in a file
+    /// that was stored for it.
+    Stored(StoredText, StoredText, Option<StoredText>),
+    /// All of them in the working files of an ede that ended.
+    Left(OpenLeft),
+}
+
+/// One of them.
+pub(super) enum OneText {
+    Stored(StoredText, Format),
+    Left(Snapshot),
+}
+
 /// What a server has at the path of the file now.
 #[derive(Debug)]
 pub(crate) enum There {
@@ -123,33 +146,48 @@ impl There {
 pub struct OpenKept {
     /// The path of the file, as the tab has it.
     pub(crate) path: PathBuf,
-    /// The base, the text and the text of a save that was cut off. An error
-    /// when one of them can not be opened.
-    pub(crate) texts: io::Result<(StoredText, StoredText, Option<StoredText>)>,
+    /// An error when one of them can not be opened.
+    pub(crate) texts: io::Result<KeptTexts>,
     pub(crate) format: Format,
     pub(crate) noted: Noted,
-    pub(crate) there: There,
+    /// `None` when the file is on this computer. Then the document's worker looks
+    /// what it is now.
+    pub(crate) there: Option<There>,
+}
+
+/// What is at the path of the file now, wherever that is.
+enum Now {
+    File {
+        bytes: File,
+        resolved: PathBuf,
+        version: Version,
+        /// When it came from a server.
+        fetched: Option<Box<Fetched>>,
+    },
+    Gone,
+    Unclear(String),
 }
 
 /// What became of kept edits when their document was opened.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Restored {
-    /// They are in the document, on top of what the server has.
+    /// They are in the document, on top of what the file has.
     Unchanged,
-    /// The server has them already, and the document has no edits.
+    /// The file has them already, and the document has no edits.
     AlreadyThere,
-    /// They are in the document, and the server has another file now.
+    /// They are in the document, and there is another file now.
     Changed,
-    /// They are in the document, and the server has no file any more.
+    /// They are in the document, and there is no file any more.
     Gone,
-    /// They are in the document, and nobody can say what the server has.
+    /// They are in the document, and nobody can say what the file has.
     Unclear(String),
-    /// They can not be read. The document is what the server has.
+    /// They can not be read. The document is what the file has.
     Damaged,
 }
 
 /// That a document has kept edits to a file which is not the one that they were
-/// made to. A save then writes nothing and says what the server has.
+/// made to. A save then writes nothing. On a server it says what is there, and the
+/// user can overwrite that.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Mark {
     /// The file as the user was last told about it. `None` when there was
@@ -244,6 +282,186 @@ impl StoredText {
     }
 }
 
+impl KeptTexts {
+    /// The base, the text and the text of a save that was cut off. `None` when
+    /// one of them is not as it was.
+    fn whole(
+        self,
+        format: Format,
+        options: &OpenOptions,
+        resources: &Arc<Resources>,
+        cancel: &Cancellation,
+    ) -> Result<Option<(OneText, OneText, Option<OneText>)>, Error> {
+        let (base, text, cut) = match self {
+            Self::Stored(base, text, cut) => {
+                let one = |text| OneText::Stored(text, format);
+                (one(base), one(text), cut.map(one))
+            }
+            Self::Left(left) => {
+                let one = |text| left.read(text, options, resources).map(OneText::Left);
+                let texts = &left.texts;
+                (
+                    one(texts.base)?,
+                    one(texts.text)?,
+                    texts.cut.map(one).transpose()?,
+                )
+            }
+        };
+        for text in [&base, &text].into_iter().chain(&cut) {
+            if !text.is_whole(cancel)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some((base, text, cut)))
+    }
+
+    /// Only the text with the edits. `None` when it is not as it was.
+    pub(super) fn edited(
+        self,
+        format: Format,
+        options: &OpenOptions,
+        resources: &Arc<Resources>,
+        cancel: &Cancellation,
+    ) -> Result<Option<OneText>, Error> {
+        let text = match self {
+            Self::Stored(_, text, _) => OneText::Stored(text, format),
+            Self::Left(left) => OneText::Left(left.read(left.texts.text, options, resources)?),
+        };
+        Ok(text.is_whole(cancel)?.then_some(text))
+    }
+}
+
+impl OneText {
+    fn is_whole(&self, cancel: &Cancellation) -> Result<bool, Error> {
+        match self {
+            Self::Stored(text, format) => match text.is_whole(*format, cancel) {
+                // Nobody can read it, as when it is not there.
+                Err(Error::Io(_)) => Ok(false),
+                whole => whole,
+            },
+            Self::Left(text) => is_whole(text, cancel),
+        }
+    }
+
+    /// Read it as it would be in a file.
+    fn read(&self) -> Box<dyn Read + '_> {
+        match self {
+            Self::Stored(text, _) => Box::new(Stored(&text.file, 0)),
+            Self::Left(text) => Box::new(Serialized::new(text)),
+        }
+    }
+
+    /// The same without the byte-order mark.
+    fn read_plain(&self) -> Box<dyn Read + '_> {
+        match self {
+            Self::Stored(text, format) => {
+                Box::new(Stored(&text.file, if format.bom { 3 } else { 0 }))
+            }
+            Self::Left(text) => Box::new(Serialized::plain(text)),
+        }
+    }
+
+    /// Whether `file` has these bytes. One that somebody shortens meanwhile has
+    /// not.
+    fn is_in(&self, file: &File, cancel: &Cancellation) -> Result<bool, Error> {
+        let len = match self {
+            Self::Stored(text, _) => text.file.metadata()?.len(),
+            Self::Left(text) => Serialized::new(text).len(),
+        };
+        if file.metadata()?.len() != len {
+            return Ok(false);
+        }
+        let mut text = self.read();
+        let (mut left, mut right) = (vec![0; 64 << 10], vec![0; 64 << 10]);
+        let mut place = 0;
+        while place < len {
+            cancel.check()?;
+            let count = (len - place).min(left.len() as u64) as usize;
+            text.read_exact(&mut left[..count])?;
+            match file.read_exact_at(&mut right[..count], place) {
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+                read => read?,
+            }
+            if left[..count] != right[..count] {
+                return Ok(false);
+            }
+            place += count as u64;
+        }
+        Ok(true)
+    }
+
+    /// It as the text of a new document.
+    fn into_original(
+        self,
+        options: &OpenOptions,
+        cancel: &Cancellation,
+    ) -> Result<Original, Error> {
+        let text = match self {
+            Self::Stored(text, _) => return Ok(Original::Copy(text.file)),
+            Self::Left(text) => text,
+        };
+        let mut from = Serialized::new(&text);
+        let temporary = std::env::temp_dir();
+        let folder = options.working_directory.as_deref().unwrap_or(&temporary);
+        let mut file = tempfile::Builder::new()
+            .prefix(super::left::FOLDER)
+            .tempfile_in(folder)?;
+        platform::reserve(
+            file.as_file(),
+            from.len(),
+            options.limits.disk_reserve_bytes,
+        )?;
+        let mut unsynced = Unsynced::default();
+        let mut buffer = vec![0; 64 << 10];
+        loop {
+            cancel.check()?;
+            let count = from.read(&mut buffer)?;
+            if count == 0 {
+                return Ok(Original::Take(file, unsynced.bytes()));
+            }
+            file.write_all(&buffer[..count])?;
+            let faults = options.faults.as_deref();
+            unsynced.wrote(count as u64, file.as_file(), faults)?;
+        }
+    }
+}
+
+impl Now {
+    fn there(there: There) -> Result<Self, Error> {
+        Ok(match there {
+            There::File(file) => Self::File {
+                bytes: file.file.as_file().try_clone()?,
+                resolved: file.resolved.clone(),
+                version: file.version.clone(),
+                fetched: Some(file),
+            },
+            There::Gone => Self::Gone,
+            There::Unclear(reason) => Self::Unclear(reason),
+        })
+    }
+
+    fn here(path: &Path) -> Result<Self, Error> {
+        // Without room for another file nobody could look, which says nothing
+        // about this one.
+        platform::check_descriptors()?;
+        let mut opened = platform::open(path);
+        if matches!(opened, Err(Error::SourceChanged)) {
+            opened = platform::open(path);
+        }
+        Ok(match opened {
+            Ok((bytes, resolved, version)) => Self::File {
+                bytes,
+                resolved,
+                version,
+                fetched: None,
+            },
+            Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => Self::Gone,
+            Err(Error::UnsupportedType) => Self::Unclear("not a regular file".into()),
+            Err(error) => Self::Unclear(error.to_string()),
+        })
+    }
+}
+
 /// Whether the path of a file, which leads to `resolved` now, still leads where
 /// it did, as far as that can be told without its text. After a rename in it,
 /// where it should lead is only known when no link is in the new path.
@@ -304,9 +522,9 @@ impl Document {
 
     /// Make a document again from its kept edits.
     ///
-    /// It is as if ede had just read the base from the server and the user had
-    /// then typed the text, so one Undo gives the base back. When the server
-    /// has the text of the save that was cut off, that is the base.
+    /// It is as if ede had just read the base and the user had then typed the text,
+    /// so one Undo gives the base back. When the file has the text of the save that
+    /// was cut off, that is the base.
     pub(super) fn open_kept(
         kept: OpenKept,
         options: OpenOptions,
@@ -321,73 +539,83 @@ impl Document {
             noted,
             there,
         } = kept;
-        let texts = texts.ok().map(|(base, text, cut)| {
-            let mut whole = true;
-            for text in [&base, &text].into_iter().chain(&cut) {
-                whole &= match text.is_whole(format, cancel) {
-                    // Nobody can read it, as when it is not there.
-                    Err(Error::Io(_)) => false,
-                    is_whole => is_whole?,
-                };
-            }
-            Ok::<_, Error>(whole.then_some((base, text, cut)))
-        });
-        let Some((base, text, cut)) = texts.transpose()?.flatten() else {
-            return match there {
-                There::File(file) => {
+        let place = match there {
+            None => Place::Here,
+            Some(_) => Place::Server,
+        };
+        let texts = match texts {
+            Ok(texts) => texts.whole(format, &options, &resources, cancel)?,
+            Err(_) => None,
+        };
+        let Some((mut base, text, cut)) = texts else {
+            let document = match there {
+                None => Self::open_shared(&path, options, resources, cancel, progress),
+                Some(There::File(file)) => {
                     Self::open_fetched(*file, options, resources, cancel, progress)
-                        .map(|document| (document, Restored::Damaged))
                 }
-                There::Gone => Err(io::Error::new(io::ErrorKind::NotFound, "No such file").into()),
-                There::Unclear(reason) => Err(Error::Server(reason)),
+                Some(There::Gone) => {
+                    Err(io::Error::new(io::ErrorKind::NotFound, "No such file").into())
+                }
+                Some(There::Unclear(reason)) => Err(Error::Server(reason)),
             };
+            return document.map(|document| (document, Restored::Damaged));
+        };
+        let now = match there {
+            None => Now::here(&path)?,
+            Some(there) => Now::there(there)?,
         };
         let leads_there = |resolved: &Path| leads_to(resolved, &noted.resolved, noted.moved, &path);
-        let mut base = base.file;
         let elsewhere = || {
             let reason = "its link leads elsewhere".into();
             (Restored::Unclear(reason), None, Some(Mark::default()))
         };
         // The values that the next save compares with, and the mark.
-        let (restored, seen, mark) = match there {
-            There::Gone => (Restored::Gone, None, Some(Mark::default())),
-            There::Unclear(reason) => (Restored::Unclear(reason), None, Some(Mark::default())),
-            There::File(file) if !noted.moved && !leads_there(&file.resolved) => elsewhere(),
-            There::File(file) => {
-                let now = file.file.as_file();
-                if are_same(now, &text.file, cancel)? {
-                    return Self::open_fetched(*file, options, resources, cancel, progress)
-                        .map(|document| (document, Restored::AlreadyThere));
+        let unclear = |reason| (Restored::Unclear(reason), None, Some(Mark::default()));
+        let (restored, seen, mark) = match now {
+            Now::Gone => (Restored::Gone, None, Some(Mark::default())),
+            Now::Unclear(reason) => unclear(reason),
+            Now::File { resolved, .. } if !noted.moved && !leads_there(&resolved) => elsewhere(),
+            Now::File {
+                bytes,
+                resolved,
+                version,
+                fetched,
+            } => match find(&bytes, &text, &mut base, cut, cancel) {
+                Ok(Known::Text) => {
+                    let document = match fetched {
+                        Some(file) => {
+                            Self::open_fetched(*file, options, resources, cancel, progress)
+                        }
+                        // It fails when the file is another one meanwhile.
+                        None => Self::read_open(
+                            Original::Copy(bytes),
+                            version,
+                            Some((&path, resolved)),
+                            options,
+                            resources,
+                            cancel,
+                            progress,
+                        ),
+                    };
+                    return document.map(|document| (document, Restored::AlreadyThere));
                 }
-                let mut is_known = are_same(now, &base, cancel)?;
-                if let Some(cut) = cut
-                    && !is_known
-                    && are_same(now, &cut.file, cancel)?
-                {
-                    base = cut.file;
-                    is_known = true;
-                }
-                if is_known {
-                    let seen = (file.resolved, file.version);
-                    (Restored::Unchanged, Some(seen), None)
-                } else if !leads_there(&file.resolved) {
-                    // Another file at the end of a path that was renamed: only
-                    // its text could have said that it is the same.
-                    elsewhere()
-                } else {
-                    let warned = Some(Warned::new(*file));
+                Ok(Known::Base) => (Restored::Unchanged, Some((resolved, version)), None),
+                // Another file at the end of a path that was renamed: only its text
+                // could have said that it is the same.
+                Ok(Known::Nothing) if !leads_there(&resolved) => elsewhere(),
+                Ok(Known::Nothing) => {
+                    let warned = fetched.map(|file| Warned::new(*file));
                     (Restored::Changed, None, Some(Mark { warned, number: 1 }))
                 }
-            }
+                // The kept texts were just read, so it is the file.
+                Err(Error::Io(error)) if place == Place::Here => unclear(error.to_string()),
+                Err(error) => return Err(error),
+            },
         };
+        let original = base.into_original(&options, cancel)?;
+        let version = Version::of(&original.file().metadata()?);
         let mut document = Self::read_open(
-            Original::Copy(base.try_clone()?),
-            Version::of(&base.metadata()?),
-            None,
-            options,
-            resources,
-            cancel,
-            progress,
+            original, version, None, options, resources, cancel, progress,
         )?;
         if document.current.format.bom != format.bom {
             return Err(Error::CorruptStorage);
@@ -403,17 +631,48 @@ impl Document {
             supplied: path,
             resolved,
             version,
-            place: Place::Server,
+            place,
             moved,
         });
         document.mark = mark.map(Box::new);
         let mut transaction = document.transaction(document.revision())?;
         let all = TextRange::new(0, document.current.root.entry.bytes)?;
-        let mut stored = Stored(&text.file, if format.bom { 3 } else { 0 });
-        transaction.replace(all, &mut stored, cancel)?;
+        transaction.replace(all, &mut text.read_plain(), cancel)?;
         document.apply_staged(transaction, cancel)?;
         document.leave(cancel)?;
         Ok((document, restored))
+    }
+}
+
+/// Which text of the kept edits a file has.
+enum Known {
+    /// The edited one.
+    Text,
+    Base,
+    Nothing,
+}
+
+/// Look what `file` has. When that is what a save wrote that was cut off, `base`
+/// becomes that.
+fn find(
+    file: &File,
+    text: &OneText,
+    base: &mut OneText,
+    cut: Option<OneText>,
+    cancel: &Cancellation,
+) -> Result<Known, Error> {
+    if text.is_in(file, cancel)? {
+        return Ok(Known::Text);
+    }
+    if base.is_in(file, cancel)? {
+        return Ok(Known::Base);
+    }
+    match cut {
+        Some(cut) if cut.is_in(file, cancel)? => {
+            *base = cut;
+            Ok(Known::Base)
+        }
+        _ => Ok(Known::Nothing),
     }
 }
 
@@ -517,10 +776,10 @@ mod tests {
             let there = There::of(server.fetch(&self.path)).unwrap();
             let kept = OpenKept {
                 path: self.path,
-                texts: Ok(self.texts),
+                texts: Ok(KeptTexts::Stored(self.texts.0, self.texts.1, self.texts.2)),
                 format: self.format,
                 noted: self.noted,
-                there,
+                there: Some(there),
             };
             Document::open_kept(kept, options, resources, &Cancellation::default(), |_| {})
         }

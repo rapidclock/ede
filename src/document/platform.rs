@@ -1,6 +1,7 @@
 //! Small Unix filesystem boundary: nonblocking regular-file opens and metadata policy.
 
 use super::Error;
+use crate::recovery::catalog::NamedVersion;
 use nix::{libc, sys::statvfs::fstatvfs};
 use std::{
     fs::{self, File, Metadata, OpenOptions},
@@ -185,6 +186,16 @@ impl Version {
     /// when the server does not say.
     pub(super) fn modified_on_server(&self) -> i64 {
         self.modified.0
+    }
+    /// What is stored of it in the profile.
+    pub(super) fn named(&self) -> NamedVersion {
+        NamedVersion {
+            device: self.dev,
+            inode: self.ino,
+            len: self.len,
+            modified: (self.modified.0, self.modified.1 as u32),
+            changed: (self.changed.0, self.changed.1 as u32),
+        }
     }
     /// Whether two observations refer to the same filesystem object.
     pub fn same_object(&self, other: &Self) -> bool {

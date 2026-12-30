@@ -8,7 +8,7 @@
 
 use super::{ObjectWriter, Records, Registry, ScratchCheckpoint, Tab, TabAuthority, invalid, tabs};
 use crate::{
-    document::{Cancellation, KeptEdits, Noted, StoredText},
+    document::{Cancellation, KeptEdits, KeptTexts, Noted, StoredText},
     recovery::{
         Id,
         catalog::{Kept, Stored, TabKind},
@@ -29,7 +29,7 @@ pub(crate) struct KeptCheckpoint {
 /// text and the text of the save that was cut off.
 pub(crate) struct PinnedKept {
     pub(crate) kept: Kept,
-    pub(crate) texts: io::Result<(StoredText, StoredText, Option<StoredText>)>,
+    pub(crate) texts: io::Result<KeptTexts>,
 }
 
 /// Which of several kept edits, as a tab can get others later.
@@ -94,7 +94,7 @@ impl Registry {
             })
         };
         let texts = (|| {
-            Ok((
+            Ok(KeptTexts::Stored(
                 open(kept.base)?,
                 open(kept.text)?,
                 kept.cut.map(open).transpose()?,
@@ -227,6 +227,7 @@ mod tests {
             modified: -1,
             mode: 0o100640,
             owner: (1000, u32::MAX),
+            here: None,
         }
     }
 
@@ -405,7 +406,9 @@ mod tests {
         }
         let pinned = work.registry.pin_kept(work.at()).unwrap();
         assert_eq!(pinned.kept, first);
-        let (base, text, cut) = pinned.texts.unwrap();
+        let KeptTexts::Stored(base, text, cut) = pinned.texts.unwrap() else {
+            panic!("not in stored files");
+        };
         for (stored, text) in [(base, "base"), (text, "text"), (cut.unwrap(), "cut")] {
             assert_eq!(io::read_to_string(stored.file).unwrap(), text);
             assert_eq!(stored.len, text.len() as u64);

@@ -289,24 +289,12 @@ impl Coordinator {
         let row = row.ok_or(Error::Closed)?.row();
         let at = TabAuthority::from(row);
         let profile = self.shared.as_ref().ok_or(Error::Closed)?.profile();
-        if let TabKind::Scratch {
-            content, format, ..
-        } = row.kind
-        {
+        if let TabKind::Scratch { content, .. } = row.kind {
             let (file, _) = profile.call(move |registry| registry.pin_scratch(at, content))?;
-            return Ok(StoredCopy {
-                file,
-                check: None,
-                format,
-            });
+            return Ok(StoredCopy::Scratch(file));
         }
         let pinned = profile.call(move |registry| registry.pin_kept(at))?;
-        let (_, text, _) = pinned.texts?;
-        Ok(StoredCopy {
-            file: text.file,
-            check: Some((text.len, text.check)),
-            format: pinned.kept.format,
-        })
+        Ok(StoredCopy::Kept(pinned.texts?, pinned.kept.format))
     }
 
     /// Copy a stopped source's retained bytes to a new `path` on a worker.

@@ -2228,18 +2228,15 @@ impl Coordinator {
                             intent.was_cut,
                         );
                     }
-                    if let Some(files) = files {
-                        return self.service.submit_save_on_server(
-                            self.counter,
-                            snapshot,
-                            target,
-                            files,
-                            intent.was_cut,
-                        );
-                    }
-                    self.service
-                        .submit(self.counter, Request::Save { snapshot, target })
-                        .map_err(|error| error.error)
+                    let backup = None;
+                    self.service.submit_save(
+                        self.counter,
+                        snapshot,
+                        target,
+                        files,
+                        intent.was_cut,
+                        backup,
+                    )
                 });
             if let Some(snapshot) = waiting {
                 // The document keeps the text of a save to a server. That can

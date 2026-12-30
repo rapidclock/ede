@@ -2,8 +2,9 @@
 
 use super::{
     Cancellation, Document, DocumentId, Error, Format, Newline, OpenOptions, Revision, SaveOutcome,
-    SaveReport, Snapshot, StoredText,
+    SaveReport, Snapshot,
     history::{History, State},
+    kept::{KeptTexts, OneText},
     resources::Resources,
     source::{HISTORY, replacement_file},
     tree::{Entry, Root},
@@ -25,13 +26,12 @@ pub(crate) struct CaptureFactory {
     per_stream: u64,
 }
 
-/// A text in the profile that is to be copied: that of an unnamed tab, or kept
-/// edits.
-pub(crate) struct StoredCopy {
-    pub(crate) file: File,
-    /// The length of kept edits, and their CRC-32.
-    pub(crate) check: Option<(u64, u32)>,
-    pub(crate) format: Format,
+/// A text in the profile that is to be copied.
+pub(crate) enum StoredCopy {
+    /// Of an unnamed tab.
+    Scratch(File),
+    /// Kept edits.
+    Kept(KeptTexts, Format),
 }
 
 /// Single-use handoff prepared at clean EOF. Failed admission leaves the capture owned here.
@@ -80,7 +80,7 @@ impl CaptureFactory {
     }
 
     /// Write a text that is in the profile to a new file at `path` on this
-    /// computer. One with a check has to be as it was stored.
+    /// computer. Kept edits have to be as they were.
     pub(crate) fn copy_stored(
         &self,
         text: StoredCopy,
@@ -88,26 +88,21 @@ impl CaptureFactory {
         cancel: &Cancellation,
     ) -> SaveReport {
         let open = || {
-            let StoredCopy {
-                file,
-                check,
-                format,
-            } = text;
-            let file = match check {
-                None => file,
-                Some((len, check)) => {
-                    let text = StoredText { file, len, check };
-                    if !text.is_whole(format, cancel)? {
-                        return Err(Error::CorruptStorage);
-                    }
-                    text.file
-                }
-            };
             let options = self.options.clone();
             let resources = self.resources.clone();
+            let file = match text {
+                StoredCopy::Scratch(file) => file,
+                StoredCopy::Kept(texts, format) => {
+                    match texts.edited(format, &options, &resources, cancel)? {
+                        None => return Err(Error::CorruptStorage),
+                        Some(OneText::Stored(text, _)) => text.file,
+                        Some(OneText::Left(text)) => return Ok((None, text)),
+                    }
+                }
+            };
             let document = Document::open_pinned(file, options, resources, cancel, |_| {})?;
             let snapshot = document.snapshot()?;
-            Ok((document, snapshot))
+            Ok((Some(document), snapshot))
         };
         match open() {
             Ok((_document, snapshot)) => {

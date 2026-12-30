@@ -3,7 +3,7 @@ use super::{
     Cancellation, Document, DocumentInfo, Error, KeptText, OpenOptions, Snapshot,
     StagedTransaction,
     history::History,
-    model::{Baseline, Kept},
+    model::{Baseline, SaveTexts},
     source::{HISTORY, Store, private_file},
 };
 use std::{
@@ -17,7 +17,7 @@ use std::{
 pub struct EditTask {
     before: Snapshot,
     baseline: Option<Baseline>,
-    kept: Vec<Kept>,
+    kept: SaveTexts,
     history: History,
     options: OpenOptions,
     attention: bool,
@@ -42,7 +42,7 @@ struct Candidate {
     publish: bool,
     compacted: bool,
     baseline: Option<Baseline>,
-    kept: Vec<Kept>,
+    kept: SaveTexts,
     keep_before: bool,
 }
 impl super::cleanup::Garbage for Candidate {
@@ -158,7 +158,7 @@ impl EditTask {
                 publish: changed,
                 compacted: false,
                 baseline: None,
-                kept: Vec::new(),
+                kept: SaveTexts::default(),
                 keep_before: false,
             }),
         })
@@ -329,9 +329,9 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(target_os = "linux")]
-    use crate::document::resources::Resources;
     use crate::document::{Edit, Revision, SaveOutcome, SaveTarget, TextRange};
+    #[cfg(target_os = "linux")]
+    use crate::document::{folder::Folder, resources::Resources};
     #[cfg(target_os = "linux")]
     use std::sync::atomic::Ordering;
     #[cfg(target_os = "linux")]
@@ -425,8 +425,8 @@ mod tests {
         // Two saves of the same text, one of which is done.
         let first = document.keep_text(vec![]);
         assert_eq!(document.keep_text(vec![first]), first);
-        assert_eq!(document.kept.len(), 2);
-        document.kept.pop();
+        assert_eq!(document.kept.waiting.len(), 2);
+        document.kept.waiting.pop();
         // Enough that the document has to compact several times.
         let mut compacted = 0;
         for index in 0..100 {
@@ -469,7 +469,7 @@ mod tests {
             let report = document.finish_save(save.unwrap().run(&cancel, None));
             assert_eq!(report.outcome, SaveOutcome::Saved, "{:?}", report.error);
             assert_eq!(std::fs::read(path).unwrap(), text.as_bytes());
-            assert_eq!(document.kept.len(), left);
+            assert_eq!(document.kept.waiting.len(), left);
             assert_eq!(kept(&document, third).unwrap(), "zecond");
         }
         assert!(!document.is_dirty());
@@ -697,7 +697,8 @@ mod tests {
             // Where the file system can share the rest, that is not written.
             let text = if store.cloned { new } else { length };
             let left = store.source.resources.left.lock().unwrap();
-            let own = left.iter().find(|left| left.0 == store.directory.path());
+            let own = Arc::as_ptr(&store.directory);
+            let own = left.iter().find(|left| left.0.as_ptr() == own);
             // The only page of the tree of an opened document does not count.
             let tree = if is_opened {
                 0
@@ -725,11 +726,11 @@ mod tests {
     /// So much of other documents is left that the next one has to wait. Their
     /// folder is there as long as the result.
     #[cfg(target_os = "linux")]
-    fn much_is_left(document: &Document) -> tempfile::TempDir {
-        let other = tempfile::tempdir().unwrap();
+    fn much_is_left(document: &Document) -> Arc<Folder> {
+        let other = Arc::new(Folder::new(tempfile::tempdir().unwrap()));
         let store = document.store.lock().unwrap();
         let mut left = store.source.resources.left.lock().unwrap();
-        left.push((other.path().to_owned(), 64 << 20));
+        left.push((Arc::downgrade(&other), 64 << 20));
         other
     }
 

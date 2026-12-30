@@ -6,7 +6,7 @@
 use super::{
     ByteOffset, Cancellation, DocumentInfo, Error, OpenOptions, OpenProgress, Revision, Snapshot,
     history::{History, State},
-    model::{Baseline, Document, Kept, Place},
+    model::{Baseline, Document, Place, SaveTexts},
     platform::{self, Version},
     resources::Resources,
     source::{HISTORY, Store, private_file},
@@ -60,14 +60,7 @@ impl FileObservation {
     }
     /// Persist only the identity and version needed to bind initial view coordinates.
     pub(crate) fn session_version(&self) -> crate::recovery::catalog::NamedVersion {
-        let version = &self.version;
-        crate::recovery::catalog::NamedVersion {
-            device: version.dev,
-            inode: version.ino,
-            len: version.len,
-            modified: (version.modified.0, version.modified.1 as u32),
-            changed: (version.changed.0, version.changed.1 as u32),
-        }
+        self.version.named()
     }
 }
 
@@ -98,7 +91,7 @@ pub(crate) fn open_observed(path: &Path) -> Result<(std::fs::File, FileObservati
 pub struct RefreshTask {
     before: Snapshot,
     baseline: Option<Baseline>,
-    kept: Vec<Kept>,
+    kept: SaveTexts,
     history: History,
     info: DocumentInfo,
     options: OpenOptions,
@@ -560,7 +553,7 @@ impl Document {
         }
         if let Some(mut replacement) = prepared.replacement.take() {
             // Texts that saves wait with came or went meanwhile.
-            let revisions = |kept: &[Kept]| kept.iter().map(|kept| kept.0).collect::<Vec<_>>();
+            let revisions = |kept: &SaveTexts| kept.iter().map(|kept| kept.0).collect::<Vec<_>>();
             if revisions(&replacement.kept) != revisions(&self.kept) {
                 return Err(Error::StaleRevision);
             }

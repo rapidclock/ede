@@ -318,6 +318,10 @@ pub enum IoPoint {
     /// new generation; an error leaves the file without a name.
     #[cfg(test)]
     KeepName,
+    /// Tests only: give a file that a compaction keeps a second name; an error is
+    /// what a file system without hard links answers.
+    #[cfg(test)]
+    LinkName,
     /// Tests only: an error here makes the check of the free disk space see
     /// none left.
     #[cfg(test)]
