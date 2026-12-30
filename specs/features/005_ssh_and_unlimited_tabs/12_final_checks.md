@@ -161,6 +161,12 @@ server and the result.
   Save Copy to This Computer gets the kept text out.
 - L25. Two windows on one profile, each with its own connection; quit
   one.
+- L25a. Unsaved edits to a file here and to one on a server, then: close the
+  terminal window; `kill -9`; switch the computer off without shutting it
+  down (a virtual machine will do for Linux; on a Mac when the user allows
+  it). After each the edits are back, on the server's file after Reconnect.
+  Once with a second window open, which gets them within seconds. Once with
+  the file changed by another program before the next start.
 
 **Whole**
 
