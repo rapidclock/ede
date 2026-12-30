@@ -571,6 +571,49 @@ fn files_of_one_name_are_listed_with_their_folder() {
     );
 }
 
+/// C3: ede stores the text of a tab without a file name every few seconds, and the
+/// tab has no mark then. It still has no file, so it is listed. So is one whose text
+/// has not been loaded since ede started, but not one without a text.
+#[test]
+fn a_stored_text_without_a_name_is_listed() {
+    let often = |options: &Options| Options {
+        interval: Duration::from_millis(20),
+        ..options.clone()
+    };
+    let mut desk = Desk::with(|options| window(&often(options)));
+    let names = ["one ", "two "].map(|text| desk.note(text));
+    desk.act(Action::New);
+    desk.until("not stored", |desk| {
+        names.iter().all(|name| !desk.is_modified(name))
+    });
+    let report = desk.save_all();
+    assert_eq!((report.saved, report.left.len()), (0, 0));
+    let expected = names
+        .each_ref()
+        .map(|name| format!("{name}: no file name yet"));
+    assert_eq!(labels(&report.unnamed), expected);
+
+    let root = desk.path("state");
+    let (events, inbox) = mpsc::sync_channel(1 << 16);
+    drop(std::mem::replace(
+        &mut desk.local,
+        coordinator_with_profile(OpenOptions::default(), None),
+    ));
+    desk.local = window(&often(&Options {
+        root,
+        ..Options::default()
+    }));
+    desk.local.events = events;
+    desk.inbox = inbox;
+    settle(&mut desk.local, |local| !local.tab.screen.loading);
+    let is_loaded = |name: &String| {
+        let state = desk.local.state(desk.tab(name)).unwrap();
+        state.info.is_some()
+    };
+    assert!(!names.iter().all(is_loaded));
+    assert_eq!(labels(&desk.save_all().unnamed), expected);
+}
+
 #[test]
 fn folders_of_one_name_are_told_apart() {
     for (folders, names) in [

@@ -47,8 +47,10 @@ Tabs of streams and of HTTP(S) addresses, saved versions opened for comparison,
 and Tabs without the mark are left alone: no byte of their files is read or
 written for Save All.
 
-A Tab **without a file name** that has the mark can not be saved without a
-question. It stays as it is and is named in the result.
+A Tab **without a file name** that has a text can not be saved without a question.
+It stays as it is and is named in the result. ede stores such a text by itself every
+five seconds, and the Tab has no mark from then on. It is named all the same: it is
+in no file.
 
 ### How it goes
 
@@ -300,6 +302,10 @@ Mutation checks:
   folders of one name, where the focus is in a Quit in which some files can be saved
   and others not, the short text of the last question, and `Save of … was given up`.
 
+- After the first run on GitHub: a Tab without a file name was named only while it
+  had its mark, so for five seconds after the last key. A test that took longer on a
+  Mac showed it.
+
 ### How it is built
 
 - `src/editor/save_all.rs` has one run for each Session. A run has at most one Tab
@@ -373,7 +379,7 @@ GitHub follow.
 | C1 | `every_unsaved_tab_of_the_session_is_saved` |
 | C2 | `sleeping_tabs_are_saved_one_after_the_other`. 2,000 Tabs: `how_long_many_tabs_take`, 64 s in a debug build on 4 cores (60 Tabs: 1.1 s) |
 | C3 | `what_cannot_be_saved_is_listed`, `a_save_that_fails_is_listed_with_its_error`, `what_is_not_saved_can_be_shown`, `files_of_one_name_are_listed_with_their_folder`, `a_file_counts_as_in_its_last_turn` |
-| C4 | `save_all_tells_what_it_saved`, `the_status_row_tells_the_result` |
+| C4 | `save_all_tells_what_it_saved`, `the_status_row_tells_the_result`, `a_stored_text_without_a_name_is_listed` |
 | C5 | `typing_goes_on_during_save_all`, `what_is_not_saved_can_be_shown`, `a_list_takes_keys_after_a_pause`, `a_password_goes_on_over_the_list_of_save_all` |
 | C6 | `save_all_can_be_stopped`, `save_all_goes_on_after_a_drop`, `save_all_says_what_it_waits_for` |
 | C7 | `save_all_leaves_out_what_is_closed_or_moved`, `a_discard_that_ends_at_kept_edits_leaves_the_file_to_save_all`, `a_discarded_file_says_that_it_is_not_saved` |
@@ -416,6 +422,7 @@ as an ordinary user.
 | Chosen again, it does not go round again | `save_all_chosen_again_saves_what_was_typed_since` |
 | Unchanged files are written | `every_unsaved_tab_of_the_session_is_saved` and 6 more |
 | Tabs without a name are not told | the same and 3 more |
+| They are told only as long as they have the mark | `a_stored_text_without_a_name_is_listed` |
 | Tabs are woken before others sleep | `sleeping_tabs_are_saved_one_after_the_other` |
 | Kept edits are not loaded | `keep_all_keeps_the_edits_of_a_session` |
 | The end of a connection counts as an answer | `a_connection_that_ends_says_nothing_about_a_file` |

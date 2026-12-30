@@ -296,9 +296,18 @@ impl Coordinator {
     /// Tabs with a text that has no name. The user has to say where it goes.
     fn unnamed_in(&self, session: Option<Id>) -> Vec<NotSaved> {
         let is_unnamed = |tab: &&Tab| {
-            self.state_of(tab).is_some_and(|state| {
-                state.screen.path.is_none() && state.live.is_none() && state.screen.modified
-            }) && !self.queued_for(tab.id)
+            let Some(state) = self.state_of(tab) else {
+                return false;
+            };
+            // ede stores such a text every few seconds, and the tab has no mark then.
+            let stored = tab.shared.as_ref().and_then(|shared| shared.scratch_len());
+            let is_scratch = stored.is_some() || state.scratch.is_some();
+            let len = state.info.as_ref().map(|info| info.len);
+            let has_text = len.or(stored).is_some_and(|len| len > 0);
+            state.screen.path.is_none()
+                && state.live.is_none()
+                && (state.screen.modified || is_scratch && has_text)
+                && !self.queued_for(tab.id)
                 && !self.saving_for(tab.id)
         };
         let tabs = self.tabs.iter().filter(|tab| tab.scope == session);
