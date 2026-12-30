@@ -465,9 +465,11 @@ fn keep_all_takes_the_place_of_save_all() {
     assert!(text[2].ends_with("/b.txt on web1"), "{text:?}");
     ede.resize(WIDE);
     desk.faults.set(None);
-    // A second click as quick as this is none.
+    // A second click as quick as this is none. The first question of this quit had
+    // its focus on Cancel, and so have the others.
+    ede.sees(">Cancel<");
     ede.click("[Keep All]");
-    for _ in 0..2 {
+    for _ in 0..3 {
         ede.press(KeyCode::Tab);
     }
     ede.sees(">Keep All<");
@@ -546,4 +548,55 @@ fn save_all_says_what_it_waits_for() {
     ede.asks_about("/a.txt on web1");
     ede.ends_with_click("[Discard]");
     assert_eq!(read("a.txt"), "theirs");
+}
+
+/// The keys that were Save for a local file are Save for the next one, whose server
+/// is away, too. With the focus on Keep Edits they would be Discard.
+#[test]
+fn the_same_keys_do_not_discard_the_next_file() {
+    let Some(desk) = Desk::new() else { return };
+    desk.remote.write("b.txt", b"b.txt");
+    let mut ede = start_with(&desk, WIDE, &["a"]);
+    ede.edits(&["a"]);
+    open(&mut ede, &desk, "b.txt");
+    ede.write("mine ");
+    ede.lose(&desk);
+    ede.sees("Connection to web1 lost");
+    ede.command(Command::Quit);
+    ede.asks_about("/a");
+    ede.sees(">Cancel<");
+    ede.press(KeyCode::Tab);
+    ede.sees(">Save<");
+    ede.press(KeyCode::Enter);
+    ede.asks_about("/b.txt on web1");
+    ede.press(KeyCode::Tab);
+    ede.sees(">Keep Edits<");
+    ede.ends_with(KeyCode::Enter);
+    assert_eq!(read(&desk, "a"), "mine a");
+    assert_eq!(desk.stored(), 2);
+}
+
+/// The last question of a quit has no Save All or Keep All. Its text is whole in the
+/// smallest window as well.
+#[test]
+fn a_last_question_is_whole_in_the_smallest_window() {
+    let Some(desk) = Desk::new() else { return };
+    desk.remote.write("b.txt", b"b.txt");
+    let mut ede = desk.start();
+    open(&mut ede, &desk, "b.txt");
+    ede.write("mine ");
+    ede.command(Command::Quit);
+    ede.sees("[Save]       [Discard]   >Cancel<");
+    ede.resize(SMALL);
+    ede.sees("continuing?");
+    ede.resize(WIDE);
+    ede.sees("Save your changes before continuing?");
+    ede.lose(&desk);
+    ede.sees("[Keep Edits] [Discard]   >Cancel<");
+    ede.resize(SMALL);
+    ede.sees("Keep Edits stores your text here.");
+    ede.sees("[Keep Edits] [Discard]");
+    ede.resize(WIDE);
+    ede.sees("stores your text on this computer until you reconnect the Session.");
+    ede.ends_with_click("[Discard]");
 }

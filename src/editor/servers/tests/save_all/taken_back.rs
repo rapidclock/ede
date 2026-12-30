@@ -27,6 +27,19 @@ impl Setup {
     }
 }
 
+impl Setup {
+    /// The kept edits of `k.txt` can not be read any more.
+    fn damage_kept_edits(&self) {
+        let objects = self.options().root.join("objects");
+        for entry in fs::read_dir(objects).unwrap() {
+            let path = entry.unwrap().path();
+            if fs::read_to_string(&path).unwrap() == "mine k.txt" {
+                fs::write(&path, "damaged!!!").unwrap();
+            }
+        }
+    }
+}
+
 impl Window {
     /// Show and connect the session on the server.
     fn connect_there(&mut self) {
@@ -157,13 +170,7 @@ fn damaged_kept_edits_are_listed() {
     let Some(setup) = Setup::new() else { return };
     let (window, _) = setup.kept_beside(&["a.txt"]);
     window.close();
-    let objects = setup.options().root.join("objects");
-    for entry in fs::read_dir(objects).unwrap() {
-        let path = entry.unwrap().path();
-        if fs::read_to_string(&path).unwrap() == "mine k.txt" {
-            fs::write(&path, "damaged!!!").unwrap();
-        }
-    }
+    setup.damage_kept_edits();
     let mut window = setup.window();
     window.connect_there();
     window.show("a.txt");
@@ -216,6 +223,105 @@ fn a_cut_save_is_told_of_after_its_question() {
         assert!(told.iter().any(hears), "{keeps} {told:?}");
         assert!(window.has_changes("a.txt") && !window.has_changes("b.txt"));
         assert_eq!(fs::read_to_string(&paths[1]).unwrap(), "theirs, and longer");
+        window.close();
+    }
+}
+
+/// Close Tab, Discard, and then Cancel at the question about kept edits that this
+/// window does not have: the text stays, so it is still to be saved.
+#[test]
+fn a_discard_that_ends_at_kept_edits_leaves_the_file_to_save_all() {
+    let Some(setup) = Setup::new() else { return };
+    let (window, _) = setup.kept_beside(&["a.txt"]);
+    window.close();
+    setup.damage_kept_edits();
+    let mut window = setup.window();
+    window.connect_there();
+    for name in ["k.txt", "a.txt"] {
+        window.show(name);
+        window.insert("new ");
+    }
+    window.lose(&setup);
+    window.act(Action::SaveAll);
+    window.until("does not wait", |window| window.waits_for().is_some());
+    let after = After::Close(window.tab("k.txt"));
+    assert_eq!(window.hear(Action::Guard(after)), Heard::Question(None));
+    window.inbox.try_iter().for_each(drop);
+    window.act(Action::Discard(after, None));
+    let mut events = window.inbox.try_iter();
+    assert!(events.any(|event| matches!(event, Event::KeptGuard(..))));
+    drop(events);
+    window.act(Action::CancelGuard);
+    window.come_back(&setup);
+    let report = window.report();
+    assert_eq!((report.saved, report.left.len()), (2, 0), "{report:?}");
+    assert!(!window.has_changes("k.txt"));
+    window.close();
+}
+
+/// Quit, Discard for a file that a waiting Save All was to save, and Cancel at the
+/// next question. The tab says that it is not saved.
+#[test]
+fn a_discarded_file_says_that_it_is_not_saved() {
+    // Its save is in the queue, or will be at once, or is that of a later turn.
+    for (name, is_queued) in [("a.txt", true), ("a.txt", false), ("b.txt", true)] {
+        let Some(setup) = Setup::new() else { return };
+        let mut window = setup.window();
+        window.wait_with(&setup, &THREE);
+        if is_queued {
+            window.until("not queued", |window| !window.local.saves.is_empty());
+        } else {
+            assert!(window.local.saves.is_empty());
+        }
+        let after = After::QuitTab(window.tab(name));
+        window.hear(Action::Guard(After::Quit));
+        window.hear(Action::Guard(after));
+        assert_eq!(window.hear(Action::Discard(after, None)), Heard::GoesOn);
+        window.act(Action::CancelGuard);
+        let state = window.local.state(window.tab(name)).unwrap();
+        let message = state.screen.message.clone();
+        assert_eq!(message, format!("Save of {name} was given up"));
+        window.come_back(&setup);
+        let report = window.report();
+        assert_eq!((report.saved, report.left.len()), (2, 0), "{report:?}");
+        assert!(window.has_changes(name));
+        window.close();
+    }
+}
+
+/// The session is closed while its Save All waits, and each file is discarded. The
+/// close goes on also in the moment when the turn passes on from one file to the
+/// next.
+#[test]
+fn a_close_goes_on_between_two_turns() {
+    for polls in 0..4 {
+        let Some(setup) = Setup::new() else { return };
+        let mut window = setup.window();
+        window.wait_with(&setup, &THREE);
+        let session = window.session();
+        window.inbox.try_iter().for_each(drop);
+        window.act(Action::CloseSession(CloseCommand::Survey(session)));
+        let plan = window.inbox.try_iter().find_map(|event| match event {
+            Event::CloseSurvey(summary) => Some(summary.plan),
+            _ => None,
+        });
+        let plan = plan.unwrap();
+        let choice = CloseCommand::Choose(plan, CloseChoice::Close);
+        let mut heard = window.hear(Action::CloseSession(choice));
+        for name in THREE {
+            assert!(
+                matches!(heard, Heard::Question(_)),
+                "{name} {polls} {heard:?}"
+            );
+            let after = After::CloseSession(window.tab(name));
+            window.act(Action::Discard(after, None));
+            for _ in 0..polls {
+                window.local.poll_background();
+            }
+            if name != THREE[2] {
+                heard = window.hear(Action::CloseSession(CloseCommand::Step(plan)));
+            }
+        }
         window.close();
     }
 }

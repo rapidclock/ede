@@ -238,7 +238,7 @@ enum Asked {
 }
 
 pub(in crate::editor) fn labels(rows: &[NotSaved]) -> Vec<String> {
-    let row = |row: &NotSaved| format!("{}: {}", row.label, row.reason);
+    let row = |row: &NotSaved| format!("{}: {}", row.name(), row.reason);
     rows.iter().map(row).collect()
 }
 

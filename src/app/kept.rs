@@ -39,6 +39,19 @@ impl AppState {
             && !self.is_untitled(tab)
     }
 
+    /// Where the focus of a question about unsaved changes is first.
+    pub(super) fn first_answer(&mut self, after: After) -> Control {
+        let tab = after.target().or(self.screen.tab);
+        let is_like_before = self.began_at_cancel.is_some_and(|other| Some(other) != tab);
+        if self.may_keep(after) && !is_like_before {
+            return Control::KeepEdits;
+        }
+        if after.quits() && !is_like_before {
+            self.began_at_cancel = tab;
+        }
+        Control::ConfirmCancel
+    }
+
     /// The edits could not be kept, so the question stays.
     pub(super) fn show_not_kept(&mut self, after: After, reason: String) {
         self.guard_busy = false;
@@ -47,11 +60,7 @@ impl AppState {
         self.guard_after = Some(after);
         self.help = false;
         self.modal = Some(Modal::Confirm(after, None));
-        self.focus = Some(if self.may_keep(after) {
-            Control::KeepEdits
-        } else {
-            Control::ConfirmCancel
-        });
+        self.focus = Some(self.first_answer(after));
         self.capture = None;
         self.dirty = true;
     }

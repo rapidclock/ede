@@ -2949,7 +2949,6 @@ impl Coordinator {
         {
             self.event(Event::Uncertain(sequence, after, job));
         } else {
-            self.leave_out_of_save_all(id);
             if let Err(error) = self.settle_pending_save(id, true) {
                 self.event(Event::Failure(format!("Could not settle Save As: {error}")));
                 return;
@@ -2982,6 +2981,8 @@ impl Coordinator {
                     return;
                 }
             }
+            // The text is given up for good only now.
+            self.give_up_in_save_all(id);
             if after.quits() {
                 self.end_kept(id);
                 self.quit_decided.insert(id);

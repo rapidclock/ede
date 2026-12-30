@@ -586,6 +586,9 @@ pub(crate) struct AppState {
     unsaved: Option<(After, crate::editor::Unsaved)>,
     /// The same for the next question.
     unsaved_next: Option<(After, crate::editor::Unsaved)>,
+    /// The first tab whose question in this quit had its focus on Cancel. Those of
+    /// other tabs have, too: the keys that were Save there must not be Discard here.
+    began_at_cancel: Option<TabId>,
     /// The question that the choice of a file on screen goes back to.
     kept_question: Option<Box<kept::Dialog>>,
     discarding: bool,
@@ -696,6 +699,7 @@ impl AppState {
             keep_failed: None,
             unsaved: None,
             unsaved_next: None,
+            began_at_cancel: None,
             kept_question: None,
             discarding: false,
             guard_after: None,
@@ -1472,11 +1476,7 @@ impl AppState {
                 self.keep_failed = None;
                 self.help = false;
                 self.modal = Some(Modal::Confirm(after, None));
-                self.focus = Some(if self.may_keep(after) {
-                    Control::KeepEdits
-                } else {
-                    Control::ConfirmCancel
-                });
+                self.focus = Some(self.first_answer(after));
                 self.capture = None;
                 self.dirty = true;
             }
@@ -1494,6 +1494,10 @@ impl AppState {
                 self.capture = None;
                 self.modal = Some(Modal::Confirm(after, Some(job)));
                 self.focus = Some(Control::ConfirmCancel);
+                if after.quits() {
+                    let tab = after.target().or(self.screen.tab);
+                    self.began_at_cancel = self.began_at_cancel.or(tab);
+                }
                 self.dirty = true;
             }
             Event::NeedSaveAs(sequence, tab) => {
@@ -1797,6 +1801,7 @@ impl AppState {
         self.keep_failed = None;
         self.unsaved = None;
         self.unsaved_next = None;
+        self.began_at_cancel = None;
         self.kept_question = None;
         self.guard_request = None;
         self.guarded_path = None;

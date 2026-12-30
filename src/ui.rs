@@ -3488,29 +3488,37 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                         },
                     );
                     let server = app.unconnected_server(id).map(|server| safe(&server.name));
-                    let guidance = match server {
-                        _ if uncertain.is_some() => {
+                    // What to know, and the same where it has to be short.
+                    let (guidance, short) = match server {
+                        _ if uncertain.is_some() => (
                             "A save may have changed the destination. Discard acknowledges this."
-                                .into()
-                        }
+                                .into(),
+                            "A save may have changed the file.".into(),
+                        ),
                         // ede keeps the text of a tab without a file.
                         Some(server) if !may_save(app, *after) && app.is_untitled(id) => {
-                            format!(
+                            let guidance = format!(
                                 "{server} is not connected. Discard gives up the save and keeps the \
                                  text."
-                            )
+                            );
+                            (guidance, "Discard gives up only the save.".into())
                         }
                         Some(server) if !may_save(app, *after) => {
-                            format!(
+                            let guidance = format!(
                                 "{server} is not connected, so this file cannot be saved now. Keep \
                                  Edits stores your text on this computer until you reconnect the \
                                  Session."
-                            )
+                            );
+                            (guidance, "Keep Edits stores your text here.".into())
                         }
-                        Some(server) => {
-                            format!("{server} is not connected, so Save waits until it is.")
-                        }
-                        None => "Save your changes before continuing?".into(),
+                        Some(server) => (
+                            format!("{server} is not connected, so Save waits until it is."),
+                            format!("Save waits for {server}."),
+                        ),
+                        None => (
+                            "Save your changes before continuing?".into(),
+                            "Save your changes?".to_owned(),
+                        ),
                     };
                     let asks = format!("{verb} — {label}");
                     let failed = app.keep_failed.as_ref();
@@ -3525,7 +3533,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                             let (long, short) = settles_all(unsaved, !may_save(app, *after));
                             (format!("{guidance} {long}"), short)
                         }
-                        _ => (guidance.clone(), guidance),
+                        _ => (guidance, short),
                     };
                     let text = |failed: Option<&str>, rest: &str| {
                         let lines = failed.into_iter().chain([asks.as_str(), rest]);
@@ -4113,7 +4121,7 @@ fn footer_messages(app: &AppState, layout: &LayoutSnapshot, width: u16) -> Strin
             .portable_hint(Context::Dialog, Command::Cancel);
         let waits = app.screen.save_all_status();
         return match waits {
-            Some(waits) => format!("{waits} | {cancel} cancels {}", app.guarded_action()),
+            Some(waits) => format!("{waits} | {cancel} cancels{}", app.guarded_action()),
             None => format!("Waiting for tab state or save | {cancel} cancels"),
         };
     }
@@ -4964,7 +4972,7 @@ fn render_field(frame: &mut Frame<'_>, app: &AppState, field: &str, area: Rect) 
 /// Keep the basename visible in a clipped directory: the text's tail after
 /// `…`, never splitting a grapheme cluster and never wider than `width`
 /// (empty at width 0).
-fn tail_cells(text: &str, width: u16) -> String {
+pub(crate) fn tail_cells(text: &str, width: u16) -> String {
     if text.width() <= usize::from(width) {
         return text.to_owned();
     }
@@ -6310,6 +6318,8 @@ mod tests {
                     "guard" => app.expect_guard(1),
                     "guard and save all" => {
                         app.expect_guard(1);
+                        let tabs = [2, 3].map(|id| (TabId(id), "a.txt".into()));
+                        app.event(crate::editor::Event::QuitTabs(1, tabs.into()));
                         app.screen.save_all = Some(crate::editor::SaveAllProgress {
                             saved: 3,
                             total: 10,

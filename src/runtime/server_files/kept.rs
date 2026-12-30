@@ -78,7 +78,7 @@ impl Program {
 
 impl Desk {
     /// How many files ede's profile has for what it keeps.
-    fn stored(&self) -> usize {
+    pub(super) fn stored(&self) -> usize {
         let folder = self.root.path().join("state/objects");
         fs::read_dir(folder).map_or(0, Iterator::count)
     }

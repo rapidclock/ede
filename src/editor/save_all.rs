@@ -77,12 +77,36 @@ struct Turn {
     is_given_up: bool,
 }
 
+impl Turn {
+    /// Whether the next tab only has to be picked.
+    fn is_over(&self) -> bool {
+        self.is_given_up
+            || match &self.ended {
+                Some(None) => self.is_queued,
+                Some(Some(_)) => true,
+                None => false,
+            }
+    }
+}
+
 /// A tab that still has unsaved changes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct NotSaved {
     pub(crate) tab: TabId,
     pub(crate) label: Arc<str>,
+    /// Its folder, where another one has the same name.
+    pub(crate) folder: Option<String>,
     pub(crate) reason: String,
+}
+
+impl NotSaved {
+    /// `main.rs`, or `main.rs in src` where another one has the same name.
+    pub(crate) fn name(&self) -> String {
+        match &self.folder {
+            Some(folder) => format!("{} in {folder}", self.label),
+            None => self.label.to_string(),
+        }
+    }
 }
 
 /// What came of a Save All.
@@ -235,6 +259,7 @@ impl Coordinator {
             .map(|tab| NotSaved {
                 tab: tab.id,
                 label: tab.label.clone(),
+                folder: None,
                 reason: "no file name yet".into(),
             })
             .collect()
@@ -262,7 +287,9 @@ impl Coordinator {
         let mut runs = self.save_all.iter_mut();
         if let Some(run) = runs.find(|run| run.session == session) {
             run.done.clear();
-            run.left.clear();
+            // They get no other turn.
+            let unread = &run.unread;
+            run.left.retain(|left| unread.contains(&left.tab));
             run.first = shown;
             run.is_stopping = false;
             run.is_for_guard = false;
@@ -392,6 +419,27 @@ impl Coordinator {
         }
     }
 
+    /// The user has given up the text of tab `id`. When a Save All was to save it, the
+    /// tab says so: the user can still go back to it.
+    pub(super) fn give_up_in_save_all(&mut self, id: TabId) {
+        // The one whose save is in the queue already has been told of.
+        let is_next = |run: &SaveAll| {
+            let turn = run.now.as_ref().filter(|turn| turn.tab == id);
+            turn.is_some_and(|turn| !turn.is_queued && !turn.is_over())
+        };
+        let mut runs = self.save_all.iter();
+        let is_awaited =
+            runs.any(|run| is_next(run) || self.unsaved_of(run).any(|tab| tab.id == id));
+        self.leave_out_of_save_all(id);
+        let label = self.tabs.with_id(id).map(|tab| tab.label.clone());
+        if let Some(label) = label.filter(|_| is_awaited)
+            && let Some(state) = self.state_mut(id)
+        {
+            let text = format!("Save of {} was given up", safe(&label));
+            state.screen.report_news(text);
+        }
+    }
+
     /// These quits or closes are over: no Save All goes on with them. One that their
     /// question has started ends.
     pub(super) fn drop_save_all_guards(&mut self, is_over: impl Fn(After) -> bool) {
@@ -445,12 +493,18 @@ impl Coordinator {
 
     /// The server that `run` waits for, which can take for ever.
     fn awaited_by(&self, run: &SaveAll) -> Option<Arc<Server>> {
-        let turn = run.now.as_ref()?;
+        let Some(turn) = run.now.as_ref().filter(|turn| !turn.is_over()) else {
+            // The next tab will wait for it.
+            let next = self.unsaved_of(run).next()?;
+            let is_away = |server: &Arc<Server>| self.is_away(server);
+            return next.server.clone().filter(is_away);
+        };
+        let server = self.tabs.with_id(turn.tab)?.server.clone()?;
         let waits = self.waits_for_server(turn.tab)
             || self.is_keeping(turn.tab)
-            || self.loads_file(turn.tab) && self.held_up(turn.tab).is_some();
-        let tab = self.tabs.with_id(turn.tab).filter(|_| waits)?;
-        tab.server.clone()
+            // Its save will be queued, and wait.
+            || !turn.is_queued && self.is_away(&server);
+        waits.then_some(server)
     }
 
     /// Whether it is the turn of tab `id`.
@@ -505,8 +559,9 @@ impl Coordinator {
 
     /// Whether some Save All has something to do now.
     pub(super) fn is_saving_all(&self) -> bool {
+        let is_between = |run: &SaveAll| run.now.as_ref().is_none_or(Turn::is_over);
         let mut runs = self.save_all.iter();
-        runs.any(|run| self.awaited_by(run).is_none())
+        runs.any(|run| is_between(run) || self.awaited_by(run).is_none())
     }
 
     /// Go on with every Save All. Returns whether anything changed.
@@ -560,6 +615,7 @@ impl Coordinator {
                     run.left.push(NotSaved {
                         tab: id,
                         label,
+                        folder: None,
                         reason,
                     });
                 }
@@ -761,27 +817,27 @@ impl Coordinator {
         Ok(())
     }
 
-    /// Name the folder of files whose names are the same: `main.rs in src`, or the
-    /// whole one where that does not help.
+    /// Name the folder of files whose names are the same, or its whole path where
+    /// that does not help.
     fn tell_apart(&self, lists: [&mut Vec<NotSaved>; 2]) {
-        type Named = fn(&str, &Path) -> Option<String>;
-        let short: Named = |name, folder| {
-            let folder = folder.file_name()?.to_string_lossy();
-            Some(format!("{name} in {folder}"))
-        };
-        let whole: Named = |name, folder| Some(format!("{name} in {}", folder.display()));
         let mut rows: Vec<_> = lists.into_iter().flatten().collect();
-        let names: Vec<_> = rows.iter().map(|row| row.label.clone()).collect();
-        for named in [short, whole] {
+        for is_whole in [false, true] {
             let mut count = HashMap::new();
             for row in &rows {
-                *count.entry(row.label.clone()).or_insert(0) += 1;
+                *count
+                    .entry((row.label.clone(), row.folder.clone()))
+                    .or_insert(0) += 1;
             }
-            for (row, name) in rows.iter_mut().zip(&names) {
-                let path = self.tab_path(row.tab).filter(|_| count[&row.label] > 1);
+            for row in &mut rows {
+                let path = self.tab_path(row.tab);
+                let path = path.filter(|_| count[&(row.label.clone(), row.folder.clone())] > 1);
                 let folder = path.as_deref().and_then(Path::parent);
-                if let Some(label) = folder.and_then(|folder| named(name, folder)) {
-                    row.label = label.into();
+                let folder = folder.and_then(|folder| {
+                    let name = folder.file_name().map(Path::new);
+                    if is_whole { Some(folder) } else { name }
+                });
+                if let Some(folder) = folder {
+                    row.folder = Some(folder.display().to_string());
                 }
             }
         }
@@ -797,14 +853,16 @@ impl Coordinator {
         self.keep_edits(after, self.active_sequence)
     }
 
+    fn is_away(&self, server: &Arc<Server>) -> bool {
+        let state = self.servers.state(server);
+        !matches!(state, crate::ssh::connections::State::LoggedIn(..))
+    }
+
     /// Whether the user has already said that the edits of tab `id` are to be kept.
     /// With its server connected, or after one could not be kept, they decide anew.
     pub(super) fn is_to_be_kept(&mut self, after: After, id: TabId) -> bool {
         let quits = after.quits();
-        let is_away = |server: Arc<Server>| {
-            let state = self.servers.state(&server);
-            !matches!(state, crate::ssh::connections::State::LoggedIn(..))
-        };
+        let is_away = |server: Arc<Server>| self.is_away(&server);
         let tab = self.tabs.with_id(id);
         let is_meant = tab.is_some_and(|tab| {
             quits && self.keep_all == Some(tab.scope) && self.is_unsaved_file(tab)

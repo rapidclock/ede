@@ -9,7 +9,7 @@ use crate::{
     input::{CLICK_INTERVAL, Input},
     status::{Severity, StatusMessage},
     text::safe,
-    ui::fit_cells,
+    ui::{fit_cells, tail_cells},
 };
 use crossterm::event::{KeyCode, KeyEventKind};
 use std::{
@@ -53,10 +53,19 @@ impl Dialog {
         let row = self.rows.get(index)?;
         let is_chosen = index == self.highlight;
         let mark = if is_chosen { ">" } else { " " };
-        let (label, reason) = (safe(&row.label), safe(&row.reason));
+        let (name, reason) = (safe(&row.name()), safe(&row.reason));
         let room = usize::from(cells).saturating_sub(reason.width() + 5);
-        let label = fit_cells(&label, room.max(ROW_NAME) as u16);
-        let text = format!("{mark} {label} — {reason}");
+        let room = room.max(ROW_NAME);
+        // A folder is cut in front, as those of equal names often begin alike.
+        let label = safe(&row.label);
+        let left = room.saturating_sub(label.width() + 4) as u16;
+        let name = match &row.folder {
+            Some(folder) if name.width() > room && left > 1 => {
+                format!("{label} in {}", tail_cells(&safe(folder), left))
+            }
+            _ => fit_cells(&name, room as u16),
+        };
+        let text = format!("{mark} {name} — {reason}");
         Some((fit_cells(&text, cells), is_chosen))
     }
 
@@ -96,10 +105,10 @@ pub(crate) fn count_of(count: usize, one: &'static str, many: &'static str) -> S
 
 /// The names of these tabs, and how many more there are.
 fn names(tabs: &[&NotSaved]) -> String {
-    let labels: Vec<&str> = tabs.iter().map(|tab| &*tab.label).collect();
+    let labels: Vec<String> = tabs.iter().map(|tab| tab.name()).collect();
     match labels.as_slice() {
         [] => String::new(),
-        [one] => (*one).to_owned(),
+        [one] => one.clone(),
         [first @ .., last] if labels.len() <= NAMED => format!("{} and {last}", first.join(", ")),
         _ => {
             let (named, more) = labels.split_at(NAMED);
@@ -233,12 +242,15 @@ impl AppState {
         is_guard.then_some(Intent::Editor(Action::CancelGuard))
     }
 
-    /// What ends when the user cancels while a save holds it up.
+    /// What ends when the user cancels while a save holds it up, with a space before
+    /// it. Nothing where that is no more than the closing of a tab.
     pub(crate) fn guarded_action(&self) -> &'static str {
         if self.close_plan.is_some() {
-            "Close Session"
+            " Close Session"
+        } else if self.quit_remaining.is_some() {
+            " Quit"
         } else {
-            "Quit"
+            ""
         }
     }
 
@@ -289,9 +301,15 @@ impl AppState {
     /// Whether the list has just come up while the user was typing `input`.
     pub(super) fn is_typed_before(&mut self, input: &Input) -> bool {
         let now = Instant::now();
+        let is_covered = self.question().is_some();
         let Some(Modal::NotSaved(dialog)) = &mut self.modal else {
             return false;
         };
+        if is_covered {
+            // The list comes into sight once that is answered.
+            dialog.quiet = dialog.quiet.map(|_| now + QUIET);
+            return false;
+        }
         dialog.ignores(input, now)
     }
 
@@ -408,6 +426,7 @@ mod tests {
         let tabs = (1..=count as u64).map(|id| NotSaved {
             tab: TabId(id),
             label: format!("{id}.txt").into(),
+            folder: None,
             reason: "changed on disk".into(),
         });
         tabs.collect()
@@ -536,6 +555,17 @@ mod tests {
             "  a_module_… — its link leads elsewhe…"
         );
         assert_eq!(dialog.row(0, 38).unwrap().0, "> 1.txt — changed on disk");
+        // The end of a folder tells more than its beginning.
+        dialog.rows[0].label = "config.toml".into();
+        dialog.rows[0].folder = Some("/srv/site/alpha".into());
+        for (cells, name) in [
+            (60, "config.toml in /srv/site/alpha"),
+            (40, "config.toml in …lpha"),
+            (30, "config.to…"),
+        ] {
+            let row = format!("> {name} — changed on disk");
+            assert_eq!(dialog.row(0, cells).unwrap().0, row);
+        }
     }
 
     #[test]

@@ -676,6 +676,39 @@ mod tests {
         }
     }
 
+    /// Save All can end while the user types a password. The list that comes up below
+    /// takes nothing of that, and it takes no keys as it comes into sight.
+    #[test]
+    fn a_password_goes_on_over_the_list_of_save_all() {
+        use crate::editor::{Event, NotSaved, SaveAllReport, TabId};
+        let mut window = Window::asked(USUAL, Class::Password, PASSWORD, |_| {});
+        window.text("s3");
+        let report = SaveAllReport {
+            session: None,
+            label: "docs".into(),
+            server: None,
+            saved: 1,
+            left: vec![NotSaved {
+                tab: TabId(1),
+                label: "a.txt".into(),
+                folder: None,
+                reason: "changed on disk".into(),
+            }],
+            unnamed: Vec::new(),
+            stopped: None,
+        };
+        let report = std::sync::Arc::new(report);
+        window.app.event(Event::SavedAll(None, report));
+        let most = crate::app::save_all::QUIET * 2 / 3;
+        for text in ["cr", "et"] {
+            window.text(text);
+            std::thread::sleep(most);
+        }
+        assert_eq!(window.typed(), "s3cret");
+        window.app.questions.open = None;
+        assert!(window.app.is_typed_before(&Input::Text("x".into())));
+    }
+
     /// Check C15: the dialog of the specification, cell by cell.
     #[test]
     fn a_password_is_asked_for() {
