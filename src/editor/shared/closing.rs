@@ -176,6 +176,9 @@ impl Coordinator {
             .call(move |registry| registry.close_survey(id))?;
         shared.closing = None;
         let mut blockers = survey.blockers.clone();
+        if self.is_saving_all_in(id) {
+            blockers.push("Save All is still running in it.".into());
+        }
         let mut files = 0;
         let kept = |row: &CatalogTab| Some((row.id, row.kind.kept()?.id()));
         let mut kept: HashMap<_, _> = survey.tabs.iter().filter_map(kept).collect();
@@ -310,6 +313,16 @@ impl Coordinator {
             self.close_plan_mut(plan)?.discard = discard;
         }
         self.advance_close(plan)
+    }
+
+    /// The tabs that the user has decided on in the close under way.
+    pub(in crate::editor) fn approved_in_close(&self) -> HashSet<TabId> {
+        let plan = self
+            .shared
+            .as_ref()
+            .and_then(|shared| shared.closing.as_ref());
+        plan.map(|plan| plan.approved.keys().copied().collect())
+            .unwrap_or_default()
     }
 
     /// Record the revision a guard decision covered, when the decision is made.
@@ -815,6 +828,7 @@ impl Coordinator {
         shared.sessions_page = None;
         shared.focus.remove(&target);
         shared.groups.remove(&target);
+        self.end_save_all_in(target);
         let mut viewing = self.session_scope() == Some(target);
         if viewing {
             self.shared.as_mut().ok_or(Error::Closed)?.selected = None;

@@ -1470,6 +1470,7 @@ impl AppState {
                 self.capture = None;
                 self.dirty = true;
             }
+            Event::Unsaved(..) | Event::SavedAll(..) => {}
             Event::NotKept(_, after, reason) => self.show_not_kept(after, reason),
             Event::KeptGuard(_, after) => self.ask_about_kept(after),
             Event::KeptCopied(tab, text) => self.kept_copied(tab, text),

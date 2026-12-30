@@ -402,6 +402,13 @@ pub(super) struct WaitingGuard {
     decision: WaitForSave,
 }
 
+impl WaitingGuard {
+    /// Whether it waits for a save of tab `id`.
+    pub(super) fn is_for(&self, id: TabId) -> bool {
+        self.tab == id
+    }
+}
+
 enum WaitForSave {
     Clean,
     Save,
@@ -2323,6 +2330,7 @@ impl Coordinator {
     }
 
     fn report_save(&mut self, id: TabId, result: SaveResult, mut message: String) {
+        let is_for_all = self.note_for_save_all(id, &result, &message);
         if self.tab.screen.tab != Some(id)
             && let Some(tab) = self.tabs.with_id(id)
         {
@@ -2336,10 +2344,17 @@ impl Coordinator {
                     | SaveResult::ChangedMeanwhile(..)
                     | SaveResult::Uncertain
             ) || state.uncertain.is_some();
-            state.screen.message.clone_from(&message);
+            if is_for_all && result == SaveResult::Saved {
+                // The user reads what came of all of them.
+                state.screen.report_routine(message.as_str());
+            } else {
+                state.screen.message.clone_from(&message);
+            }
             state.watch.uncertain = (result == SaveResult::Uncertain).then(|| message.clone());
         }
-        self.event(Event::Saved(id, result, message));
+        if !is_for_all {
+            self.event(Event::Saved(id, result, message));
+        }
     }
 
     /// Keep the exact reservation until its cleanup or membership acknowledgement succeeds.
@@ -2703,9 +2718,13 @@ impl Coordinator {
     /// Start quit as an ordered list of decisions. The UI commits only after all resolve.
     pub(super) fn guard(&mut self, after: After) -> Result<(), Error> {
         self.waiting_guard = None;
+        self.drop_save_all_guards();
         self.stop_keeping();
         self.stream_guard = None;
         self.close_beside = None;
+        if after == After::Quit {
+            self.quit_decided.clear();
+        }
         if let After::Close(id) = after
             && !self.close_target_in_scope(id)
         {
@@ -2778,7 +2797,7 @@ impl Coordinator {
         }) || self.save_in_progress(tab.id)
     }
 
-    fn check_guard(&mut self, after: After, sequence: u64) -> Result<(), Error> {
+    pub(super) fn check_guard(&mut self, after: After, sequence: u64) -> Result<(), Error> {
         if self.skip_departed_close(after, sequence) {
             return Ok(());
         }
@@ -2832,6 +2851,17 @@ impl Coordinator {
             }
             self.approve_close_guard(after);
         }
+        if dirty && let Some(id) = id {
+            if self.waits_for_save_all(after, id, sequence) {
+                return Ok(());
+            }
+            if self.is_to_be_kept(after, id) {
+                return self.keep_edits(after, sequence);
+            }
+            if let Some(unsaved) = self.unsaved_beside(after) {
+                self.event(Event::Unsaved(sequence, after, unsaved));
+            }
+        }
         self.event(Event::Guard(sequence, after, dirty));
         Ok(())
     }
@@ -2861,6 +2891,7 @@ impl Coordinator {
             self.event(Event::Proceed(self.active_sequence, after));
             return;
         };
+        self.leave_out_of_save_all(id);
         // As long as the user may go back to the tab, its save goes on waiting.
         let uncertain = self.state(id).and_then(|state| state.uncertain);
         let waits = self.waits_for_server(id);
@@ -2939,6 +2970,7 @@ impl Coordinator {
             }
             if matches!(after, After::Quit | After::QuitTab(_)) {
                 self.end_kept(id);
+                self.quit_decided.insert(id);
             }
             self.approve_close_guard(after);
             self.event(Event::Proceed(sequence, after));

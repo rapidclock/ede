@@ -203,8 +203,7 @@ impl Coordinator {
 
     /// The user wants the edits of a tab kept, whose server is not connected, and
     /// then goes on quitting.
-    pub(super) fn keep_edits(&mut self, after: After) -> Result<(), Error> {
-        let sequence = self.active_sequence;
+    pub(super) fn keep_edits(&mut self, after: After, sequence: u64) -> Result<(), Error> {
         let Some(id) = after.target().or(self.tab.screen.tab) else {
             self.event(Event::Proceed(sequence, after));
             return Ok(());
@@ -230,7 +229,10 @@ impl Coordinator {
                 keeping.waited = self.take_waiting_saves(id);
                 self.keeping = Some(keeping);
             }
-            Err(error) => self.event(Event::NotKept(sequence, after, error.to_string())),
+            Err(error) => {
+                self.keep_all = None;
+                self.event(Event::NotKept(sequence, after, error.to_string()));
+            }
         }
     }
 
@@ -306,9 +308,12 @@ impl Coordinator {
                         state.screen.report_news(text);
                     }
                 }
+                self.quit_decided.insert(id);
+                self.leave_out_of_save_all(id);
                 self.event(Event::Proceed(sequence, after));
             }
             Err(error) => {
+                self.keep_all = None;
                 self.go_on_waiting(waited);
                 self.event(Event::NotKept(sequence, after, error.to_string()));
             }

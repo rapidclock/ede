@@ -20,7 +20,7 @@ use crate::{
     working_folder::WorkingFolder,
 };
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -38,6 +38,8 @@ mod recovery;
 mod refresh;
 pub(crate) mod remote_copy;
 use refresh::{Monitor, Watch};
+mod save_all;
+pub(crate) use save_all::{NotSaved, SaveAllProgress, SaveAllReport, Unsaved};
 pub(crate) mod search;
 mod servers;
 pub(crate) use servers::{Unconnected, noted, refused_without_connection};
@@ -192,7 +194,9 @@ impl ViewControl {
             | Action::CancelOpen(tab) => Some(*tab),
             Action::Guard(after)
             | Action::SaveGuard(after, _)
+            | Action::SaveAllGuard(after)
             | Action::KeepEdits(after)
+            | Action::KeepAllEdits(after)
             | Action::DiscardKept(after)
             | Action::Discard(after, _) => after.target().or(current),
             Action::GuardInSection(tab, ..) => Some(*tab),
@@ -204,6 +208,8 @@ impl ViewControl {
             | Action::SyntaxTheme(..)
             | Action::ReloadHighlighting
             | Action::FieldPaste(..)
+            | Action::SaveAll
+            | Action::StopSaveAll
             | Action::CancelGuard => None,
             _ => current,
         };
@@ -409,10 +415,18 @@ pub(crate) enum Action {
     DiscardScratchEdits(NamedConflict),
     FocusConflictTab(TabId),
     Save(Option<PathBuf>),
+    /// Save every tab of the session on screen that has unsaved changes.
+    SaveAll,
+    /// Save no more of them.
+    StopSaveAll,
     SaveGuard(After, Option<PathBuf>),
+    /// Save the unsaved files of the session that the question is about, and go on.
+    SaveAllGuard(After),
     /// Store the edits of the tab in the profile, as its server is not
     /// connected, and go on.
     KeepEdits(After),
+    /// The same for this file and for all further ones of its session.
+    KeepAllEdits(After),
     /// Go on, although the tab has kept edits that go with it.
     DiscardKept(After),
     Guard(After),
@@ -673,6 +687,8 @@ pub(crate) enum Event {
     Exported(String),
     StreamGuard(u64, After, String),
     Guard(u64, After, bool),
+    /// The question that comes next could settle more files than one.
+    Unsaved(u64, After, Unsaved),
     /// The tab has kept edits, which closing it discards.
     KeptGuard(u64, After),
     /// Why the edits of the tab could not be kept.
@@ -687,6 +703,9 @@ pub(crate) enum Event {
     NeedGuardSaveAs(u64, After, TabId),
     GuardSaveStopped(u64),
     Saved(TabId, SaveResult, String),
+    /// A Save All is through. The number is that of the question that it was for,
+    /// which does not go on because something is left.
+    SavedAll(Option<u64>, Arc<SaveAllReport>),
     /// A submitted removal failed while closing this tab.
     RemoveFailed(TabId, String),
     /// This tab was to be closed, and another window keeps it.
@@ -787,6 +806,8 @@ pub(crate) struct Screen {
     /// What the session shows in place of a text while its server is not
     /// connected. The document is `None` then, also when the tab has one.
     pub(crate) unconnected: Option<Unconnected>,
+    /// How far a Save All is that takes longer than a moment.
+    pub(crate) save_all: Option<SaveAllProgress>,
     pub modified: bool,
     pub loading: bool,
     /// What the status row says for this tab.
@@ -879,6 +900,7 @@ impl Default for Screen {
             hint_next: None,
             path: None,
             unconnected: None,
+            save_all: None,
             modified: false,
             loading: true,
             message: "Preparing document".into(),
@@ -1408,6 +1430,12 @@ struct Coordinator {
     completed_saves: VecDeque<document::Completion>,
     servers: servers::Servers,
     waiting_guard: Option<WaitingGuard>,
+    /// Every Save All under way, at most one for each session.
+    save_all: Vec<save_all::SaveAll>,
+    /// Tabs whose edits the user has given up or kept since Quit began.
+    quit_decided: HashSet<TabId>,
+    /// The session of which all edits are to be kept in this quit.
+    keep_all: Option<Option<crate::recovery::Id>>,
     /// Edits that are being stored in the profile so that ede can be quit.
     keeping: Option<kept::Keeping>,
     /// Tabs whose kept edits are over and still on their rows, and when to take
@@ -1533,6 +1561,9 @@ impl Coordinator {
             completed_saves: VecDeque::new(),
             servers: servers::Servers::default(),
             waiting_guard: None,
+            save_all: Vec::new(),
+            quit_decided: HashSet::new(),
+            keep_all: None,
             keeping: None,
             ending_kept: Vec::new(),
             acknowledged: 0,
@@ -1603,9 +1634,10 @@ impl Coordinator {
             if !self.poll_background() {
                 break;
             }
-            // A search goes through the tabs in many short steps, and each poll
+            // A search or Save All goes through the tabs in many short steps, and each poll
             // takes at most one.
-            let wait = Duration::from_millis(if self.search.busy() { 1 } else { 5 });
+            let is_busy = self.search.busy() || self.is_saving_all();
+            let wait = Duration::from_millis(if is_busy { 1 } else { 5 });
             match pending
                 .take()
                 .map(Ok)
@@ -1714,6 +1746,7 @@ impl Coordinator {
         self.summarize();
         let mut screen = self.tab.screen.clone();
         screen.unconnected = self.unconnected();
+        screen.save_all = self.save_all_progress();
         if let Some(page) = &screen.unconnected {
             // Nothing works on a text that nobody sees.
             if screen.is_routine() {
@@ -2158,6 +2191,7 @@ impl Coordinator {
                 | self.poll_refreshes()?
                 | self.poll_deletions()
                 | self.poll_search()?
+                | self.poll_save_all()?
                 | self.settle_shown()?
                 | self.poll_shown();
             self.rest_unused();
@@ -2696,8 +2730,12 @@ impl Coordinator {
                 | Action::GuardInSection(..)
                 | Action::Discard(..)
                 | Action::Save(_)
+                | Action::SaveAll
+                | Action::StopSaveAll
                 | Action::SaveGuard(..)
+                | Action::SaveAllGuard(_)
                 | Action::KeepEdits(_)
+                | Action::KeepAllEdits(_)
                 | Action::DiscardKept(_)
                 | Action::New
                 | Action::Open(_)
@@ -2921,6 +2959,7 @@ impl Coordinator {
                 self.quit_ready = false;
                 self.stream_guard = None;
                 self.waiting_guard = None;
+                self.drop_save_all_guards();
                 self.stop_keeping();
                 self.cancel_shared_quit();
                 self.capture_shared_close(None)?;
@@ -2947,7 +2986,11 @@ impl Coordinator {
                 self.guard_in_section(tab, section, beside)?;
             }
             Action::SaveGuard(after, path) => self.save_for_guard(after, path)?,
-            Action::KeepEdits(after) => self.keep_edits(after)?,
+            Action::SaveAll => self.save_all(),
+            Action::StopSaveAll => self.stop_save_all(),
+            Action::SaveAllGuard(after) => self.save_all_for_guard(after)?,
+            Action::KeepEdits(after) => self.keep_edits(after, self.active_sequence)?,
+            Action::KeepAllEdits(after) => self.keep_all_edits(after)?,
             Action::DiscardKept(after) => self.discard_kept(after),
             Action::Overwrite(conflict) => self.overwrite(conflict)?,
             Action::SaveKeptCopy(tab, path) => self.save_kept_copy(tab, path)?,
