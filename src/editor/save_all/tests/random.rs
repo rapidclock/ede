@@ -9,7 +9,8 @@ struct Model {
     session: usize,
     /// Every text that the tab had, the last one now.
     texts: Vec<String>,
-    /// The file has this one of them or a later one.
+    /// The file has this one of them or a later one, or had it before another
+    /// program changed it.
     from: usize,
     /// Nobody asked for the texts from this one on to be saved.
     to: usize,
@@ -211,6 +212,14 @@ impl Play {
         self.has_all(&since, &listed, report.stopped);
     }
 
+    /// Which text was the last one in the file.
+    fn saved(&self, name: &str) -> usize {
+        let file = &self.files[name];
+        let is_theirs = file.theirs.is_some();
+        let at = file.at(&self.desk.read(name)).filter(|_| !is_theirs);
+        at.unwrap_or(file.from)
+    }
+
     fn has_all(
         &self,
         since: &HashMap<String, usize>,
@@ -220,7 +229,7 @@ impl Play {
         let mut missing = 0;
         for (name, since) in since {
             let file = &self.files[name];
-            let is_new = file.at(&self.desk.read(name)) >= Some(*since);
+            let is_new = self.saved(name) >= *since;
             // Nothing was typed there, so there was nothing to save.
             let is_same = file.texts.len() == 1;
             if !is_new && !is_same && !listed.contains(&**name) && !file.is_closed {
@@ -247,7 +256,9 @@ impl Play {
         self.desk.local.switch_tab(self.desk.tab(name)).unwrap();
         self.desk.act(Action::Command(start));
         self.desk.act(Action::Insert(text.clone()));
-        let is_running = self.runs[self.shown].is_some();
+        // A save that waits for others takes the text of the time when it begins.
+        let is_queued = self.desk.local.queued_for(self.desk.tab(name));
+        let is_running = is_queued || self.runs[self.shown].is_some();
         let file = self.file(name);
         file.texts.push(text + file.text());
         // Its turn can still come.
@@ -351,7 +362,7 @@ impl Play {
             let is_decided = file.is_closed
                 || file.texts.len() == 1
                 || self.given_up.contains(name)
-                || self.desk.read(name) == file.text();
+                || self.saved(name) + 1 == file.texts.len();
             assert!(is_decided, "{name} is lost\n{:#?}", self.log);
         }
         self.desk.act(Action::CancelGuard);
@@ -435,7 +446,7 @@ impl Play {
             self.desk.show(&name);
             assert_eq!(contents(&mut self.desk.local), expected, "{name}");
             if is_edited {
-                let is_saved = self.desk.read(&name) == expected;
+                let is_saved = self.saved(&name) + 1 == self.files[&name].texts.len();
                 assert_eq!(self.desk.is_modified(&name), !is_saved, "{name}");
             }
         }
