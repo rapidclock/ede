@@ -113,10 +113,13 @@ files in docs`, `Save All in docs: 10 saved, 3 not saved: …`.
 - With nothing saved the first line is `3 Tabs were not saved:`.
 - **The dialog can come up while the user types.** So it takes no keys for half a
   second, and for half a second after each key that it did not take. Escape and
-  the mouse work at once. Close has the focus. Once it is closed, the status row
-  goes on saying what was not saved, for somebody who did not read the dialog.
+  the mouse work at once. A question of `ssh` above it gets every key, and the
+  half second begins once that is answered. Close has the focus. Once the dialog
+  is closed, the status row goes on saying what was not saved, for somebody who
+  did not read it.
 - When two files have the same name, the row names the folder: `mod.rs in
-  search`. In a narrow window the end of the name goes before the reason does.
+  search`. In a narrow window the end of the name goes before the reason does,
+  and of a folder its beginning.
 - Up, Down, Page Up, Page Down, Home and End choose a row, and so does a click.
   **Show Tab**, Enter on the list, or a double click shows that Tab. Save there asks
   what Save asks: the choices of a conflict, or the name of the file.
@@ -124,6 +127,9 @@ files in docs`, `Save All in docs: 10 saved, 3 not saved: …`.
   a Save.
 - The reasons are those of Save, without its advice: `changed on disk`, `changed
   on web1`, `gone from web1`, `Permission denied (os error 13)`.
+- Kept edits that can not be read are listed with `its kept edits could not be
+  read` by the Save All that finds it out. The next one finds nothing to save in
+  that Tab.
 
 ## Quit
 
@@ -152,6 +158,11 @@ questions have a button more:
   also that of the last file, where it does what Save does. Discard is always the
   second button, as it is without Save All: Tab, Tab, Enter. When one of the files
   is on a server, Save has as much room as Keep Edits in every question.
+- **The same keys do the same for each file.** The question of stage 11 begins
+  with the focus on Keep Edits, all others with the focus on Cancel. Tab and Enter
+  is Save in these and would be Discard in that one. So once a question of this
+  Quit has begun with the focus on Cancel, the questions about other files do so
+  too.
 - Untitled Tabs are not listed: ede keeps their text over a quit.
 - While it saves, the dialog stays and shows `Saving 3 of 12…`; only Cancel
   works. Cancel stops Save All and the quit. What is saved stays saved.
@@ -161,6 +172,9 @@ questions have a button more:
 - Quit while Save All runs waits until it has ended, and then goes on or stops
   in the same way. Cancel then stops the quit and not Save All: `Save All: 12 of
   300 saved | Escape cancels Quit`.
+- When the user discards a file whose save waits for its server and then cancels
+  the quit, the text is still in its Tab, and Save All does not save it any more:
+  `Save of notes.txt was given up`.
 - The Save All of a question does not touch edits that were kept in an earlier
   Quit and that nobody has loaded since. Quit keeps them anyway.
 
@@ -193,8 +207,9 @@ those of the files after it.
 
 In a terminal of 40 columns the four buttons take two rows, `[Save] [Discard]`
 and below them `[Save All] [Cancel]`, and the text is shortened to `Save All
-saves 12 unsaved files.` or `Keep All keeps 12 unsaved files.` When edits could
-not be kept, the reason is cut before the name of the file is.
+saves 12 unsaved files.` or `Keep All keeps 12 unsaved files.` The last question
+says `Keep Edits stores your text here.` where its whole text has no room. When
+edits could not be kept, the reason is cut before the name of the file is.
 
 ## Close Session
 
@@ -270,15 +285,17 @@ Mutation checks:
 - A Tab without a file name is called `Untitled 1` on screen, not `Scratch 1`.
 - In 40 columns Keep All says only `Keep All keeps 12 unsaved files.` With `Not
   connected.` before it the text took two rows, and the buttons say the rest.
-- When Not saved closes, the status row goes on naming what is left. An Enter
-  that was meant for the text closes the dialog, and nothing would have told the
-  user.
+- When Not saved closes, the status row goes on naming what is left, for a user
+  who closed it without reading.
 - The texts for another Session name it also where something is left.
 - After the first review: the order of the buttons (it was Save, Save All, Discard,
   Cancel, and the last question had no Save All, so that Discard stood where Save
   All had been), the shortcut (it was Ctrl+Alt+S), the half second in which the
   list takes no keys, folders in the list, and `were not saved` for `still have
   unsaved changes`, which was wrong for kept edits that can not be read.
+- After the second look: the keys above the list while `ssh` asks, the folder's end
+  in a narrow window, where the focus is in a Quit that began with Cancel, the short
+  text of the last question, and `Save of … was given up`.
 
 ### How it is built
 
@@ -294,7 +311,10 @@ Mutation checks:
   ([stage 11](11_quit_and_reopen.md#keeping-edits-at-quit)). In the same way a Tab
   whose edits are kept is left out of a Save All that waits, but only once they are
   stored. Until then the run holds still. The same is true for Discard, which can
-  ask once more when a save was cut off.
+  ask once more: when a save was cut off, or about kept edits that go with the Tab.
+- A run waits for a server also between two turns, when the server of the next Tab
+  is away, and before that Tab's save is in the queue. Otherwise Close Session took
+  the run for one that is at work, and stopped in the moment it began to wait.
 - `Buttons` is what the questions of one Quit, or of one Close Session, have in
   common. The coordinator decides on it, since it knows all Sessions.
 - While the turn of a Tab goes on, `Save of notes.txt waits for web1` is an ordinary
@@ -327,7 +347,8 @@ They were there before, and the tests and the review of this stage found them.
 - **A save that waits for another window, and Replace All.** When a plain Save waits
   because another window holds the lock for saving, and Replace All changes that Tab
   meanwhile, the save can end with `Document closed`. The text stays in the Tab with
-  its mark, and the next Save writes it. This is older than this stage.
+  its mark, and the next Save writes it. Save All lists the Tab with that reason.
+  This is older than this stage and concerns only files on this computer.
 
 ## Validation record
 
@@ -370,7 +391,6 @@ as an ordinary user.
 | The Session is not compared: when a Tab is chosen, and in its turn | `every_unsaved_tab_of_the_session_is_saved` and 2 more |
 | Quit goes on although something is left | `quit_stops_when_something_is_left` and 2 more |
 | Save All does not wait for Replace All | `save_all_waits_for_replace_all` |
-| The list opens with the focus on Show Tab | `what_is_not_saved_can_be_shown` |
 | The list comes up over another dialog | `save_all_says_what_it_waits_for` |
 | Nothing tells what is left once the list is closed | `what_is_not_saved_can_be_shown` |
 | Keep All goes on after a failure | `keep_all_ends_with_a_failure_or_a_connection` |
@@ -387,7 +407,6 @@ as an ordinary user.
 | Tabs are woken before others sleep | `sleeping_tabs_are_saved_one_after_the_other` |
 | Kept edits are not loaded | `keep_all_keeps_the_edits_of_a_session` |
 | The end of a connection counts as an answer | `a_connection_that_ends_says_nothing_about_a_file` |
-| Ctrl+Alt with a letter is not understood | `decode_tilde_u_and_focus_sequences` |
 
 Three planted faults changed nothing that a test could see, because something else
 has the same effect: a run that goes on when ede ends, a save that ends without a
