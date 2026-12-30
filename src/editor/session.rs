@@ -217,7 +217,10 @@ pub(super) struct TabState {
     pub(super) unreadable_kept: Option<KeptId>,
     /// The document is lost with its working files. Its unsaved edits are opened again
     /// from what the backup list names of them.
-    pub(super) in_backup: Option<super::backup::InBackup>,
+    pub(super) is_in_backup: bool,
+    /// What the tab is opened from again does not have the newest edits, and the tab has
+    /// not said so yet.
+    pub(super) lacks_newest: bool,
     /// Why the row still has some that are over, as far as the user was told.
     pub(super) kept_told: String,
     /// While no tab is shown, the status text that says so. Any other message
@@ -526,11 +529,13 @@ impl Coordinator {
         let new = paths.into_iter().filter(is_new).collect();
         self.add_files(new);
         let files = self.session_files().into_iter();
-        let files = files.filter(|(path, _)| wanted.contains(path.as_os_str()));
-        let of_named: HashSet<TabId> = files.map(|(_, id)| id).collect();
+        let others = files.filter(|(path, _)| !wanted.contains(path.as_os_str()));
+        let others: HashSet<TabId> = others.map(|(_, id)| id).collect();
         for tab in self.tabs.iter_mut() {
-            // Nobody has asked what became of the files of other tabs.
-            tab.startup = of_named.contains(&tab.id);
+            // Nobody has asked what became of the other files of the session. Input and
+            // what is downloaded or followed were asked for.
+            let is_live = |state: &TabState| state.live.is_some();
+            tab.startup = !others.contains(&tab.id) || tab.state.as_deref().is_some_and(is_live);
         }
         self.check_startup_files();
         if let Some(named) = named
@@ -663,7 +668,15 @@ impl Coordinator {
         ) {
             return Ok(());
         }
+        let has_document = |this: &Self| {
+            let state = this.state(id);
+            state.is_some_and(|state| state.screen.document.is_some())
+        };
+        let had_document = has_document(self);
         self.need(id)?;
+        if had_document && !has_document(self) {
+            return Err(self.opened_again(id));
+        }
         let Some(index) = self.tabs.place(id) else {
             return Ok(());
         };

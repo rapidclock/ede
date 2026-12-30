@@ -1,7 +1,7 @@
 //! Process-local views of the durable Sessions catalog.
 
 use super::{
-    backup::{NEWER_EDITS_LOST, Writer},
+    backup::Writer,
     session::{Rest, Tab},
     *,
 };
@@ -20,7 +20,10 @@ use crate::recovery::{
         transact_tab_made,
     },
 };
-use crate::{document::Restored, ssh::address::Server};
+use crate::{
+    document::{NEWER_EDITS_LOST, Restored},
+    ssh::address::Server,
+};
 use std::{
     collections::{HashMap, HashSet},
     io,
@@ -1589,9 +1592,10 @@ impl Coordinator {
         state.apply_info(info);
         // Those that it had before are not in this text, unless it is from the backup of
         // the one that had them.
-        let from_backup = state.in_backup.take();
+        let was_in_backup = std::mem::take(&mut state.is_in_backup);
+        let lacks_newest = std::mem::take(&mut state.lacks_newest);
         let is_damaged = outcome == Some(Restored::Damaged);
-        if from_backup.is_none() || is_damaged {
+        if !was_in_backup || is_damaged {
             state.forget_own_kept();
         }
         // One file is shown, so a later failure moves nobody away.
@@ -1601,19 +1605,21 @@ impl Coordinator {
         if let Some(outcome) = &outcome {
             self.kept_came_back(id, kept, outcome);
         }
-        let lost = from_backup.and_then(|from| match is_damaged {
-            true => Some(format!(
-                "{}: {}",
-                self.shared_name(id),
-                Error::WorkingCopyLost
-            )),
-            false if from.is_older => {
-                let restored = self.state(id)?.loaded_message.as_deref()?;
+        let restored = self
+            .state(id)
+            .and_then(|state| state.loaded_message.as_deref());
+        let lost = if was_in_backup && is_damaged {
+            let name = self.shared_name(id);
+            Some(format!("{name}: {}", Error::WorkingCopyLost))
+        } else if lacks_newest {
+            let with = |restored: &str| {
                 let restored = restored.trim_end_matches('.');
-                Some(format!("{restored}. {NEWER_EDITS_LOST}"))
-            }
-            false => None,
-        });
+                format!("{restored}. {NEWER_EDITS_LOST}")
+            };
+            Some(restored.map_or_else(|| NEWER_EDITS_LOST.to_owned(), with))
+        } else {
+            None
+        };
         if lost.is_some() {
             self.state_mut(id).ok_or(Error::Closed)?.loaded_message = lost;
         }

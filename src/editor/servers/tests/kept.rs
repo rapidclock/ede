@@ -39,7 +39,7 @@ impl Window {
         self.keep_of(tab)
     }
 
-    fn keep_of(&mut self, tab: TabId) -> Result<(), String> {
+    pub(super) fn keep_of(&mut self, tab: TabId) -> Result<(), String> {
         let after = After::QuitTab(tab);
         // The answer to an earlier question can still be there.
         self.inbox.try_iter().count();

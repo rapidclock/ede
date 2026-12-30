@@ -16,7 +16,7 @@
 //! ([`Coordinator::borrow_tab`]).
 
 use super::{view_file::ViewFile, *};
-use crate::editor::{backup::Left, kept::OwnKept};
+use crate::editor::backup::{Left, Place};
 
 /// What a tab that rests reserves from
 /// [`document::StorageLimits::tab_bytes`], together with six times the length of
@@ -259,7 +259,8 @@ impl Coordinator {
     /// loaded is `loading` then, like a file that was just opened, and so is one
     /// whose working files are damaged but whose edits are in its backup. Nothing
     /// changes when this fails, except that a tab whose edits are lost
-    /// ([`Error::WorkingCopyLost`]) has become a failed tab, and the user was told.
+    /// ([`Error::WorkingCopyLost`]) has become a failed tab, and the user was told, and
+    /// that one whose newest edits are lost ([`Error::NewestEditsLost`]) is loading.
     pub(in crate::editor) fn need(&mut self, id: TabId) -> Result<(), Error> {
         match self.state(id).map(|state| state.rest) {
             Some(Rest::NotLoaded) => match self.is_unconnected(id) {
@@ -292,7 +293,7 @@ impl Coordinator {
         self.need(id)?;
         match self.state(id).is_some_and(has) {
             true => Ok(()),
-            false => Err(Error::Busy),
+            false => Err(self.opened_again(id)),
         }
     }
 
@@ -399,37 +400,57 @@ impl Coordinator {
     fn lose_working_copy(&mut self, id: TabId) -> Result<(), Error> {
         let is_modified = |state: &TabState| state.screen.modified;
         let left = self.state(id).is_some_and(is_modified);
-        match left.then(|| self.what_is_left(id)).flatten() {
-            Some(Left::OnRow) => self.load_anew(id),
-            Some(Left::InBackup(in_backup, kept)) => {
+        let Some(Left { place, is_older }) = left.then(|| self.what_is_left(id)).flatten() else {
+            self.give_up_document(id);
+            self.charge_at_rest(id);
+            self.shared_open_failed(id, &Error::WorkingCopyLost);
+            return Err(Error::WorkingCopyLost);
+        };
+        match place {
+            Place::Row => self.load_anew(id),
+            Place::List(kept) => {
                 let own = self
                     .state_mut(id)
                     .map(|state| std::mem::take(&mut state.own_kept));
                 self.give_up_document(id);
                 let state = self.state_mut(id).ok_or(Error::Closed)?;
-                state.in_backup = Some(in_backup);
+                state.is_in_backup = true;
                 // Nobody has decided about them, so every question comes as before.
                 state.screen.modified = true;
-                // Those that the user has undone are not in this text any more.
                 let own = own.into_iter().flatten();
-                let own = own.filter(|own| own.is_over || kept.contains(&own.id));
-                state.own_kept = own.map(OwnKept::in_backup).collect();
+                state.own_kept = own.map(|own| own.in_backup(&kept)).collect();
                 state.rest = Rest::NotLoaded;
                 self.charge_at_rest(id);
             }
-            None => {
-                self.give_up_document(id);
-                self.charge_at_rest(id);
-                self.shared_open_failed(id, &Error::WorkingCopyLost);
-                return Err(Error::WorkingCopyLost);
-            }
+        }
+        if let Some(state) = self.state_mut(id) {
+            state.lacks_newest = is_older;
         }
         // Without room for it now it is tried again while it is on screen.
         let loaded = self.load(id);
         if loaded.is_err() && self.tab.screen.tab == Some(id) {
             self.show_due = Some(Instant::now());
         }
-        loaded
+        // Whoever wants to save the text has to know that first.
+        match is_older {
+            true => loaded.and(Err(Error::NewestEditsLost)),
+            false => loaded,
+        }
+    }
+
+    /// Why nothing can be done yet with the text of tab `id`, which is opened again.
+    pub(in crate::editor) fn opened_again(&self, id: TabId) -> Error {
+        let name = self.shared_name(id);
+        let is_in_backup = self.state(id).is_some_and(|state| state.is_in_backup);
+        let server = self.file_server(id).filter(|_| self.held_up(id).is_some());
+        match server {
+            _ if !is_in_backup => Error::Busy,
+            Some(server) => Error::Server(format!(
+                "{name} is opened again from its backup when {} is back",
+                crate::text::safe(&server.name)
+            )),
+            None => Error::Server(format!("{name} is opened again from its backup")),
+        }
     }
 
     /// Close the document of tab `id`, and load what its row says once somebody
@@ -543,7 +564,7 @@ impl Coordinator {
     }
 
     /// Put those of `tabs` to sleep that can sleep now. Returns how many did.
-    fn put_to_sleep(&mut self, tabs: &[TabId]) -> usize {
+    pub(in crate::editor) fn put_to_sleep(&mut self, tabs: &[TabId]) -> usize {
         let mut asleep = 0;
         for &id in tabs {
             if !self.can_sleep(id) {
@@ -628,6 +649,8 @@ impl Coordinator {
             Ok(()) => {}
             // The user was told, and the tab offers Retry.
             Err(Error::WorkingCopyLost) => return Ok(()),
+            // It says so when it has the others.
+            Err(Error::NewestEditsLost) => {}
             Err(error) => {
                 self.tab.screen.message = error.to_string();
                 self.show_due = Some(Instant::now() + SHOW_AGAIN);

@@ -84,6 +84,16 @@ pub struct Unsaved {
     pub(crate) is_doubtful: bool,
 }
 
+impl Unsaved {
+    /// The same, whether or not the disk has these files.
+    pub(crate) fn on_a_good_disk(self) -> Self {
+        Self {
+            is_doubtful: false,
+            ..self
+        }
+    }
+}
+
 /// The unsaved edits of a document as they are now, for the list.
 #[derive(Debug)]
 pub struct Backup {

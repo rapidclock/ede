@@ -225,6 +225,18 @@ impl Backups {
             && self.rows.values().all(|backed| backed.is_there)
     }
 
+    /// Nobody knows what the list has about this tab, or it has to say something else
+    /// now. No failure of before counts.
+    fn doubt(&mut self, row: Id) {
+        let backed = Backed {
+            number: 0,
+            state: State::Unknown,
+            is_there: false,
+            failure: String::new(),
+        };
+        self.rows.insert(row, backed);
+    }
+
     fn state(&self, row: Id) -> Option<&State> {
         self.rows.get(&row).map(|backed| &backed.state)
     }
@@ -240,24 +252,20 @@ impl Backups {
     }
 }
 
-/// The text of a tab whose document is lost is that in the backup list, until it is
-/// opened again.
-#[derive(Clone, Copy)]
-pub(super) struct InBackup {
+/// The unsaved edits of a tab whose document is lost.
+pub(super) struct Left {
+    pub(super) place: Place,
     /// The user has changed the text since, and that could not be backed up any more.
     pub(super) is_older: bool,
 }
 
-/// Where the unsaved edits of a tab are when its document is lost.
-pub(super) enum Left {
-    /// On its row: they are its kept edits, as they came back.
-    OnRow,
+/// Where they are.
+pub(super) enum Place {
+    /// On the row of the tab: they are its kept edits, as they came back.
+    Row,
     /// In the list, with these kept edits as part of them.
-    InBackup(InBackup, Vec<KeptId>),
+    List(Vec<KeptId>),
 }
-
-/// The second sentence of the status text when the backup was older.
-pub(super) const NEWER_EDITS_LOST: &str = "Edits made after its last backup are lost.";
 
 fn failure_text(reason: &str) -> String {
     format!("Unsaved edits are not backed up: {reason}")
@@ -442,7 +450,7 @@ impl Coordinator {
             return None;
         }
         let mut own = self.state(id)?.own_kept.iter();
-        Some(own.find(|own| own.has_come_back && !own.is_over)?.id)
+        Some(own.find(|own| own.is_whole() && !own.is_over)?.id)
     }
 
     fn edits(&self, id: TabId, unsaved: Unsaved) -> Option<State> {
@@ -450,7 +458,7 @@ impl Coordinator {
         let path = state.screen.path.clone()?;
         // Kept edits that the user has undone are not in what was typed since. They
         // stay where they are until they are saved or discarded.
-        let is_in = |own: &&OwnKept| own.is_over || !own.has_come_back || !unsaved.is_without_kept;
+        let is_in = |own: &&OwnKept| own.is_over || own.is_in_text(&unsaved);
         let kept = state.own_kept.iter().filter(is_in);
         let kept = kept.map(|own| own.id).collect();
         Some(State::Edits(Box::new((unsaved, path, kept))))
@@ -490,27 +498,40 @@ impl Coordinator {
         let unsaved = unsaved.map(|(_, unsaved)| unsaved);
         let of = |unsaved: &Unsaved| self.unchanged_kept(id, unsaved);
         if unsaved.as_ref().and_then(of).is_some() {
-            return Some(Left::OnRow);
+            return Some(Left {
+                place: Place::Row,
+                is_older: false,
+            });
         }
-        let now = unsaved.filter(|unsaved| !unsaved.is_doubtful);
+        // Whether the disk has everything of these files does not matter here.
+        let now = unsaved.map(Unsaved::on_a_good_disk);
         let now = now.and_then(|unsaved| self.edits(id, unsaved));
         let known = self.backups.rows.get(&row);
         let has_them =
             known.is_some_and(|backed| backed.is_there && Some(&backed.state) == now.as_ref());
         let is_older = !has_them && !self.back_up_asleep(id, row);
         let shared = self.shared.as_ref()?;
-        let entry = shared.backup.list().entry(row)?;
-        match entry.texts.open(shared.work()) {
-            Err(error) if !is_short_of_files(&error) => None,
-            _ => Some(Left::InBackup(InBackup { is_older }, entry.kept)),
-        }
+        let place = match shared.backup.list().entry(row) {
+            Some(entry) => match entry.texts.open(shared.work()) {
+                Err(error) if !is_short_of_files(&error) => return None,
+                _ => Place::List(entry.kept),
+            },
+            // No entry was needed before the user went on to change these.
+            None => {
+                let on_row = self.kept_on_row(id)?;
+                let mut own = self.state(id)?.own_kept.iter();
+                own.find(|own| own.id == on_row && own.is_whole() && !own.is_over)?;
+                Place::Row
+            }
+        };
+        Some(Left { place, is_older })
     }
 
     /// Back up what the lost document of tab `id` says of its text, if the files are
     /// there that this needs. Otherwise the list keeps what it has.
     fn back_up_asleep(&mut self, id: TabId, row: Id) -> bool {
         // Whatever is on its way for this tab is older.
-        self.backups.rows.remove(&row);
+        self.backups.doubt(row);
         let entries = self.entries_for(&[id]);
         let numbered = entries.ok().and_then(|(mut entries, _)| entries.pop());
         let is_done = numbered.is_some_and(|numbered| {
@@ -557,10 +578,7 @@ impl Coordinator {
             };
             let unsaved = document.and_then(|document| unsaved.remove(&document));
             here.insert(row);
-            if self
-                .state(id)
-                .is_some_and(|state| state.in_backup.is_some())
-            {
+            if self.state(id).is_some_and(|state| state.is_in_backup) {
                 continue;
             }
             let known = self.backups.state(row);
@@ -790,7 +808,7 @@ impl Coordinator {
             return Ok(());
         };
         // It is another entry than the one that there is, as it names the new ones.
-        self.backups.rows.remove(&row);
+        self.backups.doubt(row);
         let entries = self.entries_for(&[id]);
         let (entries, _) = entries.map_err(|error| io::Error::other(error.to_string()))?;
         for mut numbered in entries {
@@ -807,7 +825,7 @@ impl Coordinator {
             }
         }
         match self.backups.rows.get(&row) {
-            Some(failed) if failed.state == State::Unknown => {
+            Some(failed) if failed.state == State::Unknown && !failed.failure.is_empty() => {
                 Err(io::Error::other(failure_text(&failed.failure)))
             }
             _ => Ok(()),

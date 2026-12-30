@@ -12,7 +12,7 @@
 
 use super::{session::TabState, *};
 use crate::{
-    document::{Found, KeptTexts, OpenKept, Restored, There, Warning},
+    document::{Found, KeptTexts, OpenKept, Restored, There, Unsaved, Warning},
     recovery::{
         catalog::{
             KeptIn, TabKind,
@@ -54,18 +54,50 @@ pub(super) struct OwnKept {
     text: Option<(DocumentId, document::Revision)>,
     /// They are saved or discarded, and the row may still have them.
     pub(super) is_over: bool,
-    /// The tab got them back when it was loaded.
-    pub(super) has_come_back: bool,
+    pub(super) part: Part,
+}
+
+/// How kept edits are part of the text of a tab.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Part {
+    /// The tab got them back when it was loaded. The document knows whether its text is
+    /// exactly theirs, or whether the user has undone them.
+    CameBack,
+    /// This window has stored them.
+    Stored,
+    /// The tab was opened again from its backup, which has them and more.
+    InBackup,
+    /// It was, and the user had undone them before. What is decided about the text counts
+    /// for them too.
+    Undone,
 }
 
 impl OwnKept {
-    /// The same when the text of the tab is opened again from its backup. It is
-    /// another document then, and its text is not only theirs.
-    pub(super) fn in_backup(self) -> Self {
+    /// The same when the text of the tab is opened again from its backup, which names
+    /// the kept edits `named` as part of it. It is another document then.
+    pub(super) fn in_backup(self, named: &[KeptId]) -> Self {
+        let part = match self.is_over || named.contains(&self.id) {
+            true => Part::InBackup,
+            false => Part::Undone,
+        };
         Self {
             text: None,
-            has_come_back: false,
+            part,
             ..self
+        }
+    }
+
+    /// Whether the text of the tab can be exactly theirs.
+    pub(super) fn is_whole(&self) -> bool {
+        self.part == Part::CameBack
+    }
+
+    /// Whether they are in the text that is described there.
+    pub(super) fn is_in_text(&self, unsaved: &Unsaved) -> bool {
+        match self.part {
+            Part::CameBack => !unsaved.is_without_kept,
+            Part::Stored | Part::InBackup => true,
+            Part::Undone => false,
         }
     }
 }
@@ -340,7 +372,7 @@ impl Coordinator {
     /// Write the texts of tab `id` on a thread of its own.
     fn store_edits(&mut self, after: After, id: TabId, sequence: u64) -> Result<Keeping, Error> {
         let document = self.state(id).and_then(|state| state.screen.document);
-        let document = document.ok_or(Error::Busy)?;
+        let document = document.ok_or_else(|| self.opened_again(id))?;
         self.need_document(document)?;
         let request = Request::KeptEdits {
             document,
@@ -455,7 +487,7 @@ impl Coordinator {
                 id: kept,
                 text: Some(text),
                 is_over: false,
-                has_come_back: false,
+                part: Part::Stored,
             });
         }
         let (row, unconfirmed) = made?;
@@ -610,9 +642,7 @@ impl Coordinator {
         there: Option<There>,
         file: Request,
     ) -> Result<(Request, Option<KeptId>), Error> {
-        let is_in_backup = self
-            .state(id)
-            .is_some_and(|state| state.in_backup.is_some());
+        let is_in_backup = self.state(id).is_some_and(|state| state.is_in_backup);
         if is_in_backup && let Some((entry, texts)) = self.backup_of(id)? {
             let path = self.row_path(id).ok_or(Error::Closed)?;
             let request = Request::OpenKept(Box::new(OpenKept {
@@ -690,14 +720,18 @@ impl Coordinator {
             return Following::Waits;
         }
         let own = state.own_kept.iter().rfind(|own| !own.is_over);
-        let own = own.map(|own| own.id);
+        let own = own.map(|own| (own.id, own.part));
         let is_unsaved = state.screen.modified || state.uncertain.is_some();
         let unreadable = state.unreadable_kept;
         let is_unchanged = match own {
-            Some(own) if self.kept_on_row(id) != Some(own) => match self.is_as_kept(document) {
-                Some(is_as_kept) => is_as_kept,
-                None => return Following::Waits,
-            },
+            // The text of its backup is not only theirs.
+            Some((_, Part::InBackup | Part::Undone)) => false,
+            Some((own, _)) if self.kept_on_row(id) != Some(own) => {
+                match self.is_as_kept(document) {
+                    Some(is_as_kept) => is_as_kept,
+                    None => return Following::Waits,
+                }
+            }
             Some(_) => false,
             // Those that another window has kept at Quit are not taken unasked.
             None => {
@@ -738,7 +772,7 @@ impl Coordinator {
         let is_new = |state: &TabState| {
             state.reopen.is_none() && (is_due || state.screen.document.is_none())
         };
-        let is_in_backup = |state: &TabState| state.in_backup.is_some();
+        let is_in_backup = |state: &TabState| state.is_in_backup;
         self.state(id).is_some_and(is_new)
             && (self.kept_to_load(id).is_some() || self.state(id).is_some_and(is_in_backup))
     }
@@ -778,7 +812,7 @@ impl Coordinator {
             id,
             text: None,
             is_over: false,
-            has_come_back: true,
+            part: Part::CameBack,
         }));
         if *outcome == Restored::AlreadyThere {
             self.end_kept(id);

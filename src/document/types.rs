@@ -219,6 +219,9 @@ pub enum Error {
     Asleep,
     /// A working file of a sleeping document is gone or was cut short.
     WorkingCopyLost,
+    /// The same, and the tab is opened again from a backup that does not have what the
+    /// user did last.
+    NewestEditsLost,
     /// Why a file on a server can not be read or saved, in words for the user.
     Server(String),
     /// The connection to the server ended, or there is none.
@@ -226,6 +229,9 @@ pub enum Error {
     /// Underlying filesystem failure.
     Io(io::Error),
 }
+/// What the user has to know when a tab was opened again from an older backup.
+pub(crate) const NEWER_EDITS_LOST: &str = "Edits made after its last backup are lost.";
+
 impl Error {
     /// The refusal of a save or copy into a folder that is being deleted.
     pub(crate) fn being_deleted() -> Self {
@@ -264,6 +270,10 @@ impl fmt::Display for Error {
             Self::Asleep => f.write_str("Document asleep"),
             Self::WorkingCopyLost => f.write_str(
                 "ede's working copy is missing or damaged. Edits that were not saved are lost.",
+            ),
+            Self::NewestEditsLost => write!(
+                f,
+                "ede's working copy is missing or damaged. {NEWER_EDITS_LOST}"
             ),
             Self::Server(reason) => f.write_str(reason),
             Self::Disconnected => f.write_str("The connection to the server ended"),

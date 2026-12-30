@@ -240,12 +240,20 @@ well, and compare it in the same way.
 Working files that are lost while a document sleeps do not end its backup when a backup
 does not need them, such as the undo history. ede notices this when it wakes the Tab. It
 writes the entry once more, because the user can have typed something after the last one,
-and loads the Tab from it, like one after a crash. When that entry can not be written, it
-loads the last one, and the status row adds `Edits made after its last backup are lost.`
-A Tab that has its kept edits as they came back has no entry and is loaded from its row.
-All this counts as loading and not as a failure, so Quit and Save All wait for the Tab
-and save its edits. When the files that a backup needs are lost as well, nothing is left
-that could come back.
+and loads the Tab from it, like one after a crash. A Tab that has its kept edits as they
+came back has no entry and is loaded from its row. This counts as loading and not as a
+failure, so Quit and Save All wait for the Tab and save its edits.
+
+When that entry can not be written, or the newest text is lost too, ede loads what the
+last entry or the row has, and the status row adds `Edits made after its last backup are
+lost.` What the user has just asked for, such as Save in the question of Quit, stops with
+the same sentence, and Save All lists the Tab with it. So nobody saves older edits without
+having been told; to save them is the next decision. When there is no entry either,
+nothing is left that could come back.
+
+While the server of such a Tab is away, its edits are safe in the list, but the Tab has no
+text yet that Keep Edits or Save Copy could take. Both say `app.conf is opened again from
+its backup when web1 is back`.
 
 ## How ede ends
 
@@ -652,6 +660,18 @@ rare cases of weight and about ten smaller points):
 - **With too many files open** a file of the user could also count as one that can not be
   compared.
 - **Tests that could not fail** for the reason they named have a counterpart that does.
+
+From the third review, of that:
+
+- **Quit, Close Tab and Save All** saved the older edits of such a Tab and said `Saved`,
+  when the newest ones were lost. They stop now.
+- **Undone edits in such a Tab** stayed after a save. They end with it, as in other Tabs.
+- **When the documents could not be asked** at that moment, ede forgot that the list has an
+  entry, and did not end it with a discard.
+- **Restored edits, and typing that could not be backed up:** the Tab failed. It gets the
+  restored edits from its row.
+- **Keep Edits** said `Storage busy` for a Tab whose server is away.
+- **The start** counts piped input and downloads again among what the user has named.
 
 ### How it is built
 

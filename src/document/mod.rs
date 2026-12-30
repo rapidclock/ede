@@ -56,6 +56,7 @@ pub use service::{
 pub(crate) use sleep::RECORD_BYTES;
 pub use snapshot::{Snapshot, Window};
 pub use transaction::StagedTransaction;
+pub(crate) use types::NEWER_EDITS_LOST;
 pub use types::{
     ByteOffset, Cancellation, DocumentId, Edit, Error, FaultInjector, Format, IoPoint, JobId,
     Newline, OpenOptions, OpenProgress, Revision, SourceId, StorageLimits, StorageStats, TextRange,

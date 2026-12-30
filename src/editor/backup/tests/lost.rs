@@ -2,7 +2,7 @@
 //! their edits come back from there.
 
 use super::*;
-use crate::editor::{backup::NEWER_EDITS_LOST, session::Rest};
+use crate::{document::NEWER_EDITS_LOST, editor::session::Rest};
 
 /// Enough for some of them to fall asleep.
 const TABS: usize = 20;
@@ -50,6 +50,19 @@ impl Window {
         }
     }
 
+    /// What sleeps loses the edits after its last backup. One of these tabs.
+    fn lose_newest(&mut self) -> String {
+        self.back_up();
+        for name in names() {
+            self.show(&name);
+            let document = self.local.tab.screen.document.unwrap();
+            let compact = Request::Compact(document);
+            self.local.call_background(compact).unwrap();
+            self.act(Action::Insert("newest ".into()));
+        }
+        self.lose(&["history", "text"])
+    }
+
     /// What sleeps loses its undo history. The name of one of these tabs.
     fn lose_histories(&mut self) -> String {
         self.lose(&["history"])
@@ -80,6 +93,66 @@ impl Window {
         }
         name
     }
+}
+
+/// C10: nobody saves the older edits in place of the newest ones without having been told.
+#[test]
+fn older_edits_are_not_saved_unasked() {
+    let is = |place: &Place, name: &str, text: &str| place.read(name) == text;
+    let place = Place::new();
+    let mut window = changed(&place);
+    let name = window.lose_newest();
+    let after = After::QuitTab(window.tab(&name));
+    let save = |window: &mut Window| window.local.action(Action::SaveGuard(after, None));
+    let error = save(&mut window).unwrap_err();
+    assert!(error.to_string().ends_with(NEWER_EDITS_LOST), "{error}");
+    assert!(is(&place, &name, "word\n"));
+    let tab = window.tab(&name);
+    window.until("not opened again", |window| !window.local.settling(tab));
+    save(&mut window).unwrap();
+    window.until("not saved", |_| is(&place, &name, "text\n"));
+
+    let place = Place::new();
+    let mut window = changed(&place);
+    window.lose_newest();
+    let run = |window: &mut Window| {
+        window.act(Action::SaveAll);
+        window.until("not ended", |window| {
+            window.local.save_all.is_empty() && window.local.saves.is_empty()
+        });
+    };
+    run(&mut window);
+    let is_left = |name: &String| is(&place, name, "word\n");
+    let left: Vec<_> = names().into_iter().filter(is_left).collect();
+    assert!(!left.is_empty() && left.len() < TABS, "{left:?}");
+    let others = names().into_iter().filter(|name| !left.contains(name));
+    for name in others {
+        assert_eq!(place.read(&name), "textnewest \n");
+    }
+    for name in &left {
+        let tab = window.tab(name);
+        window.until("not opened again", |window| !window.local.settling(tab));
+        let state = window.local.state(tab).unwrap();
+        assert!(state.screen.message.ends_with(NEWER_EDITS_LOST));
+    }
+    run(&mut window);
+    assert!(left.iter().all(|name| is(&place, name, "text\n")));
+}
+
+/// C10: restored edits stay when what was typed after them can not be written.
+#[test]
+fn restored_edits_of_a_lost_tab_stay_without_newer_ones() {
+    let place = Place::new();
+    let mut window = restored(&place);
+    window.back_up();
+    window.replace("text", "more");
+    let name = window.lose_histories();
+    window.profile.fail(IoPoint::BackupWrite);
+    assert_eq!(window.text(&name), "text\n");
+    let told = format!("Restored your unsaved edits to {name}. {NEWER_EDITS_LOST}");
+    assert_eq!(window.message(), told);
+    window.kill();
+    assert_eq!(place.after_start(&name), unsaved("text\n"));
 }
 
 /// C10: the newest edits come back, also those that no backup has yet.
@@ -126,15 +199,7 @@ fn a_lost_tab_says_that_its_newest_edits_are_missing() {
 fn a_lost_tab_comes_back_from_the_files_of_before() {
     let place = Place::new();
     let mut window = changed(&place);
-    window.back_up();
-    for name in names() {
-        window.show(&name);
-        let document = window.local.tab.screen.document.unwrap();
-        let compact = Request::Compact(document);
-        window.local.call_background(compact).unwrap();
-        window.act(Action::Insert("newest ".into()));
-    }
-    let name = window.lose(&["history", "text"]);
+    let name = window.lose_newest();
     assert_eq!(window.text(&name), "text\n");
     let told = format!("Restored your unsaved edits to {name}. {NEWER_EDITS_LOST}");
     assert_eq!(window.message(), told);
@@ -220,18 +285,29 @@ fn restored_edits_of_a_lost_tab_end_with_it() {
     }
 }
 
-/// C7: restored edits that the user has undone stay beside what was typed then.
+/// C7: restored edits that the user has undone stay beside what was typed then, until
+/// that is saved.
 #[test]
 fn undone_edits_of_a_lost_tab_stay() {
+    let undone = |place: &Place| {
+        let mut window = restored(place);
+        for name in names() {
+            window.show(&name);
+            window.command(Command::Undo);
+            window.act(Action::Insert("x ".into()));
+        }
+        let name = window.lose_histories();
+        assert_eq!(window.text(&name), "wordx \n");
+        (window, name)
+    };
     let place = Place::new();
-    let mut window = restored(&place);
-    for name in names() {
-        window.show(&name);
-        window.command(Command::Undo);
-        window.act(Action::Insert("x ".into()));
-    }
-    let name = window.lose_histories();
-    assert_eq!(window.text(&name), "wordx \n");
+    let (mut window, name) = undone(&place);
+    assert_eq!(window.save(), SaveResult::Saved);
+    window.until("not ended", |window| window.local.ending_kept.is_empty());
+    assert!(window.local.kept_on_row(window.tab(&name)).is_none());
+
+    let place = Place::new();
+    let (mut window, name) = undone(&place);
     window.back_up();
     window.kill();
     let mut window = place.start(&[]);

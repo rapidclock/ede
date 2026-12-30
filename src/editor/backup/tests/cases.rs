@@ -567,3 +567,43 @@ fn a_start_names_older_edits_beside_newer_ones() {
     });
     window.kill();
 }
+
+/// Everything that the user has named belongs to a start: when it can not be opened,
+/// another one is shown. The other files of a session that is shown again do not.
+#[test]
+fn a_start_is_about_what_the_user_has_named() {
+    let place = Place::new();
+    let mut window = place.edited("a.txt");
+    place.write("b.txt", "other\n");
+    window.local.open_and_switch(&place.path("b.txt")).unwrap();
+    window.settle();
+    window.kill();
+    let started = |startup: Startup| {
+        let mut window = place.start_with(startup);
+        // The first tab that is there ends the start.
+        window.local.start(place.path(""), vec!["a.txt".into()]);
+        let tabs = window.local.tabs.iter();
+        let mut named: Vec<_> = tabs
+            .filter(|tab| tab.startup)
+            .map(|tab| tab.label.to_string())
+            .collect();
+        named.sort();
+        window.kill();
+        named
+    };
+    let path = || vec![PathBuf::from("a.txt")];
+    let again = Startup {
+        paths: path(),
+        ..Startup::default()
+    };
+    assert_eq!(started(again), ["a.txt"]);
+    let (input, _writer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let beside_input = Startup {
+        paths: path(),
+        source: Some(crate::stream::Source::Stdin(fs::File::from(
+            std::os::fd::OwnedFd::from(input),
+        ))),
+        ..Startup::default()
+    };
+    assert_eq!(started(beside_input), ["Stdin", "a.txt"]);
+}
