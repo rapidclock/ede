@@ -148,6 +148,14 @@ impl AttachedTab {
         matches!(self.row.kind, TabKind::Scratch { .. })
     }
 
+    /// The length of its stored text, when it is a scratch.
+    pub(super) fn scratch_len(&self) -> Option<u64> {
+        match self.row.kind {
+            TabKind::Scratch { len, .. } => Some(len),
+            _ => None,
+        }
+    }
+
     fn content(&self) -> Option<u64> {
         match self.row.kind {
             TabKind::Scratch { content, .. } => Some(content),

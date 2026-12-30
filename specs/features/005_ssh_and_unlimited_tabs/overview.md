@@ -54,6 +54,11 @@ From the user's message of 2026-12-22.
 16. Questions to the user are asked in plain words, with context, and
     never mix Tab, Session and Instance.
 
+**Save All**, from the user's messages of 2026-12-25.
+
+17. One command saves everything that is unsaved in the current Session,
+    so that nobody saves file by file after a Replace All.
+
 ## Out of scope
 
 Not in `0.5.0`: a terminal inside ede; port forwarding; saving with `sudo`;
@@ -217,6 +222,19 @@ Approved by the user on 2026-12-22, with the decisions and corrections of
 - Open, Open Remote and the dialogs that belong to them have one blank
   cell inside their left and right edges.
 
+### Save All
+
+*Added on 2026-12-25 with the user's decision 26.*
+
+- Save All saves every Tab with unsaved changes in the current Session,
+  whether typing or Replace made the change. Unchanged files are not
+  written, and other Sessions are not touched.
+- Quit and closing a Session offer it too, so that there is no question
+  for every file.
+- Tabs that need a choice stay unsaved and are listed: a Tab without a
+  file name, and a file that changed outside ede.
+- It works for files on a server, too.
+
 ### File systems and the server
 
 - Whether capital letters matter is asked of the server.
@@ -242,11 +260,12 @@ connection states in [stage 08](08_dropped_connections.md); the folder
 panel and the delete dialog in [stage 09](09_server_folders.md); Follow
 Remote File in [stage 10](10_server_search_and_follow.md); the page of a
 Session that is not connected and the Keep Edits question in [stage
-11](11_quit_and_reopen.md). The Open Remote screens follow the mockups the
+11](11_quit_and_reopen.md); the question with Save All and the list of what
+stayed unsaved in [stage 11a](11a_save_all.md). The Open Remote screens follow the mockups the
 user accepted on 2026-12-24.
 
 Menu changes: File reads New, Open, Open Remote…, Save, Save As, Save
-Copy to This Computer…, Recovery, Retry refresh, Quit. Streams gains
+All, Save Copy to This Computer…, Recovery, Retry refresh, Quit. Streams gains
 Follow Remote File… under Follow File…. Sessions gains Disconnect from
 Server and Reconnect to Server. Settings gains the section SSH.
 
@@ -355,6 +374,7 @@ and the user's approval; the user merges into `main`.
 | [09 — Server folders](09_server_folders.md) | `0.5.0-dev.9` | Open Remote opens folders. The folder panel lists the server, with New, Rename and Delete. | [09 results](09_server_folders.md#validation-record) |
 | [10 — Folder search on the server, and Follow Remote File](10_server_search_and_follow.md) | `0.5.0-dev.10` | Find across a server's folder uses the server's grep to pick files, or reads them. Follow Remote File follows a growing file. | [10 results](10_server_search_and_follow.md#validation-record) |
 | [11 — Quit and reopen](11_quit_and_reopen.md) | `0.5.0-dev.11` | After reopening, server Sessions are dimmed with a Reconnect button each. Unsaved edits can be kept at Quit and return after Reconnect. | [11 results](11_quit_and_reopen.md#validation-record) |
+| [11a — Save All](11a_save_all.md) | `0.5.0-dev.11.1` | One command saves every unsaved file of the current Session, and Quit and Close Session offer it. What needs a choice is listed. | [11a results](11a_save_all.md#validation-record) |
 | [12 — Final checks](12_final_checks.md) | `0.5.0-dev.12`, then `0.5.0` | The whole feature passes live checks in real terminals against Linux and Mac servers, and the README describes it. | [12 results](12_final_checks.md#validation-record) |
 
 ### Implementer handoff
@@ -397,6 +417,7 @@ removes.
 | 12 | 2026-12-24 | Padding only in Open, Open Remote and the dialogs that belong to them. "HTTP(S)", not "web". |
 | 13 | 2026-12-24 | The staged plan, its proposals (the drop-time setting, the 5-second check, private working copies, moves, no switch for SSH, one place per launch, Follow File in a server's Session, the Session names) and its two corrections to the rules. One pull request per stage into the feature branch after checks and a separate review. All stages are written out first; stage 01 follows without a reading by the user. |
 | 25 | 2026-12-24 | Kept edits may be put over a file that changed on the server meanwhile. Asked "Allow overwriting a server file that changed while your edits were kept?", the user chose "Add an Overwrite button" at 12:32 Pacific: one step puts the text over the file, and the change made meanwhile is lost. After Reconnect the status line reads `Restored your kept edits to app.conf. The file changed on web1 meanwhile, Save asks before it replaces it.` The dialog at Save has Keep Editing, Open Saved Version, Save As and Overwrite. Save on this computer has no such button and gets none. Specified in [stage 11](11_quit_and_reopen.md#save-after-the-file-changed). |
+| 26 | 2026-12-25 | **Save All**, for one Session. The user was asked whether to add a Save All in a later stage and answered "Sure. Will this be for all files everywhere regardless of the change or just the files changed with the Replace?" The answer proposed: every Tab with unsaved changes in the current Session, whether typing or Replace made the change; unchanged files and other Sessions are not touched; Quit and closing a Session offer it too, so that there is no question per file; Tabs that need a choice (no file name yet, or the file changed outside ede) stay unsaved and are listed; server files too. The user: "No lets do the per-Session specific save all like you suggested." Specified in [stage 11a](11a_save_all.md). |
 
 ### Made in these specifications
 
@@ -417,6 +438,7 @@ finds one of them wrong amends the stage and lists it under Amendments.
 | 22 | 09 | New, Rename and Delete on a server are refused while not connected and never run later. A delete or rename cut off by a drop is never retried; ede reports what the server shows. A delete removes only what was counted for the confirmation, and before it removes anything in a folder it checks that the folder's real path still lies under the entry the user confirmed. Folders on screen are checked every 5 seconds. The server follows link chains (no three-link limit). *Added when the stage was built:* the folder is checked before each round of up to 32 removals, not once for each folder and not before each entry. A delete on a server has no limit on the number of entries. A save to a server waits while this ede renames something there, and a rename waits for no save. After a rename whose answer was lost, Tabs move only when the server shows the new name; a new file whose answer was lost is reported and not opened. Quit waits for a rename that was sent and for a delete. What holds the opened folder can not be deleted, also through a link. At most 50,000 entries of a folder are read and 5,000 shown. A message about what became of a change on a server is not covered by news of the connection. Save As starts in the server's folder only for the Tabs of that Session. |
 | 23 | 10 | The server's `find` and `grep` only name candidate files; ede reads those and decides every match itself, so results equal a local search (hidden names and `.git` are judged by the names on the way, as locally), except that the server follows longer chains of links. With Match case off and a query outside ASCII, ede reads all files. Follow asks once a second over SFTP; when the answers differ it opens the path anew and compares the last 4 KiB, and only a mismatch means a replaced file. *Added when the stage was built:* chains of links are followed to any length on a server also where ede reads the files itself. The `find` of the server follows no links, because it would walk a folder once for each way that leads there; it names the links, and ede asks it to walk where they lead and works out the order and the paths of a local search. A file with two names (hard links) is found under both. When a program of the server is ended or fails, the Summary says that files may be missing, and Replace All asks for a new search. A follower compares the 4 KiB again whenever the file changed; after a rotation it stays with the old file until that stands still for a second, five at most. Export Retained Copy of a followed file on a server writes to that server, not to this computer (decision 20 said otherwise), and never to the path of the followed file. |
 | 24 | 11 | Kept edits are complete files in the recovery store (the file as last read, the text, and the text of a save that was cut off), without the undo history. They stay until the Tab is saved by a window that restored them, or discarded, so a crash after they came back does not lose them. **The details of Overwrite (decision 25):** Keep Editing has the focus and Overwrite has no key of its own; it replaces only the version its dialog named, through every step of a server save; a file that changed again asks again, with Overwrite for the newer version; a file that is gone or can not be read gets no Overwrite, and Save As writes it; an Overwrite cut by a drop is never made later by itself; no other conflict, on a server or on this computer, gets the button. Everything in a Session that is not connected waits, untitled Tabs included; Save Copy to This Computer still works there for kept edits and untitled Tabs, so that text on this computer never depends on a server. Keeping is offered only at Quit. *Added when the stage was built:* a Session is connected in a window when the user has reconnected it there, made it there, or opened a file of its server in it. Keep Edits is refused when another window has kept edits to the same file already; edits that can not be read are replaced by newer ones. A missing stored file does not refuse the profile. The space bar presses Overwrite, but no other button of that dialog. **Not handled:** when another window keeps edits to a file, a Tab of it that is closed here within the next quarter of a second goes without the question about them. |
+| 27 | 11a | How decision 26 is built. **At Quit the button saves the files of one Session**, that of the file in question, so that a window with several Sessions asks once for each; all questions of a Quit offer it when one of its Sessions has more than one file to ask about, and every button keeps its place; it never saves a file whose edits were discarded or kept earlier in the same quit, and stops the quit when something could not be saved. **Keep All** is its counterpart for a server that is not connected. Save All goes through the Tabs one after the other and never has more of them awake; each file gets the text of its turn; Escape stops it. It waits for a server that is away, as Save does. The result is a line in the status row, and a dialog only when a save met a conflict or failed; Tabs that merely have no file name are named in the row. That dialog takes no keys for half a second, because it can come up while the user types. The shortcuts are Shift+F4 and Alt+Cmd+S (Ctrl+Alt+S can arrive as Escape and Ctrl+S in `tmux`). In a Quit in which some file can be saved, every question begins with the focus on Cancel, also those with Keep Edits, so that the same keys do the same for each file (stage 11 has the focus on Keep Edits, which stays so when no file can be saved). Closing several Tabs at once still asks per file, and there is no Discard All. The stage's number and version stand between those of stages 11 and 12, which stay as they were. |
 
 ### Open
 
@@ -517,4 +539,8 @@ Nothing is open.
 - Decision, 2026-12-24: the user decided the point that the second
   review had left open: kept edits can overwrite a file that changed on
   the server (decision 25). Stage 11 was amended before it was built.
+- Save All, 2026-12-29: the user had confirmed it for `0.5.0` on
+  2026-12-25, after the stages were written, and no stage had it. It became
+  [stage 11a](11a_save_all.md), so that stage 12 stays a stage without new
+  behaviour.
 - Stages: see each stage's validation record.

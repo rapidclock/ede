@@ -33,25 +33,30 @@ impl AppState {
     /// Whether the question offers that as soon as the connection is gone.
     pub(crate) fn could_keep(&self, after: After) -> bool {
         let tab = after.target().or(self.screen.tab);
-        let quits = matches!(after, After::Quit | After::QuitTab(_));
-        quits
+        after.quits()
             && self.stream_confirmation.is_none()
             && self.tab_server(tab).is_some()
             && !self.is_untitled(tab)
     }
 
+    /// Where the focus of a question about unsaved changes is first.
+    pub(super) fn first_answer(&self, after: After) -> Control {
+        if self.may_keep(after) && !self.question_buttons(after).from_cancel {
+            Control::KeepEdits
+        } else {
+            Control::ConfirmCancel
+        }
+    }
+
     /// The edits could not be kept, so the question stays.
     pub(super) fn show_not_kept(&mut self, after: After, reason: String) {
         self.guard_busy = false;
+        self.unsaved = self.unsaved_next.take();
         self.keep_failed = Some(reason);
         self.guard_after = Some(after);
         self.help = false;
         self.modal = Some(Modal::Confirm(after, None));
-        self.focus = Some(if self.may_keep(after) {
-            Control::KeepEdits
-        } else {
-            Control::ConfirmCancel
-        });
+        self.focus = Some(self.first_answer(after));
         self.capture = None;
         self.dirty = true;
     }

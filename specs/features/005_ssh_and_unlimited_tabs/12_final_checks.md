@@ -1,7 +1,7 @@
 # 12 — Final checks
 
 Stage version `0.5.0-dev.12`, then `0.5.0` at finalization. Base
-`feat/ssh-and-unlimited-tabs` with stages 01 to 11 merged. Implementation
+`feat/ssh-and-unlimited-tabs` with stages 01 to 11 and 11a merged. Implementation
 branch `stage/final_checks`.
 
 ## Outcome
@@ -74,6 +74,11 @@ server and the result.
   ordinary tabs`. On a profile that 0.5.0 used and left without more than
   150 Tabs or a server's Session: opens. `ede 0.5.0` while `0.4.0` has the
   profile open: refused with its text, and 0.4.0 then still saves.
+
+- L6a. Save All after a Replace All over the 2,000 Tabs, with one file
+  changed by another program meanwhile: the list names it alone, and the
+  time is recorded. Quit with unsaved files in two Sessions: two questions
+  with Save All.
 
 **SSH settings and logging in**
 

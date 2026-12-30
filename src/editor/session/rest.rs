@@ -183,9 +183,10 @@ impl Coordinator {
         if self.awake.last() == Some(&id) || !self.state(id).is_some_and(TabState::in_use) {
             return;
         }
-        // What a search has woken is as if nobody had used it for the longest
-        // time, so it is the first to sleep again.
-        if self.borrowed.now == Some(id) && self.tab.screen.tab != Some(id) {
+        // What a search or Save All has woken is as if nobody had used it for the
+        // longest time, so it is the first to sleep again.
+        let is_borrowed = self.borrowed.now == Some(id) || self.has_save_all_turn(id);
+        if is_borrowed && self.tab.screen.tab != Some(id) {
             if !self.awake.contains(&id) {
                 self.awake.insert(0, id);
             }

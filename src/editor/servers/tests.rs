@@ -33,6 +33,7 @@ use std::{fs, os::unix::fs::PermissionsExt, sync::mpsc::Receiver};
 mod entries;
 mod kept;
 mod removals;
+mod save_all;
 
 /// A window of its own on a profile, and a server that it can use.
 pub(in crate::editor) struct Window {

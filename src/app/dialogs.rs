@@ -708,6 +708,15 @@ impl AppState {
     }
 
     pub(super) fn dialog_wheel(&mut self, up: bool, layout: &LayoutSnapshot) -> bool {
+        if matches!(self.modal, Some(Modal::NotSaved(_))) {
+            for _ in 0..3 {
+                self.not_saved_command(
+                    Command::Move(if up { Movement::Up } else { Movement::Down }, false),
+                    layout,
+                );
+            }
+            return true;
+        }
         if matches!(self.modal, Some(Modal::Recovery(_))) {
             for _ in 0..3 {
                 self.recovery_command(

@@ -203,8 +203,7 @@ impl Coordinator {
 
     /// The user wants the edits of a tab kept, whose server is not connected, and
     /// then goes on quitting.
-    pub(super) fn keep_edits(&mut self, after: After) -> Result<(), Error> {
-        let sequence = self.active_sequence;
+    pub(super) fn keep_edits(&mut self, after: After, sequence: u64) -> Result<(), Error> {
         let Some(id) = after.target().or(self.tab.screen.tab) else {
             self.event(Event::Proceed(sequence, after));
             return Ok(());
@@ -230,8 +229,24 @@ impl Coordinator {
                 keeping.waited = self.take_waiting_saves(id);
                 self.keeping = Some(keeping);
             }
-            Err(error) => self.event(Event::NotKept(sequence, after, error.to_string())),
+            Err(error) => {
+                self.not_kept(after, sequence, &error.to_string());
+            }
         }
+    }
+
+    /// Ask again, with this reason. Nobody is to keep the edits of further files
+    /// without a question then.
+    fn not_kept(&mut self, after: After, sequence: u64, reason: &str) {
+        self.keep_all = None;
+        self.offer_all(after, sequence);
+        self.event(Event::NotKept(sequence, after, reason.to_owned()));
+    }
+
+    /// Whether the edits of tab `id` are being stored.
+    pub(super) fn is_keeping(&self, id: TabId) -> bool {
+        let keeping = self.keeping.as_ref();
+        keeping.is_some_and(|keeping| keeping.tab == id)
     }
 
     /// The edits are not to be kept after all. What waited for the server waits
@@ -306,11 +321,13 @@ impl Coordinator {
                         state.screen.report_news(text);
                     }
                 }
+                self.leave_out_of_save_all(id);
+                self.quit_decided.insert(id);
                 self.event(Event::Proceed(sequence, after));
             }
             Err(error) => {
                 self.go_on_waiting(waited);
-                self.event(Event::NotKept(sequence, after, error.to_string()));
+                self.not_kept(after, sequence, &error.to_string());
             }
         }
         true

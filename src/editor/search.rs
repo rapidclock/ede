@@ -990,10 +990,13 @@ impl State {
             self.status.message = IDLE_MESSAGE.into();
         }
     }
+    /// Whether a replacement goes on, so that more tabs can change.
+    pub(super) fn is_replacing(&self) -> bool {
+        self.busy() && self.status.replacing
+    }
     /// Lifecycle decisions wait for every possible publication to be reconciled.
     pub(super) fn defer_lifecycle(&mut self, action: &Action, sequence: u64) -> bool {
-        if self.busy()
-            && self.status.replacing
+        if self.is_replacing()
             && matches!(
                 action,
                 Action::Guard(_)
