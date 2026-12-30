@@ -1,0 +1,225 @@
+//! Tabs that sleep and whose undo history is lost. The backup does not need that, so
+//! their edits come back from there.
+
+use super::*;
+use crate::editor::{backup::NEWER_EDITS_LOST, session::Rest};
+
+/// Enough for some of them to fall asleep.
+const TABS: usize = 20;
+
+fn names() -> Vec<String> {
+    (0..TABS).map(|number| format!("{number}.txt")).collect()
+}
+
+/// A window with all of these files, that compares after an hour or when it is told to.
+fn seldom(place: &Place) -> Window {
+    let startup = Startup {
+        paths: names().iter().map(PathBuf::from).collect(),
+        ..Startup::default()
+    };
+    place.start_at(Duration::from_secs(3600), startup)
+}
+
+/// The same with `text` in place of `word`, which is in the files.
+fn changed(place: &Place) -> Window {
+    for name in names() {
+        place.write(&name, "word\n");
+    }
+    let mut window = seldom(place);
+    window.replace("word", "text");
+    window
+}
+
+/// The same after a crash.
+fn restored(place: &Place) -> Window {
+    let mut window = changed(place);
+    window.back_up();
+    window.kill();
+    let mut window = seldom(place);
+    for name in names() {
+        assert_eq!(window.text(&name), "text\n");
+    }
+    window
+}
+
+impl Window {
+    fn replace(&mut self, from: &str, to: &str) {
+        for operation in [Operation::First, Operation::ReplaceAll] {
+            self.act(replace_all(from, to, operation));
+            self.until("nothing replaced", |window| !window.local.search.busy());
+        }
+    }
+
+    /// What sleeps loses its undo history. One of these tabs.
+    fn lose_histories(&mut self) -> String {
+        let asleep = |window: &Self| {
+            let is_asleep = |name: &String| {
+                let tab = window.tab(name);
+                window.local.state(tab).unwrap().rest == Rest::Asleep
+            };
+            names().into_iter().find(is_asleep)
+        };
+        self.until("nobody sleeps", |window| asleep(window).is_some());
+        let name = asleep(self).unwrap();
+        let work = self.local.shared.as_ref().unwrap().work().to_owned();
+        for folder in fs::read_dir(work).unwrap() {
+            let folder = folder.unwrap().path();
+            // Only what sleeps has that.
+            if folder.join("view").exists() {
+                fs::write(folder.join("history"), "").unwrap();
+            }
+        }
+        name
+    }
+}
+
+/// C10: the newest edits come back, also those that no backup has yet.
+#[test]
+fn the_newest_edits_of_a_lost_tab_come_back() {
+    for has_backup in [true, false] {
+        let place = Place::new();
+        let mut window = changed(&place);
+        if has_backup {
+            window.back_up();
+            window.replace("text", "newest");
+        }
+        let newest = if has_backup { "newest\n" } else { "text\n" };
+        let name = window.lose_histories();
+        assert_eq!(window.text(&name), newest);
+        let restored = format!("Restored your unsaved edits to {name}");
+        assert_eq!(window.message(), restored);
+        window.kill();
+        assert_eq!(place.after_start(&name), unsaved(newest));
+    }
+}
+
+/// C10: when they can not be written any more, the tab says so and has the older ones.
+#[test]
+fn a_lost_tab_says_that_its_newest_edits_are_missing() {
+    let place = Place::new();
+    let mut window = changed(&place);
+    window.back_up();
+    window.replace("text", "newest");
+    let name = window.lose_histories();
+    window.profile.fail(IoPoint::BackupWrite);
+    assert_eq!(window.text(&name), "text\n");
+    let told = format!("Restored your unsaved edits to {name}. {NEWER_EDITS_LOST}");
+    assert_eq!(window.message(), told);
+    window.profile.fail(None);
+    window.back_up();
+    window.kill();
+    assert_eq!(place.after_start(&name), unsaved("text\n"));
+}
+
+/// C10: Quit and Save All write the edits of such a tab, and nobody says that they are
+/// lost.
+#[test]
+fn a_lost_tab_is_saved_from_its_backup() {
+    let place = Place::new();
+    let mut window = changed(&place);
+    window.back_up();
+    window.replace("text", "newest");
+    window.lose_histories();
+    window.act(Action::SaveAll);
+    let all_saved = |_: &mut Window| names().iter().all(|name| place.read(name) == "newest\n");
+    window.until("not saved", all_saved);
+    window.until("not ended", |window| window.local.save_all.is_empty());
+    assert_eq!(window.alerts, [""; 0]);
+
+    window.replace("newest", "last");
+    let name = window.lose_histories();
+    let names = names();
+    let answers: Vec<_> = names.iter().map(|name| (&**name, Answer::Save)).collect();
+    assert_eq!(window.quit_with(&answers), None);
+    assert_eq!(place.read(&name), "last\n");
+    window.local.last_backup();
+    window.local.close();
+    place.is_clean();
+}
+
+/// C10: restored edits that nobody has changed are on the row of their tab, and are
+/// loaded from there.
+#[test]
+fn restored_edits_of_a_lost_tab_come_from_its_row() {
+    let place = Place::new();
+    let mut window = restored(&place);
+    window.back_up();
+    let name = window.lose_histories();
+    assert_eq!(window.text(&name), "text\n");
+    let restored = format!("Restored your unsaved edits to {name}");
+    assert_eq!(window.message(), restored);
+    let row = window.local.file_row(window.tab(&name)).unwrap();
+    window.back_up();
+    let list = window.local.shared.as_ref().unwrap().backup.list().clone();
+    assert!(list.entry(row).is_none());
+    window.close(&name, Discard).unwrap();
+    window.kill();
+    assert_eq!(place.after_start(&name), saved("word\n"));
+}
+
+/// C4, C6: restored edits that are part of the text of such a tab end with it.
+#[test]
+fn restored_edits_of_a_lost_tab_end_with_it() {
+    for answer in [Discard, Save] {
+        let place = Place::new();
+        let mut window = restored(&place);
+        window.replace("text", "more");
+        let name = window.lose_histories();
+        assert_eq!(window.text(&name), "more\n");
+        let expected = match answer {
+            Discard => {
+                window.close(&name, Discard).unwrap();
+                "word\n"
+            }
+            _ => {
+                assert_eq!(window.save(), SaveResult::Saved);
+                window.until("not ended", |window| window.local.ending_kept.is_empty());
+                "more\n"
+            }
+        };
+        window.kill();
+        let mut window = place.start(&[&name]);
+        assert_eq!(window.text(&name), expected);
+        assert!(!window.is_modified(&name));
+        assert_eq!(
+            window
+                .labels()
+                .iter()
+                .filter(|label| **label == name)
+                .count(),
+            1
+        );
+        window.kill();
+    }
+}
+
+/// C7: restored edits that the user has undone stay beside what was typed then.
+#[test]
+fn undone_edits_of_a_lost_tab_stay() {
+    let place = Place::new();
+    let mut window = restored(&place);
+    for name in names() {
+        window.show(&name);
+        window.command(Command::Undo);
+        window.act(Action::Insert("x ".into()));
+    }
+    let name = window.lose_histories();
+    assert_eq!(window.text(&name), "wordx \n");
+    window.back_up();
+    window.kill();
+    let mut window = place.start(&[]);
+    let session = window.with_kept(&name);
+    window.act(Action::SelectSession(session));
+    window.settle();
+    let recovered = window.session("Recovered edits");
+    let mut texts = Vec::new();
+    for session in window.sessions() {
+        window.act(Action::SelectSession(session));
+        if window.labels().contains(&name) {
+            texts.push((session == recovered, window.text(&name)));
+        }
+    }
+    texts.sort();
+    assert_eq!(texts, [(false, "wordx \n".into()), (true, "text\n".into())]);
+    window.kill();
+}

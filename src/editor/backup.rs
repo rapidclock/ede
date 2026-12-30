@@ -240,6 +240,25 @@ impl Backups {
     }
 }
 
+/// The text of a tab whose document is lost is that in the backup list, until it is
+/// opened again.
+#[derive(Clone, Copy)]
+pub(super) struct InBackup {
+    /// The user has changed the text since, and that could not be backed up any more.
+    pub(super) is_older: bool,
+}
+
+/// Where the unsaved edits of a tab are when its document is lost.
+pub(super) enum Left {
+    /// On its row: they are its kept edits, as they came back.
+    OnRow,
+    /// In the list, with these kept edits as part of them.
+    InBackup(InBackup, Vec<KeptId>),
+}
+
+/// The second sentence of the status text when the backup was older.
+pub(super) const NEWER_EDITS_LOST: &str = "Edits made after its last backup are lost.";
+
 fn failure_text(reason: &str) -> String {
     format!("Unsaved edits are not backed up: {reason}")
 }
@@ -455,6 +474,73 @@ impl Coordinator {
         }
     }
 
+    /// What can be loaded in place of the lost document of tab `id`, which was asleep.
+    ///
+    /// The document is still there without its files. What the list needs of it is
+    /// written once more, because the user can have changed the text after the last
+    /// backup.
+    pub(super) fn what_is_left(&mut self, id: TabId) -> Option<Left> {
+        let row = self.file_row(id)?;
+        let document = self.state(id)?.screen.document?;
+        let unsaved = match self.call_background(Request::Unsaved) {
+            Ok(Response::Unsaved(unsaved)) => unsaved,
+            _ => Vec::new(),
+        };
+        let unsaved = unsaved.into_iter().find(|(of, _)| *of == document);
+        let unsaved = unsaved.map(|(_, unsaved)| unsaved);
+        let of = |unsaved: &Unsaved| self.unchanged_kept(id, unsaved);
+        if unsaved.as_ref().and_then(of).is_some() {
+            return Some(Left::OnRow);
+        }
+        let now = unsaved.filter(|unsaved| !unsaved.is_doubtful);
+        let now = now.and_then(|unsaved| self.edits(id, unsaved));
+        let known = self.backups.rows.get(&row);
+        let has_them =
+            known.is_some_and(|backed| backed.is_there && Some(&backed.state) == now.as_ref());
+        let is_older = !has_them && !self.back_up_asleep(id, row);
+        let shared = self.shared.as_ref()?;
+        let entry = shared.backup.list().entry(row)?;
+        match entry.texts.open(shared.work()) {
+            Err(error) if !is_short_of_files(&error) => None,
+            _ => Some(Left::InBackup(InBackup { is_older }, entry.kept)),
+        }
+    }
+
+    /// Back up what the lost document of tab `id` says of its text, if the files are
+    /// there that this needs. Otherwise the list keeps what it has.
+    fn back_up_asleep(&mut self, id: TabId, row: Id) -> bool {
+        // Whatever is on its way for this tab is older.
+        self.backups.rows.remove(&row);
+        let entries = self.entries_for(&[id]);
+        let numbered = entries.ok().and_then(|(mut entries, _)| entries.pop());
+        let is_done = numbered.is_some_and(|numbered| {
+            let shared = self.shared.as_ref();
+            let can_be_read = |entry: &Entry| {
+                shared.is_some_and(|shared| entry.texts.open(shared.work()).is_ok())
+            };
+            matches!(&numbered.note, Note::Entry(entry) if can_be_read(entry))
+                && self.write_now(numbered).is_ok()
+        });
+        if let Some(backed) = self.backups.rows.get_mut(&row) {
+            backed.is_there = is_done;
+            if !is_done {
+                backed.state = State::Unknown;
+            }
+        }
+        is_done
+    }
+
+    /// Have the disk get this before anything goes on.
+    fn write_now(&self, numbered: Numbered) -> io::Result<()> {
+        let list = self.backup_list();
+        let list = list.ok_or_else(|| io::Error::other("there is no list"))?;
+        let folders: Vec<_> = numbered.folder.clone().into_iter().collect();
+        list.sync(&folders)
+            .into_iter()
+            .collect::<io::Result<()>>()?;
+        list.add(vec![numbered])
+    }
+
     /// Look which tabs the list does not have as they are.
     fn compare_backups(&mut self) -> Result<(), Error> {
         let Response::Unsaved(unsaved) = self.call_background(Request::Unsaved)? else {
@@ -471,7 +557,10 @@ impl Coordinator {
             };
             let unsaved = document.and_then(|document| unsaved.remove(&document));
             here.insert(row);
-            if self.state(id).is_some_and(|state| state.is_in_backup) {
+            if self
+                .state(id)
+                .is_some_and(|state| state.in_backup.is_some())
+            {
                 continue;
             }
             let known = self.backups.state(row);
@@ -533,15 +622,19 @@ impl Coordinator {
         let count = self.backups.queue.len().min(ROUND);
         let tabs: Vec<_> = self.backups.queue.drain(..count).collect();
         let mut changed = false;
+        let mut failure = None;
         match self.entries_for(&tabs) {
             Ok((entries, is_told)) => {
                 self.backups.notes.extend(entries);
                 changed |= is_told;
             }
-            // All of them are still to be written.
+            // The next comparison finds all of them again. It comes in its time: the
+            // user is told each time.
             Err(error) => {
-                self.backups.queue.extend(tabs);
-                return Err(error);
+                self.backups.queue.clear();
+                let interval = self.shared.as_ref().map(|shared| shared.backup_interval());
+                self.backups.due = interval.map(|interval| Instant::now() + interval);
+                failure = Some(error);
             }
         }
         let notes = std::mem::take(&mut self.backups.notes);
@@ -552,7 +645,7 @@ impl Coordinator {
                 is_next: true,
             });
         }
-        Ok(changed)
+        failure.map_or(Ok(changed), Err)
     }
 
     /// Where the edits of these tabs are now, for the list. The second value says
@@ -693,7 +786,7 @@ impl Coordinator {
     /// Back tab `id` up and wait until the disk has it. The kept edits `coming` are
     /// about to be on its row, with this text.
     pub(super) fn back_up_before_keeping(&mut self, id: TabId, coming: KeptId) -> io::Result<()> {
-        let (Some(list), Some(row)) = (self.backup_list(), self.file_row(id)) else {
+        let (Some(_), Some(row)) = (&self.shared, self.file_row(id)) else {
             return Ok(());
         };
         // It is another entry than the one that there is, as it names the new ones.
@@ -704,10 +797,7 @@ impl Coordinator {
             if let Note::Entry(entry) = &mut numbered.note {
                 entry.kept.push(coming);
             }
-            let folders: Vec<_> = numbered.folder.clone().into_iter().collect();
-            let synced = list.sync(&folders).into_iter().collect::<io::Result<()>>();
-            let added = synced.and_then(|()| list.add(vec![numbered]));
-            if let Err(error) = added {
+            if let Err(error) = self.write_now(numbered) {
                 self.backup_failed(row, &error.to_string());
             } else if let Some(backed) = self.backups.rows.get_mut(&row) {
                 backed.is_there = true;

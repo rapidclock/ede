@@ -939,6 +939,10 @@ impl Coordinator {
             return snapshot.duplicate_live();
         }
         self.need(id)?;
+        // Another one is loaded in place of a document that is lost.
+        if self.state(id).and_then(|state| state.screen.document) != Some(document) {
+            return Err(Error::WorkingCopyLost);
+        }
         match self.call_background(Request::BackgroundSnapshot(document))? {
             Response::Snapshot(snapshot) => Ok(snapshot),
             _ => Err(Error::CorruptStorage),

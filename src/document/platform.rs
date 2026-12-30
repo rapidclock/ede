@@ -109,7 +109,14 @@ pub(super) fn pass_to_disk(file: &File) -> io::Result<()> {
 }
 
 /// Wait until the disk has this file, and that it is the one at `path`.
-pub(super) fn confirm(file: &File, path: &Path) -> io::Result<()> {
+pub(super) fn confirm(
+    file: &File,
+    path: &Path,
+    faults: Option<&dyn super::FaultInjector>,
+) -> io::Result<()> {
+    if let Some(faults) = faults {
+        faults.check(super::IoPoint::DirectorySync)?;
+    }
     file.sync_all()?;
     let parent = path.parent().unwrap_or(Path::new("/"));
     File::open(parent)?.sync_all()

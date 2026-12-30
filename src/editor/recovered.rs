@@ -340,7 +340,7 @@ impl Coordinator {
         let recovered = recovered.ok().flatten().unwrap_or_default();
         let is_told = |edits: &WithEdits| {
             let mut told = recovered.edits.iter();
-            told.any(|told| told.session == edits.session)
+            told.any(|told| (told.session, &told.path) == (edits.session, &edits.path))
         };
         let is_other = |edits: &&WithEdits| Some(edits.session) != self.session_scope();
         let others = elsewhere.iter().filter(is_other);

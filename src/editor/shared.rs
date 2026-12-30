@@ -1,7 +1,7 @@
 //! Process-local views of the durable Sessions catalog.
 
 use super::{
-    backup::Writer,
+    backup::{NEWER_EDITS_LOST, Writer},
     session::{Rest, Tab},
     *,
 };
@@ -1589,9 +1589,9 @@ impl Coordinator {
         state.apply_info(info);
         // Those that it had before are not in this text, unless it is from the backup of
         // the one that had them.
-        let was_in_backup = std::mem::take(&mut state.is_in_backup);
+        let from_backup = state.in_backup.take();
         let is_damaged = outcome == Some(Restored::Damaged);
-        if !was_in_backup || is_damaged {
+        if from_backup.is_none() || is_damaged {
             state.forget_own_kept();
         }
         // One file is shown, so a later failure moves nobody away.
@@ -1601,9 +1601,21 @@ impl Coordinator {
         if let Some(outcome) = &outcome {
             self.kept_came_back(id, kept, outcome);
         }
-        if was_in_backup && is_damaged {
-            let lost = format!("{}: {}", self.shared_name(id), Error::WorkingCopyLost);
-            self.state_mut(id).ok_or(Error::Closed)?.loaded_message = Some(lost);
+        let lost = from_backup.and_then(|from| match is_damaged {
+            true => Some(format!(
+                "{}: {}",
+                self.shared_name(id),
+                Error::WorkingCopyLost
+            )),
+            false if from.is_older => {
+                let restored = self.state(id)?.loaded_message.as_deref()?;
+                let restored = restored.trim_end_matches('.');
+                Some(format!("{restored}. {NEWER_EDITS_LOST}"))
+            }
+            false => None,
+        });
+        if lost.is_some() {
+            self.state_mut(id).ok_or(Error::Closed)?.loaded_message = lost;
         }
         let state = self.state_mut(id).ok_or(Error::Closed)?;
         match state.loaded_message.take() {

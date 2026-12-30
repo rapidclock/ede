@@ -217,7 +217,7 @@ pub(super) struct TabState {
     pub(super) unreadable_kept: Option<KeptId>,
     /// The document is lost with its working files. Its unsaved edits are opened again
     /// from what the backup list names of them.
-    pub(super) is_in_backup: bool,
+    pub(super) in_backup: Option<super::backup::InBackup>,
     /// Why the row still has some that are over, as far as the user was told.
     pub(super) kept_told: String,
     /// While no tab is shown, the status text that says so. Any other message
@@ -530,7 +530,7 @@ impl Coordinator {
         let of_named: HashSet<TabId> = files.map(|(_, id)| id).collect();
         for tab in self.tabs.iter_mut() {
             // Nobody has asked what became of the files of other tabs.
-            tab.startup = wanted.is_empty() || of_named.contains(&tab.id);
+            tab.startup = of_named.contains(&tab.id);
         }
         self.check_startup_files();
         if let Some(named) = named

@@ -587,10 +587,7 @@ impl Document {
                 // The edits end with that, and ede can have been killed before the
                 // disk had the file.
                 if known == Known::Text && fetched.is_none() {
-                    if let Some(faults) = &options.faults {
-                        faults.check(super::IoPoint::DirectorySync)?;
-                    }
-                    platform::confirm(&bytes, &resolved)?;
+                    platform::confirm(&bytes, &resolved, options.faults.as_deref())?;
                 }
                 Ok(known)
             }) {
@@ -619,6 +616,10 @@ impl Document {
                 Ok(Known::Nothing) => {
                     let warned = fetched.map(|file| Warned::new(*file));
                     (Restored::Changed, None, Some(Mark { warned, number: 1 }))
+                }
+                // This says nothing about the file.
+                Err(Error::Io(error)) if platform::is_short_of_files(&error) => {
+                    return Err(error.into());
                 }
                 // The kept texts were just read, so it is the file.
                 Err(Error::Io(error)) if place == Place::Here => unclear(error.to_string()),

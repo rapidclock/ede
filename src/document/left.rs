@@ -599,12 +599,16 @@ mod tests {
         assert_eq!(report.outcome, SaveOutcome::Saved, "{:?}", report.error);
     }
 
-    /// Fails at one point for as long as it is told to.
+    /// Fails at one point for as long as it is told to, with this code of the system.
     #[derive(Debug)]
-    struct Fails(IoPoint, AtomicBool);
+    struct Fails(IoPoint, AtomicBool, i32);
     impl Fails {
         fn at(point: IoPoint) -> Arc<Self> {
-            Arc::new(Self(point, AtomicBool::new(false)))
+            Self::with(point, libc::ENOSPC)
+        }
+
+        fn with(point: IoPoint, code: i32) -> Arc<Self> {
+            Arc::new(Self(point, AtomicBool::new(false), code))
         }
 
         fn set(&self, fails: bool) {
@@ -614,7 +618,7 @@ mod tests {
     impl FaultInjector for Fails {
         fn check(&self, point: IoPoint) -> io::Result<()> {
             if point == self.0 && self.1.load(Ordering::Acquire) {
-                return Err(io::Error::other("injected"));
+                return Err(io::Error::from_raw_os_error(self.2));
             }
             Ok(())
         }
@@ -901,6 +905,29 @@ mod tests {
         assert_eq!(text(&document), expected);
         faults.set(false);
         assert_eq!(work.restore(&backup).unwrap().1, Restored::AlreadyThere);
+
+        // With too many files open nobody knows, and it is tried again.
+        let faults = Fails::with(IoPoint::DirectorySync, libc::EMFILE);
+        faults.set(true);
+        let options = OpenOptions {
+            faults: Some(faults.clone()),
+            ..OpenOptions::default()
+        };
+        let resources = Resources::new(&options.limits).unwrap();
+        let kept = OpenKept {
+            path: work.file(),
+            texts: backup.texts.open(&work.folders()).map(KeptTexts::Left),
+            format: backup.texts.format,
+            noted: backup.noted.clone(),
+            there: None,
+        };
+        let cancel = Cancellation::default();
+        let error = Document::open_kept(kept, options, resources, &cancel, |_| {});
+        let error = error.map(|_| ()).unwrap_err();
+        assert!(
+            matches!(&error, Error::Io(error) if platform::is_short_of_files(error)),
+            "{error:?}"
+        );
     }
 
     /// C6: from the start of a save until it is known what became of it, a backup
@@ -957,6 +984,22 @@ mod tests {
             ("even later saved text\n", None)
         );
         drop(copy);
+
+        // One that gives the tab its name is, until it has failed.
+        let snapshot = document.snapshot().unwrap();
+        fs::create_dir(work.file().with_file_name("folder")).unwrap();
+        let named = SaveTarget::New(work.file().with_file_name("folder"));
+        let named = document.prepare_save(&snapshot, named).unwrap();
+        let named = document.note_save_as(named);
+        drop(snapshot);
+        insert(&mut document, 0, "x");
+        let expected = Some("even later saved text\n".to_owned());
+        assert_eq!(read(&mut document).2, expected);
+        let report = document.finish_save(named.run(&Cancellation::default(), None));
+        assert_eq!(report.outcome, SaveOutcome::NotCommitted, "{report:?}");
+        assert_eq!(read(&mut document).2, None);
+        let revision = document.revision();
+        document.undo(revision).unwrap();
 
         // One without an answer, over a compaction, a sleep and a refresh of the
         // folder.

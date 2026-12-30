@@ -2264,7 +2264,7 @@ impl Coordinator {
                 | self.poll_remote()?
                 | self.poll_export()?
                 | self.poll_keeping()
-                | self.poll_following()?
+                | self.poll_following()
                 | self.poll_servers()?
                 | self.poll_opens()?
                 | self.poll_retention()?

@@ -27,7 +27,7 @@ fn seldom(place: &Place, edited_before: bool) -> Window {
 
 impl Window {
     /// All sessions of the profile.
-    fn sessions(&self) -> Vec<Id> {
+    pub(super) fn sessions(&self) -> Vec<Id> {
         let shared = self.local.shared.as_ref().unwrap();
         let page = shared.profile().call(|registry| registry.page(None));
         page.unwrap().iter().map(|session| session.id).collect()
@@ -232,8 +232,10 @@ fn quit_does_not_wait_for_backups_that_nobody_needs() {
     window.until("no round", |window| window.profile.is_held());
     let answers: Vec<_> = names.iter().map(|name| (*name, Discard)).collect();
     assert_eq!(window.quit_with(&answers), None);
-    assert!(!window.local.backups.queue.is_empty() || window.local.backups.is_over);
     window.profile.release();
+    // Otherwise the end waits for them.
+    assert_eq!(window.local.backups.queue.len(), 0);
+    assert_eq!(window.local.backups.notes.len(), 0);
     window.local.last_backup();
     window.local.close();
     assert_eq!(place.left(), (0, 0));
@@ -489,4 +491,79 @@ fn edits_of_a_refused_close_are_backed_up_at_once() {
         window.kill();
         assert_eq!(place.after_start("a.txt"), unsaved("my file\n"));
     }
+}
+
+/// C6: what the user types while a save runs stays backed up when that save ends.
+#[test]
+fn typing_beside_a_save_is_backed_up() {
+    let place = Place::new();
+    let mut window = seldom(&place, false);
+    window.files.hold(IoPoint::Verify);
+    window.inbox.try_iter().for_each(drop);
+    window.act(Action::Save(None));
+    window.until("no save", |window| window.files.is_held());
+    window.act(Action::Insert("more ".into()));
+    window.back_up();
+    window.files.release();
+    assert_eq!(window.saved(), SaveResult::Saved);
+    window.until("not settled", |window| window.local.backups.is_settled());
+    window.kill();
+    assert_eq!(place.after_start("a.txt"), unsaved("my more file\n"));
+}
+
+/// C24: what became of the other files of a session is told when the user looks at them,
+/// also when a start names its folder.
+#[test]
+fn a_start_with_a_folder_says_nothing_about_other_files() {
+    let place = Place::new();
+    let names = ["a.txt", "b.txt", "c.txt"];
+    let folder = || Startup {
+        folder: Some(place.path("")),
+        ..Startup::default()
+    };
+    let mut window = {
+        names.iter().for_each(|name| place.write(name, "file\n"));
+        place.start_with(folder())
+    };
+    for name in names {
+        window.local.open_and_switch(&place.path(name)).unwrap();
+        window.settle();
+    }
+    window.edit("a.txt", "my ");
+    window.back_up();
+    window.kill();
+    fs::remove_file(place.path("b.txt")).unwrap();
+    fs::remove_file(place.path("c.txt")).unwrap();
+    let mut window = place.start_with(folder());
+    assert_eq!(window.text("a.txt"), "my file\n");
+    for _ in 0..50 {
+        window.step();
+    }
+    assert_eq!(window.alerts, [""; 0]);
+    window.kill();
+}
+
+/// C24: edits that an earlier start has told of are named again beside newer ones in the
+/// same session.
+#[test]
+fn a_start_names_older_edits_beside_newer_ones() {
+    let place = Place::new();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        place.write(name, "file\n");
+    }
+    let mut window = place.start(&["a.txt", "b.txt"]);
+    window.edit("b.txt", "my ");
+    window.back_up();
+    window.kill();
+    let mut window = place.start(&["b.txt"]);
+    window.edit("a.txt", "new ");
+    window.back_up();
+    window.kill();
+    let mut window = place.start(&["c.txt", "b.txt", "a.txt"]);
+    let told = "Restored your unsaved edits to a.txt in the session Session 1. \
+                Unsaved edits to b.txt are in the session Session 1.";
+    window.until("not told", |window| {
+        window.message() == told || window.notices.iter().any(|notice| notice == told)
+    });
+    window.kill();
 }

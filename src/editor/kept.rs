@@ -610,7 +610,9 @@ impl Coordinator {
         there: Option<There>,
         file: Request,
     ) -> Result<(Request, Option<KeptId>), Error> {
-        let is_in_backup = self.state(id).is_some_and(|state| state.is_in_backup);
+        let is_in_backup = self
+            .state(id)
+            .is_some_and(|state| state.in_backup.is_some());
         if is_in_backup && let Some((entry, texts)) = self.backup_of(id)? {
             let path = self.row_path(id).ok_or(Error::Closed)?;
             let request = Request::OpenKept(Box::new(OpenKept {
@@ -653,20 +655,10 @@ impl Coordinator {
     /// with the edits from a window that has ended, or without those that another
     /// one has saved or discarded. Otherwise an older text would stay in it and
     /// come back later as a second one.
-    pub(super) fn poll_following(&mut self) -> Result<bool, Error> {
+    pub(super) fn poll_following(&mut self) -> bool {
         let mut changed = false;
-        let mut ids = std::mem::take(&mut self.following).into_iter();
-        while let Some(id) = ids.next() {
-            let follows = match self.follow_kept(id) {
-                Ok(follows) => follows,
-                // All of them are still to be looked at.
-                Err(error) => {
-                    self.following.insert(id);
-                    self.following.extend(ids);
-                    return Err(error);
-                }
-            };
-            match follows {
+        for id in std::mem::take(&mut self.following) {
+            match self.follow_kept(id) {
                 Following::Waits => {
                     self.following.insert(id);
                 }
@@ -678,31 +670,35 @@ impl Coordinator {
                 }
             }
         }
-        Ok(changed)
+        changed
     }
 
-    fn follow_kept(&mut self, id: TabId) -> Result<Following, Error> {
+    fn follow_kept(&mut self, id: TabId) -> Following {
         if self.settling(id) || self.save_in_progress(id) {
-            return Ok(Following::Waits);
+            return Following::Waits;
         }
         let Some(state) = self.state(id) else {
-            return Ok(Following::Stays);
+            return Following::Stays;
         };
         let Some(document) = state.screen.document else {
-            return Ok(Following::Stays);
+            return Following::Stays;
         };
         if state.pending_edit.is_some()
             || state.input.pending.load(Ordering::Acquire) != 0
             || self.view_cancel.receiving_for(id)
         {
-            return Ok(Following::Waits);
+            return Following::Waits;
         }
         let own = state.own_kept.iter().rfind(|own| !own.is_over);
         let own = own.map(|own| own.id);
         let is_unsaved = state.screen.modified || state.uncertain.is_some();
         let unreadable = state.unreadable_kept;
         let is_unchanged = match own {
-            Some(own) => self.kept_on_row(id) != Some(own) && self.is_as_kept(document)?,
+            Some(own) if self.kept_on_row(id) != Some(own) => match self.is_as_kept(document) {
+                Some(is_as_kept) => is_as_kept,
+                None => return Following::Waits,
+            },
+            Some(_) => false,
             // Those that another window has kept at Quit are not taken unasked.
             None => {
                 let there = self.kept_from_crash(id);
@@ -710,11 +706,10 @@ impl Coordinator {
                 !is_unsaved && there.is_some_and(is_new)
             }
         };
-        Ok(if is_unchanged {
-            Following::Reloads
-        } else {
-            Following::Stays
-        })
+        match is_unchanged {
+            true => Following::Reloads,
+            false => Following::Stays,
+        }
     }
 
     /// The kept edits on the row of tab `id` if they come from an ede that ended
@@ -726,13 +721,14 @@ impl Coordinator {
     }
 
     /// Whether the text of `document` is exactly that of the kept edits it came from.
-    fn is_as_kept(&mut self, document: DocumentId) -> Result<bool, Error> {
-        let Response::Unsaved(unsaved) = self.call_background(Request::Unsaved)? else {
-            return Err(Error::CorruptStorage);
+    /// `None` when that can not be asked at the moment.
+    fn is_as_kept(&mut self, document: DocumentId) -> Option<bool> {
+        let Ok(Response::Unsaved(unsaved)) = self.call_background(Request::Unsaved) else {
+            return None;
         };
         let mut unsaved = unsaved.iter();
         let of_it = unsaved.find(|(id, _)| *id == document);
-        Ok(of_it.is_some_and(|(_, unsaved)| unsaved.is_as_kept))
+        Some(of_it.is_some_and(|(_, unsaved)| unsaved.is_as_kept))
     }
 
     /// Whether tab `id` is to be loaded, or loaded again, and gets kept edits then.
@@ -742,7 +738,7 @@ impl Coordinator {
         let is_new = |state: &TabState| {
             state.reopen.is_none() && (is_due || state.screen.document.is_none())
         };
-        let is_in_backup = |state: &TabState| state.is_in_backup;
+        let is_in_backup = |state: &TabState| state.in_backup.is_some();
         self.state(id).is_some_and(is_new)
             && (self.kept_to_load(id).is_some() || self.state(id).is_some_and(is_in_backup))
     }
