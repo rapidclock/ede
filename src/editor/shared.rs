@@ -1257,6 +1257,7 @@ impl Coordinator {
     }
 
     pub(super) fn retry_shared_open(&mut self, id: TabId) -> bool {
+        let is_opening = self.is_opening(id);
         let Some(attached) = self
             .tabs
             .with_id_mut(id)
@@ -1268,6 +1269,10 @@ impl Coordinator {
             || matches!(attached.row.kind, TabKind::Stream { .. })
         {
             return false;
+        }
+        // Its text is on the way.
+        if is_opening && !attached.pending_load {
+            return true;
         }
         attached.pending_load = true;
         let state = self.state(id);
@@ -1576,6 +1581,8 @@ impl Coordinator {
         state.attention = false;
         state.undo_views.clear();
         state.apply_info(info);
+        // Those that it had before are not in this text.
+        state.forget_own_kept();
         // One file is shown, so a later failure moves nobody away.
         for tab in self.tabs.iter_mut() {
             tab.startup = false;

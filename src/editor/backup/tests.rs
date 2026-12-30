@@ -1423,6 +1423,69 @@ fn both_edited(place: &Place) -> (Window, Window) {
     (first, second)
 }
 
+/// A start asks for a file whose tab the session loads already. The tab is loaded once:
+/// the second time it would get the text of the file, with the edits given up.
+#[test]
+fn edits_stay_when_their_file_is_opened_again() {
+    let place = Place::new();
+    place.write("a.txt", "file\n");
+    place.write("b.txt", "");
+    let mut window = place.start(&["b.txt", "a.txt"]);
+    window.edit("a.txt", "my ");
+    window.back_up();
+    window.kill();
+    let mut window = place.start(&[]);
+    let session = window.with_kept("a.txt");
+    window.act(Action::SelectSession(session));
+    assert_eq!(window.local.tab.screen.tab, Some(window.tab("b.txt")));
+    window.settle();
+    window.local.need(window.tab("a.txt")).unwrap();
+    assert!(window.local.poll_opens().unwrap());
+    assert!(window.local.opening.is_some(), "it is loaded already");
+    for _ in 0..2 {
+        let path = place.path("a.txt");
+        window.local.open_and_switch(&path).unwrap();
+        window.until("still loading", |window| {
+            !window.local.settling(window.tab("a.txt"))
+        });
+        assert_eq!(window.text("a.txt"), "my file\n");
+    }
+    window.edit("a.txt", "all ");
+    window.back_up();
+    window.kill();
+    assert_eq!(place.after_start("a.txt"), unsaved("my all file\n"));
+}
+
+/// A window shows edits that came back from a crash, and another one gives their tab a
+/// new file with Save As. The tab has the edits also then.
+#[test]
+fn edits_stay_when_their_tab_gets_another_file() {
+    let place = Place::new();
+    let (first, mut second) = both_edited(&place);
+    first.kill();
+    second.wait();
+    let mut third = second.beside(&place, "a.txt");
+    assert_eq!(third.text("a.txt"), "my file\n");
+    let path = place.path("b.txt");
+    second.act(Action::Save(Some(path)));
+    assert_eq!(second.saved(), SaveResult::Saved);
+    assert_eq!(place.read("b.txt"), "her file\n");
+
+    third.until("no new file", |window| {
+        window.labels() == ["b.txt"] && !window.local.settling(window.tab("b.txt"))
+    });
+    third.wait();
+    assert_eq!(third.text("b.txt"), "my file\n");
+    third.edit("b.txt", "all ");
+    third.back_up();
+    second.kill();
+    third.kill();
+    let mut window = place.start(&[]);
+    let session = window.with_kept("b.txt");
+    window.act(Action::SelectSession(session));
+    assert_eq!(window.text("b.txt"), "my all file\n");
+}
+
 /// C13: of two texts for one file the newer comes into the tab, and the older one
 /// into a session of its own. Each ends by itself.
 #[test]

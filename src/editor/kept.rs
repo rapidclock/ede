@@ -217,6 +217,15 @@ pub(super) fn fetched(there: There) -> Result<Request, Error> {
     }
 }
 
+impl TabState {
+    /// The tab gets another text. Kept edits that are saved or discarded are still to
+    /// be taken off its row.
+    pub(super) fn forget_own_kept(&mut self) {
+        self.own_kept.retain(|own| own.is_over);
+        self.unreadable_kept = None;
+    }
+}
+
 impl Coordinator {
     /// Whether the row of tab `id` has kept edits that this window has not got in
     /// its own text.
@@ -580,7 +589,7 @@ impl Coordinator {
         there: Option<There>,
         file: Request,
     ) -> Result<(Request, Option<KeptId>), Error> {
-        if self.awaits_kept(id) {
+        if self.kept_to_load(id).is_some() {
             let at = self.kept_authority(id).ok_or(Error::Closed)?;
             let shared = self.shared.as_ref().ok_or(Error::Closed)?;
             let pinned = shared.profile().call(move |registry| registry.pin_kept(at));
@@ -684,11 +693,19 @@ impl Coordinator {
         Ok(of_it.is_some_and(|(_, unsaved)| unsaved.is_as_kept))
     }
 
-    /// Whether tab `id` gets kept edits when it is loaded.
+    /// Whether tab `id` is to be loaded, or loaded again, and gets kept edits then.
     pub(super) fn awaits_kept(&self, id: TabId) -> bool {
-        let state = self.state(id);
-        let is_new = |state: &TabState| state.reopen.is_none() && state.screen.document.is_none();
-        state.is_some_and(is_new) && self.kept_on_row(id).is_some()
+        let tab = self.tabs.with_id(id).and_then(|tab| tab.shared.as_ref());
+        let is_due = tab.is_some_and(|tab| tab.pending_load);
+        let is_new = |state: &TabState| {
+            state.reopen.is_none() && (is_due || state.screen.document.is_none())
+        };
+        self.state(id).is_some_and(is_new) && self.kept_to_load(id).is_some()
+    }
+
+    /// The kept edits that belong to the text of tab `id` when its row is loaded.
+    fn kept_to_load(&self, id: TabId) -> Option<KeptId> {
+        self.kept_on_row(id).filter(|kept| !self.is_over(id, *kept))
     }
 
     /// Tab `id` is there with its kept edits, or without them.
@@ -717,13 +734,12 @@ impl Coordinator {
             state.unreadable_kept = kept;
             return;
         }
-        let own = kept.map(|id| OwnKept {
+        state.own_kept.extend(kept.map(|id| OwnKept {
             id,
             text: None,
             is_over: false,
             has_come_back: true,
-        });
-        state.own_kept = own.into_iter().collect();
+        }));
         if *outcome == Restored::AlreadyThere {
             self.end_kept(id);
         }

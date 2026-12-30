@@ -97,7 +97,7 @@ struct Play {
 impl Drop for Play {
     fn drop(&mut self) {
         if thread::panicking() {
-            let recent = self.log.len().saturating_sub(80);
+            let recent = self.log.len().saturating_sub(200);
             eprintln!("kept: {:#?}\n{:#?}", self.kept, &self.log[recent..]);
         }
     }
@@ -147,7 +147,9 @@ impl Play {
     }
 
     fn log(&mut self, text: impl Into<String>) {
-        self.log.push(text.into());
+        let text = text.into();
+        eprintln!("LOG {text}");
+        self.log.push(text);
     }
 
     #[track_caller]
@@ -840,6 +842,7 @@ impl Play {
                 looker.settle();
                 let text = looker.text(name);
                 let is_unsaved = looker.is_modified(name);
+                eprintln!("LOG there {text:?}");
                 self.log.push(format!(
                     "there is {text:?} in {name} of {}, unsaved: {is_unsaved}",
                     with.label

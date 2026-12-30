@@ -308,6 +308,12 @@ impl Coordinator {
         state.is_some_and(|state| state.screen.loading && state.live.is_none())
     }
 
+    /// Whether the file or scratch of tab `id` is being read now, and wanted.
+    pub(in crate::editor) fn is_opening(&self, id: TabId) -> bool {
+        let opening = self.opening.as_ref();
+        opening.is_some_and(|job| job.tab == id && !job.abandoned)
+    }
+
     /// Whether the text of tab `id` is on its way: its first load, or the newer
     /// text of a scratch that another window has changed.
     pub(in crate::editor) fn settling(&self, id: TabId) -> bool {
