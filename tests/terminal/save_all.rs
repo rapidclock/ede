@@ -16,16 +16,23 @@ fn start(folder: &Path, names: &[&str]) -> (Vec<PathBuf>, PtyChild) {
     (paths, process)
 }
 
-/// Show the tab of each file and type into it.
+/// Go through all tabs, from the first one, which is on screen, and back to it. Type
+/// into those that are to be edited. Keys do that and not clicks, because a tab that
+/// loads can move under the pointer.
 #[track_caller]
-fn edit(process: &mut PtyChild, names: &[&str]) {
-    for name in names {
-        process.click_label(&format!("{name} ×"), 1);
+fn edit(process: &mut PtyChild, tabs: &[(&str, bool)]) {
+    for (name, is_edited) in tabs {
+        process.expect_active_tab(name);
         process.expect_body(name, support::timeout());
         process.expect_ready();
-        process.send(b"mine ");
-        process.expect_body(&format!("mine {name}"), support::timeout());
+        if *is_edited {
+            process.send(b"mine ");
+            process.expect_body(&format!("mine {name}"), support::timeout());
+        }
+        process.send(b"\x1b[19~");
     }
+    process.expect_active_tab(tabs[0].0);
+    process.expect_ready();
 }
 
 #[track_caller]
@@ -39,14 +46,15 @@ fn read(path: &Path) -> String {
 fn save_all_from_the_menu_and_with_its_shortcut() {
     let directory = tempfile::tempdir().unwrap();
     let (paths, mut process) = start(directory.path(), &["one.txt", "two.txt", "three.txt"]);
-    edit(&mut process, &["one.txt", "three.txt"]);
+    let edits = |two| [("one.txt", true), ("two.txt", two), ("three.txt", !two)];
+    edit(&mut process, &edits(false));
     run_action(&mut process, "File", 5);
     process.expect_status("Saved 2 files");
     assert_eq!(read(&paths[0]), "mine one.txt");
     assert_eq!(read(&paths[1]), "two.txt");
     assert_eq!(read(&paths[2]), "mine three.txt");
 
-    edit(&mut process, &["one.txt", "two.txt"]);
+    edit(&mut process, &edits(true));
     std::fs::write(&paths[0], "theirs").unwrap();
     // What a terminal sends for Ctrl+Alt+S.
     process.send(b"\x1b\x13");
@@ -77,7 +85,7 @@ fn save_all_from_the_menu_and_with_its_shortcut() {
 fn quit_saves_all_of_two_sessions() {
     let directory = tempfile::tempdir().unwrap();
     let (mut paths, mut process) = start(directory.path(), &["one.txt", "two.txt"]);
-    edit(&mut process, &["one.txt", "two.txt"]);
+    edit(&mut process, &[("one.txt", true), ("two.txt", true)]);
     process.open_sessions();
     process.expect("┌ Sessions");
     process.click_label("[New]", 1);
@@ -96,7 +104,7 @@ fn quit_saves_all_of_two_sessions() {
         process.expect_ready();
         paths.push(path);
     }
-    edit(&mut process, &["three.txt", "four.txt"]);
+    edit(&mut process, &[("four.txt", true), ("three.txt", true)]);
     process.send(b"\x11");
     process.expect_quit_confirmation("one.txt");
     process.expect("Save All saves the 2 unsaved");

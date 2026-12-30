@@ -262,7 +262,8 @@ impl Play {
             self.log.push("the server goes".into());
             self.setup.remote.server.go();
         } else {
-            self.log.push("the connection is cut in the next save".into());
+            self.log
+                .push("the connection is cut in the next save".into());
             let save = self.random(3) + 1;
             self.window.cut_at(save);
             self.setup_goes_when_cut();
@@ -294,6 +295,7 @@ impl Play {
             self.look(None);
         }
         self.window.come_back(&self.setup);
+        self.look(None);
     }
 
     fn cancel(&mut self) -> Ended {

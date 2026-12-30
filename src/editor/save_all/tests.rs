@@ -324,8 +324,18 @@ fn every_unsaved_tab_of_the_session_is_saved() {
 /// than usual. Undo works in them afterwards.
 #[test]
 fn sleeping_tabs_are_saved_one_after_the_other() {
+    save_sleeping(60);
+}
+
+#[test]
+#[ignore = "prints how long 2,000 tabs take"]
+fn how_long_many_tabs_take() {
+    save_sleeping(2_000);
+}
+
+fn save_sleeping(count: usize) {
     let mut desk = Desk::new();
-    let names: Vec<_> = (0..60).map(|at| format!("file {at}")).collect();
+    let names: Vec<_> = (0..count).map(|at| format!("file {at}")).collect();
     for name in &names {
         desk.open(&[name]);
         desk.act(Action::Insert("mine ".into()));
@@ -333,8 +343,10 @@ fn sleeping_tabs_are_saved_one_after_the_other() {
             desk.local.awake.len() <= desk.local.awake_limit
         });
     }
+    let began = Instant::now();
     let report = desk.save_all();
-    assert_eq!((report.saved, report.left.len()), (60, 0));
+    println!("{count} tabs were saved in {:?}", began.elapsed());
+    assert_eq!((report.saved, report.left.len()), (count, 0));
     let limit = desk.local.awake_limit;
     assert!(desk.awake <= limit + 1, "{} of {limit}", desk.awake);
     for name in &names {
