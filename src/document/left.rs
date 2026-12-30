@@ -466,6 +466,7 @@ mod tests {
         sleep::tests::{all, insert, options, text},
         source::Store,
     };
+    use nix::libc;
     use std::{
         io::Write,
         os::unix::fs::{FileExt, MetadataExt, PermissionsExt, symlink},
@@ -536,9 +537,17 @@ mod tests {
 
         /// The document that another ede makes from the edits.
         fn restore(&self, backup: &Backup) -> Result<(Document, Restored), Error> {
+            self.restore_from(backup, backup.texts.open(&self.folders()))
+        }
+
+        fn restore_from(
+            &self,
+            backup: &Backup,
+            texts: io::Result<OpenLeft>,
+        ) -> Result<(Document, Restored), Error> {
             let kept = OpenKept {
                 path: self.file(),
-                texts: backup.texts.open(&self.folders()).map(KeptTexts::Left),
+                texts: texts.map(KeptTexts::Left),
                 format: backup.texts.format,
                 noted: backup.noted.clone(),
                 there: None,
@@ -1228,6 +1237,24 @@ mod tests {
             assert_eq!(text(&document), TEXTS[3], "{what}");
             assert!(!document.is_dirty() && !document.is_marked(), "{what}");
         }
+    }
+
+    /// C15: while too many files are open the texts can not be opened. That does not
+    /// damage them, so the tab says so and does not show the file without the edits.
+    #[test]
+    fn edits_that_can_not_be_opened_for_the_moment_are_not_damaged() {
+        let work = Work::new();
+        let mut document = work.open("text");
+        insert(&mut document, 0, "new ");
+        let backup = back_up(&mut document);
+        let restore = |code| work.restore_from(&backup, Err(io::Error::from_raw_os_error(code)));
+        for code in [libc::EMFILE, libc::ENFILE] {
+            let Err(Error::Io(error)) = restore(code) else {
+                panic!("opened");
+            };
+            assert_eq!(error.raw_os_error(), Some(code));
+        }
+        assert_eq!(restore(libc::ENOENT).unwrap().1, Restored::Damaged);
     }
 
     /// C21: a name in the list is only ever that of a folder with working files,

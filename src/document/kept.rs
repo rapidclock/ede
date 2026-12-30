@@ -546,6 +546,8 @@ impl Document {
         };
         let texts = match texts {
             Ok(texts) => texts.whole(format, &options, &resources, cancel)?,
+            // This says nothing about the texts. They can be opened a moment later.
+            Err(error) if platform::is_short_of_files(&error) => return Err(error.into()),
             Err(_) => None,
         };
         let Some((mut base, text, cut)) = texts else {

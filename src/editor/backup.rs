@@ -17,7 +17,7 @@ use super::{
     *,
 };
 use crate::{
-    document::{Backup, Folder, OpenLeft, Unsaved},
+    document::{Backup, Folder, OpenLeft, Unsaved, is_short_of_files},
     recovery::{
         Id,
         catalog::{
@@ -438,12 +438,21 @@ impl Coordinator {
     }
 
     /// The unsaved edits of tab `id` as the list has them, with their working files.
-    /// `None` when these can not be opened.
-    pub(super) fn from_backup(&self, id: TabId) -> Option<(Entry, OpenLeft)> {
-        let shared = self.shared.as_ref()?;
-        let entry = shared.backup.list().entry(self.file_row(id)?)?;
-        let texts = entry.texts.open(shared.work()).ok()?;
-        Some((entry, texts))
+    /// `None` when these are lost, and an error when they can not be opened for the
+    /// moment.
+    pub(super) fn from_backup(&self, id: TabId) -> io::Result<Option<(Entry, OpenLeft)>> {
+        let Some(shared) = &self.shared else {
+            return Ok(None);
+        };
+        let entry = |row| shared.backup.list().entry(row);
+        let Some(entry) = self.file_row(id).and_then(entry) else {
+            return Ok(None);
+        };
+        match entry.texts.open(shared.work()) {
+            Ok(texts) => Ok(Some((entry, texts))),
+            Err(error) if is_short_of_files(&error) => Err(error),
+            Err(_) => Ok(None),
+        }
     }
 
     /// Look which tabs the list does not have as they are.

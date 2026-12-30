@@ -611,7 +611,7 @@ impl Coordinator {
         file: Request,
     ) -> Result<(Request, Option<KeptId>), Error> {
         let is_in_backup = self.state(id).is_some_and(|state| state.is_in_backup);
-        if is_in_backup && let Some((entry, texts)) = self.from_backup(id) {
+        if is_in_backup && let Some((entry, texts)) = self.from_backup(id)? {
             let path = self.row_path(id).ok_or(Error::Closed)?;
             let request = Request::OpenKept(Box::new(OpenKept {
                 noted: entry.noted_at(&path),

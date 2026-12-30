@@ -162,7 +162,7 @@ impl Coordinator {
     pub(in crate::editor) fn made_room(&mut self, error: &Error) -> bool {
         let full = match error {
             Error::ResourceLimit(_) => true,
-            Error::Io(error) => error.raw_os_error() == Some(nix::libc::EMFILE),
+            Error::Io(error) => document::is_short_of_files(error),
             _ => false,
         };
         full && self.put_to_sleep(&self.awake.clone()) != 0
@@ -393,7 +393,7 @@ impl Coordinator {
         let state = self.state_mut(id);
         let is_modified = state.as_ref().is_some_and(|state| state.screen.modified);
         let own = state.map(|state| std::mem::take(&mut state.own_kept));
-        let has_backup = is_modified && self.from_backup(id).is_some();
+        let has_backup = is_modified && !matches!(self.from_backup(id), Ok(None));
         self.give_up_document(id);
         if has_backup && let Some(state) = self.state_mut(id) {
             state.is_in_backup = true;

@@ -9,7 +9,11 @@ use crate::{
     },
     ssh::{address::Server, connections::Away, schedule::Cause},
 };
-use std::{collections::HashMap, ffi::{OsStr, OsString}, io};
+use std::{
+    collections::HashMap,
+    ffi::{OsStr, OsString},
+    io,
+};
 mod conflicts;
 mod rest;
 mod tabs;

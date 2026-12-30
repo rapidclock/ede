@@ -35,6 +35,12 @@ pub(super) fn check_descriptors() -> io::Result<()> {
     Ok(())
 }
 
+/// Whether a file could not be opened because this program or the system has too many
+/// open at the moment.
+pub(crate) fn is_short_of_files(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+}
+
 /// Whether `path` is the file that `file` holds open. A path that cannot be
 /// looked at is not.
 pub(super) fn is_named(path: &Path, file: &File) -> bool {
