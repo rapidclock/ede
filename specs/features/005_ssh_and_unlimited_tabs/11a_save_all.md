@@ -1,0 +1,254 @@
+# 11a — Save All
+
+Stage version `0.5.0-dev.11.1`. Base `feat/ssh-and-unlimited-tabs` with stage
+11 merged. Built between stages 11 and 12; the numbers of the other stages
+stay as they are. Implementation branch `claude/project-thread-b8kcl4`.
+
+## Outcome
+
+**Save All** saves every Tab of the current Session that has unsaved changes,
+whether they were typed or made by Replace. Unchanged files are not written,
+and other Sessions are not touched. Tabs that need a choice stay unsaved and
+are listed. Quit and Close Session offer it too, so that nobody answers one
+question per file. It works for files on this computer and on a server.
+
+The user asked for it on 2026-12-25 (decision 26 in the
+[overview](overview.md#by-the-user)): "No lets do the per-Session specific save
+all like you suggested." The proposal this answered: Save All saves every Tab
+with unsaved changes in the current Session, whether typing or Replace made the
+change; unchanged files are not written and other Sessions are not touched; Quit
+and closing a Session offer it too; Tabs that need a choice, because they have
+no file name yet or their file changed outside ede, stay unsaved and are
+listed; server files are included. What follows from it for Quit with several
+Sessions, for a server that is away, and for the texts and keys was left to this
+specification.
+
+## The command
+
+`save_all`, **Save All**, in the File menu after Save As. Its defaults are
+Ctrl+Alt+S and Alt+Cmd+S (Option+Command+S on a Mac keyboard), and both can be
+changed in Settings like every other shortcut.
+
+In a Session that is not connected (stage 11) it is held up like Save: `Not
+connected to web1. Use Reconnect.` The text of such a Session is not loaded.
+
+### Which Tabs
+
+A Tab is **unsaved** for Save All when it is in the current Session, has a file,
+can be edited, and
+
+- its text differs from what ede last read or saved (its unsaved mark `*`), or
+- a save of it was uncertain, or waits for its server, or
+- it has kept edits that have not been loaded yet (the same mark).
+
+Tabs of streams and of HTTP(S) addresses, saved versions opened for comparison,
+and Tabs without the mark are left alone: no byte of their files is read or
+written for Save All.
+
+A Tab **without a file name** that has the mark can not be saved without a
+question. It stays as it is and is named in the result.
+
+### How it goes
+
+- One Tab after the other: first the one on screen, then in the order of the
+  strip. **There are never more Tabs awake than without Save All.** A save that
+  waits in the queue keeps its Tab awake ([stage 03](03_sleeping_tabs.md)), so
+  Save All puts a Tab in the queue only when the one before it is done. A Tab
+  it had to wake or load is the first to sleep again.
+- Each file gets the text that its Tab has when its turn comes. The user goes on
+  typing meanwhile. What is typed into a Tab after its turn is unsaved, as after
+  Save.
+- A Tab that gets unsaved changes before Save All has ended is saved too, unless
+  it had its turn. Choosing Save All again while it runs gives every Tab another
+  turn.
+- While a Replace All runs, Save All waits for it, so that Replace All followed
+  at once by Save All saves everything that was replaced.
+- Every save is an ordinary save with all its checks. Nothing is ever replaced
+  that Save would not replace.
+- When it takes longer than a moment, the status row says `Save All: 12 of 300
+  saved`.
+- **Escape** stops it while the text has the focus and no dialog is open. The
+  save that is running ends, and the status row says `Save All stopped: 12
+  saved, 288 not saved`. What is saved stays saved.
+- Quit during Save All waits for it (see [Quit](#quit)). Closing a Tab whose turn
+  has not come asks as always.
+
+### A server that is away
+
+Save All waits as Save does ([stage
+08](08_dropped_connections.md#what-waits)): the
+first Tab's save waits in the queue, the status row says `Save All waits for
+web1: 12 files to go`, and all goes on when the connection is back. The text
+that is saved then is that of each Tab's turn, except for the first Tab, which
+gets the text of the moment of Save All. Escape does not end the waiting, as it
+does not end that of a single save: it is pressed for other reasons, and nobody
+would expect it to give up saves.
+
+### The result
+
+| Result | What the user sees |
+| --- | --- |
+| All saved | Status row: `Saved 12 files`, on a server `Saved 12 files to web1` |
+| Nothing had unsaved changes | Status row: `No unsaved changes in this Session` |
+| Only Tabs without a file name are left | Status row: `Saved 3 files. No file name yet: Scratch 1, Scratch 2, Scratch 5 and 4 more`; with nothing saved `Nothing saved. No file name yet: Scratch 1` |
+| Something could not be saved | The dialog below |
+| The same while another dialog is open, or a question is on its way | Status row: `Save All: 10 saved, 3 not saved: a.txt, b.txt and Scratch 1` |
+
+When another Session is on screen by then, the text names the Session: `Saved 12
+files in docs`.
+
+```text
+┌ Not saved ───────────────────────────────────────────────────────────┐
+│Saved 10 files. 3 Tabs still have unsaved changes:                    │
+│ config.toml — changed on disk                                        │
+│ notes.txt — Permission denied (os error 13)                          │
+│ Scratch 2 — no file name yet                                         │
+│ [Show Tab]  >Close<                                                  │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+- **Close** has the focus: the dialog can come up while the user types, and the
+  next Enter must not lead to another Tab.
+- Up, Down, Page Up and Page Down choose a row, and so does a click. **Show Tab**,
+  Enter on the list, or a double click shows that Tab. Save there asks what Save
+  asks: the choices of a conflict, or the name of the file.
+- Each Tab that could not be saved has the mark `!` and its own message, as after
+  a Save.
+- The reasons are those of Save, without its advice: `changed on disk`, `changed
+  on web1`, `gone from web1`, `Permission denied (os error 13)`.
+
+## Quit
+
+Quit asks about one file after the other, over all Sessions of the window. When
+the Session of the file in question has **more than one** file that Quit would
+still ask about, the question has a button more:
+
+```text
+┌ Unsaved changes ─────────────────────────────────────────────────────┐
+│Quit — /home/rt/site/index.html                                       │
+│Save your changes before continuing? Save All saves the 12 unsaved    │
+│files in site.                                                        │
+│ [Save]  [Save All]  [Discard]  >Cancel<                              │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+- **Save All saves the files of that Session** and then goes on quitting. Files
+  of another Session are asked about in their turn, with their own Save All: a
+  window with three Sessions asks at most three questions when Save All is
+  chosen each time.
+- **What the user has already decided stays decided.** A file whose edits were
+  discarded or kept earlier in the same Quit is neither counted nor saved.
+- Untitled Tabs are not listed: ede keeps their text over a quit.
+- While it saves, the dialog stays and shows `Saving 3 of 12…`; only Cancel
+  works. Cancel stops Save All and the quit. What is saved stays saved.
+- **When something is left** (a conflict, an error), ede stays open with the
+  dialog [Not saved](#the-result), whose first line begins with `ede stays
+  open.` That is what a single Save at Quit does at a conflict.
+- Quit while Save All runs waits until it has ended, and then goes on or stops
+  in the same way. Cancel then stops the quit and not Save All.
+
+### A server that is not connected
+
+At Quit nobody can wait for a server, so [stage
+11](11_quit_and_reopen.md#keeping-edits-at-quit) offers Keep Edits in the place
+of Save. In the same way **Keep All** takes the place of Save All: it keeps the
+edits of this file and of all further ones of that Session, each as Keep Edits
+does. When one can not be kept, its question comes with the reason, and so do
+those of the files after it.
+
+```text
+┌ Unsaved changes ─────────────────────────────────────────────────────┐
+│Quit — /etc/nginx/nginx.conf on web1                                  │
+│web1 is not connected, so this file cannot be saved now. Keep Edits   │
+│stores your text on this computer until you reconnect the Session.    │
+│Keep All does so for the 12 unsaved files in site @ web1.             │
+│ >Keep Edits<  [Keep All]  [Discard]  [Cancel]                        │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+- When the connection comes or goes while the question is open, Save and Save All
+  change places with Keep Edits and Keep All. As in stage 11, a click on one of
+  them never meets Discard.
+- When the server comes back after Keep All was chosen, the next file is asked
+  about again, now with Save and Save All.
+- When the connection drops during Save All, the question comes back with Keep
+  Edits and Keep All, as it does for Save.
+
+In a terminal of 40 columns the four buttons take two rows, and the text is
+shortened to `Save All saves 12 unsaved files.` or `Not connected. Keep All
+keeps 12 files.`
+
+## Close Session
+
+The first dialog stays as it is. The questions about files that follow have
+**Save All** under the same condition, with the same text, and it saves the
+unsaved files of the Session that is closing. When something is left, the
+Session stays open: `docs stays open.` is the beginning of the first line of
+Not saved.
+
+- When the server is not connected, Save All waits as Save does there: the
+  question closes, the Session stays open, and Save All goes on when the server
+  is back.
+- While Save All runs in a Session, that Session can not be closed: `docs cannot
+  close yet. Save All is still running in it.` While it waits for a server, it
+  can.
+
+## Not included
+
+- Save All for closing several Tabs at once (Close All in Group, Close Tabs to
+  the Right). These ask per file, as before.
+- Discard All.
+- Unsaved changes of other windows that show the same Session. Each window saves
+  its own.
+- Saving in more than one Session with one command.
+
+## README
+
+The File menu and the table of commands; a section "Save All" beside Save with
+what it saves, what stays unsaved, stopping it and a server that is away; Quit,
+Close Session, "When a connection drops" and "Edits kept when you quit" mention
+Save All and Keep All.
+
+## Acceptance and checks
+
+| Check | Criterion |
+| --- | --- |
+| C1 | **Every unsaved Tab, nothing else.** In a Session with typed changes, changes of a Replace All, unchanged Tabs, an untitled Tab and a stream, Save All writes exactly the changed files. The unchanged files keep their inode and time. A second Session of the window with unsaved changes keeps them, and its files are untouched. |
+| C2 | **Sleeping Tabs.** With 60 changed Tabs and 12 awake at most, all 60 are saved with the right text, never more than the limit and one are awake during it, and Undo in a Tab still steps back afterwards. With 2,000 changed Tabs it ends; the time is recorded. |
+| C3 | **A choice is needed.** A file changed on disk by another program, a file that can not be written, one that is gone: these stay unsaved with their text, their files are as the other program left them, the others are saved, and the dialog lists each with its reason, together with the untitled Tab. Show Tab shows it, and Save there opens the conflict dialog. |
+| C4 | **Only untitled Tabs are left**: no dialog, the text of the table. Nothing to save: the text of the table, and nothing is written. |
+| C5 | **Typing goes on.** Text typed during Save All into a Tab whose turn is over stays unsaved and is not lost; typed before its turn, it is saved. Letters and Enter that arrive when Not saved opens change no document and no Tab. |
+| C6 | **Stop.** Escape stops it after the running save; the counts are right; the Tabs that are left keep their mark. Escape while it waits for a server stops nothing. |
+| C7 | **Closed, moved, discarded.** A Tab closed with Discard while Save All runs, before its turn or while its save waits, is not written. So is a Tab that moved to another Session before its turn. |
+| C8 | **After Replace All.** Save All chosen while a Replace All runs saves what it replaced. |
+| C9 | **Quit.** Two Sessions with three unsaved files each: two questions with Save All, then ede ends and all six are saved. With Discard for the first file and Save All for the second, the first file is untouched. With one unsaved file in a Session there is no Save All. |
+| C10 | **Quit stops when something is left**, with the list, and nothing is lost. Cancel during Save All at Quit stops both. Quit during Save All waits for it. |
+| C11 | **Close Session** with Save All: one question, all saved, the Session is closed. With a conflict it stays open with the list. A Tab discarded earlier in the same close is not saved. While Save All runs it can not be closed. |
+| C12 | **On a server.** Save All of 20 changed files writes all of them. Cut during it: no file is damaged, the status row says that it waits, and after the reconnect all are saved. Closing the Session while the server is away leaves it open and the saves waiting. |
+| C13 | **Keep All.** Five unsaved files on a server that is away: Quit, Keep All, one question; the profile holds the kept edits of all five, and they come back after Reconnect. When one can not be stored, its question shows the reason. When the server comes back in between, the next question offers Save. |
+| C14 | **Kept edits that are not loaded** are loaded and saved by the command; one whose file changed meanwhile is listed and not replaced. |
+| C15 | **The dialogs.** Interface tests of the question with four buttons at 100 and at 40 columns, by mouse and by keys, on a server while the connection comes and goes: the place of Save, Save All, Keep Edits and Keep All is never that of Discard. Of Not saved: rows, scrolling with more rows than fit, clicks, 40 by 8. |
+| C16 | **Random orders.** A random test with a model: edits, Save All, Save, Escape, Quit with each answer, Close Session, closing Tabs, other programs changing files, and on a server cuts and reconnects. At each end every file holds a text that its Tab had after the last save the user asked for or the text of the other program, no file whose edits were discarded has them, and every text that is not in its file is still in its Tab. |
+| C17 | Terminal tests: Save All from the menu and with its shortcut, Quit with Save All over two Sessions, the list and Show Tab. |
+| Regression | The tests of Quit, Close Session, Save and kept edits. |
+
+Mutation checks:
+
+- With all Tabs put in the queue at once, C2 fails (too many awake).
+- With decided files not left out at Quit, C9 fails: discarded edits are written.
+- With the same for Close Session, C11 fails.
+- With a discarded Tab left in the run, C7 fails.
+- With the Session of the run not compared, C1 fails.
+- With Quit going on although something is left, C10 fails.
+- With Save All not waiting for Replace All, C8 fails.
+- With Show Tab in focus when the list opens, C5 fails.
+- With Keep All continuing after a failure, C13 fails.
+- With a guard that stays when the server drops, C12 or C13 hangs.
+
+## Implementation notes and amendments
+
+To be written while building.
+
+## Validation record
+
+Status: pending. No check has been run.
