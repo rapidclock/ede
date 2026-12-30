@@ -30,6 +30,8 @@ struct Kept {
     base: String,
     /// A save of the file as it was without them was cut off.
     may_have_ended: bool,
+    /// A crash in the middle of a save can leave the same text once more.
+    may_stay: bool,
 }
 
 /// What a window has in a tab that it has shown.
@@ -245,13 +247,21 @@ impl Play {
             .collect();
         let name = self.one_of(&labels)?;
         let key = (session, name);
-        self.look(at, &key);
-        Some(key)
+        self.look(at, &key).then_some(key)
     }
 
+    /// Show this tab, and hold its text against the model. `false` when another window
+    /// has just moved it elsewhere.
     #[track_caller]
-    fn look(&mut self, at: usize, key: &Key) {
-        let text = self.open[at].window.text(&key.1);
+    fn look(&mut self, at: usize, key: &Key) -> bool {
+        let window = &mut self.open[at].window;
+        let text = window.text(&key.1);
+        let shown = window.local.tab.screen.tab;
+        let shown = shown.and_then(|tab| window.local.tabs.with_id(tab));
+        if shown.is_none_or(|tab| tab.scope != Some(key.0) || *tab.label != *key.1) {
+            self.log("it is elsewhere");
+            return false;
+        }
         let number = self.open[at].number;
         let session = self.label(at, key.0);
         let name = &key.1;
@@ -260,7 +270,7 @@ impl Play {
         ));
         let old = self.open[at].tabs.get(key);
         if old.is_some_and(|tab| tab.text == text) {
-            return;
+            return true;
         }
         if let Some(tab) = old
             && tab.state() != State::Same
@@ -274,6 +284,10 @@ impl Play {
         if kept.is_none() && !self.texts[&key.1].contains(&text) {
             self.fail(&format!("nobody wrote {text:?}"));
         }
+        if is_file && kept.is_some() {
+            // The window can have loaded these edits before another one has saved them.
+            self.open[at].written_again.insert(key.1.clone());
+        }
         let kept = kept.filter(|_| !is_file);
         let base = kept.as_ref().map_or(&text, |kept| &kept.base).clone();
         let mut tab = Tab {
@@ -284,6 +298,7 @@ impl Play {
         };
         tab.has_now(text);
         self.open[at].tabs.insert(key.clone(), tab);
+        true
     }
 
     fn now_has(&mut self, at: usize, key: &Key, text: String) {
@@ -342,7 +357,9 @@ impl Play {
             }
             self.log(format!("{name} has {text:?} now"));
             let is_it = |(key, tab): &(&Key, &Tab)| key.1 == name && tab.text == text;
-            let tabs = at.and_then(|at| self.open[at].tabs.iter().find(is_it));
+            // Two of its tabs can have this text, and one of them was allowed to save it.
+            let tabs = at.map(|at| self.open[at].tabs.iter().filter(is_it));
+            let tabs = tabs.and_then(|tabs| tabs.max_by_key(|(_, tab)| tab.base == had));
             let tab = tabs.map(|(key, tab)| (key.clone(), tab.base.clone()));
             // A tab that was not shown has the kept edits.
             let mut kept = self.kept.iter();
@@ -541,15 +558,16 @@ impl Play {
             .collect();
         let destination = self.one_of(&sessions).unwrap();
         let source = sessions.iter().find(|session| session.0 == key.0);
-        if destination.0 == key.0 {
+        // Another window can have closed the session.
+        let Some(source) = source.filter(|source| source.0 != destination.0) else {
             return;
-        }
+        };
         self.log(format!("move {} to {destination:?}", key.1));
         let gate = Arc::default();
         let window = &mut self.open[at].window;
         window.inbox.try_iter().for_each(drop);
         let request = Action::MoveTabs(MoveRequest {
-            source: *source.unwrap(),
+            source: *source,
             destination,
             tabs: vec![window.tab(&key.1)],
             group: None,
@@ -604,12 +622,24 @@ impl Play {
         answer
     }
 
+    /// The tab that a question is about. The window can still have the name and the
+    /// session from before another one has changed them.
     fn key_of(&self, at: usize, after: After) -> Key {
         let window = &self.open[at].window;
         let shown = window.local.tab.screen.tab;
         let tab = after.target().or(shown).unwrap();
-        let tab = window.local.tabs.with_id(tab).unwrap();
-        (tab.scope.unwrap(), tab.label.to_string())
+        let known = window.local.tabs.with_id(tab).unwrap();
+        let row = window.local.file_row(tab).unwrap();
+        let shared = window.local.shared.as_ref().unwrap();
+        let look = move |registry: &mut Registry| registry.departed(&[], &[row]);
+        let (_, rows) = shared.profile().call(look).unwrap();
+        match rows.first().map(|row| (row.session, &row.kind)) {
+            Some((session, TabKind::Named { path, .. })) => {
+                let name = path.file_name().unwrap().to_string_lossy();
+                (session, name.into_owned())
+            }
+            _ => (known.scope.unwrap(), known.label.to_string()),
+        }
     }
 
     /// Answer the questions about one tab. Returns what comes then, or nothing if the
@@ -817,10 +847,12 @@ impl Play {
         }
         thread::sleep(Duration::from_millis(20));
         let tab = &self.open[at].tabs[&key];
-        if let Some(from) = tab.from.as_ref().filter(|_| tab.text == tab.base) {
+        if let Some(from) = tab.from.as_ref() {
+            let is_undone = tab.text == tab.base;
             let mut kept = self.kept.iter_mut();
             if let Some(kept) = kept.find(|kept| kept.number == from.number) {
-                kept.may_have_ended = true;
+                kept.may_have_ended |= is_undone;
+                kept.may_stay = true;
             }
         }
         self.files(Some(at));
@@ -842,7 +874,7 @@ impl Play {
                 looker.settle();
                 let text = looker.text(name);
                 let is_unsaved = looker.is_modified(name);
-                eprintln!("LOG there {text:?}");
+
                 self.log.push(format!(
                     "there is {text:?} in {name} of {}, unsaved: {is_unsaved}",
                     with.label
@@ -895,7 +927,7 @@ impl Play {
                 .any(|(key, text, _)| *key == old.at && *text == old.text);
             let is_saved = self.files[&old.at.1] == old.text;
             let is_ended = ended.contains(&old.number);
-            if is_there && is_ended {
+            if is_there && is_ended && !old.may_stay {
                 self.fail(&format!("{:?} is still there", old.text));
             }
             if !is_there && !is_ended && !is_saved && !old.may_have_ended {
@@ -920,6 +952,7 @@ impl Play {
                 text,
                 base: base.clone(),
                 may_have_ended: false,
+                may_stay: false,
             });
         }
         for at in 0..self.open.len() {
