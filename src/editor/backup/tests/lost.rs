@@ -50,8 +50,13 @@ impl Window {
         }
     }
 
-    /// What sleeps loses its undo history. One of these tabs.
+    /// What sleeps loses its undo history. The name of one of these tabs.
     fn lose_histories(&mut self) -> String {
+        self.lose(&["history"])
+    }
+
+    /// The same with these working files.
+    fn lose(&mut self, files: &[&str]) -> String {
         let asleep = |window: &Self| {
             let is_asleep = |name: &String| {
                 let tab = window.tab(name);
@@ -66,7 +71,11 @@ impl Window {
             let folder = folder.unwrap().path();
             // Only what sleeps has that.
             if folder.join("view").exists() {
-                fs::write(folder.join("history"), "").unwrap();
+                for file in files {
+                    // The same file can have a name in the folder of before.
+                    fs::remove_file(folder.join(file)).unwrap();
+                    fs::write(folder.join(file), "").unwrap();
+                }
             }
         }
         name
@@ -107,6 +116,28 @@ fn a_lost_tab_says_that_its_newest_edits_are_missing() {
     assert_eq!(window.message(), told);
     window.profile.fail(None);
     window.back_up();
+    window.kill();
+    assert_eq!(place.after_start(&name), unsaved("text\n"));
+}
+
+/// C10: the same when their text is lost too, and the last backup is in the working files
+/// of before.
+#[test]
+fn a_lost_tab_comes_back_from_the_files_of_before() {
+    let place = Place::new();
+    let mut window = changed(&place);
+    window.back_up();
+    for name in names() {
+        window.show(&name);
+        let document = window.local.tab.screen.document.unwrap();
+        let compact = Request::Compact(document);
+        window.local.call_background(compact).unwrap();
+        window.act(Action::Insert("newest ".into()));
+    }
+    let name = window.lose(&["history", "text"]);
+    assert_eq!(window.text(&name), "text\n");
+    let told = format!("Restored your unsaved edits to {name}. {NEWER_EDITS_LOST}");
+    assert_eq!(window.message(), told);
     window.kill();
     assert_eq!(place.after_start(&name), unsaved("text\n"));
 }
@@ -181,14 +212,10 @@ fn restored_edits_of_a_lost_tab_end_with_it() {
         let mut window = place.start(&[&name]);
         assert_eq!(window.text(&name), expected);
         assert!(!window.is_modified(&name));
-        assert_eq!(
-            window
-                .labels()
-                .iter()
-                .filter(|label| **label == name)
-                .count(),
-            1
-        );
+        let sought = Sought::Files(None, vec![place.path(&name)]);
+        let shared = window.local.shared.as_ref().unwrap();
+        let look = move |registry: &mut Registry| registry.with_edits(&sought);
+        assert!(shared.profile().call(look).unwrap().is_empty());
         window.kill();
     }
 }
