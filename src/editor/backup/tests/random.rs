@@ -65,6 +65,12 @@ impl Tab {
     }
 }
 
+/// Whether nothing but words at the start was added to `before`.
+fn is_made_from(text: &str, before: &str) -> bool {
+    let added = text.strip_suffix(before);
+    added.is_some_and(|added| added.is_empty() || added.ends_with(' '))
+}
+
 struct Open {
     number: u64,
     window: Window,
@@ -273,10 +279,20 @@ impl Play {
         self.log(format!(
             "window {number} has {text:?} in {name} of {session}"
         ));
-        let old = self.open[at].tabs.get(key);
-        if old.is_some_and(|tab| tab.text == text) {
+        let open = &mut self.open[at];
+        if let Some(tab) = open.tabs.get_mut(key)
+            && tab.text == text
+        {
+            // Another window has saved these kept edits. The tab follows that, which
+            // nobody can see: sooner or later it is as if it had read the file.
+            let is_kept = tab.from.as_ref().is_some_and(|kept| kept.text == text);
+            if is_kept && self.files[&key.1] == text {
+                (tab.base, tab.from) = (text, None);
+                open.written_again.insert(key.1.clone());
+            }
             return true;
         }
+        let old = self.open[at].tabs.get(key);
         if let Some(tab) = old
             && tab.state() != State::Same
         {
@@ -361,6 +377,13 @@ impl Play {
                 continue;
             }
             self.log(format!("{name} has {text:?} now"));
+            // It can have had this text before, when some tab read it.
+            for open in &mut self.open {
+                let has_read = |(key, tab): (&Key, &Tab)| key.1 == name && tab.base == text;
+                if open.tabs.iter().any(has_read) {
+                    open.written_again.insert(name.clone());
+                }
+            }
             let is_it = |(key, tab): &(&Key, &Tab)| key.1 == name && tab.text == text;
             // Two of its tabs can have this text, and one of them was allowed to save it.
             let tabs = at.map(|at| self.open[at].tabs.iter().filter(is_it));
@@ -912,19 +935,31 @@ impl Play {
                 .filter(|(key, text, _)| key.1 == name && is_of_it(text))
                 .collect();
             let is_saved = is_of_it(&self.files[&name]);
+            // Everything is typed at the start. When the user has undone the kept edits
+            // before that, they are not in the text, and nobody has decided about them.
+            let from = tab.from.as_ref();
+            let has_them = |text: &str| from.is_some_and(|from| is_made_from(text, &from.text));
+            let mut is_over = true;
             match there[..] {
-                [] if is_saved => {}
+                [] if is_saved => {
+                    is_over = has_them(&self.files[&name]);
+                    let number = from.map(|from| from.number);
+                    for kept in &mut self.kept {
+                        kept.may_have_ended |= !is_over && Some(kept.number) == number;
+                    }
+                }
                 [] if tab.may.contains(&State::Same) => continue,
                 [] => self.fail(&format!("one of {:?} is lost", tab.may)),
                 [(key, text, label)] => {
                     if key.0 != session && !label.starts_with("Recovered edits") {
                         self.fail(&format!("{text:?} is in {label}"));
                     }
+                    is_over = has_them(text);
                     kept.push((key.clone(), text.clone(), tab.base.clone()));
                 }
                 _ => self.fail(&format!("several are there: {there:?}")),
             }
-            ended.extend(tab.from.map(|kept| kept.number));
+            ended.extend(tab.from.filter(|_| is_over).map(|kept| kept.number));
         }
         for old in self.kept.clone() {
             let is_there = found
