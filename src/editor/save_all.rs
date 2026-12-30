@@ -21,7 +21,7 @@ use crate::{
     recovery::Id,
     text::safe,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// How long it goes on before the window tells how far it is.
 const TELL_AFTER: Duration = Duration::from_millis(200);
@@ -300,9 +300,16 @@ impl Coordinator {
         }
     }
 
+    /// Tell how many files the question that comes next could settle at once.
+    pub(super) fn offer_all(&mut self, after: After, sequence: u64) {
+        if let Some(unsaved) = self.unsaved_beside(after) {
+            self.event(Event::Unsaved(sequence, after, unsaved));
+        }
+    }
+
     /// How many files the question could settle at once, if that is more than the
     /// one that it is about.
-    pub(super) fn unsaved_beside(&self, after: After) -> Option<Unsaved> {
+    fn unsaved_beside(&self, after: After) -> Option<Unsaved> {
         if matches!(after, After::Close(_)) {
             return None;
         }
@@ -639,11 +646,11 @@ impl Coordinator {
     /// A Save All is through: go on with the question that waits for it, or tell
     /// what came of it.
     fn report_save_all(&mut self, mut run: SaveAll) -> Result<(), Error> {
-        // The user can have closed or saved some of them meanwhile.
-        run.left.retain(|left| {
-            let mut tabs = self.tabs.with_id(left.tab).into_iter();
-            tabs.any(|tab| self.is_unsaved_file(tab) || self.has_kept_file(tab))
-        });
+        // In display order. The user can have closed or saved some of them meanwhile.
+        let mut left: HashMap<_, _> = run.left.drain(..).map(|left| (left.tab, left)).collect();
+        let tabs = self.tabs.iter();
+        let tabs = tabs.filter(|tab| self.is_unsaved_file(tab) || self.has_kept_file(tab));
+        run.left = tabs.filter_map(|tab| left.remove(&tab.id)).collect();
         if let Some((after, sequence)) = run.guard
             && run.left.is_empty()
         {

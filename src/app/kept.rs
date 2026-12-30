@@ -43,6 +43,7 @@ impl AppState {
     /// The edits could not be kept, so the question stays.
     pub(super) fn show_not_kept(&mut self, after: After, reason: String) {
         self.guard_busy = false;
+        self.unsaved = self.unsaved_next.take();
         self.keep_failed = Some(reason);
         self.guard_after = Some(after);
         self.help = false;

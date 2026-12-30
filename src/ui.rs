@@ -222,6 +222,8 @@ pub(crate) enum Control {
     PathSubmit,
     PathCancel,
     ConfirmSave,
+    /// Save every unsaved file of the session that the question is about.
+    ConfirmSaveAll,
     ConfirmDiscard,
     ConfirmCancel,
     /// **Delete** in the folder panel's Delete confirmation.
@@ -240,6 +242,13 @@ pub(crate) enum Control {
     Overwrite,
     /// Keep the edits over a quit, as their server is not connected.
     KeepEdits,
+    /// Keep those of every unsaved file of the session.
+    KeepAllEdits,
+    /// The tabs that Save All could not save.
+    NotSavedList,
+    NotSavedRow(usize),
+    ShowTab,
+    NotSavedClose,
     /// Write kept edits to a file on this computer before they are discarded.
     SaveKeptCopy,
     KeepSeparateScratch,
@@ -334,7 +343,7 @@ impl Control {
             | Self::Question(_)
             | Self::ServerRow(_)
             | Self::PickerRow(_) => None,
-            Self::RecoveryRow(_) | Self::RecoveryList => None,
+            Self::RecoveryRow(_) | Self::RecoveryList | Self::NotSavedRow(_) => None,
             Self::RetryRefresh => Some(Command::RetryRefresh),
             Self::WelcomeOpen => Some(Command::Open),
             Self::WelcomeNew => Some(Command::New),
@@ -352,6 +361,7 @@ impl Control {
             Self::HelpClose
             | Self::PathCancel
             | Self::DetailsClose
+            | Self::NotSavedClose
             | Self::TabListBack
             | Self::SessionBack => Some(Command::Cancel),
             _ => Some(Command::Activate),
@@ -370,7 +380,9 @@ impl Control {
             | Self::PathSubmit
             | Self::PathCancel
             | Self::ConfirmSave
+            | Self::ConfirmSaveAll
             | Self::ConfirmDiscard
+            | Self::NotSavedClose
             | Self::FolderDeleteAnyway
             | Self::DetailsClose
             | Self::DetailsCloseTab
@@ -378,6 +390,7 @@ impl Control {
             | Self::OpenSavedVersion
             | Self::Overwrite
             | Self::KeepEdits
+            | Self::KeepAllEdits
             | Self::KeepSeparateScratch
             | Self::DiscardScratchEdits
             | Self::RecoveryErrorRetry => true,
@@ -395,6 +408,7 @@ impl Control {
                 | Self::SessionRow(_)
                 | Self::SessionNext
                 | Self::RecoveryRow(_)
+                | Self::NotSavedRow(_)
                 | Self::RecoveryPrevious
                 | Self::RecoveryNext
                 | Self::FolderRow(_)
@@ -413,6 +427,7 @@ impl Control {
                 | Self::SessionClose
                 | Self::MoveHere
                 | Self::RecoveryOpen
+                | Self::ShowTab
                 | Self::RecoveryRetry
                 | Self::RecoveryDiscard
                 | Self::FolderAction(_)
@@ -459,6 +474,9 @@ impl Control {
             | Self::TabsFilter
             | Self::TabList => "",
             Self::RecoveryList | Self::RecoveryRow(_) => "",
+            Self::NotSavedList | Self::NotSavedRow(_) => "",
+            Self::ShowTab => "Show Tab",
+            Self::NotSavedClose => "Close",
             Self::RecoveryOpen => "Open",
             Self::RecoveryRetry => "Retry",
             Self::RecoveryDiscard => "Discard",
@@ -519,11 +537,13 @@ impl Control {
             Self::PathSubmit => "OK",
             Self::PathCancel | Self::ConfirmCancel => "Cancel",
             Self::ConfirmSave => "Save",
+            Self::ConfirmSaveAll => "Save All",
             Self::SaveErrorAs => "Save As",
             Self::KeepEditing => "Keep Editing",
             Self::OpenSavedVersion => "Open Saved Version",
             Self::Overwrite => "Overwrite",
             Self::KeepEdits => "Keep Edits",
+            Self::KeepAllEdits => "Keep All",
             Self::SaveKeptCopy => "Save Copy to This Computer…",
             Self::KeepSeparateScratch => "Keep as Separate Scratch",
             Self::DiscardScratchEdits => "Discard",
@@ -850,7 +870,8 @@ impl LayoutSnapshot {
             }
             Some(Modal::Confirm(after, _)) => (
                 3,
-                after.target().map_or(0, |tab| tab.0) << 2
+                after.target().map_or(0, |tab| tab.0) << 3
+                    | u64::from(app.unsaved_files(*after).is_some()) << 2
                     | u64::from(app.may_keep(*after)) << 1
                     | u64::from(may_save(app, *after)),
             ),
@@ -890,6 +911,12 @@ impl LayoutSnapshot {
                 (19, conflict.tab.0 << 1 | u64::from(short.is_some()))
             }
             Some(Modal::DiscardKept(dialog)) => (31, dialog.tab.0),
+            Some(Modal::NotSaved(dialog)) => {
+                let rows = (dialog.rows.len(), dialog.highlight, dialog.top);
+                let mut place = DefaultHasher::new();
+                (rows, &dialog.text).hash(&mut place);
+                (32, place.finish())
+            }
             Some(Modal::ScratchConflict(conflict, _)) => (22, conflict.tab.0),
             Some(Modal::PersistenceError(_)) => (10, 0),
             Some(Modal::Open(dialog)) => (6, dialog.highlight as u64),
@@ -1700,14 +1727,53 @@ impl LayoutSnapshot {
                 // Save and Keep Edits can change places while the question is
                 // open. A click on them must not meet Discard then.
                 let could_keep = app.could_keep(*after);
-                let x = overlay.x + if could_keep { 14 } else { 9 };
+                let has_all = app.unsaved_files(*after).is_some();
+                let wraps = confirm_buttons_wrap(app, *after, overlay);
+                let first = y - u16::from(wraps);
+                let all = overlay.x + if could_keep { 14 } else { 9 };
                 if app.may_keep(*after) {
-                    result.add(Control::KeepEdits, Rect::new(overlay.x + 1, y, 12, 1));
+                    result.add(Control::KeepEdits, Rect::new(overlay.x + 1, first, 12, 1));
+                    if has_all {
+                        result.add(Control::KeepAllEdits, Rect::new(all, first, 10, 1));
+                    }
                 } else if may_save(app, *after) {
-                    result.add(Control::ConfirmSave, Rect::new(overlay.x + 1, y, 7, 1));
+                    result.add(Control::ConfirmSave, Rect::new(overlay.x + 1, first, 7, 1));
+                    if has_all {
+                        result.add(Control::ConfirmSaveAll, Rect::new(all, first, 10, 1));
+                    }
                 }
+                let x = match (wraps, has_all) {
+                    (true, _) => overlay.x + 1,
+                    (false, true) => all + 11,
+                    (false, false) => all,
+                };
                 result.add(Control::ConfirmDiscard, Rect::new(x, y, 10, 1));
                 result.add(Control::ConfirmCancel, Rect::new(x + 12, y, 10, 1));
+            }
+            Some(Modal::NotSaved(dialog)) => {
+                let width = overlay.width - 2;
+                let room = overlay.height.saturating_sub(4).max(1);
+                let text = wrapped_rows(&safe(&dialog.text), width) as u16;
+                let text = text.min(room);
+                result.notice_rows = text;
+                let list = Rect::new(
+                    overlay.x + 1,
+                    overlay.y + 1 + text,
+                    width,
+                    overlay.height.saturating_sub(3 + text),
+                );
+                result.list_rows = list.height;
+                result.add(Control::NotSavedList, list);
+                let rows = dialog.first(list.height)..dialog.rows.len();
+                for (line, row) in rows.take(usize::from(list.height)).enumerate() {
+                    let area = Rect::new(list.x, list.y + line as u16, list.width, 1);
+                    result.add(Control::NotSavedRow(row), area);
+                }
+                let mut x = overlay.x + 1;
+                for (control, width) in [button(Control::ShowTab), button(Control::NotSavedClose)] {
+                    result.add(control, Rect::new(x, y, width, 1));
+                    x += width + 2;
+                }
             }
             Some(Modal::DiscardKept(_)) => {
                 // Beside each other where they fit, else the copy above.
@@ -2222,6 +2288,7 @@ impl LayoutSnapshot {
                     | Control::GroupNew
                     | Control::GroupName
                     | Control::RecoveryRow(_)
+                    | Control::NotSavedRow(_)
                     | Control::SearchSurface
                     | Control::Search(
                         crate::app::search::CLOSE
@@ -2691,6 +2758,29 @@ fn may_save(app: &AppState, after: After) -> bool {
     let tab = after.target().or(app.screen.tab);
     let quits = matches!(after, After::Quit | After::QuitTab(_));
     app.stream_confirmation.is_none() && !(quits && app.unconnected_server(tab).is_some())
+}
+
+/// What the question about unsaved changes says of the button that settles all
+/// files of a session at once, and the same where that has no room.
+fn settles_all(unsaved: &crate::editor::Unsaved, keeps: bool) -> (String, String) {
+    let (files, label) = (unsaved.files, safe(&unsaved.label));
+    if keeps {
+        (
+            format!("Keep All does so for the {files} unsaved files in {label}."),
+            format!("Keep All keeps {files} unsaved files."),
+        )
+    } else {
+        (
+            format!("Save All saves the {files} unsaved files in {label}."),
+            format!("Save All saves {files} unsaved files."),
+        )
+    }
+}
+
+/// Whether the buttons of the question about unsaved changes need two rows.
+fn confirm_buttons_wrap(app: &AppState, after: After, overlay: Rect) -> bool {
+    let needed = if app.could_keep(after) { 48 } else { 43 };
+    app.unsaved_files(after).is_some() && overlay.width < needed
 }
 
 /// Whether the buttons of a save conflict need two rows.
@@ -3253,6 +3343,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             }
             Some(Modal::Confirm(..)) => " Unsaved changes ",
             Some(Modal::DiscardKept(_)) => " Kept edits ",
+            Some(Modal::NotSaved(_)) => " Not saved ",
             Some(Modal::Details(..)) => " Details ",
             Some(Modal::SearchDetails(_)) => " Search Details ",
             Some(Modal::TabDetails { .. }) => " Tab Details ",
@@ -3294,7 +3385,9 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             overlay.height
                 - 3
                 - u16::from(
-                    matches!(app.surface(), Some(Modal::SaveConflict(_, _, short))
+                    matches!(app.surface(), Some(Modal::Confirm(after, _))
+                            if confirm_buttons_wrap(app, *after, overlay))
+                        || matches!(app.surface(), Some(Modal::SaveConflict(_, _, short))
                             if conflict_buttons_wrap(overlay, short.is_some()))
                         || (matches!(app.surface(), Some(Modal::DiscardKept(_)))
                             && kept_buttons_wrap(overlay))
@@ -3420,7 +3513,21 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                     let failed = app.keep_failed.as_ref().map_or_else(String::new, |reason| {
                         format!("Could not keep the edits: {}\n", safe(reason))
                     });
-                    format!("{failed}{verb} — {label}\n{guidance}")
+                    let question = format!("{failed}{verb} — {label}");
+                    match (app.unsaved_files(*after), app.saving_all()) {
+                        (Some(_), Some(progress)) => format!("{question}\n{progress}"),
+                        (Some(unsaved), None) => {
+                            let keeps = !may_save(app, *after);
+                            let (long, short) = settles_all(unsaved, keeps);
+                            let text = format!("{question}\n{guidance} {long}");
+                            if wrapped_rows(&text, inner.width) <= usize::from(inner.height) {
+                                text
+                            } else {
+                                format!("{question}\n{short}")
+                            }
+                        }
+                        (None, _) => format!("{question}\n{guidance}"),
+                    }
                 }
             }
             Some(Modal::SaveConflict(_, text, short)) => {
@@ -3441,6 +3548,9 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                     lines[0] = fit_cells(&lines[0], inner.width);
                 }
                 safe_lines(lines.iter().map(String::as_str))
+            }
+            Some(Modal::NotSaved(dialog)) => {
+                fit_rows(&safe(&dialog.text), inner.width, layout.notice_rows)
             }
             Some(Modal::TabDetails { .. }) => app.tab_details(),
             Some(Modal::About { .. }) => app.about(),
@@ -3743,6 +3853,15 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                     (format!("{name}{current}"), index == *row)
                 })
             }
+            (Control::NotSavedRow(index), Some(Modal::NotSaved(dialog))) => {
+                dialog.rows.get(index).map(|row| {
+                    let is_chosen = index == dialog.highlight;
+                    let mark = if is_chosen { ">" } else { " " };
+                    let (label, reason) = (safe(&row.label), safe(&row.reason));
+                    let text = format!("{mark} {label} — {reason}");
+                    (fit_cells(&text, target.area.width), is_chosen)
+                })
+            }
             (Control::RecoveryRow(index), Some(Modal::Recovery(dialog))) => {
                 dialog.page.rows.get(index).map(|row| {
                     (
@@ -3823,6 +3942,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 | Control::TabList
                 | Control::SessionList
                 | Control::RecoveryList
+                | Control::NotSavedList
         ) {
             continue;
         }
@@ -3983,7 +4103,9 @@ fn footer_messages(app: &AppState, layout: &LayoutSnapshot, width: u16) -> Strin
             .applied
             .map
             .portable_hint(Context::Dialog, Command::Cancel);
-        return format!("Waiting for tab state or save | {cancel} cancels");
+        let waits = app.save_all_status();
+        let waits = waits.as_deref().unwrap_or("Waiting for tab state or save");
+        return format!("{waits} | {cancel} cancels");
     }
     if app.surface().is_none() && !app.help && app.reports_clipboard() {
         return app.status.text().to_owned();

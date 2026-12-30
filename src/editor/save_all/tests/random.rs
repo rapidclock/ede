@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::command::{Command, Movement};
-use std::collections::HashMap;
+
 
 /// What is known about a file and its tab.
 struct Model {

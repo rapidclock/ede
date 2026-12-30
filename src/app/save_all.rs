@@ -1,0 +1,318 @@
+//! **Save All** in the window: what it says, the list of the tabs that it could
+//! not save, and the buttons that settle several files at once in the question
+//! about unsaved changes.
+
+use super::{AppState, Control, Intent, LayoutSnapshot, Modal};
+use crate::{
+    command::{Command, Movement},
+    editor::{Action, After, NotSaved, SaveAllReport, search::folder::plural},
+    input::CLICK_INTERVAL,
+    status::{Severity, StatusMessage},
+};
+use std::{fmt::Write as _, time::Instant};
+
+/// How many tabs a line names. The others are counted.
+const NAMED: usize = 3;
+
+/// The list of the tabs that still have unsaved changes.
+#[derive(Clone, Debug)]
+pub(crate) struct Dialog {
+    /// What stands above the list.
+    pub(crate) text: String,
+    /// What the status row says once the dialog is closed.
+    outcome: String,
+    pub(crate) rows: Vec<NotSaved>,
+    pub(crate) highlight: usize,
+    /// The first row to show, where the highlighted one is on screen then.
+    pub(crate) top: usize,
+    /// The first click of what can become a double-click: its row, its line on the
+    /// screen and when it was.
+    pub(super) click: Option<(usize, u16, Instant)>,
+}
+
+impl Dialog {
+    /// The first row on screen in a list of `rows` lines.
+    pub(crate) fn first(&self, rows: u16) -> usize {
+        let rows = usize::from(rows).max(1);
+        let last = self.rows.len().saturating_sub(rows);
+        let shows = self.highlight.saturating_sub(rows - 1)..=self.highlight;
+        self.top.clamp(*shows.start(), *shows.end()).min(last)
+    }
+
+    fn select(&mut self, row: usize, rows: u16) {
+        self.highlight = row.min(self.rows.len().saturating_sub(1));
+        self.top = self.first(rows);
+    }
+}
+
+/// `1 file`, `12 files`.
+fn count_of(count: usize, one: &'static str, many: &'static str) -> String {
+    format!("{count} {}", plural(count as u64, one, many))
+}
+
+/// The names of these tabs, and how many more there are.
+fn names(tabs: &[&NotSaved]) -> String {
+    let labels: Vec<&str> = tabs.iter().map(|tab| &*tab.label).collect();
+    match labels.as_slice() {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [first @ .., last] if labels.len() <= NAMED => format!("{} and {last}", first.join(", ")),
+        _ => {
+            let (named, more) = labels.split_at(NAMED);
+            format!("{} and {} more", named.join(", "), more.len())
+        }
+    }
+}
+
+/// `Saved 12 files to web1 in docs`: the session is named where another one is on
+/// screen.
+fn saved(report: &SaveAllReport, is_shown: bool) -> String {
+    if report.saved == 0 {
+        return "Nothing saved".into();
+    }
+    let mut text = format!("Saved {}", count_of(report.saved, "file", "files"));
+    // The name of a session on a server has that of the server in it.
+    if !is_shown {
+        let _ = write!(text, " in {}", report.label);
+    } else if let Some(server) = &report.server {
+        let _ = write!(text, " to {server}");
+    }
+    text
+}
+
+/// What the status row says when a Save All is through.
+fn outcome(report: &SaveAllReport, is_shown: bool) -> String {
+    let left: Vec<_> = report.left.iter().chain(&report.unnamed).collect();
+    if let Some(stopped) = report.stopped {
+        let missing = stopped + report.left.len();
+        let place = if is_shown {
+            String::new()
+        } else {
+            format!(" in {}", report.label)
+        };
+        return format!(
+            "Save All stopped{place}: {} saved, {missing} not saved",
+            report.saved
+        );
+    }
+    if !report.left.is_empty() {
+        return format!(
+            "Save All: {} saved, {} not saved: {}",
+            report.saved,
+            left.len(),
+            names(&left)
+        );
+    }
+    let text = saved(report, is_shown);
+    if !left.is_empty() {
+        return format!("{text}. No file name yet: {}", names(&left));
+    }
+    match (report.saved, is_shown) {
+        (0, true) => "No unsaved changes in this Session".into(),
+        (0, false) => format!("No unsaved changes in {}", report.label),
+        _ => text,
+    }
+}
+
+impl AppState {
+    /// A Save All is through. `sequence` is that of the question that goes on after
+    /// it, and does not.
+    pub(super) fn saved_all(
+        &mut self,
+        sequence: Option<u64>,
+        report: &SaveAllReport,
+    ) -> Option<Intent> {
+        let is_guard = sequence.is_some() && sequence == self.guard_request;
+        let session = self.screen.session.as_ref();
+        let is_shown = session.is_none_or(|session| Some(session.id) == report.session);
+        let text = outcome(report, is_shown);
+        let stays = match self.guard_after.filter(|_| is_guard) {
+            Some(After::CloseSession(_)) => format!("{} stays open. ", report.label),
+            Some(_) => "ede stays open. ".to_owned(),
+            None => String::new(),
+        };
+        if is_guard {
+            self.stop_guard(&text);
+        }
+        let row = StatusMessage::new(Severity::Info, &text);
+        if report.server.is_some() {
+            self.show_outcome(row);
+        } else {
+            self.show_notice(row);
+        }
+        // The list comes up by itself, so it must not take the place of anything.
+        let is_free = self.modal.is_none() && self.guard_request.is_none() && !self.help;
+        let has_list = !report.left.is_empty() && report.stopped.is_none();
+        if has_list && (is_guard || is_free) {
+            let rows: Vec<_> = report.left.iter().chain(&report.unnamed).cloned().collect();
+            let still = match rows.len() {
+                1 => "1 Tab still has unsaved changes:".to_owned(),
+                count => format!("{count} Tabs still have unsaved changes:"),
+            };
+            let list = format!("{stays}{}. {still}", saved(report, is_shown));
+            self.opener = self.focus.filter(|_| !is_guard);
+            self.help = false;
+            self.modal = Some(Modal::NotSaved(Box::new(Dialog {
+                text: list,
+                outcome: text,
+                rows,
+                highlight: 0,
+                top: 0,
+                click: None,
+            })));
+            // Not on the list: the user may be typing.
+            self.focus = Some(Control::NotSavedClose);
+            self.capture = None;
+        }
+        self.dirty = true;
+        is_guard.then_some(Intent::Editor(Action::CancelGuard))
+    }
+
+    /// What the status row says while a Save All goes on.
+    pub(crate) fn save_all_status(&self) -> Option<String> {
+        let progress = self.screen.save_all.as_ref()?;
+        let to_go = progress.total.saturating_sub(progress.saved);
+        Some(match &progress.waits_for {
+            Some(server) => format!(
+                "Save All waits for {server}: {} to go",
+                count_of(to_go, "file", "files")
+            ),
+            None => format!("Save All: {} of {} saved", progress.saved, progress.total),
+        })
+    }
+
+    /// What the question about unsaved changes says while its Save All goes on.
+    pub(crate) fn saving_all(&self) -> Option<String> {
+        let progress = self.screen.save_all.as_ref().filter(|_| self.guard_busy)?;
+        let now = (progress.saved + 1).min(progress.total);
+        Some(format!("Saving {now} of {}…", progress.total))
+    }
+
+    /// Escape ends a Save All, but not its waiting for a server.
+    pub(super) fn stop_save_all(&self) -> Option<Intent> {
+        let progress = self.screen.save_all.as_ref()?;
+        let stops = self.focus == Some(Control::Content) && progress.waits_for.is_none();
+        stops.then_some(Intent::Editor(Action::StopSaveAll))
+    }
+
+    /// The files that the question about `after` could settle at once.
+    pub(crate) fn unsaved_files(&self, after: After) -> Option<&crate::editor::Unsaved> {
+        let (asked, unsaved) = self.unsaved.as_ref()?;
+        (*asked == after && self.stream_confirmation.is_none()).then_some(unsaved)
+    }
+
+    /// The answer to the question that settles all of them.
+    pub(super) fn settle_all(&mut self, after: After, keeps: bool) -> Option<Intent> {
+        if self.guard_busy || self.unsaved_files(after).is_none() {
+            return None;
+        }
+        self.guard_busy = true;
+        self.keep_failed = None;
+        self.dirty = true;
+        Some(Intent::Editor(if keeps {
+            Action::KeepAllEdits(after)
+        } else {
+            Action::SaveAllGuard(after)
+        }))
+    }
+
+    pub(super) fn not_saved_command(
+        &mut self,
+        command: Command,
+        layout: &LayoutSnapshot,
+    ) -> Option<Intent> {
+        layout.overlay?;
+        let rows = layout.list_rows();
+        let Some(Modal::NotSaved(dialog)) = &mut self.modal else {
+            return None;
+        };
+        match command {
+            Command::Tab | Command::FocusNext | Command::FocusPrevious => {
+                self.focus = layout.next(self.focus, command == Command::FocusPrevious);
+                self.dirty = true;
+            }
+            Command::Move(movement @ (Movement::Left | Movement::Right), _) => {
+                self.focus = layout.next(self.focus, movement == Movement::Left);
+                self.dirty = true;
+            }
+            Command::Move(movement, _) => {
+                let page = usize::from(rows.max(1));
+                let row = dialog.highlight;
+                let row = match movement {
+                    Movement::Up => row.saturating_sub(1),
+                    Movement::Down => row + 1,
+                    Movement::PageUp => row.saturating_sub(page),
+                    Movement::PageDown => row + page,
+                    _ => return None,
+                };
+                dialog.select(row, rows);
+                self.focus = Some(Control::NotSavedList);
+                self.dirty = true;
+            }
+            Command::Activate | Command::Newline => {
+                return match self.focus {
+                    Some(Control::NotSavedList | Control::ShowTab) => self.show_not_saved(),
+                    _ => self.command(Command::Cancel, layout),
+                };
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// Close the list. The user can have pressed Enter for something else as it came
+    /// up, so the status row goes on telling what it was about.
+    pub(super) fn close_not_saved(&mut self) -> bool {
+        let Some(Modal::NotSaved(dialog)) = &self.modal else {
+            return false;
+        };
+        let outcome = dialog.outcome.clone();
+        self.modal = None;
+        self.focus = self.opener.take().or(Some(Control::Content));
+        self.capture = None;
+        self.message(&outcome);
+        self.dirty = true;
+        self.show_open_error();
+        true
+    }
+
+    /// Close the list and show the tab that is chosen in it.
+    fn show_not_saved(&mut self) -> Option<Intent> {
+        let Some(Modal::NotSaved(dialog)) = &self.modal else {
+            return None;
+        };
+        let tab = dialog.rows.get(dialog.highlight)?.tab;
+        self.modal = None;
+        self.opener = None;
+        self.error_return = None;
+        self.focus = Some(Control::Content);
+        self.capture = None;
+        self.dirty = true;
+        self.tab_change(Action::FocusConflictTab(tab))
+    }
+
+    /// A click on a row of the list chooses it, and a second one shows the tab.
+    pub(super) fn not_saved_click(
+        &mut self,
+        row: usize,
+        line: u16,
+        layout: &LayoutSnapshot,
+    ) -> Option<Intent> {
+        let now = Instant::now();
+        let Some(Modal::NotSaved(dialog)) = &mut self.modal else {
+            return None;
+        };
+        let is_second = dialog
+            .click
+            .take()
+            .is_some_and(|(at, y, when)| (at, y) == (row, line) && when + CLICK_INTERVAL >= now);
+        dialog.select(row, layout.list_rows());
+        if is_second {
+            return self.show_not_saved();
+        }
+        dialog.click = Some((row, line, now));
+        self.focus = Some(Control::NotSavedList);
+        self.dirty = true;
+        None
+    }
+}

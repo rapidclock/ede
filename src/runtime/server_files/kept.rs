@@ -15,7 +15,7 @@ const SESSION: &str = "Session 1 @ web1";
 impl Program {
     /// Give the last answer, after which nothing is drawn.
     #[track_caller]
-    fn ends_with(self, code: KeyCode) {
+    pub(super) fn ends_with(self, code: KeyCode) {
         let key = KeyEvent::new(code, KeyModifiers::NONE);
         self.keys.send(Input::Key(key)).unwrap();
         self.has_ended();

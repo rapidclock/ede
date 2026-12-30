@@ -502,6 +502,7 @@ mod folders;
 mod following;
 mod kept;
 mod reopened;
+mod save_all;
 mod search;
 
 /// C18: step 1, as it is drawn, and what the keys do in it.

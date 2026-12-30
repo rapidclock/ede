@@ -1618,6 +1618,7 @@ that a command starts unbound and is available when its surface permits it.
 | `global` | `retry_highlighting` | — |
 | `global` | `retry_refresh` | — |
 | `global` | `save` | Ctrl+S / Cmd+S |
+| `global` | `save_all` | Ctrl+Alt+S / Alt+Cmd+S |
 | `global` | `save_as` | Shift+Cmd+S / F4 |
 | `global` | `save_copy` | — |
 | `global` | `sessions` | — |

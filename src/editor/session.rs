@@ -1840,8 +1840,14 @@ impl Coordinator {
                 format!("Save of {name} was cut off. ede checks it when {server} is back.{user}")
             };
             if intent.told != text {
+                // The window says what a Save All waits for.
+                let is_for_all = self.has_save_all_turn(intent.tab);
                 if let Some(state) = self.state_mut(intent.tab) {
-                    state.screen.report_news(text.clone());
+                    if is_for_all {
+                        state.screen.report_routine(text.clone());
+                    } else {
+                        state.screen.report_news(text.clone());
+                    }
                 }
                 intent.told = text;
             }
@@ -2861,9 +2867,7 @@ impl Coordinator {
             if self.is_to_be_kept(after, id) {
                 return self.keep_edits(after, sequence);
             }
-            if let Some(unsaved) = self.unsaved_beside(after) {
-                self.event(Event::Unsaved(sequence, after, unsaved));
-            }
+            self.offer_all(after, sequence);
         }
         self.event(Event::Guard(sequence, after, dirty));
         Ok(())

@@ -231,10 +231,17 @@ impl Coordinator {
                 self.keeping = Some(keeping);
             }
             Err(error) => {
-                self.keep_all = None;
-                self.event(Event::NotKept(sequence, after, error.to_string()));
+                self.not_kept(after, sequence, &error.to_string());
             }
         }
+    }
+
+    /// Ask again, with this reason. Nobody is to keep the edits of further files
+    /// without a question then.
+    fn not_kept(&mut self, after: After, sequence: u64, reason: &str) {
+        self.keep_all = None;
+        self.offer_all(after, sequence);
+        self.event(Event::NotKept(sequence, after, reason.to_owned()));
     }
 
     /// The edits are not to be kept after all. What waited for the server waits
@@ -313,9 +320,8 @@ impl Coordinator {
                 self.event(Event::Proceed(sequence, after));
             }
             Err(error) => {
-                self.keep_all = None;
                 self.go_on_waiting(waited);
-                self.event(Event::NotKept(sequence, after, error.to_string()));
+                self.not_kept(after, sequence, &error.to_string());
             }
         }
         true
