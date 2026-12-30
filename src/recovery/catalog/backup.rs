@@ -76,6 +76,18 @@ pub(crate) struct Entry {
     pub(crate) time: u64,
 }
 
+impl Entry {
+    /// What was known about the file, which has the name `path` now: it can have been
+    /// renamed in ede since.
+    pub(crate) fn noted_at(&self, path: &Path) -> Noted {
+        let mut noted = self.noted.clone();
+        if path.as_os_str() != self.path.as_os_str() {
+            noted.retarget(&[(self.path.clone(), path.to_owned())]);
+        }
+        noted
+    }
+}
+
 /// What the list says about a tab.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Note {
@@ -436,6 +448,15 @@ impl List {
         drop(inner);
         drop(freed);
         result
+    }
+
+    /// The unsaved edits of this tab as the list has them.
+    pub(crate) fn entry(&self, tab: Id) -> Option<Entry> {
+        let inner = self.inner();
+        match Note::first(&inner.last.get(&tab)?.bytes)? {
+            (Note::Entry(entry), _) => Some(*entry),
+            _ => None,
+        }
     }
 
     /// Note that all edits have ended because the user has decided about each, and
@@ -971,7 +992,11 @@ mod tests {
             fs::write(&path, &bytes).unwrap();
             let notes = work.notes();
             assert!(notes.is_damaged, "{at}");
-            let other = if at < end { entry(3, "c") } else { entry(2, "b") };
+            let other = if at < end {
+                entry(3, "c")
+            } else {
+                entry(2, "b")
+            };
             assert_eq!(notes.newest, [entry(1, "a"), other], "{at}");
         }
         // The start of the file too.

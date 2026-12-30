@@ -211,6 +211,9 @@ pub(super) struct TabState {
     /// The kept edits on the row that this window could not read. They stay there
     /// until the user keeps newer ones.
     pub(super) unreadable_kept: Option<KeptId>,
+    /// The document is lost with its working files. Its unsaved edits are opened again
+    /// from what the backup list names of them.
+    pub(super) is_in_backup: bool,
     /// Why the row still has some that are over, as far as the user was told.
     pub(super) kept_told: String,
     /// While no tab is shown, the status text that says so. Any other message

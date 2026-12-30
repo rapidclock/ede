@@ -1,6 +1,7 @@
 //! Unsaved edits after an ede that was killed, in windows on files of this computer.
 
 use super::*;
+use crate::editor::session::Rest;
 use crate::{
     command::Command,
     document::{FaultInjector, IoPoint},
@@ -1796,6 +1797,71 @@ fn the_disk_gets_everything_in_its_order() {
     let at = |point| closed.iter().position(|done| *done == point);
     let (ended, row) = (at(IoPoint::BackupSync), at(IoPoint::JournalWrite));
     assert!(ended.is_some() && ended < row, "{closed:?}");
+}
+
+/// Only the user ends a backup. The history of a tab that sleeps is damaged, which its
+/// backup does not need, so the tab is opened from that.
+#[test]
+fn a_tab_whose_history_is_lost_comes_back_from_its_backup() {
+    for is_damaged in [false, true] {
+        let place = Place::new();
+        let names: Vec<_> = (0..20).map(|number| format!("{number}.txt")).collect();
+        for name in &names {
+            place.write(name, "word\n");
+        }
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        let mut window = place.start(&names);
+        for operation in [Operation::First, Operation::ReplaceAll] {
+            window.act(replace_all("word", "text", operation));
+            window.until("nothing replaced", |window| !window.local.search.busy());
+        }
+        window.back_up();
+        let rest = |window: &Window, name: &str| {
+            let tab = window.tab(name);
+            window.local.state(tab).unwrap().rest
+        };
+        let mut asleep = names
+            .iter()
+            .filter(|name| rest(&window, name) == Rest::Asleep);
+        let (first, second) = (asleep.next().unwrap(), asleep.next().unwrap());
+        for folder in fs::read_dir(window.local.shared.as_ref().unwrap().work()).unwrap() {
+            let folder = folder.unwrap().path();
+            // Only what sleeps has that.
+            if folder.join("view").exists() {
+                fs::write(folder.join("history"), "").unwrap();
+                if is_damaged {
+                    fs::write(folder.join("text"), "").unwrap();
+                }
+            }
+        }
+        window.may_fail = true;
+        let tab = window.tab(first);
+        let _ = window.local.switch_tab(tab);
+        if is_damaged {
+            window.until("no message", |window| {
+                window
+                    .message()
+                    .ends_with(&Error::WorkingCopyLost.to_string())
+            });
+            continue;
+        }
+        window.until("not loaded", |window| {
+            window.local.tab.screen.document.is_some()
+        });
+        assert_eq!(window.text(first), "text\n");
+        assert!(window.is_modified(first));
+        assert_eq!(
+            window.message(),
+            format!("Restored your unsaved edits to {first}")
+        );
+        window.edit(first, "more ");
+        window.back_up();
+        // Another one is still asleep, and is lost too.
+        assert_eq!(rest(&window, second), Rest::Asleep);
+        window.kill();
+        assert_eq!(place.after_start(first), unsaved("more text\n"));
+        assert_eq!(place.after_start(second), unsaved("text\n"));
+    }
 }
 
 /// C16: a backup that fails is told once for each reason, and tried again.

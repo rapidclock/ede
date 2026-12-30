@@ -12,7 +12,7 @@
 
 use super::{session::TabState, *};
 use crate::{
-    document::{Found, OpenKept, Restored, There, Warning},
+    document::{Found, KeptTexts, OpenKept, Restored, There, Warning},
     recovery::{
         catalog::{
             KeptIn, TabKind,
@@ -56,6 +56,18 @@ pub(super) struct OwnKept {
     pub(super) is_over: bool,
     /// The tab got them back when it was loaded.
     pub(super) has_come_back: bool,
+}
+
+impl OwnKept {
+    /// The same when the text of the tab is opened again from its backup. It is
+    /// another document then, and its text is not only theirs.
+    pub(super) fn in_backup(self) -> Self {
+        Self {
+            text: None,
+            has_come_back: false,
+            ..self
+        }
+    }
 }
 
 impl Drop for Keeping {
@@ -580,6 +592,15 @@ impl Coordinator {
         Ok(true)
     }
 
+    /// The file of tab `id` as its row has it.
+    fn row_path(&self, id: TabId) -> Option<PathBuf> {
+        let row = self.tabs.with_id(id)?.shared.as_ref()?.row();
+        match &row.kind {
+            TabKind::Named { path, .. } => Some(path.clone()),
+            _ => None,
+        }
+    }
+
     /// What tab `id` is opened from: its kept edits together with what is `there` on
     /// its server, or its file, which `file` asks for on this computer. The second
     /// value tells which edits.
@@ -589,17 +610,25 @@ impl Coordinator {
         there: Option<There>,
         file: Request,
     ) -> Result<(Request, Option<KeptId>), Error> {
+        let is_in_backup = self.state(id).is_some_and(|state| state.is_in_backup);
+        if is_in_backup && let Some((entry, texts)) = self.from_backup(id) {
+            let path = self.row_path(id).ok_or(Error::Closed)?;
+            let request = Request::OpenKept(Box::new(OpenKept {
+                noted: entry.noted_at(&path),
+                path,
+                texts: Ok(KeptTexts::Left(texts)),
+                format: entry.texts.format,
+                there,
+            }));
+            return Ok((request, None));
+        }
         if self.kept_to_load(id).is_some() {
             let at = self.kept_authority(id).ok_or(Error::Closed)?;
             let shared = self.shared.as_ref().ok_or(Error::Closed)?;
             let pinned = shared.profile().call(move |registry| registry.pin_kept(at));
             match pinned {
                 Ok(pinned) => {
-                    let row = self.tabs.with_id(id).and_then(|tab| tab.shared.as_ref());
-                    let path = match row.map(|tab| &tab.row().kind) {
-                        Some(TabKind::Named { path, .. }) => path.clone(),
-                        _ => return Err(Error::Closed),
-                    };
+                    let path = self.row_path(id).ok_or(Error::Closed)?;
                     let kept = pinned.kept.id();
                     let request = Request::OpenKept(Box::new(OpenKept {
                         path,
@@ -700,7 +729,9 @@ impl Coordinator {
         let is_new = |state: &TabState| {
             state.reopen.is_none() && (is_due || state.screen.document.is_none())
         };
-        self.state(id).is_some_and(is_new) && self.kept_to_load(id).is_some()
+        let is_in_backup = |state: &TabState| state.is_in_backup;
+        self.state(id).is_some_and(is_new)
+            && (self.kept_to_load(id).is_some() || self.state(id).is_some_and(is_in_backup))
     }
 
     /// The kept edits that belong to the text of tab `id` when its row is loaded.

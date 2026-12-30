@@ -16,7 +16,7 @@ use super::{
     *,
 };
 use crate::{
-    document::{Backup, Folder, Unsaved},
+    document::{Backup, Folder, OpenLeft, Unsaved},
     recovery::{
         Id,
         catalog::{
@@ -426,6 +426,15 @@ impl Coordinator {
         ))))
     }
 
+    /// The unsaved edits of tab `id` as the list has them, with their working files.
+    /// `None` when these can not be opened.
+    pub(super) fn from_backup(&self, id: TabId) -> Option<(Entry, OpenLeft)> {
+        let shared = self.shared.as_ref()?;
+        let entry = shared.backup.list().entry(self.file_row(id)?)?;
+        let texts = entry.texts.open(shared.work()).ok()?;
+        Some((entry, texts))
+    }
+
     /// Look which tabs the list does not have as they are.
     fn compare_backups(&mut self) -> Result<(), Error> {
         let Response::Unsaved(unsaved) = self.call_background(Request::Unsaved)? else {
@@ -442,6 +451,9 @@ impl Coordinator {
             };
             let unsaved = document.and_then(|document| unsaved.remove(&document));
             here.insert(row);
+            if self.state(id).is_some_and(|state| state.is_in_backup) {
+                continue;
+            }
             let known = self.backups.state(row);
             let Some(unsaved) = unsaved else {
                 let has_ended = matches!(known, None | Some(State::Ended(_)));

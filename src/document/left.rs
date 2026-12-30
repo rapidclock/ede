@@ -835,7 +835,11 @@ mod tests {
             let now = document.store.lock().unwrap().directory.clone();
             assert_ne!(now.path(), before.folder.path());
             assert_eq!(ino(now.path()), ino(before.folder.path()));
-            let of_which = if fails_in_the_old_one { &before.folder } else { &now };
+            let of_which = if fails_in_the_old_one {
+                &before.folder
+            } else {
+                &now
+            };
             of_which.doubt().note(Err::<(), _>(())).unwrap_err();
             assert!(now.doubt().is_there() && before.folder.doubt().is_there());
             assert!(document.unsaved().unwrap().unwrap().is_doubtful);

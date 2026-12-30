@@ -1581,14 +1581,23 @@ impl Coordinator {
         state.attention = false;
         state.undo_views.clear();
         state.apply_info(info);
-        // Those that it had before are not in this text.
-        state.forget_own_kept();
+        // Those that it had before are not in this text, unless it is from the backup of
+        // the one that had them.
+        let was_in_backup = std::mem::take(&mut state.is_in_backup);
+        let is_damaged = outcome == Some(Restored::Damaged);
+        if !was_in_backup || is_damaged {
+            state.forget_own_kept();
+        }
         // One file is shown, so a later failure moves nobody away.
         for tab in self.tabs.iter_mut() {
             tab.startup = false;
         }
         if let Some(outcome) = &outcome {
             self.kept_came_back(id, kept, outcome);
+        }
+        if was_in_backup && is_damaged {
+            let lost = format!("{}: {}", self.shared_name(id), Error::WorkingCopyLost);
+            self.state_mut(id).ok_or(Error::Closed)?.loaded_message = Some(lost);
         }
         let state = self.state_mut(id).ok_or(Error::Closed)?;
         match state.loaded_message.take() {

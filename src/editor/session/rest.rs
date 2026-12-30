@@ -386,8 +386,29 @@ impl Coordinator {
     /// The working files of the sleeping tab `id` are gone or damaged: it has
     /// failed to open now. Retry loads its file, or the last checkpoint of a
     /// scratch.
+    ///
+    /// A backup does not need all of these files. When those that it needs are there,
+    /// the tab is loaded again from it, with its unsaved edits.
     fn lose_working_copy(&mut self, id: TabId) {
+        let state = self.state_mut(id);
+        let is_modified = state.as_ref().is_some_and(|state| state.screen.modified);
+        let own = state.map(|state| std::mem::take(&mut state.own_kept));
+        let has_backup = is_modified && self.from_backup(id).is_some();
         self.give_up_document(id);
+        if has_backup && let Some(state) = self.state_mut(id) {
+            state.is_in_backup = true;
+            // Nobody has decided about them, so every question comes as before.
+            state.screen.modified = true;
+            let own = own.into_iter().flatten();
+            state.own_kept = own.map(crate::editor::kept::OwnKept::in_backup).collect();
+            state.rest = Rest::NotLoaded;
+            self.charge_at_rest(id);
+            // Without room for it now it is tried again while it is on screen.
+            if self.load(id).is_err() && self.tab.screen.tab == Some(id) {
+                self.show_due = Some(Instant::now());
+            }
+            return;
+        }
         self.charge_at_rest(id);
         self.shared_open_failed(id, &Error::WorkingCopyLost);
     }

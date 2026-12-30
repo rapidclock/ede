@@ -476,11 +476,6 @@ impl<'a> Plan<'a> {
 
 /// These edits as the row of a tab for the file `path` has them.
 fn kept(instance: Id, entry: &Entry, path: &Path) -> Kept {
-    let mut noted = entry.noted.clone();
-    // It was renamed in ede.
-    if path.as_os_str() != entry.path.as_os_str() {
-        noted.retarget(&[(entry.path.clone(), path.to_owned())]);
-    }
     Kept {
         texts: KeptIn::Left(Left {
             id: entry.id,
@@ -489,7 +484,7 @@ fn kept(instance: Id, entry: &Entry, path: &Path) -> Kept {
             time: entry.time,
         }),
         format: entry.texts.format,
-        noted,
+        noted: entry.noted_at(path),
     }
 }
 
