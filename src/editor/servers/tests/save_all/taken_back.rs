@@ -385,6 +385,38 @@ fn a_file_that_was_left_is_asked_about() {
     }
 }
 
+/// No file can be saved, so the questions of the quit begin on Keep Edits. The one
+/// whether a cut save has arrived begins on Cancel, and those after it do.
+#[test]
+fn questions_begin_as_the_one_about_a_cut_save() {
+    let Some(setup) = Setup::new() else { return };
+    let mut window = setup.window();
+    setup.edited(&mut window, &["b.txt", "a.txt"]);
+    window.save_all_until_cut(&setup, 1);
+    let [a, b] = ["a.txt", "b.txt"].map(|name| After::QuitTab(window.tab(name)));
+    let from_cancel = |window: &mut Window, action| {
+        window.inbox.try_iter().for_each(drop);
+        window.act(action);
+        let mut events = window.inbox.try_iter();
+        events.find_map(|event| match event {
+            Event::Unsaved(_, _, unsaved) => Some(unsaved.buttons.from_cancel),
+            Event::Uncertain(..) => Some(true),
+            _ => None,
+        })
+    };
+    window.hear(Action::Guard(After::Quit));
+    assert_eq!(from_cancel(&mut window, Action::Guard(a)), Some(false));
+    let discard = Action::Discard(a, None);
+    assert_eq!(from_cancel(&mut window, discard), Some(true));
+    let discard = Action::Discard(
+        a,
+        window.local.state(window.tab("a.txt")).unwrap().uncertain,
+    );
+    window.hear(discard);
+    assert_eq!(from_cancel(&mut window, Action::Guard(b)), Some(true));
+    window.close();
+}
+
 /// Edits that are kept in a quit are not saved by the Save All that waits, also when
 /// the user stays. While they are being stored, it still waits.
 #[test]

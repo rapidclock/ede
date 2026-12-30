@@ -2947,6 +2947,8 @@ impl Coordinator {
             .and_then(|state| state.uncertain)
             .filter(|job| Some(*job) != acknowledged)
         {
+            // That question begins on Cancel, so those after it do.
+            self.quit_buttons.from_cancel |= after.quits();
             self.event(Event::Uncertain(sequence, after, job));
         } else {
             if let Err(error) = self.settle_pending_save(id, true) {

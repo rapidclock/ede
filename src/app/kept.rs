@@ -40,13 +40,12 @@ impl AppState {
     }
 
     /// Where the focus of a question about unsaved changes is first.
-    pub(super) fn first_answer(&mut self, after: After) -> Control {
-        self.from_cancel |= self.question_buttons(after).from_cancel;
-        if self.may_keep(after) && !self.from_cancel {
-            return Control::KeepEdits;
+    pub(super) fn first_answer(&self, after: After) -> Control {
+        if self.may_keep(after) && !self.question_buttons(after).from_cancel {
+            Control::KeepEdits
+        } else {
+            Control::ConfirmCancel
         }
-        self.from_cancel |= after.quits();
-        Control::ConfirmCancel
     }
 
     /// The edits could not be kept, so the question stays.
