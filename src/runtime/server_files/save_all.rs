@@ -576,6 +576,36 @@ fn the_same_keys_do_not_discard_the_next_file() {
     assert_eq!(desk.stored(), 2);
 }
 
+/// The same with the files in the other order. The first question begins on Cancel as
+/// well, because the second one does.
+#[test]
+fn the_same_keys_do_not_save_what_is_to_be_discarded() {
+    let Some(desk) = Desk::new() else { return };
+    desk.remote.write("b.txt", b"b.txt");
+    let mut ede = desk.start();
+    open(&mut ede, &desk, "b.txt");
+    ede.write("mine ");
+    ede.new_session("Docs");
+    ede.opens(&desk, "x");
+    ede.write("mine ");
+    ede.lose(&desk);
+    ede.command(Command::Quit);
+    ede.asks_about("/b.txt on web1");
+    ede.sees("[Keep Edits] [Discard]   >Cancel<");
+    for _ in 0..2 {
+        ede.press(KeyCode::Tab);
+    }
+    ede.sees(">Discard<");
+    ede.press(KeyCode::Enter);
+    ede.asks_about("/x");
+    ede.sees(">Cancel<");
+    ede.press(KeyCode::Tab);
+    ede.press(KeyCode::Tab);
+    ede.sees(">Discard<");
+    ede.ends_with(KeyCode::Enter);
+    assert_eq!(read(&desk, "x"), "x");
+}
+
 /// The last question of a quit has no Save All or Keep All. Its text is whole in the
 /// smallest window as well.
 #[test]

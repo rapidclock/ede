@@ -4972,7 +4972,7 @@ fn render_field(frame: &mut Frame<'_>, app: &AppState, field: &str, area: Rect) 
 /// Keep the basename visible in a clipped directory: the text's tail after
 /// `…`, never splitting a grapheme cluster and never wider than `width`
 /// (empty at width 0).
-pub(crate) fn tail_cells(text: &str, width: u16) -> String {
+fn tail_cells(text: &str, width: u16) -> String {
     if text.width() <= usize::from(width) {
         return text.to_owned();
     }
@@ -5337,6 +5337,7 @@ mod tests {
                     buttons: Buttons {
                         for_all: true,
                         to_keep: false,
+                        from_cancel: true,
                     },
                 };
                 app.event(Event::Unsaved(1, After::Quit, unsaved));
@@ -6349,9 +6350,7 @@ mod tests {
                     }
                     "guard" => app.expect_guard(1),
                     "guard and save all" => {
-                        app.expect_guard(1);
-                        let tabs = [2, 3].map(|id| (TabId(id), "a.txt".into()));
-                        app.event(crate::editor::Event::QuitTabs(1, tabs.into()));
+                        app.expect_guard_for(1, After::Quit);
                         app.screen.save_all = Some(crate::editor::SaveAllProgress {
                             saved: 3,
                             total: 10,

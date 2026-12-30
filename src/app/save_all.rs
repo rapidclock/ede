@@ -9,7 +9,7 @@ use crate::{
     input::{CLICK_INTERVAL, Input},
     status::{Severity, StatusMessage},
     text::safe,
-    ui::{fit_cells, tail_cells},
+    ui::fit_cells,
 };
 use crossterm::event::{KeyCode, KeyEventKind};
 use std::{
@@ -56,12 +56,15 @@ impl Dialog {
         let (name, reason) = (safe(&row.name()), safe(&row.reason));
         let room = usize::from(cells).saturating_sub(reason.width() + 5);
         let room = room.max(ROW_NAME);
-        // A folder is cut in front, as those of equal names often begin alike.
-        let label = safe(&row.label);
-        let left = room.saturating_sub(label.width() + 4) as u16;
         let name = match &row.folder {
-            Some(folder) if name.width() > room && left > 1 => {
-                format!("{label} in {}", tail_cells(&safe(folder), left))
+            // The folder is there to tell the file from others of its name.
+            Some(folder) if name.width() > room => {
+                let (label, folder) = (safe(&row.label), safe(folder));
+                let both = room.saturating_sub(4);
+                let label_room = both.saturating_sub(folder.width()).max(both / 2);
+                let label = fit_cells(&label, label_room as u16);
+                let folder = fit_cells(&folder, (both - label.width()) as u16);
+                format!("{label} in {folder}")
             }
             _ => fit_cells(&name, room as u16),
         };
@@ -247,7 +250,7 @@ impl AppState {
     pub(crate) fn guarded_action(&self) -> &'static str {
         if self.close_plan.is_some() {
             " Close Session"
-        } else if self.quit_remaining.is_some() {
+        } else if self.guard_after.is_some_and(After::quits) {
             " Quit"
         } else {
             ""
@@ -554,7 +557,9 @@ mod tests {
     fn what_waits_is_named() {
         let mut app = AppState::new();
         assert_eq!(app.guarded_action(), "");
-        app.quit_remaining = Some([(TabId(1), "a.txt".into())].into());
+        app.expect_guard_for(1, After::Close(TabId(1)));
+        assert_eq!(app.guarded_action(), "");
+        app.expect_guard_for(1, After::Quit);
         assert_eq!(app.guarded_action(), " Quit");
         app.abort_guard();
         app.close_plan = Some(1);
@@ -591,13 +596,13 @@ mod tests {
             "  a_module_… — its link leads elsewhe…"
         );
         assert_eq!(dialog.row(0, 38).unwrap().0, "> 1.txt — changed on disk");
-        // The end of a folder tells more than its beginning.
+        // The folder tells it from others of its name.
         dialog.rows[0].label = "config.toml".into();
-        dialog.rows[0].folder = Some("/srv/site/alpha".into());
+        dialog.rows[0].folder = Some("old/alpha/…".into());
         for (cells, name) in [
-            (60, "config.toml in /srv/site/alpha"),
-            (40, "config.toml in …lpha"),
-            (30, "config.to…"),
+            (60, "config.toml in old/alpha/…"),
+            (40, "config.… in old/alp…"),
+            (34, "conf… in old/…"),
         ] {
             let row = format!("> {name} — changed on disk");
             assert_eq!(dialog.row(0, cells).unwrap().0, row);

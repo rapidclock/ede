@@ -41,14 +41,11 @@ impl AppState {
 
     /// Where the focus of a question about unsaved changes is first.
     pub(super) fn first_answer(&mut self, after: After) -> Control {
-        let tab = after.target().or(self.screen.tab);
-        let is_like_before = self.began_at_cancel.is_some_and(|other| Some(other) != tab);
-        if self.may_keep(after) && !is_like_before {
+        self.from_cancel |= self.question_buttons(after).from_cancel;
+        if self.may_keep(after) && !self.from_cancel {
             return Control::KeepEdits;
         }
-        if after.quits() && !is_like_before {
-            self.began_at_cancel = tab;
-        }
+        self.from_cancel |= after.quits();
         Control::ConfirmCancel
     }
 

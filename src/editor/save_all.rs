@@ -21,7 +21,10 @@ use crate::{
     recovery::Id,
     text::safe,
 };
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    ffi::OsString,
+};
 
 /// How long it goes on before the window tells how far it is.
 const TELL_AFTER: Duration = Duration::from_millis(200);
@@ -43,7 +46,7 @@ pub(super) struct SaveAll {
     done: HashSet<TabId>,
     now: Option<Turn>,
     saved: HashSet<TabId>,
-    left: Vec<NotSaved>,
+    pub(super) left: Vec<NotSaved>,
     /// Tabs whose kept edits could not be read. They have no text to save, and the
     /// user is told of them nevertheless.
     unread: HashSet<TabId>,
@@ -157,6 +160,45 @@ pub(crate) struct Buttons {
     pub(crate) for_all: bool,
     /// Some of them can offer Keep Edits, which is wider than Save.
     pub(crate) to_keep: bool,
+    /// Some of them offer Save, and so begin with the focus on Cancel. All of them
+    /// do then: keys that are Save in one question must not be Discard in another.
+    pub(crate) from_cancel: bool,
+}
+
+/// Names for folders whose own names are the same: what they do not have in common,
+/// as `api/…` and `web/…` for `shop/api/src` and `shop/web/src`.
+fn names_apart(folders: &[PathBuf]) -> Vec<String> {
+    let parts = |folder: &PathBuf| -> Vec<_> {
+        let parts = folder.components();
+        parts.map(|part| part.as_os_str().to_owned()).collect()
+    };
+    let parts: Vec<_> = folders.iter().map(parts).collect();
+    let shortest = parts.iter().map(Vec::len).min().unwrap_or(0);
+    let is_common = |at: usize, from_end: bool| {
+        let of = |parts: &Vec<_>| {
+            let at = if from_end { parts.len() - 1 - at } else { at };
+            OsString::clone(&parts[at])
+        };
+        parts.iter().all(|other| of(other) == of(&parts[0]))
+    };
+    let common = |most: usize, from_end: bool| {
+        let places = 0..most;
+        places.take_while(|at| is_common(*at, from_end)).count()
+    };
+    let mut start = common(shortest, false);
+    let mut end = common(shortest - start, true);
+    // Something is left of each.
+    if end > 0 && start + end == shortest {
+        end -= 1;
+    } else if start == shortest {
+        start = start.saturating_sub(1);
+    }
+    let more = if end > 0 { "/…" } else { "" };
+    let name = |parts: &Vec<OsString>| {
+        let name: PathBuf = parts[start..parts.len() - end].iter().collect();
+        format!("{}{more}", name.display())
+    };
+    parts.iter().map(name).collect()
 }
 
 /// Why tab was not saved, for a list that has its name beside it.
@@ -209,6 +251,11 @@ impl SaveAll {
             crowded: None,
             tells_that_it_waits: false,
         }
+    }
+
+    /// Whether the next tab only has to be picked, if there is one.
+    fn is_between_turns(&self) -> bool {
+        self.now.as_ref().is_none_or(Turn::is_over)
     }
 }
 
@@ -387,7 +434,9 @@ impl Coordinator {
         for other in self.tabs.iter().filter(is_undecided) {
             if after.quits() || other.scope == tab.scope {
                 *in_session.entry(other.scope).or_insert(0) += 1;
-                buttons.to_keep |= after.quits() && other.server.is_some();
+                let server = other.server.as_ref();
+                buttons.to_keep |= after.quits() && server.is_some();
+                buttons.from_cancel |= !server.is_some_and(|server| self.is_away(server));
             }
         }
         buttons.for_all |= in_session.values().any(|files| *files > 1);
@@ -400,7 +449,7 @@ impl Coordinator {
             self.close_buttons = buttons;
         }
         // Most questions are about one file here, and need nothing of this.
-        (buttons != Buttons::default()).then_some(Unsaved {
+        (buttons.for_all || buttons.to_keep).then_some(Unsaved {
             files,
             label,
             buttons,
@@ -482,7 +531,11 @@ impl Coordinator {
         };
         // Also when this tab had its turn: what is left is listed at the end.
         let covers = |run: &SaveAll| {
-            run.session == session && !run.is_stopping && self.awaited_by(run).is_none()
+            run.session == session
+                && !run.is_stopping
+                && self.awaited_by(run).is_none()
+                // One that is about to end has nothing more to settle for the user.
+                && !(run.is_between_turns() && self.unsaved_of(run).next().is_none())
         };
         let Some(place) = self.save_all.iter().position(covers) else {
             return false;
@@ -559,9 +612,8 @@ impl Coordinator {
 
     /// Whether some Save All has something to do now.
     pub(super) fn is_saving_all(&self) -> bool {
-        let is_between = |run: &SaveAll| run.now.as_ref().is_none_or(Turn::is_over);
         let mut runs = self.save_all.iter();
-        runs.any(|run| is_between(run) || self.awaited_by(run).is_none())
+        runs.any(|run| run.is_between_turns() || self.awaited_by(run).is_none())
     }
 
     /// Go on with every Save All. Returns whether anything changed.
@@ -608,6 +660,9 @@ impl Coordinator {
             match (outcome, label) {
                 (Outcome::Saved, _) => {
                     run.saved.insert(id);
+                    // It can have been left in an earlier turn.
+                    run.unread.remove(&id);
+                    run.left.retain(|left| left.tab != id);
                 }
                 (Outcome::Left(reason) | Outcome::Unread(reason), Some(label)) => {
                     // It can have been saved in an earlier turn.
@@ -817,28 +872,31 @@ impl Coordinator {
         Ok(())
     }
 
-    /// Name the folder of files whose names are the same, or its whole path where
-    /// that does not help.
+    /// Name the folder of files whose names are the same.
     fn tell_apart(&self, lists: [&mut Vec<NotSaved>; 2]) {
-        let mut rows: Vec<_> = lists.into_iter().flatten().collect();
-        for is_whole in [false, true] {
-            let mut count = HashMap::new();
-            for row in &rows {
-                *count
-                    .entry((row.label.clone(), row.folder.clone()))
-                    .or_insert(0) += 1;
+        let mut labels: HashMap<_, usize> = HashMap::new();
+        for row in lists.iter().flat_map(|list| list.iter()) {
+            *labels.entry(row.label.clone()).or_insert(0) += 1;
+        }
+        let mut alike: HashMap<_, Vec<_>> = HashMap::new();
+        for row in lists.into_iter().flatten() {
+            let path = self.tab_path(row.tab);
+            let path = path.filter(|_| labels[&row.label] > 1);
+            if let Some(folder) = path.as_deref().and_then(Path::parent) {
+                let name = folder.file_name().unwrap_or(folder.as_os_str());
+                let alike = alike.entry((row.label.clone(), name.to_owned()));
+                alike.or_default().push((folder.to_owned(), row));
             }
-            for row in &mut rows {
-                let path = self.tab_path(row.tab);
-                let path = path.filter(|_| count[&(row.label.clone(), row.folder.clone())] > 1);
-                let folder = path.as_deref().and_then(Path::parent);
-                let folder = folder.and_then(|folder| {
-                    let name = folder.file_name().map(Path::new);
-                    if is_whole { Some(folder) } else { name }
-                });
-                if let Some(folder) = folder {
-                    row.folder = Some(folder.display().to_string());
-                }
+        }
+        for ((_, name), group) in alike {
+            let (folders, rows): (Vec<_>, Vec<_>) = group.into_iter().unzip();
+            let names = if rows.len() > 1 {
+                names_apart(&folders)
+            } else {
+                vec![name.display().to_string()]
+            };
+            for (row, name) in rows.into_iter().zip(names) {
+                row.folder = Some(name);
             }
         }
     }

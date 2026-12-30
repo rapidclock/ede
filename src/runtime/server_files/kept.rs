@@ -326,7 +326,10 @@ fn a_save_at_quit_that_is_cut_off_can_be_kept() {
         ede.click("[Save]");
         ede.until("not cut", |_| ede.away().is_some());
         desk.remote.server.go();
-        ede.sees_buttons(&[">Keep Edits< [Discard]   [Cancel]"]);
+        // The question about the save began on Cancel, and so does this one.
+        ede.sees_buttons(&["[Keep Edits] [Discard]   >Cancel<"]);
+        ede.press(KeyCode::Tab);
+        ede.sees(">Keep Edits<");
         ede.ends_with(KeyCode::Enter);
         assert_eq!(desk.stored(), 2, "{at:?}");
         let there = fs::read_to_string(&notes).unwrap();

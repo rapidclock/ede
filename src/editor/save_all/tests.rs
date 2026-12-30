@@ -560,19 +560,37 @@ fn files_of_one_name_are_listed_with_their_folder() {
         fs::write(desk.path(name), "theirs").unwrap();
     }
     let report = desk.save_all();
-    let [one, two] = ["one/src", "two/src"].map(|folder| {
-        let folder = desk.path(folder);
-        format!("m.rs in {}: changed on disk", folder.display())
-    });
     assert_eq!(
         labels(&report.left),
         [
             "m.rs in lib: changed on disk",
-            &one,
+            "m.rs in one/…: changed on disk",
             "other.rs: changed on disk",
-            &two
+            "m.rs in two/…: changed on disk",
         ]
     );
+}
+
+#[test]
+fn folders_of_one_name_are_told_apart() {
+    for (folders, names) in [
+        (
+            ["/shop/api/src", "/shop/web/src"].as_slice(),
+            ["api/…", "web/…"].as_slice(),
+        ),
+        (
+            &["/s/a/x/src", "/s/b/x/src", "/s/a/y/src"],
+            &["a/x/…", "b/x/…", "a/y/…"],
+        ),
+        // What one has more than the other.
+        (&["/s/src", "/s/web/src"], &["src", "web/src"]),
+        (&["/src", "/src/src"], &["src", "src/src"]),
+        (&["/src", "/web/src"], &["src", "web/src"]),
+        (&["/s/s/s", "/s/s/s/s"], &["s", "s/s"]),
+    ] {
+        let folders: Vec<_> = folders.iter().map(PathBuf::from).collect();
+        assert_eq!(super::names_apart(&folders), names, "{folders:?}");
+    }
 }
 
 /// C8: chosen while a Replace All runs, it saves everything that is replaced.

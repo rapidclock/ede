@@ -586,9 +586,9 @@ pub(crate) struct AppState {
     unsaved: Option<(After, crate::editor::Unsaved)>,
     /// The same for the next question.
     unsaved_next: Option<(After, crate::editor::Unsaved)>,
-    /// The first tab whose question in this quit had its focus on Cancel. Those of
-    /// other tabs have, too: the keys that were Save there must not be Discard here.
-    began_at_cancel: Option<TabId>,
+    /// A question of this quit had its focus on Cancel first. Those after it have,
+    /// too: the keys that were Save there must not be Discard here.
+    from_cancel: bool,
     /// The question that the choice of a file on screen goes back to.
     kept_question: Option<Box<kept::Dialog>>,
     discarding: bool,
@@ -699,7 +699,7 @@ impl AppState {
             keep_failed: None,
             unsaved: None,
             unsaved_next: None,
-            began_at_cancel: None,
+            from_cancel: false,
             kept_question: None,
             discarding: false,
             guard_after: None,
@@ -1494,10 +1494,7 @@ impl AppState {
                 self.capture = None;
                 self.modal = Some(Modal::Confirm(after, Some(job)));
                 self.focus = Some(Control::ConfirmCancel);
-                if after.quits() {
-                    let tab = after.target().or(self.screen.tab);
-                    self.began_at_cancel = self.began_at_cancel.or(tab);
-                }
+                self.from_cancel |= after.quits();
                 self.dirty = true;
             }
             Event::NeedSaveAs(sequence, tab) => {
@@ -1801,7 +1798,7 @@ impl AppState {
         self.keep_failed = None;
         self.unsaved = None;
         self.unsaved_next = None;
-        self.began_at_cancel = None;
+        self.from_cancel = false;
         self.kept_question = None;
         self.guard_request = None;
         self.guarded_path = None;

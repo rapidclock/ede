@@ -59,14 +59,44 @@ impl Window {
         state.screen.modified
     }
 
-    /// The Save All waits for the server.
+    /// The Save All waits for the server, with a save in the queue.
     fn wait_with(&mut self, setup: &Setup, names: &[&str]) -> Vec<PathBuf> {
+        let paths = self.begin_to_wait(setup, names);
+        self.until("not queued", |window| !window.local.saves.is_empty());
+        paths
+    }
+
+    /// The Save All waits for the server, and has not queued a save yet.
+    fn begin_to_wait(&mut self, setup: &Setup, names: &[&str]) -> Vec<PathBuf> {
         let paths = setup.edited(self, names);
         self.lose(setup);
         self.act(Action::Switch(self.tab(names[0])));
         self.act(Action::SaveAll);
-        self.until("does not wait", |window| window.waits_for().is_some());
+        assert!(self.local.saves.is_empty());
         paths
+    }
+
+    /// Save All until the connection is cut in save number `save`.
+    fn save_all_until_cut(&mut self, setup: &Setup, save: usize) {
+        self.cut_at(save);
+        self.act(Action::SaveAll);
+        self.until("not cut", |window| window.away().is_some());
+        setup.remote.server.go();
+        self.until("does not wait", |window| window.waits_for().is_some());
+    }
+
+    /// Close the session on screen. Returns the plan and what is heard first.
+    fn begin_close(&mut self) -> (u64, Heard) {
+        let session = self.session();
+        self.inbox.try_iter().for_each(drop);
+        self.act(Action::CloseSession(CloseCommand::Survey(session)));
+        let plan = self.inbox.try_iter().find_map(|event| match event {
+            Event::CloseSurvey(summary) => Some(summary.plan),
+            _ => None,
+        });
+        let plan = plan.unwrap();
+        let choice = CloseCommand::Choose(plan, CloseChoice::Close);
+        (plan, self.hear(Action::CloseSession(choice)))
     }
 
     /// Everything that the window is told of saves until none is left.
@@ -267,11 +297,10 @@ fn a_discarded_file_says_that_it_is_not_saved() {
     for (name, is_queued) in [("a.txt", true), ("a.txt", false), ("b.txt", true)] {
         let Some(setup) = Setup::new() else { return };
         let mut window = setup.window();
-        window.wait_with(&setup, &THREE);
         if is_queued {
-            window.until("not queued", |window| !window.local.saves.is_empty());
+            window.wait_with(&setup, &THREE);
         } else {
-            assert!(window.local.saves.is_empty());
+            window.begin_to_wait(&setup, &THREE);
         }
         let after = After::QuitTab(window.tab(name));
         window.hear(Action::Guard(After::Quit));
@@ -298,16 +327,7 @@ fn a_close_goes_on_between_two_turns() {
         let Some(setup) = Setup::new() else { return };
         let mut window = setup.window();
         window.wait_with(&setup, &THREE);
-        let session = window.session();
-        window.inbox.try_iter().for_each(drop);
-        window.act(Action::CloseSession(CloseCommand::Survey(session)));
-        let plan = window.inbox.try_iter().find_map(|event| match event {
-            Event::CloseSurvey(summary) => Some(summary.plan),
-            _ => None,
-        });
-        let plan = plan.unwrap();
-        let choice = CloseCommand::Choose(plan, CloseChoice::Close);
-        let mut heard = window.hear(Action::CloseSession(choice));
+        let (plan, mut heard) = window.begin_close();
         for name in THREE {
             assert!(
                 matches!(heard, Heard::Question(_)),
@@ -321,6 +341,137 @@ fn a_close_goes_on_between_two_turns() {
             if name != THREE[2] {
                 heard = window.hear(Action::CloseSession(CloseCommand::Step(plan)));
             }
+        }
+        window.close();
+    }
+}
+
+/// The last turn is over, and a file was left in an earlier one. The quit or the
+/// close asks about it, and does not end with the list of the Save All.
+#[test]
+fn a_file_that_was_left_is_asked_about() {
+    for (quits, polls) in [(true, 0), (true, 1), (false, 0), (false, 1), (false, 2)] {
+        let Some(setup) = Setup::new() else { return };
+        let mut window = setup.window();
+        let paths = setup.edited(&mut window, &["a.txt", "b.txt"]);
+        fs::write(&paths[1], "theirs, and longer").unwrap();
+        window.act(Action::Switch(window.tab("b.txt")));
+        window.save_all_until_cut(&setup, 1);
+        let [a, b] = ["a.txt", "b.txt"].map(|name| window.tab(name));
+        let uncertain = window.local.state(a).unwrap().uncertain;
+        let heard = if quits {
+            window.hear(Action::Guard(After::Quit));
+            window.hear(Action::Guard(After::QuitTab(a)));
+            window.act(Action::Discard(After::QuitTab(a), uncertain));
+            for _ in 0..polls {
+                window.local.poll_background();
+            }
+            window.hear(Action::Guard(After::QuitTab(b)))
+        } else {
+            let (plan, _) = window.begin_close();
+            window.act(Action::Discard(After::CloseSession(a), uncertain));
+            for _ in 0..polls {
+                window.local.poll_background();
+            }
+            window.hear(Action::CloseSession(CloseCommand::Step(plan)))
+        };
+        assert!(
+            matches!(heard, Heard::Question(_)),
+            "{quits} {polls} {heard:?}"
+        );
+        window.close();
+    }
+}
+
+/// Edits that are kept in a quit are not saved by the Save All that waits, also when
+/// the user stays. While they are being stored, it still waits.
+#[test]
+fn a_kept_file_is_left_out_of_save_all() {
+    for name in ["a.txt", "b.txt"] {
+        let Some(setup) = Setup::new() else { return };
+        let mut window = setup.window();
+        let paths = window.wait_with(&setup, &THREE);
+        let after = After::QuitTab(window.tab(name));
+        window.hear(Action::Guard(After::Quit));
+        window.hear(Action::Guard(after));
+        window.inbox.try_iter().for_each(drop);
+        window.act(Action::KeepEdits(after));
+        assert!(window.local.keeping.is_some());
+        for _ in 0..3 {
+            window.local.poll_save_all().unwrap();
+            let progress = window.local.save_all_progress().unwrap();
+            assert!(progress.waits_for.is_some());
+            assert_eq!((progress.saved, progress.total), (0, 3));
+            assert_eq!(labels(&window.local.save_all[0].left), [""; 0]);
+        }
+        assert_eq!(window.heard(), Heard::GoesOn);
+        window.act(Action::CancelGuard);
+        window.come_back(&setup);
+        let report = window.report();
+        assert_eq!((report.saved, report.left.len()), (2, 0), "{report:?}");
+        assert!(window.has_changes(name));
+        let at = THREE.iter().position(|other| *other == name).unwrap();
+        assert_eq!(fs::read_to_string(&paths[at]).unwrap(), name);
+        window.close();
+    }
+}
+
+/// Save All is chosen again after a file was saved. What came of its last turn
+/// counts.
+#[test]
+fn a_file_counts_as_in_its_last_turn() {
+    let Some(setup) = Setup::new() else { return };
+    let mut window = setup.window();
+    let paths = setup.edited(&mut window, &["a.txt", "b.txt"]);
+    window.act(Action::Switch(window.tab("a.txt")));
+    window.save_all_until_cut(&setup, 2);
+    assert_eq!(window.local.save_all_progress().unwrap().saved, 1);
+    window.insert("more ");
+    fs::write(&paths[0], "theirs, and longer").unwrap();
+    window.act(Action::SaveAll);
+    window.come_back(&setup);
+    let report = window.report();
+    assert_eq!(report.saved, 1);
+    assert_eq!(labels(&report.left), ["a.txt: changed on web1"]);
+    window.close();
+}
+
+/// The same for kept edits that can not be read. They are listed as long as nothing
+/// was typed in their place.
+#[test]
+fn damaged_kept_edits_are_listed_until_something_is_saved() {
+    for is_typed in [false, true] {
+        let Some(setup) = Setup::new() else { return };
+        let (window, paths) = setup.kept_beside(&["a.txt"]);
+        window.close();
+        setup.damage_kept_edits();
+        let mut window = setup.window();
+        window.connect_there();
+        window.show("a.txt");
+        window.act(Action::SaveAll);
+        window.until("k.txt had no turn", |window| {
+            !window.local.save_all[0].left.is_empty()
+        });
+        // Another file is changed meanwhile, so the run goes on.
+        window.insert("new ");
+        window.lose(&setup);
+        window.until("does not wait", |window| window.waits_for().is_some());
+        if is_typed {
+            window.show("k.txt");
+            window.insert("new ");
+        }
+        window.act(Action::SaveAll);
+        window.come_back(&setup);
+        let report = window.report();
+        let text = fs::read_to_string(&paths[1]).unwrap();
+        if is_typed {
+            assert_eq!((report.saved, labels(&report.left).len()), (2, 0));
+            assert_eq!(text, "new k.txt");
+        } else {
+            assert_eq!(report.saved, 1);
+            let listed = ["k.txt: its kept edits could not be read"];
+            assert_eq!(labels(&report.left), listed);
+            assert_eq!(text, "k.txt");
         }
         window.close();
     }
