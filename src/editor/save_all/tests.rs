@@ -28,7 +28,7 @@ struct Desk {
 
 impl Desk {
     fn new() -> Self {
-        Self::with(|options| window(options))
+        Self::with(window)
     }
 
     /// A window whose files are written through `faults`.
