@@ -104,35 +104,68 @@ fn a_crash_during_save_as_is_no_change_by_others() {
 }
 
 /// C6: the same when the tab has its new file already and the backup does not know that
-/// yet. ede knows its own text in it.
+/// yet. ede knows its own text in it, also in a folder that a link leads to, as `/tmp`
+/// is on macOS. A file with another text is what the user wants to see.
 #[test]
 fn a_crash_right_after_save_as_is_no_change_by_others() {
-    for edited_before in [false, true] {
-        let place = Place::new();
-        let mut window = seldom(&place, edited_before);
-        window.act(Action::Insert("own ".into()));
-        window.files.hold(IoPoint::Verify);
-        window.inbox.try_iter().for_each(drop);
-        window.act(Action::Save(Some(place.path("b.txt"))));
-        window.until("no save", |window| window.files.is_held());
-        window.act(Action::Insert("more ".into()));
-        window.back_up();
-        window.profile.fail(IoPoint::BackupWrite);
-        window.files.release();
-        assert_eq!(window.saved(), SaveResult::Saved);
-        assert_eq!(window.labels(), ["b.txt"]);
-        window.kill();
-        assert_eq!(place.read("b.txt"), "my own file\n");
-        let mut window = place.start(&["b.txt"]);
-        assert_eq!(window.text("b.txt"), "my own more file\n");
-        assert_eq!(
-            window.message(),
-            "Restored your unsaved edits to b.txt",
-            "{edited_before}"
-        );
-        assert_eq!(window.save(), SaveResult::Saved);
-        assert_eq!(place.read("b.txt"), "my own more file\n");
+    let cases = [false, true].map(|edited| ["b.txt", "link/b.txt"].map(|name| (edited, name)));
+    for (edited_before, name) in cases.into_iter().flatten() {
+        for is_changed in [false, true] {
+            let what = format!("{edited_before} {name} {is_changed}");
+            let place = Place::new();
+            fs::create_dir(place.path("folder")).unwrap();
+            std::os::unix::fs::symlink("folder", place.path("link")).unwrap();
+            let mut window = seldom(&place, edited_before);
+            window.act(Action::Insert("own ".into()));
+            window.files.hold(IoPoint::Verify);
+            window.inbox.try_iter().for_each(drop);
+            window.act(Action::Save(Some(place.path(name))));
+            window.until("no save", |window| window.files.is_held());
+            window.act(Action::Insert("more ".into()));
+            window.back_up();
+            window.profile.fail(IoPoint::BackupWrite);
+            window.files.release();
+            assert_eq!(window.saved(), SaveResult::Saved, "{what}");
+            assert_eq!(window.labels(), ["b.txt"], "{what}");
+            window.kill();
+            assert_eq!(place.read(name), "my own file\n", "{what}");
+            if is_changed {
+                place.write(name, "other\n");
+                let mut window = place.start(&[name]);
+                assert_eq!(window.text("b.txt"), "other\n", "{what}");
+                let session = window.with_kept(name);
+                window.act(Action::SelectSession(session));
+                assert_eq!(window.text("b.txt"), "my own more file\n", "{what}");
+                let told = window.message();
+                let is_safe = told.ends_with("so Save will not write over it.");
+                assert!(is_safe, "{what}: {told}");
+                continue;
+            }
+            let mut window = place.start(&[name]);
+            assert_eq!(window.text("b.txt"), "my own more file\n", "{what}");
+            let told = "Restored your unsaved edits to b.txt";
+            assert_eq!(window.message(), told, "{what}");
+            assert_eq!(window.save(), SaveResult::Saved, "{what}");
+            assert_eq!(place.read(name), "my own more file\n", "{what}");
+        }
     }
+}
+
+/// C2: two paths to one file are two files for ede. A start with the other path shows
+/// the file as it is, and says where the edits are.
+#[test]
+fn a_start_with_another_path_to_the_file_tells_of_its_edits() {
+    let place = Place::new();
+    fs::create_dir(place.path("folder")).unwrap();
+    std::os::unix::fs::symlink("folder", place.path("link")).unwrap();
+    place.edited("folder/a.txt").kill();
+    let mut window = place.start(&["link/a.txt"]);
+    assert_eq!(window.text("a.txt"), "file\n");
+    let told = window.notices.join("\n") + window.message();
+    let there = "Restored your unsaved edits to a.txt in the session ";
+    assert!(told.contains(there), "{told}");
+    window.act(Action::SelectSession(window.with_kept("folder/a.txt")));
+    assert_eq!(window.text("a.txt"), "my file\n");
 }
 
 /// C6: a save writes other text while Undo leads back to the restored edits. That these

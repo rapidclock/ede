@@ -674,6 +674,13 @@ From the third review, of that:
 - **Keep Edits** said `Storage busy` for a Tab whose server is away.
 - **The start** counts piped input and downloads again among what the user has named.
 
+From the tests on a Mac:
+
+- **A crash right after Save As, in a folder that a link leads to** (`/tmp` is one on
+  macOS): `ede NAME` showed the saved text and not what was typed after it, which stayed in
+  the Session before. The start took the file for another one because of its path. Now it
+  compares the texts first, as the Tab does.
+
 ### How it is built
 
 - `src/document/left.rs` and `folder.rs`: where the texts of a document are in its
@@ -711,6 +718,12 @@ From the third review, of that:
   file among the restored ones. Its Tab says that the edits are saved already.
 - **Two windows that go on typing in the same restored edits** leave two texts after a
   crash of both, the newer one in the Tab and the other one in a Session of its own.
+- **Two paths to one file**, one of them through a link, are two files for ede, as before
+  this stage. `ede LINK/a.txt` does not lead to the Session with edits to `FOLDER/a.txt`.
+  When it takes the edits over, it says where they are.
+- **After Save As or a rename in a path with a link**, a crash within five seconds and a
+  change by another program, the reason that the Tab gives is `its link leads elsewhere`.
+  ede can not tell that from a changed file there. Nothing is written over.
 
 ## Validation record
 
@@ -719,14 +732,15 @@ for the data and one for the editor and the screen, looked at it three times, an
 them a fourth time. First they found 8 faults of weight and about 20 smaller ones, then
 three rare ones of weight and about ten smaller ones, and at last gaps in the corrections
 for a sleeping Tab whose files are damaged. All of them are corrected or stated
-[above](#corrections-of-this-specification). The checks on GitHub follow.
+[above](#corrections-of-this-specification). The Linux checks on GitHub passed. The first
+run on a Mac found one more fault, in a folder that a link leads to. It is corrected.
 
 ### Tests for each check
 
 | Check | Tests |
 | --- | --- |
 | C1 | `working_files_have_both_texts`, `unsaved_edits_are_back_after_a_crash`, `edits_by_replace_all_are_back_in_every_tab` |
-| C2 | `edits_to_a_file_of_a_server_come_back`, `a_file_that_changed_since_the_crash_is_not_written_over`, `a_renamed_file_keeps_its_edits` |
+| C2 | `edits_to_a_file_of_a_server_come_back`, `a_file_that_changed_since_the_crash_is_not_written_over`, `a_renamed_file_keeps_its_edits`, `a_start_with_another_path_to_the_file_tells_of_its_edits` |
 | C3 | `the_file_on_this_computer_decides_what_the_edits_become`, `the_file_is_compared_before_a_save` |
 | C4 | `edits_discarded_with_their_tab_stay_away`, `a_close_needs_the_list`, `edits_discarded_with_their_session_stay_away`, `discarded_edits_stay_away_when_their_row_does_not_know`, `edits_discarded_at_quit_stay_away`, `a_quit_without_its_rows_is_completed_at_the_next_start`, `a_window_follows_what_becomes_of_the_edits`, `edits_of_a_refused_close_are_backed_up_at_once`, `restored_edits_of_a_lost_tab_end_with_it`, `quit_ends_everything`, `quit_ends_what_may_be_in_the_list` |
 | C5 | `undecided_edits_come_back`, `a_quit_that_was_given_up_ends_nothing`, `a_quit_that_failed_backs_up_again`, `a_crash_beside_keep_edits_brings_them_back_once`, `what_is_kept_ends_undone_edits` |
@@ -833,6 +847,7 @@ with the limit of 256 open files that a shell on a Mac sets.
 | Restored edits are left out when the newer ones are lost | `restored_edits_of_a_lost_tab_stay_without_newer_ones` |
 | Keep Edits says `Storage busy` | `a_lost_tab_waits_for_its_server` |
 | Piped input does not count as named by the user | `a_start_is_about_what_the_user_has_named` |
+| A start gives up on a path with a link before it compares the texts | `a_crash_right_after_save_as_is_no_change_by_others` |
 
 ### Before the design
 

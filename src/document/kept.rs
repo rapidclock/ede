@@ -682,11 +682,14 @@ impl OpenKept {
             return Ok(false);
         };
         let noted = &self.noted;
-        if !leads_to(&resolved, &noted.resolved, noted.moved, &self.path) {
+        let leads_there = leads_to(&resolved, &noted.resolved, noted.moved, &self.path);
+        // At the end of a path that was renamed and has a link in it, only the text
+        // can say that it is the same file.
+        if !leads_there && !noted.moved {
             return Ok(false);
         }
         let of = |version: NamedVersion| (version.len, version.modified, version.changed);
-        if noted.here.map(of) == Some(of(version.named())) {
+        if leads_there && noted.here.map(of) == Some(of(version.named())) {
             return Ok(true);
         }
         let Ok(texts) = self.texts else {
