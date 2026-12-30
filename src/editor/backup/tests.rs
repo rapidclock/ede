@@ -184,8 +184,9 @@ impl Place {
 
 impl Window {
     fn act(&mut self, action: Action) {
+        let subject = action.subject();
         if let Err(error) = self.local.action(action) {
-            self.local.report_failure(Subject::Session, &error);
+            self.local.report_failure(subject, &error);
         }
     }
 
@@ -210,7 +211,8 @@ impl Window {
     fn until(&mut self, what: &str, mut is_done: impl FnMut(&mut Self) -> bool) {
         let deadline = crate::test_support::deadline();
         while !is_done(self) {
-            assert!(Instant::now() < deadline, "{what}: {}", self.message());
+            let told = (self.message(), &self.notices);
+            assert!(Instant::now() < deadline, "{what}: {told:?}");
             self.step();
         }
     }
@@ -267,8 +269,12 @@ impl Window {
         contents(&mut self.local)
     }
 
-    fn is_modified(&self, label: &str) -> bool {
-        self.local.state(self.tab(label)).unwrap().screen.modified
+    /// Whether the tab has its `*`.
+    fn is_modified(&mut self, label: &str) -> bool {
+        let tab = self.tab(label);
+        self.local.publish();
+        let mut tabs = self.local.tab.screen.tabs.iter();
+        tabs.find(|listed| listed.id == tab).unwrap().modified
     }
 
     /// Wait until the disk has all that there is to back up.
@@ -503,6 +509,7 @@ enum Answer {
     Discard,
     Keep,
 }
+use Answer::Discard;
 
 fn replace_all(from: &str, to: &str, operation: Operation) -> Action {
     Action::Search(SearchRequest {
@@ -749,6 +756,516 @@ fn the_file_is_compared_before_a_save() {
                     }
                 }
             }
+        }
+    }
+}
+
+impl Place {
+    /// A window with this file, whose text is `file` with `my ` before it.
+    fn edited(&self, name: &str) -> Window {
+        self.write(name, "file\n");
+        let mut window = self.start(&[name]);
+        window.edit(name, "my ");
+        window.back_up();
+        window
+    }
+
+    /// The same in a session where the edits came back from a crash before.
+    fn edited_again(&self, name: &str) -> Window {
+        self.edited(name).kill();
+        let mut window = self.start(&[name]);
+        assert_eq!(window.text(name), "my file\n");
+        window
+    }
+
+    /// Nothing is left in the profile by those that ended, once ede has started again.
+    #[track_caller]
+    fn is_clean(&self) {
+        self.start(&[]).quit(&[]);
+        assert_eq!(self.left(), (0, 0));
+    }
+
+    /// What the tab has after a start, and whether it is unsaved.
+    #[track_caller]
+    fn after_start(&self, name: &str) -> (String, bool) {
+        let mut window = self.start(&[name]);
+        let there = (window.text(name), window.is_modified(name));
+        window.kill();
+        there
+    }
+}
+
+fn unsaved(text: &str) -> (String, bool) {
+    (text.to_owned(), true)
+}
+
+fn saved(text: &str) -> (String, bool) {
+    (text.to_owned(), false)
+}
+
+/// The ways to have unsaved edits: typed, and restored after a crash.
+type Edited = fn(&Place, &str) -> Window;
+const EDITED: [Edited; 2] = [Place::edited, Place::edited_again];
+
+/// C4: what was discarded with a tab does not come back.
+#[test]
+fn edits_discarded_with_their_tab_stay_away() {
+    for edited in EDITED {
+        let place = Place::new();
+        let mut window = edited(&place, "a.txt");
+        window.close("a.txt", Discard).unwrap();
+        window.kill();
+        assert_eq!(place.after_start("a.txt"), saved("file\n"));
+        place.is_clean();
+    }
+}
+
+/// C4: nor what was discarded with a session.
+#[test]
+fn edits_discarded_with_their_session_stay_away() {
+    for edited in EDITED {
+        let place = Place::new();
+        let mut window = edited(&place, "a.txt");
+        let session = window.local.session_scope().unwrap();
+        let said = window.close_session(session, &[("a.txt", Discard)]);
+        assert!(matches!(said, Said::Closed(_)), "{said:?}");
+        window.kill();
+        assert_eq!(place.after_start("a.txt"), saved("file\n"));
+        place.is_clean();
+    }
+}
+
+/// C4: nor what was discarded at Quit, however ede ends after that.
+#[test]
+fn edits_discarded_at_quit_stay_away() {
+    for edited in EDITED {
+        for is_killed in [false, true] {
+            let place = Place::new();
+            let mut window = edited(&place, "a.txt");
+            assert_eq!(window.quit_with(&[("a.txt", Discard)]), None);
+            if is_killed {
+                window.step();
+                window.kill();
+            } else {
+                window.local.close();
+                assert_eq!(place.left(), (0, 0));
+            }
+            assert_eq!(place.after_start("a.txt"), saved("file\n"));
+            place.is_clean();
+        }
+    }
+}
+
+/// C5: what nobody has decided for good comes back, also after a first answer.
+#[test]
+fn undecided_edits_come_back() {
+    for edited in EDITED {
+        for closes in [false, true] {
+            let place = Place::new();
+            let mut window = edited(&place, "a.txt");
+            place.write("b.txt", "file\n");
+            window.local.open_and_switch(&place.path("b.txt")).unwrap();
+            window.edit("b.txt", "my ");
+            window.back_up();
+            let session = window.local.session_scope().unwrap();
+            if closes {
+                let said = window.close_session(session, &[("a.txt", Discard)]);
+                assert!(matches!(said, Said::Asks(_)), "{said:?}");
+            } else {
+                let asked = window.quit_with(&[("a.txt", Discard)]);
+                assert_eq!(asked.as_deref(), Some("b.txt"));
+            }
+            window.step();
+            window.kill();
+
+            let mut window = place.start(&["b.txt"]);
+            for name in ["a.txt", "b.txt"] {
+                assert!(window.is_modified(name));
+                assert_eq!(window.text(name), "my file\n");
+            }
+        }
+    }
+}
+
+/// C5: Quit is given up after a Discard, and the edits are unsaved as before.
+#[test]
+fn a_quit_that_was_given_up_ends_nothing() {
+    for edited in EDITED {
+        let place = Place::new();
+        let mut window = edited(&place, "a.txt");
+        place.write("b.txt", "file\n");
+        window.local.open_and_switch(&place.path("b.txt")).unwrap();
+        window.edit("b.txt", "my ");
+        window.quit_with(&[("a.txt", Discard)]);
+        window.act(Action::CancelGuard);
+        window.back_up();
+        window.kill();
+        assert_eq!(place.after_start("a.txt"), unsaved("my file\n"));
+    }
+}
+
+/// C5: Quit fails at its last step and the user goes on.
+#[test]
+fn a_quit_that_failed_backs_up_again() {
+    for edited in EDITED {
+        for typed in [false, true] {
+            let place = Place::new();
+            let mut window = edited(&place, "a.txt");
+            window.profile.fail(IoPoint::JournalWrite);
+            let said = window.ask(Action::Guard(After::Quit));
+            let said = window.answer(said, Discard);
+            assert!(matches!(said, Said::GoesOn(_)), "{said:?}");
+            let said = window.ask(Action::FinishQuit);
+            assert!(matches!(said, Said::Fails(_)), "{said:?}");
+            window.profile.fail(None);
+            window.act(Action::CancelGuard);
+            if typed {
+                window.act(Action::Insert("more ".into()));
+            }
+            window.back_up();
+            window.kill();
+            let text = if typed { "my more file\n" } else { "my file\n" };
+            assert_eq!(place.after_start("a.txt"), unsaved(text));
+        }
+    }
+}
+
+/// C6: after a crash at any step of a save ede knows its own text in the file.
+#[test]
+fn a_crash_during_a_save_is_no_change_by_others() {
+    use IoPoint::*;
+    for edited in EDITED {
+        for point in [Sync, Metadata, Publish, DirectorySync, Verify] {
+            for typed in [false, true] {
+                let what = format!("{point:?}, typed: {typed}");
+                let place = Place::new();
+                let mut window = edited(&place, "a.txt");
+                window.act(Action::Insert("new ".into()));
+                window.files.hold(point);
+                window.act(Action::Save(None));
+                window.until(&what, |window| window.files.is_held());
+                if matches!(point, Sync | Metadata) {
+                    // The save has not come to where it waits for its backup.
+                    window.back_up();
+                }
+                if typed {
+                    window.act(Action::Insert("more ".into()));
+                    // The backup needs none of the points of a save.
+                    window.back_up();
+                }
+                let is_there = place.read("a.txt") == "my new file\n";
+                assert_eq!(is_there, matches!(point, DirectorySync | Verify), "{what}");
+                window.kill();
+
+                let mut window = place.start(&["a.txt"]);
+                let text = if typed {
+                    "my new more file\n"
+                } else {
+                    "my new file\n"
+                };
+                assert_eq!(window.text("a.txt"), text, "{what}");
+                let is_saved = is_there && !typed;
+                let message = match is_saved {
+                    true => "Your edits to a.txt are already saved",
+                    false => "Restored your unsaved edits to a.txt",
+                };
+                assert_eq!(window.message(), message, "{what}");
+                assert_eq!(window.is_modified("a.txt"), !is_saved, "{what}");
+                assert_eq!(window.save(), SaveResult::Saved, "{what}");
+                assert_eq!(place.read("a.txt"), text, "{what}");
+                window.kill();
+                assert_eq!(place.after_start("a.txt"), saved(text), "{what}");
+            }
+        }
+    }
+}
+
+/// C6: what was saved does not come back, and what was typed after that does.
+#[test]
+fn saved_edits_stay_away() {
+    for edited in EDITED {
+        for typed in [false, true] {
+            let place = Place::new();
+            let mut window = edited(&place, "a.txt");
+            assert_eq!(window.save(), SaveResult::Saved);
+            if typed {
+                window.act(Action::Insert("more ".into()));
+            }
+            window.back_up();
+            window.kill();
+            let expected = match typed {
+                true => unsaved("my more file\n"),
+                false => saved("my file\n"),
+            };
+            assert_eq!(place.after_start("a.txt"), expected);
+        }
+    }
+}
+
+/// C6: a save goes on although its backup fails.
+#[test]
+fn a_save_does_not_depend_on_its_backup() {
+    let place = Place::new();
+    place.write("a.txt", "file\n");
+    let mut window = place.start(&["a.txt"]);
+    window.profile.fail(IoPoint::BackupWrite);
+    window.edit("a.txt", "my ");
+    assert_eq!(window.save(), SaveResult::Saved);
+    assert_eq!(place.read("a.txt"), "my file\n");
+}
+
+/// C7: Undo to the saved text ends the backup, and only that.
+#[test]
+fn edits_that_were_undone_stay_away() {
+    let place = Place::new();
+    let mut window = place.edited("a.txt");
+    window.command(Command::Undo);
+    window.back_up();
+    window.kill();
+    assert_eq!(place.after_start("a.txt"), saved("file\n"));
+
+    // Only a save or a discard ends kept edits.
+    let place = Place::new();
+    let mut window = place.edited_again("a.txt");
+    window.command(Command::Undo);
+    window.back_up();
+    window.kill();
+    assert_eq!(place.after_start("a.txt"), unsaved("my file\n"));
+
+    let mut window = place.start(&["a.txt"]);
+    window.edit("a.txt", "more ");
+    window.back_up();
+    window.command(Command::Undo);
+    window.back_up();
+    window.kill();
+    assert_eq!(place.after_start("a.txt"), unsaved("my file\n"));
+}
+
+/// C14: a second crash takes nothing, and nothing comes twice.
+#[test]
+fn edits_survive_one_crash_after_the_other() {
+    let place = Place::new();
+    let mut window = place.edited_again("a.txt");
+    window.edit("a.txt", "more ");
+    window.back_up();
+    window.kill();
+    for _ in 0..3 {
+        assert_eq!(place.after_start("a.txt"), unsaved("my more file\n"));
+    }
+    let window = place.start(&["a.txt"]);
+    assert_eq!(window.labels(), ["a.txt"]);
+    window.quit(&[("a.txt", Discard)]);
+    assert_eq!(place.after_start("a.txt"), saved("file\n"));
+}
+
+/// C14: they stay when ede quits without having shown them.
+#[test]
+fn edits_that_nobody_looked_at_stay() {
+    let place = Place::new();
+    let mut window = place.edited("a.txt");
+    window.act(Action::NewSession("Other".into()));
+    window.kill();
+    // The new session is on screen.
+    let mut window = place.start_with(Startup {
+        folder: Some(place.root.path().to_owned()),
+        ..Startup::default()
+    });
+    assert_eq!(window.quit_with(&[]), None);
+    window.local.close();
+    assert_eq!(place.after_start("a.txt"), unsaved("my file\n"));
+}
+
+impl Window {
+    /// Have this tab in a second window of the same profile.
+    fn beside(&self, place: &Place, name: &str) -> Window {
+        let mut window = place.start(&[]);
+        let session = self.local.session_scope().unwrap();
+        window.act(Action::SelectSession(session));
+        window.show(name);
+        window
+    }
+
+    /// Give the window time to notice what others have done.
+    fn wait(&mut self) {
+        let shared = self.local.shared.as_mut().unwrap();
+        shared.look_for_ended_now();
+        for _ in 0..40 {
+            self.step();
+        }
+    }
+}
+
+/// C12: a window that is open all the time gets the edits of one that was killed, in
+/// a tab without changes: on screen, asleep, or not shown yet.
+#[test]
+fn another_window_takes_the_edits_over() {
+    for shown in [true, false] {
+        let place = Place::new();
+        let first = place.edited("a.txt");
+        let mut second = first.beside(&place, "a.txt");
+        assert_eq!(second.text("a.txt"), "file\n");
+        if !shown {
+            place.write("b.txt", "other\n");
+            second.local.open_and_switch(&place.path("b.txt")).unwrap();
+            second.settle();
+        }
+        first.kill();
+        second.until("not taken over", |window| window.is_modified("a.txt"));
+        if shown {
+            second.until("not told", |window| {
+                window.message() == "Restored your unsaved edits to a.txt"
+            });
+        } else {
+            let told = ["Restored your unsaved edits to a.txt"];
+            second.until("not told", |window| window.notices == told);
+        }
+        assert_eq!(second.text("a.txt"), "my file\n");
+        assert_eq!(second.save(), SaveResult::Saved);
+        assert_eq!(place.read("a.txt"), "my file\n");
+        second.quit(&[]);
+        assert_eq!(place.after_start("a.txt"), saved("my file\n"));
+        place.is_clean();
+    }
+}
+
+/// C12: a tab with changes of its own keeps them, and closing it asks about the
+/// others.
+#[test]
+fn a_tab_with_changes_keeps_its_own() {
+    let place = Place::new();
+    let first = place.edited("a.txt");
+    let session = first.local.session_scope().unwrap();
+    let mut second = first.beside(&place, "a.txt");
+    second.edit("a.txt", "her ");
+    first.kill();
+    let told = "Other unsaved edits to a.txt are kept with its tab. Closing it asks about them";
+    second.until("not told", |window| window.notices == [told]);
+    assert_eq!(second.text("a.txt"), "her file\n");
+    second.back_up();
+    let tab = second.tab("a.txt");
+    let said = second.ask(Action::Guard(After::Close(tab)));
+    assert!(matches!(said, Said::Asks(_)), "{said:?}");
+    let Said::Asks(after) = said else { panic!() };
+    let said = second.ask(Action::Discard(after, None));
+    assert!(matches!(said, Said::AsksAboutKept(_)), "{said:?}");
+    second.act(Action::CancelGuard);
+
+    // Neither text is lost when this one is killed, too.
+    second.back_up();
+    second.kill();
+    let mut window = place.start(&["a.txt"]);
+    let apart = "Other unsaved edits to a.txt are in the session Recovered edits";
+    let told = window.notices.join("\n");
+    assert!(told.contains(apart), "{told}");
+    let mut texts = Vec::new();
+    for session in [session, window.session("Recovered edits")] {
+        window.act(Action::SelectSession(session));
+        assert!(window.is_modified("a.txt"));
+        texts.push(window.text("a.txt"));
+    }
+    assert_eq!(texts, ["my file\n", "her file\n"]);
+    assert_eq!(place.read("a.txt"), "file\n");
+}
+
+/// C12: a close right after the crash asks about the edits, before the window has
+/// noticed them.
+#[test]
+fn a_close_right_after_a_crash_asks() {
+    for closes_session in [false, true] {
+        let place = Place::new();
+        let first = place.edited("a.txt");
+        let mut second = first.beside(&place, "a.txt");
+        second.local.shared.as_mut().unwrap().look_for_ended_late();
+        first.kill();
+        if closes_session {
+            let session = second.local.session_scope().unwrap();
+            let said = second.close_session(session, &[]);
+            assert!(!matches!(said, Said::Closed(_)), "{said:?}");
+        } else {
+            let said = second.close("a.txt", Discard).unwrap_err();
+            assert!(matches!(said, Said::AsksAgain(_)), "{said:?}");
+        }
+        second.kill();
+        assert_eq!(place.after_start("a.txt"), unsaved("my file\n"));
+    }
+}
+
+/// C14: two windows have the same restored edits, and both are killed.
+#[test]
+fn edits_that_two_windows_have_come_back_once() {
+    for typed in [None, Some(false), Some(true)] {
+        let place = Place::new();
+        let mut first = place.edited_again("a.txt");
+        let mut second = first.beside(&place, "a.txt");
+        assert_eq!(second.text("a.txt"), "my file\n");
+        let mut expected = "my file\n";
+        if let Some(first_one) = typed {
+            let window = if first_one { &mut first } else { &mut second };
+            window.act(Action::Insert("more ".into()));
+            expected = "my more file\n";
+        }
+        first.back_up();
+        second.back_up();
+        first.kill();
+        second.wait();
+        second.back_up();
+        second.kill();
+        let mut window = place.start(&["a.txt"]);
+        assert_eq!(window.text("a.txt"), expected, "{typed:?}");
+        assert!(window.is_modified("a.txt"));
+        let shared = window.local.shared.as_ref().unwrap();
+        let sessions = shared.profile().call(|registry| registry.page(None));
+        let labels: Vec<_> = sessions.unwrap().iter().map(|row| row.label()).collect();
+        assert!(
+            !labels.iter().any(|label| label.starts_with("Rec")),
+            "{typed:?}: {labels:?}"
+        );
+    }
+}
+
+/// C14, C4: one of them saves or discards the edits, or closes the tab. The other
+/// follows, and nothing comes back.
+#[test]
+fn a_window_follows_what_becomes_of_the_edits() {
+    for what in ["save", "close", "quit"] {
+        for is_waiting in [true, false] {
+            let place = Place::new();
+            let mut first = place.edited_again("a.txt");
+            let mut second = first.beside(&place, "a.txt");
+            assert_eq!(second.text("a.txt"), "my file\n");
+            second.back_up();
+            let mut text = "file\n";
+            match what {
+                "save" => {
+                    assert_eq!(first.save(), SaveResult::Saved);
+                    text = "my file\n";
+                    first.kill();
+                }
+                "close" => {
+                    first.close("a.txt", Discard).unwrap();
+                    first.kill();
+                }
+                _ => first.quit(&[("a.txt", Discard)]),
+            }
+            if is_waiting {
+                second.wait();
+                if what == "close" {
+                    assert_eq!(second.labels(), [""; 0]);
+                } else {
+                    second.until("it does not follow", |window| !window.is_modified("a.txt"));
+                    second.settle();
+                    assert_eq!(second.text("a.txt"), text);
+                }
+                second.back_up();
+            }
+            second.kill();
+            assert_eq!(
+                place.after_start("a.txt"),
+                saved(text),
+                "{what}, {is_waiting}"
+            );
+            assert_eq!(place.read("a.txt"), text);
+            place.is_clean();
         }
     }
 }

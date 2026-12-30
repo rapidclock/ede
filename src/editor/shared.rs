@@ -228,8 +228,6 @@ struct Observation {
     /// Only read when the catalog is another one than the last time, and this
     /// window uses a server.
     servers: Option<OnServers>,
-    /// Unsaved edits of an ede that ended meanwhile.
-    recovered: Option<Recovered>,
 }
 
 /// The startup refusal for a recovery profile. It names the root, since
@@ -261,6 +259,9 @@ pub(super) struct Shared {
     due: Instant,
     /// When to look for another ede that has ended and left unsaved edits.
     take_over_due: Instant,
+    /// The unsaved edits that were found. They wait here until they are told,
+    /// whatever becomes of the observation that has found them.
+    recovered: (mpsc::Sender<Recovered>, Receiver<Recovered>),
     failures: u8,
     quitting: Option<u64>,
     checkpoint_due: Instant,
@@ -335,6 +336,7 @@ impl Shared {
             observation: None,
             due: Instant::now(),
             take_over_due: Instant::now(),
+            recovered: mpsc::channel(),
             failures: 0,
             quitting: None,
             checkpoint_due: Instant::now() + checkpoint_interval,
@@ -385,6 +387,19 @@ impl Shared {
     /// How often unsaved edits are backed up. It is what scratches have, too.
     pub(super) fn backup_interval(&self) -> Duration {
         self.checkpoint_interval
+    }
+
+    /// Whether another ede has ended is looked for at once.
+    #[cfg(test)]
+    pub(super) fn look_for_ended_now(&mut self) {
+        self.take_over_due = Instant::now();
+        self.due = Instant::now();
+    }
+
+    /// It is not looked for in the time of a test.
+    #[cfg(test)]
+    pub(super) fn look_for_ended_late(&mut self) {
+        self.take_over_due = Instant::now() + Duration::from_secs(3600);
     }
 
     /// Observe the catalog again soon, and follow all of it even if its
@@ -1879,12 +1894,8 @@ impl Coordinator {
                     view,
                     departed: (absent, rows),
                     servers,
-                    recovered,
                 }) => {
                     shared.failures = 0;
-                    if let Some(recovered) = recovered {
-                        self.tell_recovered(recovered, None);
-                    }
                     changed |= self.follow_parked_renames(&rows)?;
                     changed |= self.release_departed(&absent, rows)?;
                     // The tabs of a session that is gone need no server.
@@ -1908,6 +1919,13 @@ impl Coordinator {
                             result => result?,
                         }
                         self.list_sessions_again()?;
+                        changed = true;
+                    }
+                    // The tabs have what the profile has by now.
+                    while let Some(shared) = &self.shared
+                        && let Ok(recovered) = shared.recovered.1.try_recv()
+                    {
+                        self.tell_recovered(recovered, None);
                         changed = true;
                     }
                 }
@@ -1972,6 +1990,7 @@ impl Coordinator {
             if looks_for_ended {
                 shared.take_over_due = now + TAKE_OVER;
             }
+            let recovered = shared.recovered.0.clone();
             shared.observation = Some(shared.profile.submit(move |registry| {
                 if !settle(registry)? {
                     let _ = events.try_send(Event::Notice(NOT_KEPT.into()));
@@ -1995,6 +2014,9 @@ impl Coordinator {
                 let at = view
                     .as_ref()
                     .map_or(generation, |view| Some(view.generation));
+                if let Some(news) = registry.recovered() {
+                    let _ = recovered.send(news);
+                }
                 Ok(Observation {
                     view,
                     departed,
@@ -2003,7 +2025,6 @@ impl Coordinator {
                     } else {
                         None
                     },
-                    recovered: registry.recovered(),
                 })
             })?);
             shared.due = Instant::now() + POLL;

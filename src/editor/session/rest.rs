@@ -632,8 +632,13 @@ impl Coordinator {
 
     /// [`Self::show_content`] for a tab that shows why it has none.
     fn show_again(&mut self) -> Result<(), Error> {
+        let reason = self.tab.screen.message.clone();
         self.show_content()?;
-        if !self.tab.screen.loading && self.tab.screen.document.is_some() {
+        // The tab can say something about its text by now.
+        if !self.tab.screen.loading
+            && self.tab.screen.document.is_some()
+            && self.tab.screen.message == reason
+        {
             self.tab.screen.message = READY.into();
         }
         Ok(())

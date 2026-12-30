@@ -176,7 +176,7 @@ impl Coordinator {
                     self.tab.screen.report_news(all + &rest);
                 }
             }
-            None => self.tell_without(id, false),
+            None => self.tell_without(id, self.has_other_kept(id)),
         }
     }
 
