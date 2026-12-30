@@ -660,7 +660,12 @@ fn two_starts_at_the_same_time_find_the_edits_once() {
                 scope.spawn(|| {
                     let mut window = place.start(&[]);
                     let session = window.with_kept("a.txt");
-                    window.act(Action::SelectSession(session));
+                    // It is refused while the other window changes the catalog.
+                    window.may_fail = true;
+                    window.until("not shown", |window| {
+                        window.act(Action::SelectSession(session));
+                        window.local.session_scope() == Some(session)
+                    });
                     assert_eq!(window.text("a.txt"), "her file\n");
                     window.kill();
                 });
@@ -1029,6 +1034,30 @@ fn edits_discarded_with_their_tab_stay_away() {
     }
 }
 
+/// C4: a close is refused when the list can not say that the edits are discarded, since
+/// they would come back after a crash. After a Quit there is no list any more.
+#[test]
+fn a_close_needs_the_list() {
+    for edited in EDITED {
+        let place = Place::new();
+        let mut window = edited(&place, "a.txt");
+        window.profile.fail(IoPoint::BackupWrite);
+        window.may_fail = true;
+        let said = window.close("a.txt", Discard).unwrap_err();
+        let Said::Fails(text) = said else {
+            panic!("{said:?}");
+        };
+        assert!(text.contains("No space left on device"), "{text}");
+        assert_eq!(window.text("a.txt"), "my file\n");
+        assert!(window.is_modified("a.txt"));
+
+        assert_eq!(window.quit_with(&[("a.txt", Discard)]), None);
+        window.local.close();
+        assert_eq!(place.left(), (0, 0));
+        assert_eq!(place.after_start("a.txt"), saved("file\n"));
+    }
+}
+
 /// C4: nor what was discarded with a session.
 #[test]
 fn edits_discarded_with_their_session_stay_away() {
@@ -1238,6 +1267,26 @@ fn saved_edits_stay_away() {
             };
             assert_eq!(place.after_start("a.txt"), expected);
         }
+    }
+}
+
+/// C6: edits that were saved as another file do not come back for the one that they were
+/// made in, which somebody else has changed.
+#[test]
+fn edits_saved_as_another_file_stay_away() {
+    for edited in EDITED {
+        let place = Place::new();
+        let mut window = edited(&place, "a.txt");
+        place.write("a.txt", "theirs\n");
+        assert!(matches!(window.save(), SaveResult::Conflict(_)));
+        window.act(Action::CancelGuard);
+        window.act(Action::Save(Some(place.path("b.txt"))));
+        assert_eq!(window.saved(), SaveResult::Saved);
+        window.kill();
+        assert_eq!(place.read("a.txt"), "theirs\n");
+        assert_eq!(place.after_start("a.txt"), saved("theirs\n"));
+        assert_eq!(place.after_start("b.txt"), saved("my file\n"));
+        place.is_clean();
     }
 }
 
