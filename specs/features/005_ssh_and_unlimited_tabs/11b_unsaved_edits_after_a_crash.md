@@ -73,14 +73,17 @@ The rest of this file is how these are met.
    being told.
 2. **Only the user ends a backup**: by saving, by undoing to the saved text, by a
    discard, by Keep Edits. Lost files of a document do not end it, as long as those
-   are there that its entry names.
+   are there that a backup needs.
 3. **The list decides.** An end is written into the list first, together with the
    kept edits that end with it, and the disk has it before anything else follows from
    it. The Tab's row comes after that. Whoever finds the list later completes what is
    missing on the row.
 4. **Working files that an entry names are not touched.**
 5. **Nothing is taken off a row for edits that did not contain it**, and nothing is
-   thrown away because it has no place.
+   thrown away because it has no place. The one exception is a decision of the user
+   about a Tab in which they have undone the restored edits and typed something else:
+   to save, to discard or to keep that at Quit ends the undone edits too. A crash
+   decides nothing, and both are there after it.
 
 ## What is backed up
 
@@ -234,9 +237,15 @@ to the file and not to its name: when compaction has given a file a second name,
 failed sync under one of them counts for both. Replace All and a refresh copy text as
 well, and compare it in the same way.
 
-Working files that are lost while a document sleeps do not end its backup when they are
-not those that the entry names: then the Tab is loaded from its entry, like one after a
-crash. When those are lost as well, nothing is left that could come back.
+Working files that are lost while a document sleeps do not end its backup when a backup
+does not need them, such as the undo history. ede notices this when it wakes the Tab. It
+writes the entry once more, because the user can have typed something after the last one,
+and loads the Tab from it, like one after a crash. When that entry can not be written, it
+loads the last one, and the status row adds `Edits made after its last backup are lost.`
+A Tab that has its kept edits as they came back has no entry and is loaded from its row.
+All this counts as loading and not as a failure, so Quit and Save All wait for the Tab
+and save its edits. When the files that a backup needs are lost as well, nothing is left
+that could come back.
 
 ## How ede ends
 
@@ -280,7 +289,9 @@ free) and has a backup list:
 
 1. Read the list. A last record that was still being written was never confirmed and is
    ignored: its end is missing, or reads as zeros from some sector on. Anything else that
-   can not be read was damaged later (below).
+   can not be read counts as damaged later (below). A power cut can seldom leave a gap in
+   the middle of a long record that was never confirmed. Then ede reports damage where
+   nothing is lost.
 2. Put the edits on their Tabs' rows as kept edits, and take kept edits off that a
    record says have ended, in one change of the catalog.
 3. When that change is confirmed, remove the list, and wait for the disk.
@@ -398,7 +409,8 @@ restored backup:
 
 A start checks the named files before it loads them, and marks a Tab as failed when
 its file can not be opened. It does not do that for a Tab with kept edits: this table
-applies to it. Of other Tabs in a Session that it shows again it says nothing.
+applies to it. Of other Tabs in a Session that it shows again it says nothing, also when
+a folder was named.
 
 In the last three rows the Tab has stage 11's mark *changed meanwhile*, on this
 computer too: the file is not loaded again by itself, not even after Undo, and
@@ -603,7 +615,7 @@ From the first review, which looked at the finished code (8 findings of weight a
   were left out without a word. The length stands twice in a record now, so that a wrong
   length and a missing end can be told apart.
 - **A Tab whose undo history was lost** while it slept lost its edits, although its backup
-  had them. It is loaded from the backup now.
+  had them. It is loaded from the backup now (see also below).
 - **A doubt about a file** did not reach its second name in another folder, and Replace
   All and a refresh copied such text without comparing it.
 - **"Your edits are already saved"** ended the edits before the disk was sure to have the
@@ -614,8 +626,8 @@ From the first review, which looked at the finished code (8 findings of weight a
   entry whose write had failed.
 - **A Tab in a Session that is not on screen** did not follow its row, so Quit could save
   what another window had discarded.
-- **Undone kept edits** were named in the entry about what was typed after them. When that
-  was saved or discarded, they went, too.
+- **Undone kept edits** were named in the entry about what was typed after them, so a crash
+  ended them.
 - **A shorter interval** in Settings counted only after the old one had ended.
 - **A paste on its way** went into a Tab that was loaded again at that moment.
 - **Messages:** a saved Tab said that its edits are not backed up; a start looked for the
@@ -623,6 +635,23 @@ From the first review, which looked at the finished code (8 findings of weight a
   file two files; a Tab that stayed open after all said nothing about it.
 - **With too many files open** the edits were called damaged and the Tab showed the file.
   Now it says that it could not be opened, and can be tried again.
+
+From the second review, which looked at these corrections (nothing in everyday use, three
+rare cases of weight and about ten smaller points):
+
+- **A Tab whose undo history was lost** came back as its last entry had it, without a word
+  about what was typed after that. Quit and Save All said meanwhile that its edits are
+  lost. Restored edits that were undone in it were named in its next entry.
+- **Keep Edits ends undone edits.** The rule did not say so. It stays this way, because it
+  is a decision about the text of the Tab, as a save is (rule 5).
+- **`ede FOLDER`** opened an alert for every other file of the Session that was gone.
+- **Older edits to a named file** were not mentioned when the start told of newer ones in
+  the same Session.
+- **When the documents can not be asked**, because the storage is busy, ede tried again at
+  once and told it each time. Now it waits for the interval.
+- **With too many files open** a file of the user could also count as one that can not be
+  compared.
+- **Tests that could not fail** for the reason they named have a counterpart that does.
 
 ### How it is built
 

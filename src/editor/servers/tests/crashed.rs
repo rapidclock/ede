@@ -244,3 +244,43 @@ impl Setup {
         })
     }
 }
+
+/// C5, C7: to keep at Quit what was typed after the restored edits were undone is a
+/// decision about both. A crash is none.
+#[test]
+fn what_is_kept_ends_undone_edits() {
+    for keeps in [false, true] {
+        let Some(setup) = Setup::new() else {
+            return;
+        };
+        crashed(&setup, false);
+        let mut window = setup.next_window();
+        window.connect();
+        assert_eq!(window.text(), "mine one\n");
+        window.act(Action::Command(Command::Undo));
+        window.insert("x ");
+        window.back_up();
+        if keeps {
+            window.lose(&setup);
+            let after = After::QuitTab(window.tab("notes.txt"));
+            window.act(Action::Guard(after));
+            window.act(Action::KeepEdits(after));
+            window.until("not kept", |window| {
+                let mut events = window.inbox.try_iter();
+                events.any(|event| matches!(event, Event::Proceed(..)))
+            });
+        }
+        window.kill();
+        if keeps {
+            setup.remote.server.come_back();
+        }
+        let window = setup.next_window();
+        let shared = window.local.shared.as_ref().unwrap();
+        let kept = shared.profile().call(|registry| {
+            let sessions: Vec<_> = registry.page(None)?.iter().map(|row| row.id).collect();
+            registry.kept_in(&sessions)
+        });
+        let kept: usize = kept.unwrap().iter().sum();
+        assert_eq!(kept, if keeps { 1 } else { 2 });
+    }
+}

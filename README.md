@@ -1192,8 +1192,9 @@ ede compares the file with the one that you had edited:
 
 **How long they are kept.** Until you save the tab, or save it under another name, or
 choose **[Discard]** when you close it or quit. Undo alone does not discard them: when you
-undo them and quit, they are back at the next start. A second crash changes nothing about
-that. Closing a tab or a session
+undo them and quit, they are back at the next start. When you undo them and type something
+else, then what you decide about that counts for them too, whether you save it, discard it
+or keep it at a quit. A second crash changes nothing about that. Closing a tab or a session
 with such edits asks first, also when you have not looked at the tab since the start.
 The **Sessions** pane shows how many a session has, such as `2 kept edits`.
 
