@@ -270,10 +270,10 @@ replaces a file, ede
 1. reads the whole file on the server once more and compares it with what you
    opened, so that nobody's change is lost. When it differs, the dialog
    `Save conflict` offers to keep editing, to open the version on the server, or
-   to save under another name. Only edits that were
-   [kept when you quit](#edits-kept-when-you-quit) can also be put over the changed
-   file. Saving a large file therefore takes about as long
-   as opening it and saving it together;
+   to save under another name. Only [kept edits](#edits-kept-when-you-quit), which
+   have come back after a quit or a crash, can also be put over the changed file.
+   Saving a large file therefore takes about as long as opening it and saving it
+   together;
 2. writes the new text into a new file in the same folder and has the server write
    it to its disk;
 3. checks the old file again and swaps the two in one step, so that the file is
@@ -1055,7 +1055,9 @@ membership and published contents. Each window keeps its own active tab, caret,
 and selection. If two windows edit the same scratch version, the first
 checkpoint wins. The other window can keep its edits, retain a separate scratch,
 or save a copy. Excess retained scratches remain in **Menu → File → Recovery**.
-A crash restores the last complete checkpoint.
+A crash restores the last complete checkpoint. When its terminal is closed, ede stores
+the scratches once more before it ends. Files with a name are backed up in another way:
+see [Unsaved edits after a crash](#unsaved-edits-after-a-crash).
 
 Recovery state lives in `$HOME/Library/Application Support/ede` on macOS, or
 `$XDG_STATE_HOME/ede` on Linux (falling back to `$HOME/.local/state/ede`). Set an
@@ -1071,7 +1073,10 @@ When you upgrade, quit every window of the older version first. ede does not sta
 while ede 0.4.x or older has the same profile open, and says so. While the new version
 runs, older ones do not open the profile: they report `Unsupported recovery catalog`
 and leave the data in place. They can open it again once every window of the new
-version has quit. After a crash, start the new version and quit it once more first.
+version has quit. After a crash, start the new version and quit it once more first. As
+long as it keeps [unsaved edits](#unsaved-edits-after-a-crash) from a crash or a quit,
+older versions report `Unknown session tab kind` or `Unsupported recovery catalog` and
+change nothing: save or discard those edits, then quit.
 ede 0.4.x accepts at most 150 tabs in a session. If one has more, it reports `Session
 has too many ordinary tabs` and leaves the data in place. To go back to it, start the
 new version again, close tabs or move some to other sessions until none has more than
@@ -1147,6 +1152,55 @@ what is saved stays saved. Every button has the same place in all questions of o
 
 Closing several tabs at once asks for each file.
 
+### Unsaved edits after a crash
+
+ede backs up the unsaved changes of every open file, on this computer and on servers,
+in all sessions. When ede is killed, the computer crashes or loses its power, or the
+terminal window is closed, the next start brings them back:
+
+```text
+Restored your unsaved edits to app.conf and 4 other files
+```
+
+The tabs have their `*` and your text, with the caret where it was. One Undo leads to
+the file as it was. **The files themselves are never changed by this**: nothing is
+written to them until you save.
+
+- **What a crash can take.** ede backs up five seconds after a change at the latest
+  ([`checkpoint_interval_seconds`](#configuration-and-keybindings)), and before each
+  save. So the last few seconds of typing can be lost. When the terminal is closed, or
+  ede is ended with SIGTERM, it backs up once more first, and nothing is lost.
+- **Quit is no crash.** It asks about each unsaved file, and what you discard there, or
+  when you close a tab or a session, does not come back.
+- **Where they are.** In the tab and session where you made them. `ede app.conf` opens
+  that session again when it is the command that you had used before. In another case
+  the status row names the session: `Unsaved edits to app.conf are in the session docs`.
+  When their tab is gone, or has other edits by then, they are in a new session,
+  `Recovered edits`.
+- **With several windows.** When one of them crashes, another one that is open has the
+  edits a few seconds later. A tab in which you have typed there keeps its own text, and
+  closing it asks about the other one.
+
+ede compares the file with the one that you had edited:
+
+| The file | What happens |
+| --- | --- |
+| has not changed | You go on, and Save works as usual. |
+| already has your text | The tab has nothing to save any more. |
+| has changed, is gone or can not be read | The status row says so. Save writes nothing over it, and offers **[Open Saved Version]** and **[Save As]**. For a file on a server see [below](#edits-kept-when-you-quit). |
+
+**How long they are kept.** Until you save the tab, or save it under another name, or
+discard the edits. A second crash changes nothing about that. Closing a tab or a session
+with such edits asks first, also when you have not looked at the tab since the start.
+The **Sessions** pane shows how many a session has, such as `2 kept edits`.
+
+The undo history is not kept. The backup needs hardly any disk space, because the text
+is already in ede's [working files](#storage-and-architecture). After a crash those of
+the unsaved files stay in ede's profile, where only you can read them, until you have
+saved or discarded the edits. When the backup does not work, for example because the
+disk is full, the status row says `Unsaved edits are not backed up` with the reason, and
+ede tries again.
+
 ## Configuration and keybindings
 
 ede looks for `config.toml` under `$XDG_CONFIG_HOME/ede` when
@@ -1193,7 +1247,8 @@ reload_settings = []
 activate = ["Enter", "Ctrl+O"]
 ```
 
-The checkpoint interval accepts 1–3,600 seconds. Highlighting accepts 1–20,971,520
+The checkpoint interval accepts 1–3,600 seconds. It is for scratches and for the
+backup of [unsaved edits](#unsaved-edits-after-a-crash). Highlighting accepts 1–20,971,520
 logical document bytes, 1–65,536 bytes per logical line, and 1–250 ms per
 analysis. The example shows the scalar defaults. BOM bytes are excluded from
 logical text, and a CRLF's CR does not count toward its line limit.
@@ -1586,9 +1641,9 @@ one can not be kept, or the server is back meanwhile, ede asks again.
 
 **[Keep Edits]** stores the text, and the file as ede last read it, in ede's profile on
 this computer, where only you can read them. The undo history is not kept. The tab
-has its `*` after the next start, also while the session is not connected. ede keeps
-only what you tell it to keep here: when ede or the computer crashes, the unsaved
-changes of a file are lost.
+has its `*` after the next start, also while the session is not connected. After a
+crash ede has kept the edits [by itself](#unsaved-edits-after-a-crash), and all of the
+following applies to them too.
 
 When you have reconnected the session and show the tab, your text is back, as unsaved
 changes. Undo leads back to the file as it was. ede compares that with the file on the
@@ -1616,7 +1671,7 @@ file. The change made meanwhile is lost.
 the file changes once more before that, nothing is written and the dialog comes again.
 The file keeps the permissions that it has now. When the server is not connected at
 that moment, the file is not overwritten later either: save again when it is back.
-Only edits that were kept over a restart have this button. Every other `Save conflict`,
+Only edits to a file on a server that were kept over a restart have this button. Every other `Save conflict`,
 on a server and on this computer, has the first three only.
 
 A save of the file that was still waiting for its server is not made after that: the
@@ -2005,8 +2060,9 @@ the owner before acknowledgement. Public snapshot leases block compaction;
 internal background readers pin older immutable generations and allow foreground
 compaction. Refresh builds a complete private generation and maps its view before
 a short guarded owner swap. Terminal restoration precedes worker shutdown waits.
-SIGINT/SIGTERM/SIGHUP use best-effort cleanup and exit `128 + signal`; abnormal
-termination retains the last complete scratch checkpoint.
+SIGINT/SIGTERM/SIGHUP restore the terminal, store unsaved work once more within two
+seconds, and exit `128 + signal`; abnormal termination retains the last complete scratch
+checkpoint and the last backup of unsaved edits.
 
 Ratatui/Crossterm provide rendering and mode commands. A dedicated bounded VT
 reader avoids Crossterm's whole-string paste allocation. The Unicode segmentation
@@ -2015,7 +2071,11 @@ and width dependencies match Ratatui's resolved versions.
 Each running ede keeps its working files in a folder of its own, in `instances/`
 in the profile directory: the paged text and undo history of open tabs, a paste
 being received, and the list of a search's results. Only your user account can
-read them. They are removed on exit and, after a crash, at the next start.
+read them. They are removed on exit and, after a crash, at the next start. Those of
+files with unsaved edits stay until the edits are saved or discarded: every five seconds
+ede waits until the disk has them, and notes in the file `backup` beside them where in
+them each text is. The start after a crash puts these notes on the tabs' rows in the
+catalog.
 `EDE_STATE_DIR` moves them together with the profile. The design uses deliberate
 disk storage rather than depending on OS swap.
 

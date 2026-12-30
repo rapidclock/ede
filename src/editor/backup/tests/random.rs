@@ -83,6 +83,9 @@ struct Play {
     /// Those that were saved, discarded or replaced since.
     ended: Vec<Kept>,
     open: Vec<Open>,
+    /// The tabs for which the user has discarded kept edits beside their text in the
+    /// quit that goes on.
+    kept_too: Vec<Key>,
     /// The tabs of windows that were killed since the last look at the profile.
     dead: Vec<(Key, Tab)>,
     log: Vec<String>,
@@ -111,6 +114,7 @@ impl Play {
             kept: Vec::new(),
             ended: Vec::new(),
             open: Vec::new(),
+            kept_too: Vec::new(),
             dead: Vec::new(),
             log: Vec::new(),
         };
@@ -204,6 +208,12 @@ impl Play {
         sessions.map(|row| (row.id, row.label())).collect()
     }
 
+    fn label(&self, at: usize, id: Id) -> String {
+        let sessions = self.sessions(at);
+        let session = sessions.into_iter().find(|session| session.0 == id);
+        session.map_or_else(|| "a session that is gone".into(), |(_, label)| label)
+    }
+
     /// Show some session in this window.
     fn select(&mut self, at: usize) -> Option<Id> {
         let sessions = self.sessions(at);
@@ -238,9 +248,7 @@ impl Play {
     fn look(&mut self, at: usize, key: &Key) {
         let text = self.open[at].window.text(&key.1);
         let number = self.open[at].number;
-        let sessions = self.sessions(at);
-        let session = sessions.into_iter().find(|session| session.0 == key.0);
-        let session = session.map_or_else(|| "a session that is gone".into(), |(_, label)| label);
+        let session = self.label(at, key.0);
         let name = &key.1;
         self.log(format!("window {number} has {text:?} in {name} of {session}"));
         let old = self.open[at].tabs.get(key);
@@ -570,13 +578,15 @@ impl Play {
     }
 
     /// What the user says about this tab.
-    fn answer_for(&mut self, key: &Key) -> Option<Answer> {
+    fn answer_for(&mut self, at: usize, key: &Key) -> Option<Answer> {
         let answer = match self.random(7) {
             0 => None,
             1..=3 => Some(Save),
             _ => Some(Discard),
         };
-        self.log(format!("answer for {}: {answer:?}", key.1));
+        let number = self.open[at].number;
+        let session = self.label(at, key.0);
+        self.log(format!("window {number}: {answer:?} for {} of {session}", key.1));
         answer
     }
 
@@ -590,7 +600,7 @@ impl Play {
 
     /// Answer the questions about one tab. Returns what comes then, or nothing if the
     /// user does not go on.
-    fn answer(&mut self, at: usize, said: Said, answers: &mut Vec<Key>) -> Option<Said> {
+    fn answer(&mut self, at: usize, said: Said, discarded: &mut Vec<Key>) -> Option<Said> {
         let mut said = said;
         let mut chosen = None;
         loop {
@@ -606,7 +616,7 @@ impl Play {
             let key = self.key_of(at, after);
             let answer = match chosen {
                 Some(answer) => answer,
-                None => self.answer_for(&key)?,
+                None => self.answer_for(at, &key)?,
             };
             chosen = Some(answer);
             // The question shows the tab, which can have got another text meanwhile.
@@ -620,8 +630,11 @@ impl Play {
                 (Save, false) => Action::SaveGuard(after, None),
                 (Save, true) => return None,
             };
-            if answer == Discard && !answers.contains(&key) {
-                answers.push(key);
+            if answer == Discard {
+                if is_kept {
+                    self.kept_too.push(key.clone());
+                }
+                discarded.push(key);
             }
             said = self.open[at].window.ask(action);
             self.files(Some(at));
@@ -720,6 +733,7 @@ impl Play {
 
     fn quit(&mut self, at: usize) {
         self.log(format!("window {} quits", self.open[at].number));
+        self.kept_too.clear();
         let mut said = self.open[at].window.ask(Action::Guard(After::Quit));
         let mut waiting = VecDeque::new();
         let mut discarded = Vec::new();
@@ -754,7 +768,19 @@ impl Play {
                 self.fail(&format!("{:?} is lost", tab.text));
             }
         }
-        self.end(|kept| discarded.contains(&kept.at));
+        // Kept edits that another window has left meanwhile stay, unless the user was
+        // asked about them.
+        let kept_too = std::mem::take(&mut self.kept_too);
+        self.end(|kept| kept_too.contains(&kept.at));
+        for key in discarded {
+            let tab = open.tabs.get(&key);
+            let had = tab.and_then(|tab| tab.from.as_ref().map(|from| from.number));
+            let is_known = tab.is_some_and(|tab| had.is_some() || tab.state() != State::Same);
+            self.end(|kept| Some(kept.number) == had);
+            for kept in &mut self.kept {
+                kept.may_have_ended |= kept.at == key && !is_known;
+            }
+        }
         open.window.local.close();
     }
 
