@@ -646,6 +646,96 @@ fn edits_by_replace_all_are_back_in_every_tab() {
     }
 }
 
+/// C11: two windows start at the same time after a crash. The edits are there once, and
+/// both windows can show them.
+#[test]
+fn two_starts_at_the_same_time_find_the_edits_once() {
+    for _ in 0..5 {
+        let place = Place::new();
+        let (first, second) = both_edited(&place);
+        first.kill();
+        second.kill();
+        thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    let mut window = place.start(&[]);
+                    let session = window.with_kept("a.txt");
+                    window.act(Action::SelectSession(session));
+                    assert_eq!(window.text("a.txt"), "her file\n");
+                    window.kill();
+                });
+            }
+        });
+        let mut window = place.start(&["a.txt"]);
+        assert_eq!(window.text("a.txt"), "her file\n");
+        let shared = window.local.shared.as_ref().unwrap();
+        let sought = Sought::File(None, place.path("a.txt"));
+        let look_for = move |registry: &mut Registry| registry.with_edits(&sought);
+        let found = shared.profile().call(look_for).unwrap();
+        let mut labels: Vec<_> = found.into_iter().map(|edits| edits.label).collect();
+        labels.sort();
+        assert_eq!(labels, ["Recovered edits", "Session 1"]);
+        window.kill();
+    }
+}
+
+/// C18: nothing is written while nothing changes, whatever the user looks at.
+#[test]
+fn an_idle_window_writes_nothing() {
+    let place = Place::new();
+    place.write("b.txt", "other\n");
+    let mut window = place.edited("a.txt");
+    window.local.open_and_switch(&place.path("b.txt")).unwrap();
+    window.settle();
+    window.back_up();
+    let written = window.profile.state.lock().unwrap().done.len();
+    let end = Instant::now() + 10 * INTERVAL;
+    while Instant::now() < end {
+        window.step();
+    }
+    for name in ["a.txt", "b.txt"] {
+        window.show(name);
+        window.back_up();
+    }
+    assert_eq!(window.profile.state.lock().unwrap().done.len(), written);
+    window.kill();
+}
+
+/// C18: how long a backup takes and holds up the window does not depend on the size of
+/// the file.
+#[test]
+#[ignore = "run in release mode; prints how long the backup of a file of 1 GiB takes"]
+fn how_long_a_large_file_takes() {
+    for len in [1 << 10, 1 << 30] {
+        let place = Place::new();
+        let line = "a line of a large file\n";
+        fs::write(place.path("a.txt"), line.repeat(len / line.len())).unwrap();
+        let mut window = place.start_at(Duration::from_secs(10_000), Startup::default());
+        let path = place.path("a.txt");
+        window.local.open_and_switch(&path).unwrap();
+        while window.local.tab.screen.loading {
+            window.step_unheard();
+        }
+        for round in 0..3 {
+            window.act(Action::Insert("my ".into()));
+            window.local.backups.hurry();
+            let (started, mut longest) = (Instant::now(), Duration::ZERO);
+            loop {
+                let step = Instant::now();
+                assert!(window.local.poll_background());
+                longest = longest.max(step.elapsed());
+                if window.local.backups.is_settled() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            let took = started.elapsed();
+            println!("{len} bytes, backup {round}: {took:?} with steps of up to {longest:?}");
+        }
+        window.kill();
+    }
+}
+
 /// C18, C19: the backup of many tabs holds nobody up, neither the user nor a save, and
 /// the start after a crash does not either.
 #[test]
