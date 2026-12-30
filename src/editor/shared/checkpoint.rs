@@ -694,7 +694,7 @@ impl Coordinator {
         })
     }
 
-    fn finish_shared_quit(&mut self, sequence: u64) -> Result<(), Error> {
+    pub(in crate::editor) fn finish_shared_quit(&mut self, sequence: u64) -> Result<(), Error> {
         let Some(session) = self.session_scope() else {
             return Err(Error::Closed);
         };

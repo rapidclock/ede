@@ -215,6 +215,15 @@ impl Backups {
         is_new
     }
 
+    /// Whether the disk has all that was compared.
+    #[cfg(test)]
+    pub(super) fn is_settled(&self) -> bool {
+        self.queue.is_empty()
+            && self.notes.is_empty()
+            && !self.is_busy
+            && self.rows.values().all(|backed| backed.is_there)
+    }
+
     fn state(&self, row: Id) -> Option<&State> {
         self.rows.get(&row).map(|backed| &backed.state)
     }

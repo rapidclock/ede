@@ -2772,6 +2772,8 @@ impl Coordinator {
         if after == After::Quit {
             self.quit_decided.clear();
             self.quit_discarded.clear();
+        } else if let After::QuitTab(id) = after {
+            self.quit_discarded.remove(&id);
         }
         self.go_on_after_quit();
         self.begin_questions(after);

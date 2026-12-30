@@ -301,13 +301,7 @@ impl Window {
     fn back_up(&mut self) {
         self.local.backups.hurry();
         self.step();
-        self.until("no backup", |window| {
-            let backups = &window.local.backups;
-            backups.queue.is_empty()
-                && backups.notes.is_empty()
-                && !backups.is_busy
-                && backups.rows.values().all(|backed| backed.is_there)
-        });
+        self.until("no backup", |window| window.local.backups.is_settled());
     }
 
     /// Save the tab on screen, and wait for the end of it.

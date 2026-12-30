@@ -22,7 +22,7 @@ impl Setup {
 
     /// The next window, which shows the session of the server and waits.
     #[track_caller]
-    fn next_window(&self) -> Window {
+    pub(super) fn next_window(&self) -> Window {
         let mut window = self.window();
         if window.local.session_server().is_none() {
             window.act(Action::SelectSession(window.other_session()));
@@ -442,8 +442,18 @@ fn kept_edits_can_be_discarded() {
     assert_eq!(window.question(), "unsaved");
     window.act(Action::Discard(quit, None));
     assert_eq!(window.question(), "nothing");
+    // The user can still cancel, so they go with the end of Quit.
+    assert_eq!(setup.stored(), ["mine one\n", "one\n"]);
+    assert!(window.has_kept());
+    window.close();
     assert_eq!(setup.stored(), [""; 0]);
+    setup.remote.server.come_back();
+    let mut window = setup.next_window();
     assert!(!window.has_kept());
+    window.connect();
+    assert_eq!(window.text(), "one\n");
+    window.lose(&setup);
+    window.insert("mine ");
     assert_eq!(window.keep(), Ok(()));
     window.close();
 
