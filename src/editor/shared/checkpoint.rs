@@ -611,6 +611,7 @@ impl Coordinator {
                     tab: id,
                     document: mark.document,
                     revision: mark.revision,
+                    warning: 0,
                 },
                 message.into(),
             ));
@@ -671,6 +672,7 @@ impl Coordinator {
             tab,
             document: mark.document,
             revision: mark.revision,
+            warning: 0,
         })
     }
 
@@ -706,6 +708,7 @@ impl Coordinator {
         }
         self.publish_session_view(session, self.tab.screen.tab)?;
         self.save_all_collapsed();
+        self.end_kept_at_quit();
         let shared = self.shared.as_mut().ok_or(Error::Closed)?;
         shared
             .profile

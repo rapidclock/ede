@@ -80,6 +80,9 @@ struct Entry {
     before: Option<(u64, Stage)>,
     /// Nobody else tells how the login that goes on ends.
     is_told: bool,
+    /// How the last login ended, if it did not succeed. Nothing once another one
+    /// has begun.
+    failure: Option<Arc<Down>>,
 }
 
 enum Stage {
@@ -406,6 +409,7 @@ impl Connections {
             loss: None,
             before: None,
             is_told: false,
+            failure: None,
         });
         Hold(new)
     }
@@ -482,6 +486,7 @@ impl Connections {
     fn start(&self, table: &mut Table, at: usize, by_user: bool) {
         let now = self.0.clock.now().0;
         let entry = &mut table.entries[at];
+        entry.failure = None;
         if let Some(loss) = &mut entry.loss {
             loss.schedule.begin();
         }
@@ -699,6 +704,7 @@ impl Entry {
     fn failed(&mut self, down: Down, by_user: bool, news: &mut VecDeque<News>, now: Instant) {
         let is_told = std::mem::take(&mut self.is_told);
         let before = self.before.take();
+        self.failure = Some(Arc::new(down.clone()));
         let name = &self.server.name;
         let Some(loss) = &mut self.loss else {
             if is_told {
@@ -900,6 +906,11 @@ impl Hold {
                 connections.changed();
             }
         });
+    }
+
+    /// How the last login ended that did not succeed.
+    pub(crate) fn failure(&self) -> Option<Arc<Down>> {
+        self.with(|_, table, at| table.entries[at].failure.clone())
     }
 
     pub(crate) fn state(&self) -> State {

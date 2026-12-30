@@ -162,9 +162,9 @@ fn the_window_says_how_a_connection_stands() {
 /// C15: with little room the state and the button stay.
 #[test]
 fn the_state_has_room_in_a_small_window() {
-    let Some(desk) = Desk::new() else { return };
-    let notes = desk.remote.write("notes.txt", b"one\n");
     for size in [NARROW, SMALL] {
+        let Some(desk) = Desk::new() else { return };
+        let notes = desk.remote.write("notes.txt", b"one\n");
         let mut ede = desk.start_in(size);
         ede.command(Command::OpenUrl);
         ede.until("no dialog", |_| ede.has_dialog());
@@ -233,8 +233,8 @@ fn disconnect_and_reconnect_are_in_the_menu() {
     ede.sees("Not connected to web1");
 }
 
-/// C15: nobody waits for a server to quit. Then a file there can only be given
-/// up. A tab that closes can leave its save waiting.
+/// C15: nobody waits for a server to quit. Then the edits of a file there can only
+/// be kept here or given up. A tab that closes can leave its save waiting.
 #[test]
 fn quit_offers_no_save_without_the_server() {
     let Some(desk) = Desk::new() else { return };
@@ -252,23 +252,23 @@ fn quit_offers_no_save_without_the_server() {
     ede.sees("[Discard]");
     let dialog = ede.dialog();
     assert_eq!(dialog[1], "Quit — HOME/notes.txt on web1");
-    assert_eq!(
-        dialog[2],
-        "web1 is not connected, so this file cannot be saved now."
+    assert!(
+        dialog[2].starts_with("web1 is not connected, so this file cannot be saved now."),
+        "{dialog:?}"
     );
     assert!(
-        ede.screen().contains("[Discard]   >Cancel<"),
+        ede.screen().contains(">Keep Edits< [Discard]   [Cancel]"),
         "{}",
         ede.screen()
     );
     assert!(!dialog.concat().contains("[Save"));
     // The key of Save does nothing either.
     ede.press(KeyCode::Char('s'));
-    ede.sees("[Discard]   >Cancel<");
+    ede.sees(">Keep Edits< [Discard]   [Cancel]");
     // It is there again while the question is open.
     desk.remote.server.come_back();
     ede.connections.pass(ede.hold().next_try());
-    ede.sees("Save");
+    ede.sees("[Save]");
     ede.press(KeyCode::Esc);
     ede.has_closed();
 
@@ -807,8 +807,8 @@ fn a_login_ends_with_open_remote() {
     ede.sees("[Session 1 @ web1 (disconnected)] ");
 }
 
-/// Reconnect before anything needed the server, with a tab on screen that has
-/// its text: the status line tells how that ends.
+/// Reconnect before anything needed the server: the page and the status line
+/// tell how that ends.
 #[test]
 fn a_first_login_by_command_is_told() {
     let Some(desk) = Desk::new() else { return };
@@ -825,13 +825,14 @@ fn a_first_login_by_command_is_told() {
     ede.sees("Session 1 @ web1");
     ede.press(KeyCode::Down);
     ede.press(KeyCode::Enter);
-    ede.sees("Not connected to web1. Press Enter to connect.");
+    ede.sees("Not connected to web1.");
     ede.command(Command::NextTab);
-    ede.sees("1 new");
+    assert!(!ede.screen().contains("1 new"));
     desk.remote.server.go();
     ede.command(Command::ReconnectServer);
     ede.sees("Could not reach web1");
     desk.remote.server.come_back();
     ede.command(Command::ReconnectServer);
-    ede.sees("Connected to web1");
+    ede.sees("1 new");
+    ede.sees("Reconnected Session 1 @ web1");
 }

@@ -748,3 +748,285 @@ fn ssh_connection_comes_back() {
     server.wait_until_idle();
     desk.wait_for_ssh();
 }
+
+impl Desk {
+    /// Start again, connect the session of the server from the Sessions pane, and
+    /// show it.
+    #[track_caller]
+    fn reconnect(&self) -> PtyChild {
+        let mut process = self.start(&[]);
+        process.expect("New Scratch");
+        process.click_label_until("[default]", "[Back]");
+        process.expect("not connected");
+        connect(&mut process);
+        process
+    }
+}
+
+/// Connect the session of the server from the open Sessions pane, and show it.
+#[track_caller]
+fn connect(process: &mut PtyChild) {
+    process.click_label_until("[Reconnect]", "Reconnected Session 1 @ web1");
+    process.expect_absent("not connected");
+    process.click_label("  Session 1 @ web1", 1);
+    process.send(b"\r");
+    process.expect("[Session 1 @ web1] ");
+}
+
+/// A file on a server, and an ede that shows it.
+#[track_caller]
+fn notes_of(server: &Server, desk: &Desk) -> (PathBuf, PtyChild) {
+    let notes = server.path("notes.txt");
+    fs::write(&notes, "one\n").unwrap();
+    server.make_known(&server.path("known"), &server.host());
+    let notes = notes.canonicalize().unwrap();
+    let mut process = desk.start(&[&format!("ssh://web1{}", notes.display())]);
+    process.expect("[Session 1 @ web1]");
+    process.expect("1 one");
+    process.expect("Opened notes.txt in a new Session on web1");
+    (notes, process)
+}
+
+/// Quit without the server, and keep the edits.
+#[track_caller]
+fn keep(mut process: PtyChild) {
+    process.send(b"\x11");
+    process.expect("web1 is not connected, so this file cannot be saved now.");
+    process.expect(">Keep Edits<");
+    process.send(b"\r");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// Check C17 of quitting: edits that could not be saved come back after the next
+/// start, and are saved. When the file has changed meanwhile, only Overwrite puts
+/// them there.
+#[test]
+fn ssh_kept_edits_come_back() {
+    let Some(server) = Server::plain() else {
+        return;
+    };
+    let desk = Desk::real(&server);
+    let (notes, mut process) = notes_of(&server, &desk);
+    server.go();
+    process.expect("Connection to web1 lost: ");
+    process.send(b"mine ");
+    process.expect("1 mine one");
+    keep(process);
+    desk.wait_for_ssh();
+    server.come_back();
+
+    let mut process = desk.reconnect();
+    process.expect("1 mine one");
+    process.expect("Restored your kept edits to notes.txt");
+    process.send(b"\x13");
+    process.expect("Saved notes.txt to web1");
+    assert_eq!(fs::read(&notes).unwrap(), b"mine one\n");
+    server.go();
+    process.expect("Connection to web1 lost: ");
+    process.send(b"more ");
+    process.expect("more ");
+    keep(process);
+    desk.wait_for_ssh();
+    server.come_back();
+    fs::write(&notes, "theirs\n").unwrap();
+
+    let mut process = desk.reconnect();
+    process.expect("1 more mine one");
+    process.expect("The file changed on web1 meanwhile, Save");
+    process.send(b"\x13");
+    process.expect("notes.txt changed on web1 while your edits were kept.");
+    process.expect("On web1 now: 7 bytes, changed 20");
+    process.expect(">Keep Editing<");
+    process.send(b"\r");
+    process.expect_absent("On web1 now");
+    assert_eq!(fs::read(&notes).unwrap(), b"theirs\n");
+    process.send(b"\x13");
+    process.expect(">Keep Editing<");
+    process.send(b"\x1b[Z");
+    process.expect(">Overwrite<");
+    assert_eq!(fs::read(&notes).unwrap(), b"theirs\n");
+    process.send(b"\r");
+    process.expect("Saved notes.txt to web1 over the changed file");
+    assert_eq!(fs::read(&notes).unwrap(), b"more mine one\n");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+    server.wait_until_idle();
+    desk.wait_for_ssh();
+}
+
+/// How a connection stands when ede ends, and what the user has done.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Standing {
+    Clean,
+    Unsaved,
+    GoneAndUnsaved,
+    SaveWaits,
+    NotConnected,
+}
+
+/// Check C13 of quitting: ede ends in every state of a connection, as usual or
+/// killed. No `ssh` is left, the file on the server is whole, the next start
+/// connects nothing and removes the working files, and what was kept is there.
+#[test]
+fn ssh_ede_ends_in_every_state() {
+    let Some(server) = Server::plain() else {
+        return;
+    };
+    let desk = Desk::real(&server);
+    let (notes, mut process) = notes_of(&server, &desk);
+    let stored = || {
+        let objects = fs::read_dir(desk.path("state/objects"));
+        objects.map_or(0, Iterator::count)
+    };
+    let mut has_kept = false;
+    let states = [
+        Standing::Clean,
+        Standing::Unsaved,
+        Standing::GoneAndUnsaved,
+        Standing::SaveWaits,
+        Standing::NotConnected,
+    ];
+    for state in states {
+        for is_killed in [true, false] {
+            let what = format!("{state:?}, killed: {is_killed}");
+            eprintln!("{what}");
+            let before = fs::read_to_string(&notes).unwrap();
+            let is_edited = !matches!(state, Standing::Clean | Standing::NotConnected);
+            if matches!(state, Standing::GoneAndUnsaved | Standing::SaveWaits) {
+                server.go();
+                process.expect("Connection to web1 lost: ");
+            }
+            if is_edited {
+                process.send(b"new ");
+                process.expect("new ");
+            }
+            if state == Standing::SaveWaits {
+                process.send(b"\x13");
+                process.expect("Save of notes.txt waits for web1");
+            }
+            let mut expected = before.clone();
+            if is_killed {
+                kill(process.editor_pid(), Signal::SIGKILL).unwrap();
+                let _ = process.wait();
+            } else {
+                match state {
+                    Standing::Clean | Standing::NotConnected => process.send(b"\x11"),
+                    Standing::Unsaved => {
+                        process.send(b"\x11");
+                        process.expect("Save your changes before continuing?");
+                        process.click_label("[Save]", 1);
+                        expected = format!("new {before}");
+                    }
+                    Standing::GoneAndUnsaved | Standing::SaveWaits => {
+                        process.send(b"\x11");
+                        process.expect(">Keep Edits<");
+                        process.send(b"\r");
+                        has_kept = true;
+                    }
+                }
+                assert!(process.wait().success(), "{what}");
+                process.assert_restored();
+            }
+            desk.wait_for_ssh();
+            server.come_back();
+            server.wait_until_idle();
+            assert_eq!(fs::read_to_string(&notes).unwrap(), expected, "{what}");
+            assert_eq!(stored(), if has_kept { 2 } else { 0 }, "{what}");
+
+            // The next start waits for the user, whatever the server does.
+            let logins = server.logins();
+            process = desk.start(&[]);
+            process.expect("New Scratch");
+            process.click_label_until("[default]", "[Back]");
+            process.expect("not connected");
+            if has_kept {
+                process.expect("1 kept edit");
+            }
+            let instances = super::instance_folders(&desk.path("state"));
+            assert_eq!(instances.len(), 1, "{what}: {instances:?}");
+            assert_eq!(server.logins(), logins, "{what}");
+            let is_next_connected = !matches!(
+                (state, is_killed),
+                (Standing::SaveWaits, false) | (Standing::NotConnected, _)
+            );
+            if !is_next_connected {
+                process.send(b"\x1b");
+                process.expect_absent("[Back]");
+                continue;
+            }
+            connect(&mut process);
+            if has_kept {
+                process.expect("Restored your kept edits to notes.txt");
+                process.send(b"\x13");
+                process.expect("Saved notes.txt to web1");
+                has_kept = false;
+            } else {
+                process.expect("one");
+                process.expect_ready();
+            }
+        }
+    }
+    process.send(b"\x11");
+    assert!(process.wait().success());
+}
+
+/// Check C16 of quitting: the profile has the kept text, and nothing has the
+/// password that ede remembered until it closed.
+#[test]
+fn ssh_kept_edits_come_without_a_password() {
+    let Some(server) = Server::plain() else {
+        return;
+    };
+    let desk = Desk::real(&server);
+    // The server takes the key. The question comes from this script.
+    let real = fs::read_to_string(desk.path("bin/ssh")).unwrap();
+    let script = real.replacen(
+        "exec ",
+        &format!(
+            "is_login=yes\nfor argument; do case $argument in -G|-V) is_login=;; esac; done\n\
+             case $* in *' sh') is_login=;; esac\n\
+             [ -z \"$is_login\" ] || \"$SSH_ASKPASS\" \"{}@127.0.0.1's password: \" \
+             >>'{}' || exit 255\nexec ",
+            user(),
+            server.path("answers").display(),
+        ),
+        1,
+    );
+    make_program(&desk.path("bin/ssh"), &script);
+    let notes = server.path("notes.txt");
+    fs::write(&notes, "one\n").unwrap();
+    server.make_known(&server.path("known"), &server.host());
+    let notes = notes.canonicalize().unwrap();
+    let mut process = desk.start(&[&format!("ssh://web1{}", notes.display())]);
+    process.expect("SSH: web1 · Password");
+    process.send(TYPED.as_bytes());
+    process.expect(&"*".repeat(TYPED.len()));
+    process.send(b"\r");
+    process.expect("1 one");
+    process.expect("Opened notes.txt in a new Session on web1");
+    server.go();
+    process.expect("Connection to web1 lost: ");
+    process.send(b"mine ");
+    process.expect("1 mine one");
+    server.come_back();
+    // It is given again from memory.
+    process.expect("Reconnected to web1 after ");
+    server.go();
+    process.expect("Connection to web1 lost: ");
+    process.send(b"all ");
+    process.expect("1 mine all one");
+    let answers = fs::read_to_string(server.path("answers")).unwrap();
+    assert!(answers.matches(TYPED).count() >= 2, "{answers}");
+    keep(process);
+    let mut found = Vec::new();
+    holds_password(desk.root.path(), &mut found);
+    assert_eq!(found, Vec::<PathBuf>::new());
+    let texts = fs::read_dir(desk.path("state/objects")).unwrap();
+    let mut texts: Vec<_> = texts
+        .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    texts.sort();
+    assert_eq!(texts, ["mine all one\n", "one\n"]);
+}

@@ -5,7 +5,8 @@ use crate::{
     document::{Cancellation, JobId},
     editor::{
         Action, After, COPIED_INTERNALLY, CUT_INTERNALLY, ClickSelection, Event, HiddenTab,
-        LineEndingStatus, NamedConflict, PointerGesture, SaveResult, Screen, TabId, TabSummary,
+        LineEndingStatus, NamedConflict, PointerGesture, SaveResult, Screen, ShortWarning, TabId,
+        TabSummary,
         shared::{NEEDS_SESSION, PlacementRequest},
     },
     input::{CLICK_INTERVAL, Input, QUICK_CLICK},
@@ -31,6 +32,7 @@ pub(crate) mod closing;
 mod dialogs;
 pub(crate) mod folder;
 pub(crate) mod groups;
+pub(crate) mod kept;
 mod line_numbers;
 pub(crate) mod menu;
 mod notice;
@@ -39,6 +41,7 @@ pub(crate) mod question;
 pub(crate) mod recovery;
 pub(crate) mod search;
 mod servers;
+pub(crate) use servers::Absence;
 pub(crate) mod sessions;
 pub(crate) mod settings_ui;
 pub(crate) mod tab_menu;
@@ -307,7 +310,12 @@ pub(crate) enum Modal {
     Details(String, Option<TabId>),
     SearchDetails(crate::editor::search::Summary),
     SaveError(String),
-    SaveConflict(NamedConflict, String),
+    /// A save that would have replaced a file which is not the one that the tab
+    /// was read from, and what to say about it. When **Overwrite** is offered,
+    /// also what to say where the whole of that has no room.
+    SaveConflict(NamedConflict, String, Option<ShortWarning>),
+    /// Whether to discard the kept edits of a tab that is to close.
+    DiscardKept(Box<kept::Dialog>),
     ScratchConflict(NamedConflict, String),
     PersistenceError(String),
     Recovery(Box<recovery::Dialog>),
@@ -569,6 +577,10 @@ pub(crate) struct AppState {
     /// focus when its group's first tab is shown.
     chip_used: Option<crate::recovery::Id>,
     guarded_path: Option<After>,
+    /// Why the edits that the question at Quit is about could not be kept.
+    pub(crate) keep_failed: Option<String>,
+    /// The question that the choice of a file on screen goes back to.
+    kept_question: Option<Box<kept::Dialog>>,
     discarding: bool,
     guard_after: Option<After>,
     save_dialog: Option<u64>,
@@ -674,6 +686,8 @@ impl AppState {
             switching: None,
             chip_used: None,
             guarded_path: None,
+            keep_failed: None,
+            kept_question: None,
             discarding: false,
             guard_after: None,
             save_dialog: None,
@@ -769,6 +783,8 @@ impl AppState {
         } else {
             summary.and_then(|tab| tab.parked_cursor)
         };
+        // A page is in the place of the text.
+        let summary = summary.filter(|_| !active || self.screen.unconnected.is_none());
         let counts = summary.and_then(|tab| tab.counts);
         let document_ready = if active {
             self.screen.document.is_some()
@@ -1267,7 +1283,7 @@ impl AppState {
     }
     /// Consume asynchronous guard/save events without allowing a stale save to close work.
     pub fn event(&mut self, event: Event) -> Option<Intent> {
-        if matches!(&event, Event::StreamGuard(sequence,..)|Event::Guard(sequence,..)|Event::QuitTabs(sequence,..)|Event::Proceed(sequence,..)|Event::CloseSkipped(sequence,..)|Event::Uncertain(sequence,..)|Event::QuitReady(sequence) if self.guard_request!=Some(*sequence))
+        if matches!(&event, Event::StreamGuard(sequence,..)|Event::Guard(sequence,..)|Event::KeptGuard(sequence,..)|Event::NotKept(sequence,..)|Event::QuitTabs(sequence,..)|Event::Proceed(sequence,..)|Event::CloseSkipped(sequence,..)|Event::Uncertain(sequence,..)|Event::QuitReady(sequence) if self.guard_request!=Some(*sequence))
         {
             return None;
         }
@@ -1443,12 +1459,20 @@ impl AppState {
                 self.guard_busy = false;
                 self.discarding = false;
                 self.guard_after = Some(after);
+                self.keep_failed = None;
                 self.help = false;
                 self.modal = Some(Modal::Confirm(after, None));
-                self.focus = Some(Control::ConfirmCancel);
+                self.focus = Some(if self.may_keep(after) {
+                    Control::KeepEdits
+                } else {
+                    Control::ConfirmCancel
+                });
                 self.capture = None;
                 self.dirty = true;
             }
+            Event::NotKept(_, after, reason) => self.show_not_kept(after, reason),
+            Event::KeptGuard(_, after) => self.ask_about_kept(after),
+            Event::KeptCopied(tab, text) => self.kept_copied(tab, text),
             Event::Guard(_, after, false) | Event::Proceed(_, after) => return self.proceed(after),
             Event::CloseSkipped(_, tab) => return self.advance_tab_close(tab, false),
             Event::Uncertain(_, after, job) => {
@@ -1494,7 +1518,10 @@ impl AppState {
                 }
                 if matches!(
                     result,
-                    SaveResult::Failed | SaveResult::Conflict(_) | SaveResult::Uncertain
+                    SaveResult::Failed
+                        | SaveResult::Conflict(_)
+                        | SaveResult::ChangedMeanwhile(..)
+                        | SaveResult::Uncertain
                 ) && !(self.discarding && guarded && result == SaveResult::Uncertain)
                     && (guarded || (self.guard_request.is_none() && self.modal.is_none()))
                 {
@@ -1505,7 +1532,12 @@ impl AppState {
                     self.help = false;
                     (self.modal, self.focus) = match result {
                         SaveResult::Conflict(conflict) => (
-                            Some(Modal::SaveConflict(conflict, message)),
+                            Some(Modal::SaveConflict(conflict, message, None)),
+                            Some(Control::KeepEditing),
+                        ),
+                        // Never on Overwrite: the user has not read it yet.
+                        SaveResult::ChangedMeanwhile(conflict, warning) => (
+                            Some(self.changed_meanwhile(conflict, &warning)),
                             Some(Control::KeepEditing),
                         ),
                         _ => (Some(Modal::SaveError(message)), Some(Control::PathCancel)),
@@ -1750,6 +1782,8 @@ impl AppState {
     }
     fn abort_guard(&mut self) {
         self.stream_confirmation = None;
+        self.keep_failed = None;
+        self.kept_question = None;
         self.guard_request = None;
         self.guarded_path = None;
         self.save_dialog = None;
@@ -2327,7 +2361,9 @@ impl AppState {
                 {
                     return self.command(Command::Activate, layout);
                 }
-                if text == " " && matches!(self.modal, Some(Modal::FolderOptions)) {
+                let presses = matches!(self.modal, Some(Modal::FolderOptions))
+                    || self.focus == Some(Control::Overwrite) && layout.overlay.is_some();
+                if text == " " && presses {
                     return self.command(Command::Activate, layout);
                 }
                 if self.search_field_focused() {
@@ -2744,9 +2780,10 @@ impl AppState {
         {
             let target = match (&self.modal, command) {
                 (Some(Modal::Confirm(..)), Command::DialogSave) => Control::ConfirmSave,
-                (Some(Modal::Confirm(..) | Modal::DiscardRecovery(..)), Command::DialogDiscard) => {
-                    Control::ConfirmDiscard
-                }
+                (
+                    Some(Modal::Confirm(..) | Modal::DiscardRecovery(..) | Modal::DiscardKept(_)),
+                    Command::DialogDiscard,
+                ) => Control::ConfirmDiscard,
                 (Some(Modal::PersistenceError(_)), Command::DialogRetry) => {
                     Control::RecoveryErrorRetry
                 }
@@ -2813,10 +2850,13 @@ impl AppState {
                 }
                 return self.cancel_working_close();
             }
+            if self.back_to_kept_question() {
+                return Some(Intent::CancelPicker);
+            }
             if self.return_to_parent() {
                 return None;
             }
-            if let Some(Modal::SaveConflict(conflict, _) | Modal::ScratchConflict(conflict, _)) =
+            if let Some(Modal::SaveConflict(conflict, ..) | Modal::ScratchConflict(conflict, _)) =
                 self.modal
             {
                 self.modal = None;
@@ -3001,6 +3041,15 @@ impl AppState {
                 && layout.area.height >= 8
             {
                 match self.focus {
+                    Some(Control::KeepEdits) if self.may_keep(after) => {
+                        if self.guard_busy {
+                            return None;
+                        }
+                        self.guard_busy = true;
+                        self.keep_failed = None;
+                        self.dirty = true;
+                        return Some(Intent::Editor(Action::KeepEdits(after)));
+                    }
                     Some(Control::ConfirmSave) if self.stream_confirmation.is_none() => {
                         if self.guard_busy {
                             return None;
@@ -3057,7 +3106,10 @@ impl AppState {
             }
             return None;
         }
-        if let Some(Modal::SaveConflict(conflict, _) | Modal::ScratchConflict(conflict, _)) =
+        if matches!(self.modal, Some(Modal::DiscardKept(_))) {
+            return self.kept_command(command, layout);
+        }
+        if let Some(Modal::SaveConflict(conflict, ..) | Modal::ScratchConflict(conflict, _)) =
             self.modal
         {
             match command {
@@ -3074,6 +3126,7 @@ impl AppState {
                     }
                     let action = match self.focus {
                         Some(Control::OpenSavedVersion) => Action::OpenSavedVersion(conflict),
+                        Some(Control::Overwrite) => Action::Overwrite(conflict),
                         Some(Control::KeepSeparateScratch) => Action::KeepSeparateScratch(conflict),
                         Some(Control::DiscardScratchEdits) => Action::DiscardScratchEdits(conflict),
                         _ => Action::FocusConflictTab(conflict.tab),
@@ -3304,11 +3357,15 @@ impl AppState {
         }
         match command {
             Command::Newline
-                if self.screen.unconnected.is_some()
-                    && self.switching.is_none()
-                    && self.focus == Some(Control::Content) =>
+                if self.switching.is_none()
+                    && self.focus == Some(Control::Content)
+                    && let Some(page) = &self.screen.unconnected =>
             {
-                Some(Intent::Editor(Action::Connect(self.screen.tab?)))
+                Some(Intent::Editor(Action::Reconnect(page.session)))
+            }
+            _ if self.is_held_up(command) => {
+                self.say_held_up();
+                None
             }
             Command::Settings => {
                 self.open_settings();
@@ -3486,7 +3543,10 @@ impl AppState {
                 self.message(NOT_ON_SERVER);
                 None
             }
-            Command::SaveCopy if self.ready() && self.screen.tab.is_some() => {
+            Command::SaveCopy
+                if (self.ready() || self.waits() && self.switching.is_none())
+                    && self.screen.tab.is_some() =>
+            {
                 self.open_picker(picker::Mode::Copy, self.screen.tab, None)
             }
             Command::SaveAs if self.ready() && self.screen.tab.is_some() => {
@@ -4999,6 +5059,8 @@ pub(crate) mod tests {
             folder: None,
             folder_error: None,
             server: None,
+            waits: false,
+            kept: 0,
             panel: None,
         });
         let toggles = |intent: Option<Intent>| {

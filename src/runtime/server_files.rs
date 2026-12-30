@@ -7,7 +7,7 @@ use crate::{
     command::Command,
     ssh::{connections::Connections, files::tests::Remote},
     stream::Startup,
-    test_support::deadline,
+    test_support::{FailsAt, deadline},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use nix::{
@@ -127,6 +127,8 @@ impl Host for Window {
 struct Desk {
     remote: Remote,
     root: tempfile::TempDir,
+    /// What goes wrong with ede's profile.
+    faults: Arc<FailsAt>,
 }
 
 impl Desk {
@@ -149,6 +151,7 @@ impl Desk {
             // The path of a Mac's own folder for this is longer than the field
             // that shows it.
             root: tempfile::tempdir_in("/tmp").unwrap(),
+            faults: Arc::default(),
         };
         for folder in ["config", "here"] {
             fs::create_dir(desk.root.path().join(folder)).unwrap();
@@ -211,6 +214,7 @@ impl Desk {
         let mut startup = Startup::default();
         let urls = change(&mut startup);
         let root = self.root.path().to_owned();
+        let faults = self.faults.clone();
         let ssh = self.remote.ssh.clone();
         let connections = Connections::new(ssh.clone());
         let seen = connections.clone();
@@ -222,6 +226,7 @@ impl Desk {
             let recovery = crate::recovery::Options {
                 root: root.join("state"),
                 reserve_bytes: 0,
+                faults: Some(faults),
                 ..Default::default()
             };
             let folder = WorkingFolder::default();
@@ -332,6 +337,10 @@ impl Program {
                 .collect::<String>()
         });
         inside.map(|line| self.words(line.trim_end())).collect()
+    }
+
+    fn dialog_or_none(&self) -> Option<Vec<String>> {
+        self.has_dialog().then(|| self.dialog())
     }
 
     fn words(&self, line: &str) -> String {
@@ -491,6 +500,8 @@ impl Program {
 mod dropped;
 mod folders;
 mod following;
+mod kept;
+mod reopened;
 mod search;
 
 /// C18: step 1, as it is drawn, and what the keys do in it.
@@ -1374,38 +1385,6 @@ fn a_folder_of_a_server_in_pages() {
     assert_eq!(fs::read(folder.join(strange)).unwrap(), b"very strange\n");
 }
 
-/// Until stage 11: a session on a server that comes back is not connected.
-/// Enter in one of its tabs connects it.
-#[test]
-fn a_tab_that_is_not_connected() {
-    let Some(desk) = Desk::new() else { return };
-    desk.remote.write("notes.txt", b"one\n");
-    let mut ede = desk.start();
-    open(&mut ede, &desk, "notes.txt");
-    drop(ede);
-    let mut ede = desk.start();
-    let note = "Not connected to web1. Press Enter to connect.";
-    assert!(!ede.screen().contains("web1"));
-    ede.command(Command::Sessions);
-    ede.sees("Session 1 @ web1");
-    ede.press(KeyCode::Down);
-    ede.press(KeyCode::Enter);
-    ede.sees(note);
-    ede.write("text");
-    ede.sees(note);
-    ede.press(KeyCode::Enter);
-    ede.sees("1 one");
-    ede.has_loaded();
-    assert!(!ede.screen().contains(note));
-    ede.write("more ");
-    ede.command(Command::Save);
-    ede.sees("Saved notes.txt to web1");
-    assert_eq!(
-        fs::read(desk.remote.path("notes.txt")).unwrap(),
-        b"more one\n"
-    );
-}
-
 /// The key of the server had changed and the user's options allow that: the
 /// Sessions pane says so.
 #[test]
@@ -1525,14 +1504,18 @@ fn a_session_whose_target_is_gone() {
     ede.sees("Session 1 @ web1");
     ede.press(KeyCode::Down);
     ede.press(KeyCode::Enter);
-    ede.sees("Not connected to web1. Press Enter to connect.");
+    ede.sees("Not connected to web1.");
     ede.press(KeyCode::Enter);
-    // The whole text is in the place of the file's.
+    // The whole text is under the button.
     ede.sees("to connect, or close this Session.");
-    let lines = ede.lines();
-    assert!(lines[2].starts_with("Not connected to web1. Press Enter to connect."));
     let expected = "web1 is no longer a target in Settings > SSH. Add it again to connect, or";
-    assert!(lines[4].starts_with(expected), "{}", ede.screen());
+    let lines = ede.lines();
+    let at = lines.iter().position(|line| line.contains("[Reconnect]"));
+    assert!(
+        lines[at.unwrap() + 2].contains(expected),
+        "{}",
+        ede.screen()
+    );
     // Open Remote says the same, and another server can be picked.
     ede.command(Command::OpenUrl);
     ede.sees("[Change]");

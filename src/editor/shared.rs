@@ -7,8 +7,8 @@ use crate::recovery::{
         Binding, FolderPanel, Placement, SavedView as BoundView, Session, StreamSource,
         Tab as CatalogTab, TabKind, folder,
         registry::{
-            CatalogView, Change, CloseBatch, FileBatch, NewTab, TabAuthority, TabChange, ViewBatch,
-            Work,
+            CatalogView, Change, CloseBatch, FileBatch, KeptId, NewTab, TabAuthority, TabChange,
+            ViewBatch, Work,
         },
     },
     profile::{
@@ -68,6 +68,10 @@ pub(crate) struct SessionRow {
     pub(crate) folder_error: Option<String>,
     /// The server of a session on one. The label ends with it.
     pub(crate) server: Option<Server>,
+    /// Whether that waits for the user to connect it in this window.
+    pub(crate) waits: bool,
+    /// How many of its tabs have edits that were kept when ede was quit.
+    pub(crate) kept: usize,
     /// A folder session's saved side panel state, as of the last snapshot.
     pub(crate) panel: Option<FolderPanel>,
 }
@@ -117,7 +121,15 @@ impl AttachedTab {
     #[cfg(test)]
     pub(super) fn heap_bytes(&self) -> usize {
         match &self.row.kind {
-            TabKind::Named { path, diagnostic } => path.capacity() + diagnostic.capacity(),
+            TabKind::Named {
+                path,
+                diagnostic,
+                kept,
+            } => {
+                let kept = kept.as_ref();
+                let kept = kept.map_or(0, |kept| size_of_val(&**kept) + kept.noted.heap_bytes());
+                path.capacity() + diagnostic.capacity() + kept
+            }
             _ => 0,
         }
     }
@@ -125,6 +137,11 @@ impl AttachedTab {
     /// The catalog row as this window last saw it.
     pub(super) fn row(&self) -> &CatalogTab {
         &self.row
+    }
+
+    /// Whether the row has edits that were kept when ede was quit.
+    pub(super) fn is_kept(&self) -> bool {
+        self.row.kind.kept().is_some()
     }
 
     pub(super) fn is_scratch(&self) -> bool {
@@ -185,6 +202,10 @@ pub(super) enum NewMembership {
 /// that ede saves without a word, like where the carets are.
 const NOT_KEPT: &str = "The disk did not keep the last change to tabs or sessions";
 
+/// The sessions that are on servers, and the generation of the catalog that says
+/// so.
+type OnServers = (Vec<(Id, Server)>, Option<u64>);
+
 /// One background refresh of the catalog.
 struct Observation {
     /// The viewed session when the catalog changed since the last observation.
@@ -192,10 +213,9 @@ struct Observation {
     /// Parked sessions that no longer exist, and the current rows of their
     /// local tabs. Only checked when the catalog changed.
     departed: (Vec<Id>, Vec<CatalogTab>),
-    /// The servers that sessions are on, and the generation of the catalog that
-    /// says so. Only read when that is another one than the last time, and
-    /// this window uses a server.
-    servers: Option<(Vec<Server>, Option<u64>)>,
+    /// Only read when the catalog is another one than the last time, and this
+    /// window uses a server.
+    servers: Option<OnServers>,
 }
 
 /// The startup refusal for a recovery profile. It names the root, since
@@ -374,7 +394,23 @@ impl Coordinator {
     }
 
     pub(super) fn session_row(&self) -> Option<SessionRow> {
-        self.shared.as_ref()?.selected.as_ref().map(session_row)
+        let session = self.shared.as_ref()?.selected.as_ref()?;
+        Some(SessionRow {
+            waits: self.waits(session),
+            ..session_row(session)
+        })
+    }
+
+    /// Whether this session is on a server and nobody has connected it in this
+    /// window.
+    fn waits(&self, session: &Session) -> bool {
+        session.server.is_some() && !self.servers.has_joined(session.id)
+    }
+
+    /// List the sessions again if the pane with them is open.
+    pub(super) fn list_sessions_again(&mut self) -> Result<(), Error> {
+        let page = self.shared.as_ref().and_then(|shared| shared.sessions_page);
+        page.map_or(Ok(()), |after| self.list_sessions(after))
     }
 
     /// Attach the window's first session. An explicit launch (files, stdin,
@@ -420,16 +456,26 @@ impl Coordinator {
             return Ok(());
         };
         let scope = shared.selected.as_ref().map(|s| s.id);
-        let (page, session) = shared.profile.call(move |registry| {
+        let (page, session, kept) = shared.profile.call(move |registry| {
             let session = registry.snapshot(scope, None)?.map(|v| v.session);
-            Ok((registry.page(after)?, session))
+            let page = registry.page(after)?;
+            let ids: Vec<_> = page.iter().map(|session| session.id).collect();
+            let kept = registry.kept_in(&ids)?;
+            Ok((page, session, kept))
         })?;
         shared.selected = session;
         let next = (page.len() == crate::recovery::PAGE_ENTRIES)
             .then(|| page.last().expect("full page").cursor());
-        let rows: Arc<_> = page.iter().map(listed_row).collect();
         shared.sessions_page = Some(after);
         shared.due = Instant::now();
+        let rows = page.iter().zip(kept);
+        let rows: Arc<_> = rows
+            .map(|(session, kept)| SessionRow {
+                waits: self.waits(session),
+                kept,
+                ..listed_row(session)
+            })
+            .collect();
         self.event(Event::Sessions(rows, next));
         Ok(())
     }
@@ -504,9 +550,14 @@ impl Coordinator {
     ) -> Result<(), Error> {
         self.cancel.check()?;
         let shared = self.shared.as_ref().ok_or(Error::InvalidRange)?;
+        let is_on_server = server.is_some();
         let id = shared
             .profile
             .call(move |registry| create_session(registry, name, folder, server))?;
+        if is_on_server {
+            // The user has asked for something on that server.
+            self.servers.join(id);
+        }
         let result = self.attach_retrying(Some(id));
         if result.is_err() {
             self.discard_created(id);
@@ -675,8 +726,8 @@ impl Coordinator {
         }
         self.reconcile_shared(view, &staged)?;
         if previous != Some(id) {
-            if let Some(server) = &server {
-                self.servers.try_again(server, Cause::Session);
+            if let Some(server) = server.filter(|_| self.servers.has_joined(id)) {
+                self.servers.try_again(&server, Cause::Session);
             }
             // A focus tab is shown even when its group was saved as collapsed.
             let mut tabs = self.tabs.iter().filter(|tab| tab.scope == Some(id));
@@ -1300,9 +1351,11 @@ impl Coordinator {
         &mut self,
         id: TabId,
         authority: LoadAuthority,
+        kept: Option<KeptId>,
         completion: document::Completion,
     ) -> Result<(), Error> {
         let document = completion.document;
+        let mut outcome = None;
         let Some(tab) = self.tabs.with_id(id).and_then(|tab| tab.shared.as_ref()) else {
             self.service.close(document);
             return Ok(());
@@ -1314,12 +1367,19 @@ impl Coordinator {
         let saved = tab.row.view;
         let changed_since = tab.pending_load;
         let old = self.state(id).and_then(|state| state.screen.document);
-        let prepared = completion.result.and_then(|response| {
-            if matches!(response, Response::Ready { document: ready, .. } if ready == document) {
+        let prepared = completion.result.and_then(|response| match response {
+            Response::Ready {
+                document: ready, ..
+            } if ready == document => self.read_info(document),
+            Response::Restored {
+                document: ready,
+                outcome: restored,
+                ..
+            } if ready == document => {
+                outcome = Some(restored);
                 self.read_info(document)
-            } else {
-                Err(Error::CorruptStorage)
             }
+            _ => Err(Error::CorruptStorage),
         });
         let info = match prepared {
             Ok(info) => info,
@@ -1430,9 +1490,12 @@ impl Coordinator {
         for tab in self.tabs.iter_mut() {
             tab.startup = false;
         }
+        if let Some(outcome) = &outcome {
+            self.kept_came_back(id, kept, outcome);
+        }
         let state = self.state_mut(id).ok_or(Error::Closed)?;
         match state.loaded_message.take() {
-            Some(message) => state.screen.message = message,
+            Some(message) => state.screen.report_news(message),
             None if old.is_some() => state.screen.report_routine("Refreshed from session"),
             None => state.screen.message = READY.into(),
         }
@@ -1600,6 +1663,13 @@ impl Coordinator {
         let entry = self.tabs.with_id_mut(id).ok_or(Error::Closed)?;
         let current = entry.shared.as_mut().ok_or(Error::Closed)?;
         current.adopt_placement(&row);
+        // Another window has kept edits there, or has ended them. The text here
+        // stays what it is.
+        if let (TabKind::Named { kept: old, .. }, TabKind::Named { kept: new, .. }) =
+            (&mut current.row.kind, &row.kind)
+        {
+            old.clone_from(new);
+        }
         // Another window renamed this tab's file or a folder containing it:
         // the row keeps its membership and only its path changes. Follow it
         // in place, keeping unsaved edits, even while this window has a claim.
@@ -1757,11 +1827,7 @@ impl Coordinator {
                             }
                             result => result?,
                         }
-                        if let Some(after) =
-                            self.shared.as_ref().and_then(|shared| shared.sessions_page)
-                        {
-                            self.list_sessions(after)?;
-                        }
+                        self.list_sessions_again()?;
                         changed = true;
                     }
                 }
@@ -2051,6 +2117,8 @@ fn session_row(session: &Session) -> SessionRow {
         folder: session.folder.as_ref().map(|folder| folder.root.clone()),
         folder_error: None,
         server: session.server.clone(),
+        waits: false,
+        kept: 0,
         panel: session.folder.as_ref().map(|folder| folder.panel.clone()),
     }
 }

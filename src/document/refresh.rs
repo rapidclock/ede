@@ -290,6 +290,7 @@ impl RefreshTask {
                 baseline: self.baseline.clone(),
                 kept: self.kept.clone(),
                 attention: false,
+                mark: None,
                 history,
                 id: self.before.document(),
                 revision: self.before.revision(),
@@ -478,7 +479,8 @@ impl PreparedRefresh {
 impl Document {
     /// Capture a clean named state and immutable branch descriptors without copying.
     pub fn prepare_refresh(&self) -> Result<RefreshTask, Error> {
-        if self.is_dirty() {
+        // The user decides what becomes of a marked one, edited or not.
+        if self.is_dirty() || self.is_marked() {
             return Err(Error::SaveConflict);
         }
         let baseline = self.baseline.clone().ok_or(Error::SaveConflict)?;
@@ -512,6 +514,7 @@ impl Document {
             history_begin: self.history.begin,
             compaction_pending: false,
             file_observation: self.file_observation(),
+            changed_meanwhile: self.is_marked(),
         };
         Ok(RefreshTask {
             before,
@@ -550,6 +553,7 @@ impl Document {
             || prepared.before.revision() != self.revision()
             || !prepared.before.is_of(&self.store)
             || (prepared.baseline.is_some() && self.is_dirty())
+            || self.is_marked()
             || self.baseline != prepared.baseline
         {
             return Err(Error::StaleRevision);
@@ -591,6 +595,7 @@ impl Document {
             history_begin: self.history.begin,
             compaction_pending: self.requires_compaction()?,
             file_observation: self.file_observation(),
+            changed_meanwhile: self.is_marked(),
         })
     }
 

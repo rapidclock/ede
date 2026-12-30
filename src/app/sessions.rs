@@ -401,8 +401,7 @@ impl AppState {
                     Control::SessionReconnect(id) => {
                         dialog.highlight = dialog.rows.iter().position(|row| row.id == id)?;
                         self.dirty = true;
-                        let server = dialog.rows[dialog.highlight].server.clone()?;
-                        return Some(Intent::Editor(Action::Reconnect(server)));
+                        return Some(Intent::Editor(Action::Reconnect(id)));
                     }
                     Control::SessionList | Control::SessionSwitch | Control::MoveHere => {
                         return self.select_session(row?.id);
@@ -468,6 +467,8 @@ mod tests {
             folder: None,
             folder_error: None,
             server: None,
+            waits: false,
+            kept: 0,
             panel: None,
         }
     }
@@ -808,6 +809,8 @@ mod tests {
             folder: None,
             folder_error: None,
             server: None,
+            waits: false,
+            kept: 0,
             panel: None,
         };
         let mut app = AppState::new();
@@ -1297,6 +1300,7 @@ mod tests {
             closing: Some(Box::new(super::super::closing::Dialog {
                 session: Id::fresh().unwrap(),
                 label: "Work".into(),
+                server: None,
                 summary: None,
                 stage: super::super::closing::Stage::Working,
                 note: None,

@@ -14,7 +14,7 @@ back when the Session is reconnected. When the file changed on the server
 meanwhile, ede says so, and Save asks before it replaces anything: its
 dialog has the choices of a save conflict and a fourth one, **Overwrite**.
 
-This replaces the "Until stage 11" texts of stages 07 and 08.
+Stages 07 and 08 had texts of their own for this until now.
 
 ## After reopening
 
@@ -116,15 +116,16 @@ on. If the connection drops during that save, the question below follows.
 
 ```text
 ┌ Unsaved changes ─────────────────────────────────────────────────────┐
-│Quit — web1:/etc/nginx/nginx.conf                                     │
+│Quit — /etc/nginx/nginx.conf on web1                                  │
 │web1 is not connected, so this file cannot be saved now. Keep Edits   │
 │stores your text on this computer until you reconnect the Session.    │
 │ >Keep Edits<  [Discard]  [Cancel]                                    │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Keep Edits** has the focus. **Discard** drops the edits (and a waiting
-  save). **Cancel** stops quitting, as today.
+- **Keep Edits** has the focus, and takes the place of a save that waits.
+  **Discard** drops the edits (and a waiting save). **Cancel** stops
+  quitting, as today.
 - Closing a single Tab or a Session in that situation asks as stage 08
   says; keeping is offered only at Quit.
 
@@ -174,9 +175,10 @@ shown:
 
 - Until then the Tab's name carries the unsaved mark in the strip and the
   Tabs pane, also while the Session is not connected.
-- When the stored files do not pass their check (length and CRC-32), the
-  Tab opens from the server and the status reads `The kept edits to NAME
-  could not be read and were left in the profile`. Nothing is deleted.
+- When the stored files do not pass their check (length and CRC-32) or one
+  is missing, the Tab opens from the server and the status reads `The kept
+  edits to NAME could not be read and were left in the profile`. Nothing is
+  deleted, until the user discards them or keeps newer edits to the file.
 
 **How kept edits end.** The row stops pointing to them, and the store
 removes them, when:
@@ -185,7 +187,8 @@ removes them, when:
   As, **by an Instance that had restored them into the Tab**. A save by
   another Instance, which had
   the Tab loaded without them, writes that Instance's text and leaves
-  the kept edits kept;
+  the kept edits kept. So does a save of an older text than the kept one,
+  such as a save that was cut off and turns out to have arrived;
 - step 2 finds the server's file equal to the kept text;
 - the user discards: closing the Tab asks `This Tab has kept edits that
   are not on web1. Discard them?` with `[Save Copy to This Computer…]
@@ -223,9 +226,10 @@ meanwhile* gets this choice. Every other conflict of a server Tab (stages
 **The mark** is set by step 2 of "Coming back" in its last three rows,
 for the Tab in this Instance. It is not saved: the kept edits stay kept,
 so the next Reconnect after a quit or a crash compares and warns again.
-It ends when this Instance saves the Tab (by Overwrite or by Save As),
-closes it, or discards the kept edits. From then on the Tab is like any
-other server Tab.
+It ends when this Instance saves the Tab (by Overwrite or by Save As) or
+closes it. From then on the Tab is like any other server Tab. After
+Discard at Quit and Cancel at a later question the Tab still has the text
+and the mark, and Save asks.
 
 **The warned version** is the server's file as the user was last told
 about it: its bytes, its path as `REALPATH` answered, and its size, time,
@@ -277,7 +281,7 @@ still leads where it led, and ede has read the file in full:
 - **Overwrite** has no key of its own. It acts only on a click, or on
   Enter or Space while it has the focus, and the focus reaches it only
   when the user moves it there. So no single key press in the editor or
-  in the dialog replaces a file. Its label is red, like Discard and
+  in the dialog replaces a file. Its label is red, like Discard All and
   Delete.
 - There is no second question after Overwrite: this dialog is the
   question.
@@ -285,6 +289,10 @@ still leads where it led, and ede has read the file in full:
   dialog narrower than 63 columns, its border included, uses the two rows
   of 0.4.0's narrow form: Keep Editing above, the other three below in
   this order.
+- In a terminal of fewer than 12 rows the dialog uses every row. Where the
+  text has no room it is shorter: `NAME changed on web1. Overwrite loses
+  that change.` and `Now: 1,204 bytes, changed 2026-12-24 11:02.` Long names
+  are cut there.
 - **Keep Editing** closes the dialog and changes nothing. **Open Saved
   Version** and **Save As** are those of
   [stage 07](07_server_files.md#conflicts).
@@ -312,7 +320,10 @@ Overwrite is a save of [stage 07](07_server_files.md#saving) with every
 step of it, and with one difference: where steps 1 and 7 compare the
 server's file with what ede noted for the Tab, they compare it with the
 **warned version**. So ede replaces the version the dialog named and no
-other.
+other. A second Save can have found, and warned about, another version while
+the dialog for the first one was on its way to the screen. Each warning
+therefore has a number, and Overwrite is for the version with that of its
+dialog.
 
 - Step 1: `REALPATH` must answer the warned version's path, `LSTAT` must
   show a regular file with its size, time, permissions, owner and group,
@@ -383,8 +394,10 @@ itself: the press was given for one version at one moment.
   a scratch names its content), their CRC-32 values, the format, and the
   noted values. It exists only in Sessions on a target, which ede 0.4.x
   already refuses.
-- The audit accepts kind `5` only in a Session on a target and requires
-  every stored file it names to exist. The sweep keeps files that a row points to.
+- The audit accepts kind `5` only in a Session on a target. A stored file
+  that is missing does not refuse the profile: it is told when the Tab is
+  shown, like one that is damaged. The sweep keeps files that a row points
+  to.
 
 ## Quit and kill in every state
 
@@ -429,7 +442,7 @@ edits that were never kept.
 | C11 | **Crash after restore.** Keep, relaunch, Reconnect, show the Tab, `kill -9`: the next Reconnect restores the kept text again. |
 | C12 | **Failures.** No room for the stored files: the question stays with the reason and nothing is half stored. A stored file shortened or with a flipped bit: the Tab opens from the server with its status text and the files stay. |
 | C13 | **Every row of the table** "Quit and kill in every state", each ended by Quit and by `kill -9`, followed by a relaunch: Sessions not connected, no `ssh` left, working files gone after the next start, and the server's files whole. |
-| C14 | **Saved state.** Round trip of Tab kind `5`; the audit refuses it in a local Session and with a missing stored file; the sweep keeps referenced files and removes them once the row is plain again. |
+| C14 | **Saved state.** Round trip of Tab kind `5`; the audit refuses it in a local Session; a missing stored file is told as in C12; the sweep keeps referenced files and removes them once the row is plain again. |
 | C15 | **Two Instances.** A second Instance opened while the first is connected shows the Session not connected until its own Reconnect. Both restore the same kept edits; after one saves, the other's save meets the conflict dialog. **A window that never had them:** Instances A and B have the Tab loaded, the connection is cut, A edits, quits and keeps; B reconnects and saves its own text: the row still has the kept edits and the stored files; A's relaunch and Reconnect restores them and reports that the file changed meanwhile; A's Save offers Overwrite. |
 | C16 | **Nothing secret stored.** After a run with a remembered password and kept edits, the profile holds the kept text and no trace of the password (the search of stage 06). |
 | C17 | Terminal tests: quit while cut with Keep Edits, relaunch, Reconnect from the Sessions pane, see the text, save. The same with the file changed on the server meanwhile: the status line, Save, the dialog, Enter (nothing replaced), Save again, the focus moved to Overwrite, Enter, and the server's file has the text. |
@@ -478,6 +491,265 @@ Mutation checks:
   fails.
 - With the refresh check left on for a marked Tab, C23 fails.
 
+## Implementation notes and amendments
+
+Each item says what the first text of this stage said or left open, what is
+built, and why. All of them are choices or findings of the implementation.
+**The user has not seen them.** The body above is corrected where it said
+something else. No approved rule and no decision of the user is changed.
+
+### Sessions that wait
+
+- **What waits.** A Session is connected in an Instance when the user has
+  reconnected it there, made it there, or opened a file of its server in it.
+  Every other Session on a server is not connected, whatever the Connection
+  of the Instance does.
+- **An HTTP(S) address** can not be opened from such a Session, for the
+  reason that New can not: nobody would see the Tab.
+- **Open Remote in such a Session** begins with the files of its server, as in
+  any Session on a server, and logs in to list them. That does not connect the
+  Session.
+- **Another Session on the same server** can be trying to reconnect at the
+  time. A Reconnect that fails is told on the page all the same, and the
+  tries that go on do not connect the Session.
+- **Keys in such a Session.** Letters, Paste and Undo do nothing and say
+  nothing. Save, Find, Replace and New say `Not connected to web1. Use
+  Reconnect.`
+
+### Keeping
+
+- **The third stored file** is there only when the text of the cut-off save
+  is another one than the kept text. Otherwise the kept text tells the same.
+  A Save As that was cut off is no save of the Tab's file and has none.
+- **Discard keeps its place** in the question at Quit while Save and Keep
+  Edits take turns with the connection. Otherwise a click on Keep Edits could
+  meet Discard when the connection comes back at that moment.
+- **Edits of another window.** When the row has kept edits that this Instance
+  did not bring back, Keep Edits is refused with `Another window has kept
+  edits to this file already`: the row has room for one text, and nobody
+  would have been asked about the other one.
+- **An error at the last step.** When the disk does not confirm the row, the
+  question stays, as for any other failure. The row can have the edits
+  nevertheless. The next Keep Edits replaces them, and so does Save.
+- **Damaged edits** are replaced by newer ones, too. Without that, nobody
+  could keep edits to that file.
+
+### Coming back
+
+- **The order.** ede reads the server's file first, so that the Tab appears
+  once, with its text and its outcome together. It compares where the link
+  leads, then the kept text, the base, and the text of the cut-off save.
+- **One question, not two.** A Tab that has its edits back and
+  is closed asks the usual question about unsaved changes, and its Discard
+  ends the kept edits, too. The question about kept edits comes when the
+  Tab has no unsaved change (its edits were undone, or the Session is not
+  connected), or when another window kept them.
+- **Discard at Quit** ends the kept edits only when this Instance has them in
+  its text.
+- **Close Session** counts a Tab with its unsaved files when the kept edits
+  are in that text, and otherwise in both lines. When edits were kept after
+  the dialog opened, the close is refused with `Session changed. Review Close
+  again.`
+- **When the profile can not be written** after a save, the kept edits stay
+  on the row for now. The status line says so, and ede tries again each
+  second and when it is quit.
+- **After a rename in ede** in the path of the file, ede can not always know
+  where the path should lead when there is a link in it. Then only a file with
+  the same text counts as the same one. Any other `leads elsewhere`, and Save
+  As writes the edits.
+- **Save As in an Instance without the edits** takes them along with the row.
+  They were made to another file then, and are compared with the new one.
+
+### Overwrite
+
+- **Space** presses the button like Enter. In the older dialogs of this kind
+  it does nothing, and it still does nothing there, also not on the other
+  three buttons.
+- **Save As from the dialog** does what it does in every save conflict: it
+  writes a copy, opens it, and loads the file again. When the file was gone
+  and the user takes the same name, that is the same Tab, and it is saved.
+- **Small terminals.** With 40 columns the label of the second button is
+  `[Open Saved]`, so that all four fit in two rows.
+- **A Tab whose edits are the base again** (after Undo) still has the mark,
+  and Save asks as with edits.
+
+### Not handled
+
+- When another window keeps edits to a file, this one learns of it within a
+  quarter of a second. A Tab that is closed here in between is closed without
+  the question, and the kept edits go with it.
+- A scratch can be recovered into a Session that is not connected. The page is
+  shown instead of its text until the Reconnect. Save Copy to This Computer
+  writes it to a file here.
+- When a **Save As** was cut off and turns out to have arrived after newer
+  edits were kept, the Tab has the new file, and the kept edits are compared
+  with that. They come back, but Save asks, or refuses to replace the file.
+- **40 columns.** The row of the Sessions pane has room for the dimmed name and
+  `[Reconnect]`, and not for the words `not connected`.
+
+### The copy of a large unnamed Tab
+
+An older point was placed in this stage: the copy of a large unnamed Tab for
+the next start was written in one go and waited for the disk only at its
+end. On Linux what is not on the disk yet counts as ede's memory. It was
+measured before anything was changed: a text of 1 GiB was copied five times
+in a row by a test, twice on each of ten machines of GitHub, with 256 MiB
+of memory. The kernel ended the test on one of the ten. `ObjectWriter` now
+waits every 8 MiB, as every other writer does. After that the test passed
+three times on each of ten machines. One of ten is weak evidence for the change by itself;
+the test `little_of_a_copy_waits_for_the_disk` shows it without chance.
+
+### After the reviews
+
+Two separate reviews found these faults. Each one is fixed, with a test that
+was seen to fail without the fix. The body above says how it is now.
+
+- **A save of an older text ended newer kept edits.** The user typed, saved
+  while the server was away, typed on, quit and chose Keep Edits. When the
+  server came back while the question about another file was open, the older
+  save was made, the kept edits were removed, and the newer text was
+  nowhere.
+- **Close Session discarded kept edits that nobody was told of:** those of
+  another window when this one had unsaved changes to the same file, and
+  those that were kept after the dialog had opened.
+- **Overwrite could replace a version that its dialog did not name**, when
+  Save was pressed twice and the file changed between the two.
+- **After a rename in ede, a link that leads elsewhere now was not noticed**,
+  and Overwrite was offered for the other file.
+- **Reconnect gave no answer** while ede was trying to reconnect another
+  Session on that server, and could connect the Session later by itself.
+- Smaller ones: a failure to end kept edits was not told; a stored file with
+  a read error kept its Tab from opening; in a terminal of 40 by 8 the dialogs
+  hid what they are about; an HTTP(S) address opened a Tab that nobody could
+  see; a Session closed while it connected was told as reconnected. Two
+  lines of code that keep the mark had no test.
+
+A second look at these fixes found more:
+
+- **Keep Edits kept nothing and did not say so** when the edits had been undone
+  in a Tab with the mark. Its text is unmodified then, and the server still has
+  another one. Now it is stored, and Save asks after the next start.
+- **Close Session did not count the edits that another window had kept within the
+  last quarter of a second**, when the file had unsaved changes here too.
+- When newer edits could not be kept, older kept ones outlasted a later save, and
+  came back over it as unsaved. Each stored text now has its own end.
+- A Reconnect that the user ended with Disconnect could give the reason of an
+  earlier failure. In a terminal of 40 by 8, long names of the file and of the
+  server left no room for the question.
+
 ## Validation record
 
-Status: pending. Design draft; no check has been run.
+Status: implemented on `stage/quit_and_reopen` at `0.5.0-dev.11`, based on
+`4e86cd5` of `feat/ssh-and-unlimited-tabs`.
+
+The checks ran on Linux with OpenSSH_9.6p1. The results and the planted
+faults are the implementer's.
+
+### Tests for each check
+
+"document" is `mod tests` of
+[`src/document/kept.rs`](../../../src/document/kept.rs), "profile" that of
+[`src/recovery/catalog/registry/kept.rs`](../../../src/recovery/catalog/registry/kept.rs),
+"editor" is
+[`src/editor/servers/tests/kept.rs`](../../../src/editor/servers/tests/kept.rs),
+"reopened" and "window" are
+[`reopened.rs`](../../../src/runtime/server_files/reopened.rs) and
+[`kept.rs`](../../../src/runtime/server_files/kept.rs) in
+`src/runtime/server_files`, which run the whole program with a screen, and
+"terminal" is [`tests/terminal/ssh.rs`](../../../tests/terminal/ssh.rs).
+
+| Check | Tests |
+| --- | --- |
+| C1, C2, C3 | reopened: `each_session_waits_for_its_own_reconnect`, `a_session_with_a_folder_waits`, `a_reconnect_that_fails_keeps_the_page`. window: `edits_are_kept_at_quit`. editor: `a_tab_in_a_waiting_session_takes_no_letters`. |
+| C4 | reopened: `a_reconnect_that_fails_keeps_the_page`. |
+| C5 | reopened: `a_waiting_session_can_be_renamed_and_closed`. |
+| C6 | window: `edits_are_kept_at_quit`, `the_question_at_quit_follows_the_connection`. editor: `edits_are_kept_and_come_back`, `keeping_waits_for_a_save_that_runs`. profile: `kept_edits_are_stored_until_they_end`. |
+| C7 | document: `the_file_on_the_server_decides_what_kept_edits_become`. editor: `the_file_can_have_changed_meanwhile` (`chmod 000` not as root), `edits_that_are_there_already_end`. |
+| C8 | document: `edits_of_a_save_that_was_cut_off_find_out_what_became_of_it`. editor: `a_save_that_was_cut_off_is_known_after_a_quit`. window: `a_save_at_quit_that_is_cut_off_can_be_kept`. |
+| C9 | editor: `kept_edits_can_be_discarded`, `a_tab_with_its_edits_back_asks_once`, `a_session_goes_with_its_kept_edits`, `kept_text_can_be_copied_without_the_server`. window: `closing_a_tab_with_kept_edits_asks`, `the_file_menu_copies_what_is_stored`, `a_session_is_closed_with_its_kept_edits`. |
+| C10, C11 | editor: `edits_stay_kept_until_they_are_saved`. document: `edits_can_be_kept_again`. |
+| C12 | editor: `edits_that_can_not_be_stored_are_not_kept`, `damaged_edits_stay_in_the_profile`. document: `damaged_edits_are_not_shown`. profile: `a_missing_text_is_noticed`, `a_failed_keep_leaves_nothing`. window: `the_question_says_why_edits_are_not_kept`. |
+| C13 | terminal: `ssh_ede_ends_in_every_state`. |
+| C14 | profile: `kept_edits_round_trip`, `a_tab_of_this_computer_has_no_kept_edits`, `kept_edits_follow_their_tab`, `kept_edits_are_stored_until_they_end`. |
+| C15 | editor: `two_windows_bring_the_same_edits_back`, `a_window_without_the_edits_does_not_end_them`, `a_window_hears_that_kept_edits_ended`. profile: `kept_edits_of_another_window_are_not_replaced`. |
+| C16 | terminal: `ssh_kept_edits_come_without_a_password`. |
+| C17 | terminal: `ssh_kept_edits_come_back`. |
+| C18 | window: `the_warning_before_a_changed_file_is_replaced`, `overwrite_is_a_button_to_press`, `no_key_alone_replaces_a_changed_file`, `quit_stops_at_the_warning`, `a_warning_without_overwrite`. `a_double_click_answers_one_question` in `src/app/clicks.rs`. |
+| C19 | document: `an_overwrite_replaces_the_version_of_the_warning`. editor: `an_overwrite_replaces_the_changed_file`. window: `overwrite_is_a_button_to_press`. |
+| C20 | document: `only_the_version_of_the_warning_is_overwritten`, `an_overwrite_makes_no_new_file`. editor: `an_overwrite_asks_again_about_another_file`. |
+| C21 | document: `an_overwrite_can_be_cut_at_every_step`, `an_overwrite_refuses_what_a_save_refuses`, `edits_of_a_save_that_was_cut_off_find_out_what_became_of_it`. editor: `an_overwrite_does_not_wait`, `an_overwrite_that_was_cut_off_is_checked`. window: `overwrite_does_not_wait_for_the_server`. |
+| C22 | editor: `the_mark_is_each_windows_own`, `an_overwrite_replaces_the_changed_file`. window: `overwrite_is_a_button_to_press`. |
+| C23 | editor: `the_mark_is_each_windows_own`, `a_marked_tab_is_not_refreshed`. document: `a_mark_stays_until_the_document_is_saved`. |
+
+The copy of a large text: `little_of_a_copy_waits_for_the_disk` in
+`src/recovery/catalog/registry/tabs.rs`.
+
+### Planted faults
+
+Run on 2026-12-29. Each fault was noticed by the tests named, or by these and
+others.
+
+| Fault | Tests that failed |
+| --- | --- |
+| A Session is connected when it is shown after the start | all of "reopened" |
+| Reconnect connects the other Sessions on that server | `each_session_waits_for_its_own_reconnect` |
+| The row is written before the stored files are synced | `kept_edits_are_stored_until_they_end` |
+| No comparison with the kept text | `edits_that_are_there_already_end`, `edits_of_a_save_that_was_cut_off_find_out_what_became_of_it` |
+| The stored files go when the edits come back | `edits_stay_kept_until_they_are_saved` and 7 more |
+| A save by any Instance ends kept edits | `a_window_without_the_edits_does_not_end_them` |
+| No third stored file | `a_save_that_was_cut_off_is_known_after_a_quit` |
+| The next save compares with the values from before the quit | `the_file_can_have_changed_meanwhile` |
+| Save Copy is disabled while not connected | `the_file_menu_copies_what_is_stored` |
+| The dialog opens with the focus on Overwrite | `no_key_alone_replaces_a_changed_file` and 5 more |
+| A key presses Overwrite | `no_key_alone_replaces_a_changed_file` |
+| Overwrite skips step 1, with or without step 7 | `only_the_version_of_the_warning_is_overwritten`, `an_overwrite_makes_no_new_file` |
+| Overwrite does not compare the bytes | `only_the_version_of_the_warning_is_overwritten` |
+| Overwrite skips step 7 | the same, `an_overwrite_can_be_cut_at_every_step` |
+| Overwrite makes a file where none is | `an_overwrite_makes_no_new_file` |
+| The new file has the base's permissions | `an_overwrite_replaces_the_version_of_the_warning` |
+| The stored files, or the mark, stay after an Overwrite | `an_overwrite_replaces_the_changed_file` |
+| An Overwrite waits for its server | `an_overwrite_does_not_wait`, `overwrite_does_not_wait_for_the_server` |
+| The old file is removed before the new one gets its name | `an_overwrite_can_be_cut_at_every_step` |
+| Every conflict has the button | `overwrite_is_a_button_to_press` |
+| The mark is set whenever edits come back | `edits_are_kept_and_come_back` and 8 more |
+| A marked Tab is refreshed | `a_marked_tab_is_not_refreshed` |
+
+After the reviews, 17 more were planted in the fixes:
+
+| Fault | Test that failed |
+| --- | --- |
+| Any save ends the kept edits | `an_older_save_does_not_end_kept_edits` |
+| Saves that wait go on after Keep Edits | the same, `a_save_waits_on_when_nothing_is_kept` |
+| They are lost when nothing could be kept | `a_save_waits_on_when_nothing_is_kept` |
+| A failure to end kept edits is not told, or not tried again at Quit | `kept_edits_that_do_not_go_are_told` |
+| A close does not compare the kept edits: in the window, in the profile | `a_session_says_which_edits_go_with_it`, `kept_edits_follow_their_tab` |
+| The edits of another window are not counted | `a_session_says_which_edits_go_with_it` |
+| Overwrite takes the last version, whatever its dialog named | `an_overwrite_is_for_the_warning_that_was_seen` |
+| After a rename every file is the same one | `a_link_after_a_rename_leads_elsewhere` |
+| A read error ends the opening | `damaged_edits_are_not_shown` |
+| A Reconnect waits for the tries of another Session | `a_reconnect_beside_a_lost_session_ends` |
+| A closed Session is still connected | `a_session_can_be_closed_while_it_connects` |
+| Replace All drops the mark | `replace_all_keeps_the_mark` |
+| A marked document can be refreshed | `a_mark_stays_until_the_document_is_saved` |
+| The dialog is cut in a small terminal | `the_warning_before_a_changed_file_is_replaced` |
+| An HTTP(S) address opens in a waiting Session | `each_session_waits_for_its_own_reconnect` |
+
+And in the fixes of the second look:
+
+| Fault | Test that failed |
+| --- | --- |
+| Undone edits are not kept beside a changed file | `undone_edits_are_kept_beside_a_changed_file` |
+| Kept edits stay when a save has written them meanwhile | `edits_that_arrive_while_they_are_kept_end` |
+| Older kept edits outlast a save after a Keep that failed | `a_failed_keep_leaves_older_kept_edits_as_they_were` |
+| Nothing is tried again when ede really quits | `kept_edits_that_do_not_go_are_told` |
+| Close Session counts from what this window knows | `a_session_says_which_edits_were_just_kept` |
+| An earlier failure stays after a new login | `a_reconnect_tells_how_it_ended_itself` |
+| Long names are not shortened: in one dialog, in the other | `long_names_leave_room_for_the_question` |
+
+Two more changed nothing that a test could see: when texts that have ended stay
+in the window's own list, and when a text of which the user was told that it is
+not kept ends with the others.
+
+Of the first list, two were not noticed at first. The order of the row and the
+stored files was only checked for the files themselves, not for their names in
+the folder, and nothing pressed Save Copy in the menu. Both tests are there now.

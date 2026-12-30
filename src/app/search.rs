@@ -718,6 +718,10 @@ impl AppState {
             return None;
         }
         if matches!(command, Command::Find | Command::Replace) {
+            if self.is_held_up(command) {
+                self.say_held_up();
+                return Some(None);
+            }
             if self.search.minimized {
                 self.restore_search();
                 return Some(None);

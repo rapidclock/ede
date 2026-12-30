@@ -6,7 +6,7 @@
 
 use super::{
     closing::tests::{batch, create, named, options, scratch},
-    maintenance::object_of,
+    maintenance::objects_of,
     placement::tests::Fixture,
     *,
 };
@@ -640,7 +640,7 @@ fn a_change_that_cannot_be_taken_back_stays_open() {
         let mut two = Registry::open(options.clone()).unwrap();
         let session = one.page(None).unwrap()[0].id;
         let tab = scratch(&mut one, session, "text");
-        let (creator, object) = object_of(&tab).unwrap();
+        let (creator, object) = objects_of(&tab).next().unwrap();
         let object = options.object_path(creator, object);
         let TabKind::Scratch { content, .. } = tab.kind else {
             unreachable!()
@@ -725,7 +725,7 @@ fn a_change_that_the_file_loses_was_not_made() {
         let mut reader = Registry::open(with(&options, &script)).unwrap();
         let session = one.page(None).unwrap()[0].id;
         let tab = scratch(&mut one, session, "text");
-        let (creator, object) = object_of(&tab).unwrap();
+        let (creator, object) = objects_of(&tab).next().unwrap();
         let object = options.object_path(creator, object);
         for registry in [&two, &reader] {
             known(registry);

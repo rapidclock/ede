@@ -7999,6 +7999,8 @@ fn text_mouse_drag_copy_paste_round_trip() {
     std::fs::write(&path, original).unwrap();
     let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&path));
     process.expect("Ready");
+    // The status can come first. A drag needs text on the screen.
+    process.expect("0123456789");
     process.send(b"\x1b[<0;7;3M\x1b[<32;8;4M\x1b[<0;9;4m\x03\x1b[1;5F\r\x16\x13");
     let expected = format!("{original}\nc界def\n0123");
     let deadline = support::deadline();

@@ -22,6 +22,7 @@ use super::{
     ClosedText, Document, DocumentId, DocumentInfo, Error, IoPoint, OpenOptions, Revision,
     closed::{Access, working_file},
     history::{ClosedHistory, History, State},
+    kept::Mark,
     model::{Baseline, is_dirty},
     platform,
     resources::Resources,
@@ -57,6 +58,7 @@ pub(super) struct Sleeping {
     current: State,
     baseline: Option<Baseline>,
     attention: bool,
+    mark: Option<Box<Mark>>,
     id: DocumentId,
     revision: Revision,
     pruned: u64,
@@ -116,6 +118,7 @@ impl Document {
             current: self.current,
             baseline: self.baseline,
             attention: self.attention,
+            mark: self.mark,
             id: self.id,
             revision: self.revision,
             pruned: self.pruned,
@@ -206,6 +209,7 @@ impl Sleeping {
             // No save of a document that sleeps waits.
             kept: Vec::new(),
             attention: self.attention,
+            mark: self.mark,
             history: History::open(history, self.history),
             id: self.id,
             revision: self.revision,
@@ -272,6 +276,7 @@ impl Sleeping {
             history_begin: self.history.begin,
             compaction_pending: self.compaction_pending,
             file_observation: self.baseline.as_ref().map(Baseline::observation),
+            changed_meanwhile: self.mark.is_some(),
         }
     }
 
@@ -279,6 +284,9 @@ impl Sleeping {
     pub(super) fn retarget(&mut self, from: &Path, to: &Path) {
         if let Some(baseline) = &mut self.baseline {
             baseline.retarget(from, to);
+        }
+        if let Some(mark) = &mut self.mark {
+            mark.retarget(from, to);
         }
     }
 

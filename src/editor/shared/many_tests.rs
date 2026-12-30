@@ -68,10 +68,7 @@ fn many_tabs_are_moved_and_moved_back() {
     let file = |n: usize| {
         let path = root.path().join(format!("file_{n}"));
         std::fs::write(&path, "text").unwrap();
-        TabKind::Named {
-            path,
-            diagnostic: String::new(),
-        }
+        TabKind::named(path)
     };
     let (options, work) = with_tabs(&root, 1_600, file);
     let (mut local, _inbox) = window(&options, false);

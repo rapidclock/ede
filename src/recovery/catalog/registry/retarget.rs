@@ -355,6 +355,7 @@ impl Registry {
             let TabKind::Named {
                 path: current,
                 diagnostic,
+                kept,
             } = &tab.kind
             else {
                 continue;
@@ -384,6 +385,10 @@ impl Registry {
                         kind: TabKind::Named {
                             path: rebased,
                             diagnostic: diagnostic.clone(),
+                            kept: kept.clone().map(|mut kept| {
+                                kept.noted.retarget(spellings);
+                                kept
+                            }),
                         },
                         ..tab.clone()
                     });

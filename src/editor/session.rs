@@ -3,7 +3,10 @@
 use super::shared::{PendingSave, SaveReservation, SaveSettlement};
 use super::*;
 use crate::{
-    recovery::catalog::{Placement, registry::TabAuthority},
+    recovery::catalog::{
+        Placement,
+        registry::{KeptId, TabAuthority},
+    },
     ssh::{address::Server, connections::Away, schedule::Cause},
 };
 use std::{collections::HashMap, ffi::OsString, io};
@@ -202,6 +205,14 @@ pub(super) struct TabState {
     /// "Ready": the report of what replaced the tab, such as a remote
     /// tab's saved local copy, which can arrive before its load ends.
     pub(super) loaded_message: Option<String>,
+    /// The kept edits that this window has in its own text: it has brought them
+    /// back, or has stored them. The row of the tab has one of them at most.
+    pub(super) own_kept: Vec<super::kept::OwnKept>,
+    /// The kept edits on the row that this window could not read. They stay there
+    /// until the user keeps newer ones.
+    pub(super) unreadable_kept: Option<KeptId>,
+    /// Why the row still has some that are over, as far as the user was told.
+    pub(super) kept_told: String,
     /// While no tab is shown, the status text that says so. Any other message
     /// reports something else and stays.
     pub(super) idle: String,
@@ -278,6 +289,8 @@ pub(super) struct OpenJob {
     released: Option<Tab>,
     reopen: Option<Reopen>,
     shared: Option<super::shared::LoadAuthority>,
+    /// The kept edits that go into the document.
+    kept: Option<KeptId>,
     /// The user canceled the loading: whatever comes of it is dropped.
     abandoned: bool,
 }
@@ -307,6 +320,9 @@ pub(super) struct SaveIntent {
     was_cut: bool,
     /// What the tab said last about this save waiting for its server.
     told: String,
+    /// The user wants the text over the file that the warning with this number
+    /// was about. That is for this moment: it does not wait for a server.
+    overwrites: Option<u64>,
 }
 
 pub(super) struct RunningSave {
@@ -389,6 +405,8 @@ pub(super) struct WaitingGuard {
 enum WaitForSave {
     Clean,
     Save,
+    /// The edits are to be kept, once this save has ended.
+    Keep,
     Discard(Option<JobId>),
 }
 
@@ -639,7 +657,10 @@ impl Coordinator {
                     label: tab.label.clone(),
                     path_hint: tab.path_hint.clone(),
                     path: state.screen.path.clone(),
-                    modified: state.screen.modified,
+                    // Kept edits are in the tab once it is loaded.
+                    modified: state.screen.modified
+                        || state.screen.document.is_none()
+                            && tab.shared.as_ref().is_some_and(|shared| shared.is_kept()),
                     waiting: state.screen.loading && !opening,
                     loading: state.screen.loading && opening,
                     saving: self.saving.for_tab(tab.id).is_some(),
@@ -1375,9 +1396,16 @@ impl Coordinator {
                 )
             };
             // Its path is one of the server, where the file came from.
-            let request = self
-                .take_download(tab)
-                .map_or(request, Request::OpenFetched);
+            let (request, kept) = match self.take_download(tab) {
+                None => (request, None),
+                Some(there) => match self.kept_or_fetched(tab, *there) {
+                    Ok(from) => from,
+                    Err(error) => {
+                        self.shared_open_failed(tab, &error);
+                        return Ok(true);
+                    }
+                },
+            };
             match self.service.submit(self.counter, request) {
                 Ok(job) => {
                     self.opening = Some(OpenJob {
@@ -1387,6 +1415,7 @@ impl Coordinator {
                         released: None,
                         reopen,
                         shared,
+                        kept,
                         abandoned: false,
                     });
                     if let Some(state) = self.state_mut(tab) {
@@ -1425,7 +1454,7 @@ impl Coordinator {
             return self.finish_reopen(id, reopen, completion);
         }
         if let Some(shared) = opening.shared {
-            return self.finish_shared_load(id, shared, completion);
+            return self.finish_shared_load(id, shared, opening.kept, completion);
         }
         let startup = self.tabs.with_id(id).is_some_and(|tab| tab.startup);
         let failed = completion.result.is_err();
@@ -1606,6 +1635,17 @@ impl Coordinator {
         Ok(())
     }
 
+    /// The same for those that did not reach the server, to go on with them if the
+    /// user decides anew.
+    pub(super) fn take_waiting_saves(&mut self, id: TabId) -> Vec<SaveIntent> {
+        let saves = std::mem::take(&mut self.saves);
+        let (waiting, others): (Vec<_>, Vec<_>) = saves
+            .into_iter()
+            .partition(|save| save.tab == id && !save.was_cut);
+        self.saves = others.into();
+        waiting
+    }
+
     fn queue_save_intent(
         &mut self,
         id: TabId,
@@ -1715,6 +1755,7 @@ impl Coordinator {
             kept: None,
             was_cut: false,
             told: String::new(),
+            overwrites: None,
         });
         match &server {
             Some(server) => self.go_on_with(id, server),
@@ -1910,6 +1951,82 @@ impl Coordinator {
         result
     }
 
+    /// The next save of tab `id` that ends says that the edits can be kept.
+    pub(super) fn wait_to_keep(&mut self, after: After, id: TabId, sequence: u64) {
+        self.waiting_guard = Some(WaitingGuard {
+            after,
+            sequence,
+            tab: id,
+            decision: WaitForSave::Keep,
+        });
+    }
+
+    /// The text of a save of tab `id` to its own file that was cut off, so that
+    /// the server can have it.
+    pub(super) fn cut_off_text(&self, id: TabId) -> Option<document::Revision> {
+        let mut saves = self.saves.iter();
+        let cut = saves.find(|save| {
+            save.tab == id && save.was_cut && save.destination.is_none() && save.copy.is_none()
+        });
+        cut?.kept
+    }
+
+    /// Put the text of a tab with kept edits over the file that the user was just
+    /// warned about.
+    pub(super) fn overwrite(&mut self, conflict: NamedConflict) -> Result<(), Error> {
+        let id = conflict.tab;
+        self.focus_conflict_tab(id)?;
+        let path = self.conflict_path(conflict)?;
+        let server = self.file_server(id).ok_or(Error::StaleRevision)?;
+        if self.deleting(Some(&server), &path) {
+            return Err(Error::being_deleted());
+        }
+        let mut intent = SaveIntent {
+            tab: id,
+            server: Some(server),
+            destination: None,
+            copy: None,
+            close_membership: None,
+            captured: None,
+            loads: false,
+            kept: None,
+            was_cut: false,
+            told: String::new(),
+            overwrites: Some(conflict.warning),
+        };
+        intent.kept = Some(self.keep_text(id, conflict.document)?);
+        self.saves.push_back(intent);
+        self.start_next_save()
+    }
+
+    /// The press was for one file at one moment, so that no such save waits for
+    /// its server. One that was cut off is only looked at again.
+    fn give_up_overwriting(&mut self) -> Result<(), Error> {
+        let is_over = |of: &Self, save: &SaveIntent| {
+            let server = save.server.as_deref();
+            let is_there = server.is_some_and(|server| {
+                let state = of.servers.state(server);
+                matches!(state, crate::ssh::connections::State::LoggedIn(..))
+            });
+            save.overwrites.is_some() && !save.was_cut && !is_there
+        };
+        while let Some(place) = self.saves.iter().position(|save| is_over(self, save)) {
+            let save = self.saves.remove(place).expect("a place in the queue");
+            self.did_not_overwrite(&save)?;
+        }
+        Ok(())
+    }
+
+    fn did_not_overwrite(&mut self, save: &SaveIntent) -> Result<(), Error> {
+        let server = save.server.as_ref().map_or("", |server| &server.name);
+        let text = format!(
+            "Overwrite of {} did not happen: {server} is not connected. Save again when it is back.",
+            self.name_of(save)
+        );
+        self.report_save(save.tab, SaveResult::Cancelled, text);
+        self.resume_guard_after_skipped_save(save.tab)
+    }
+
     /// Let go of a question whose answer waits for a server that is away: that
     /// can take for ever. To quit, the user decides anew. A tab stays open, and
     /// its save goes on waiting.
@@ -1921,6 +2038,10 @@ impl Coordinator {
             return Ok(());
         }
         let guard = self.waiting_guard.take().expect("it was there");
+        if matches!(guard.decision, WaitForSave::Keep) {
+            self.start_keeping(guard.after, guard.tab, guard.sequence);
+            return Ok(());
+        }
         let quits = matches!(guard.after, After::Quit | After::QuitTab(_));
         if matches!(guard.decision, WaitForSave::Save) && !quits {
             // It is a save like any other now.
@@ -1948,6 +2069,7 @@ impl Coordinator {
     /// Capture the latest acknowledged state when the save worker of its computer
     /// becomes available.
     pub(super) fn start_next_save(&mut self) -> Result<(), Error> {
+        self.give_up_overwriting()?;
         let mut held_up = Vec::new();
         while let Some(place) = self.next_save(&held_up) {
             let mut intent = self.saves.remove(place).expect("a place in the queue");
@@ -2042,12 +2164,12 @@ impl Coordinator {
                 self.resume_guard_after_skipped_save(intent.tab)?;
                 continue;
             };
-            let target = intent
-                .destination
-                .as_ref()
-                .map_or(SaveTarget::Current, |(path, _)| {
-                    SaveTarget::New(path.to_path_buf())
-                });
+            let target = match &intent.destination {
+                Some((path, _)) => SaveTarget::New(path.to_path_buf()),
+                None => intent
+                    .overwrites
+                    .map_or(SaveTarget::Current, SaveTarget::Overwrite),
+            };
             let mut reservation = None;
             let mut in_place = None;
             let mut waiting = None;
@@ -2191,6 +2313,7 @@ impl Coordinator {
             match guard.decision {
                 WaitForSave::Clean => self.check_guard(guard.after, guard.sequence)?,
                 WaitForSave::Save => self.event(Event::GuardSaveStopped(guard.sequence)),
+                WaitForSave::Keep => self.start_keeping(guard.after, id, guard.sequence),
                 WaitForSave::Discard(acknowledged) => {
                     self.finish_discard(guard.after, id, guard.sequence, acknowledged);
                 }
@@ -2208,7 +2331,10 @@ impl Coordinator {
         if let Some(state) = self.state_mut(id) {
             state.attention = matches!(
                 result,
-                SaveResult::Failed | SaveResult::Conflict(_) | SaveResult::Uncertain
+                SaveResult::Failed
+                    | SaveResult::Conflict(_)
+                    | SaveResult::ChangedMeanwhile(..)
+                    | SaveResult::Uncertain
             ) || state.uncertain.is_some();
             state.screen.message.clone_from(&message);
             state.watch.uncertain = (result == SaveResult::Uncertain).then(|| message.clone());
@@ -2308,6 +2434,11 @@ impl Coordinator {
         }
         intent.was_cut |= is_unknown;
         intent.told.clear();
+        if intent.overwrites.is_some() && !intent.was_cut {
+            self.refresh_tab(id, completion.document)?;
+            self.did_not_overwrite(&intent)?;
+            return self.start_next_save();
+        }
         if is_unknown && let Some(state) = self.state_mut(id) {
             state.uncertain = Some(completion.job);
             state.attention = true;
@@ -2345,11 +2476,25 @@ impl Coordinator {
         // Published or not, the file no longer needs peers to wait.
         let pending = self.end_save_in_place(saving.in_place);
         let current = self.state(id).and_then(|state| state.info.as_ref());
+        let conflict = |report: &document::SaveReport| NamedConflict {
+            tab: id,
+            document: report.document,
+            revision: current.map_or(report.revision, |info| info.revision),
+            warning: match &report.error {
+                Some(Error::ChangedMeanwhile(warning)) => warning.number,
+                _ => 0,
+            },
+        };
+        let mut revision = None;
         let (mut result, mut message) = match completion.result {
             Ok(Response::Saved(report)) => match report.outcome {
                 SaveOutcome::Saved => {
+                    revision = Some(report.revision);
                     let message = match &server {
                         None => "Saved".into(),
+                        Some(server) if saving.intent.overwrites.is_some() => {
+                            format!("Saved {name} to {server} over the changed file")
+                        }
                         Some(server) => format!("Saved {name} to {server}"),
                     };
                     (SaveResult::Saved, message)
@@ -2362,15 +2507,30 @@ impl Coordinator {
                     (SaveResult::Cancelled, "Save cancelled".into())
                 }
                 SaveOutcome::NotCommitted
+                    if matches!(report.error, Some(Error::NotOverwritten)) =>
+                {
+                    let text = format!(
+                        "Overwrite of {name} did not happen. Save again to be asked again."
+                    );
+                    (SaveResult::Cancelled, text)
+                }
+                SaveOutcome::NotCommitted
+                    if let Some(Error::ChangedMeanwhile(warning)) = &report.error =>
+                {
+                    let server = server.as_deref().unwrap_or("the server");
+                    let lines = kept::warning_lines(warning, &name, server);
+                    let text = format!("{} Your edits are still in this tab.", lines[0]);
+                    (
+                        SaveResult::ChangedMeanwhile(conflict(&report), Arc::new(*warning.clone())),
+                        text,
+                    )
+                }
+                SaveOutcome::NotCommitted
                     if saving.intent.destination.is_none()
                         && matches!(report.error, Some(Error::SaveConflict)) =>
                 {
                     (
-                        SaveResult::Conflict(NamedConflict {
-                            tab: id,
-                            document: report.document,
-                            revision: current.map_or(report.revision, |info| info.revision),
-                        }),
+                        SaveResult::Conflict(conflict(&report)),
                         format!(
                             "{name} changed on {}. Your edits are still in this tab.",
                             server.as_deref().unwrap_or("disk")
@@ -2497,11 +2657,19 @@ impl Coordinator {
         if result != SaveResult::Saved {
             self.saves.retain(|next| next.tab != id);
         }
-        self.report_save(id, result, message);
+        self.report_save(id, result.clone(), message);
+        if result == SaveResult::Saved {
+            self.end_saved_kept(id, completion.document, revision);
+        }
         if let Some(guard) = self.waiting_guard.take_if(|guard| guard.tab == id) {
             match guard.decision {
                 WaitForSave::Discard(acknowledged)
-                    if !matches!(result, SaveResult::Failed | SaveResult::Conflict(_)) =>
+                    if !matches!(
+                        result,
+                        SaveResult::Failed
+                            | SaveResult::Conflict(_)
+                            | SaveResult::ChangedMeanwhile(..)
+                    ) =>
                 {
                     self.finish_discard(guard.after, id, guard.sequence, acknowledged);
                 }
@@ -2520,6 +2688,12 @@ impl Coordinator {
                 WaitForSave::Save if result == SaveResult::Cancelled => {
                     self.event(Event::GuardSaveStopped(guard.sequence));
                 }
+                WaitForSave::Keep if result == SaveResult::Saved => {
+                    self.check_guard(guard.after, guard.sequence)?;
+                }
+                WaitForSave::Keep if result == SaveResult::Cancelled => {
+                    self.start_keeping(guard.after, id, guard.sequence);
+                }
                 _ => {}
             }
         }
@@ -2529,6 +2703,7 @@ impl Coordinator {
     /// Start quit as an ordered list of decisions. The UI commits only after all resolve.
     pub(super) fn guard(&mut self, after: After) -> Result<(), Error> {
         self.waiting_guard = None;
+        self.stop_keeping();
         self.stream_guard = None;
         self.close_beside = None;
         if let After::Close(id) = after
@@ -2649,6 +2824,12 @@ impl Coordinator {
             }
         }
         if !dirty {
+            if let After::Close(id) = after
+                && self.would_lose_kept(id, false)
+            {
+                self.event(Event::KeptGuard(sequence, after));
+                return Ok(());
+            }
             self.approve_close_guard(after);
         }
         self.event(Event::Guard(sequence, after, dirty));
@@ -2746,12 +2927,32 @@ impl Coordinator {
                 }
                 return;
             }
-            if matches!(after, After::Close(_)) && self.retire_before_close(id, after, sequence) {
-                return;
+            if matches!(after, After::Close(_)) {
+                // The text that was given up is not that of the kept edits.
+                if self.would_lose_kept(id, true) {
+                    self.event(Event::KeptGuard(sequence, after));
+                    return;
+                }
+                if self.retire_before_close(id, after, sequence) {
+                    return;
+                }
+            }
+            if matches!(after, After::Quit | After::QuitTab(_)) {
+                self.end_kept(id);
             }
             self.approve_close_guard(after);
             self.event(Event::Proceed(sequence, after));
         }
+    }
+
+    /// The user gives up the kept edits of a tab that is to be closed.
+    pub(super) fn discard_kept(&mut self, after: After) {
+        let sequence = self.active_sequence;
+        if self.skip_departed_close(after, sequence) {
+            return;
+        }
+        self.approve_close_guard(after);
+        self.event(Event::Proceed(sequence, after));
     }
 
     /// A close belongs to the current session. A parked tab may still be

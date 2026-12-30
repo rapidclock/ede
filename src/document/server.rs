@@ -8,6 +8,7 @@ use super::{
     Cancellation, Error,
     history::State,
     index::Validator,
+    kept::{Found, Mark, There, Warned, Warning, are_same, leads_to},
     model::{Baseline, Place},
     platform::{self, Version},
     save::SaveTarget,
@@ -215,6 +216,24 @@ impl Patience<'_> {
     }
 }
 
+/// What a file on a server has to have in it for a save to replace it.
+#[derive(Clone, Copy)]
+enum Content<'a> {
+    /// The text that ede had read or saved.
+    Text(State),
+    /// The bytes that the user was warned about.
+    Bytes(&'a File, u64),
+}
+
+/// What a save of a marked document needs besides.
+pub(super) struct Look<'a> {
+    pub baseline: &'a Baseline,
+    pub mark: &'a Mark,
+    /// The folder for a copy of the file, and what has to stay free there.
+    pub folder: &'a Path,
+    pub headroom: u64,
+}
+
 /// A save to a server.
 pub(super) struct ServerSave<'a> {
     pub files: &'a Files,
@@ -252,16 +271,165 @@ impl ServerSave<'_> {
         let saved = match (target, baseline) {
             (SaveTarget::New(path), _) => self.create(path, committed),
             (SaveTarget::Current, Some(baseline)) if baseline.place == Place::Server => {
-                self.replace(baseline, committed)
+                self.replace(baseline, Content::Text(baseline.state), committed)
             }
             (SaveTarget::Current, _) => Err(Error::SaveAsRequired("unnamed document")),
+            (SaveTarget::Overwrite(_), _) => Err(Error::SaveConflict),
         };
-        saved.map_err(|error| match error {
+        saved.map_err(|error| self.explained(error))
+    }
+
+    fn explained(&self, error: Error) -> Error {
+        match error {
             Error::Cancelled if !self.is_stopped() => {
                 Error::Server(format!("{} takes too long to answer", self.files.server()))
             }
             error => error,
-        })
+        }
+    }
+
+    /// Save a document with kept edits to a file that has changed since, or
+    /// rather say what is there now: only an overwrite saves, and only when
+    /// that is what the user was warned about. `warned` is set to what they are
+    /// warned about from now on.
+    ///
+    /// A save can have found another file after the warning that the user has
+    /// answered. Then they are asked about that one.
+    pub(super) fn run_marked(
+        &self,
+        target: &SaveTarget,
+        look: &Look,
+        committed: &mut bool,
+        warned: &mut Option<Box<Mark>>,
+    ) -> Result<Baseline, Error> {
+        let mut is_answered = true;
+        if let SaveTarget::Overwrite(number) = target {
+            is_answered = *number == look.mark.number;
+        }
+        if matches!(target, SaveTarget::Overwrite(_))
+            && is_answered
+            && let Some(version) = &look.mark.warned
+        {
+            match self.overwrite(look.baseline, version, committed) {
+                Err(Error::SaveConflict) if !*committed => {}
+                saved => return saved.map_err(|error| self.explained(error)),
+            }
+        }
+        let (mut warning, mark) = self.look(look)?;
+        warning.again |= !is_answered;
+        *warned = Some(Box::new(mark));
+        Err(Error::ChangedMeanwhile(Box::new(warning)))
+    }
+
+    /// Put the text in the place of the `version` that the user was warned
+    /// about. A second try only looks whether the first one did that: it was
+    /// asked for at one moment and does not come later by itself.
+    fn overwrite(
+        &self,
+        baseline: &Baseline,
+        version: &Warned,
+        committed: &mut bool,
+    ) -> Result<Baseline, Error> {
+        let bytes = File::open(&*version.bytes)?;
+        let content = Content::Bytes(&bytes, bytes.metadata()?.len());
+        let expected = Baseline {
+            resolved: version.resolved.clone(),
+            version: version.version.clone(),
+            // The server has said where that is.
+            moved: false,
+            ..baseline.clone()
+        };
+        if !self.was_cut {
+            return self.replace(&expected, content, committed);
+        }
+        // As long as nobody could look, the text can be there.
+        *committed = true;
+        if let Some(saved) = self.arrived(&SaveTarget::Current, Some(baseline))? {
+            return Ok(saved);
+        }
+        let stop = &|| self.is_stopped();
+        let is_same = self
+            .check_same(&expected, stop)
+            .and_then(|resolved| self.compare(&resolved, content, stop));
+        *committed = !matches!(is_same, Ok(()) | Err(Error::SaveConflict));
+        is_same?;
+        Err(Error::NotOverwritten)
+    }
+
+    /// Read what the server has now, for the user to decide.
+    fn look(&self, look: &Look) -> Result<(Warning, Mark), Error> {
+        let Look {
+            baseline,
+            mark,
+            folder,
+            headroom,
+        } = *look;
+        let supplied = &baseline.supplied;
+        let read = fetch(
+            self.files,
+            supplied,
+            folder,
+            headroom,
+            self.cancel,
+            |_, _| {},
+        );
+        let nothing = |found| {
+            let number = mark.number + 1;
+            let warning = Warning {
+                number,
+                again: mark.warned.is_some(),
+                found,
+            };
+            let mark = Mark {
+                warned: None,
+                number,
+            };
+            Ok((warning, mark))
+        };
+        let leads_there =
+            |resolved: &Path| leads_to(resolved, &baseline.resolved, baseline.moved, supplied);
+        // Also of something that can not be read.
+        let stop = &|| self.is_stopped();
+        match self.files.resolve(supplied, stop) {
+            Ok(resolved) if !leads_there(&resolved) => return nothing(Found::Elsewhere),
+            Err(error @ (files::Error::Gone | files::Error::Stopped)) => return Err(error.into()),
+            _ => {}
+        }
+        let file = match read {
+            Err(Error::UnsupportedType) => return nothing(Found::NotAFile),
+            read => match There::of(read)? {
+                There::File(file) => *file,
+                There::Gone => return nothing(Found::Gone),
+                There::Unclear(reason) => return nothing(Found::Unreadable(reason)),
+            },
+        };
+        let again = match &mark.warned {
+            None => false,
+            Some(before) => {
+                before.version != file.version
+                    || !are_same(
+                        &File::open(&*before.bytes)?,
+                        file.file.as_file(),
+                        self.cancel,
+                    )?
+            }
+        };
+        let found = Found::File {
+            len: file.version.len,
+            modified: file.version.modified_on_server(),
+        };
+        let is_new = again || mark.warned.is_none();
+        let number = mark.number + u64::from(is_new);
+        let warning = Warning {
+            number,
+            again,
+            found,
+        };
+        let mark = Mark {
+            warned: Some(Warned::new(file)),
+            number,
+        };
+        Ok((warning, mark))
     }
 
     /// The file as the earlier try left it, if that has put the text there.
@@ -272,8 +440,8 @@ impl ServerSave<'_> {
     ) -> Result<Option<Baseline>, Error> {
         let supplied = match (target, baseline) {
             (SaveTarget::New(path), _) => path,
-            (SaveTarget::Current, Some(baseline)) => &baseline.supplied,
-            (SaveTarget::Current, None) => return Ok(None),
+            (_, Some(baseline)) => &baseline.supplied,
+            (_, None) => return Ok(None),
         };
         let stop = &|| self.is_stopped();
         self.files.step(Step::Arrived)?;
@@ -285,7 +453,7 @@ impl ServerSave<'_> {
         let Some((resolved, version)) = look()? else {
             return Ok(None);
         };
-        match self.compare(&resolved, self.state, stop) {
+        match self.compare(&resolved, Content::Text(self.state), stop) {
             Err(Error::SaveConflict) => return Ok(None),
             compared => compared?,
         }
@@ -320,8 +488,14 @@ impl ServerSave<'_> {
         }
     }
 
-    /// Put a new file in the place of the one that was opened.
-    fn replace(&self, baseline: &Baseline, committed: &mut bool) -> Result<Baseline, Error> {
+    /// Put a new file in the place of the one that `baseline` describes, which
+    /// has to have this `content`.
+    fn replace(
+        &self,
+        baseline: &Baseline,
+        content: Content,
+        committed: &mut bool,
+    ) -> Result<Baseline, Error> {
         let began = Instant::now();
         let stop = &|| self.is_stopped();
         let files = self.files;
@@ -331,7 +505,7 @@ impl ServerSave<'_> {
         baseline.locate(self.check_same(&baseline, stop)?);
         let baseline = &baseline;
         self.check_stays(&baseline.resolved)?;
-        self.check_text(baseline, stop)?;
+        self.compare(&baseline.resolved, content, stop)?;
 
         let is_unclear = || {
             Error::Server(format!(
@@ -394,7 +568,7 @@ impl ServerSave<'_> {
             .saturating_sub(baseline.version.modified.0);
         let took = i64::try_from(began.elapsed().as_secs()).unwrap_or(i64::MAX);
         if age <= took.saturating_add(SAME_TIME) {
-            self.check_text(baseline, stop)?;
+            self.compare(&baseline.resolved, content, stop)?;
         }
         self.check_same(baseline, stop)?;
         self.cancel.check()?;
@@ -536,23 +710,26 @@ impl ServerSave<'_> {
         Ok(resolved)
     }
 
-    /// The file has the text that it had. Its time does not tell, as it has
+    /// The file `path` has this `content`. Its time does not tell, as it has
     /// whole seconds only.
-    fn check_text(&self, baseline: &Baseline, stop: files::Stop) -> Result<(), Error> {
-        self.compare(&baseline.resolved, baseline.state, stop)
-    }
-
-    /// The file `path` has the text of `state`.
-    fn compare(&self, path: &Path, state: State, stop: files::Stop) -> Result<(), Error> {
-        let text = Text {
+    fn compare(&self, path: &Path, content: Content, stop: files::Stop) -> Result<(), Error> {
+        let text = |state| Text {
             reader: self.reader,
             state,
+        };
+        let len = match content {
+            Content::Text(state) => text(state).len(),
+            Content::Bytes(_, len) => len,
+        };
+        let read = |place: u64, piece: &mut [u8]| match content {
+            Content::Text(state) => text(state).read(place, piece),
+            Content::Bytes(file, _) => Ok(file.read_exact_at(piece, place)?),
         };
         let mut kept = None;
         let mut expected = Vec::new();
         let mut take = |place: u64, piece: &[u8]| {
             expected.resize(piece.len(), 0);
-            let same = text.read(place, &mut expected).and_then(|()| {
+            let same = read(place, &mut expected).and_then(|()| {
                 if expected == piece {
                     Ok(())
                 } else {
@@ -561,7 +738,7 @@ impl ServerSave<'_> {
             });
             through(same, &mut kept)
         };
-        match self.files.read(path, text.len(), &mut take, stop) {
+        match self.files.read(path, len, &mut take, stop) {
             Ok(true) => Ok(()),
             Ok(false) => Err(Error::SaveConflict),
             Err(error) => Err(kept.unwrap_or_else(|| changed_when_missing(error.into()))),
@@ -614,7 +791,7 @@ impl ServerSave<'_> {
         // Somebody else can have been here since, or the file system has set
         // the time once more.
         if version.modified != written.modified {
-            self.compare(resolved, self.state, stop)?;
+            self.compare(resolved, Content::Text(self.state), stop)?;
         }
         Ok(Baseline {
             state: self.state,
@@ -665,7 +842,7 @@ fn preserve(new: &New, old: &Version, stop: files::Stop) -> Result<Version, Erro
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     //! Documents whose files are on a real server, which is this computer.
 
     use super::*;
@@ -694,18 +871,18 @@ mod tests {
     const FILE_TRANSFER_ONLY: &str = "Subsystem sftp internal-sftp\nForceCommand internal-sftp\n";
 
     /// A server, and what an Instance has here.
-    struct There {
-        remote: Remote,
-        work: tempfile::TempDir,
+    pub(in crate::document) struct There {
+        pub(in crate::document) remote: Remote,
+        pub(in crate::document) work: tempfile::TempDir,
         profile: tempfile::TempDir,
     }
 
     impl There {
-        fn new() -> Option<Self> {
+        pub(in crate::document) fn new() -> Option<Self> {
             Remote::new().map(Self::on)
         }
 
-        fn with(options: &str) -> Option<Self> {
+        pub(in crate::document) fn with(options: &str) -> Option<Self> {
             Remote::with(|_| options.into()).map(Self::on)
         }
 
@@ -719,7 +896,7 @@ mod tests {
             }
         }
 
-        fn fetch(&self, path: &Path) -> Result<Fetched, Error> {
+        pub(in crate::document) fn fetch(&self, path: &Path) -> Result<Fetched, Error> {
             let cancel = Cancellation::default();
             let files = self.remote.files();
             fetch(&files, path, self.work.path(), 0, &cancel, |_, _| {})
@@ -741,15 +918,19 @@ mod tests {
             )
         }
 
-        fn open(&self, name: &str) -> Document {
+        pub(in crate::document) fn open(&self, name: &str) -> Document {
             self.open_path(&self.remote.path(name)).unwrap()
         }
 
-        fn save_to(&self, document: &mut Document, target: SaveTarget) -> SaveReport {
+        pub(in crate::document) fn save_to(
+            &self,
+            document: &mut Document,
+            target: SaveTarget,
+        ) -> SaveReport {
             self.save_as(document, target, false)
         }
 
-        fn save_as(
+        pub(in crate::document) fn save_as(
             &self,
             document: &mut Document,
             target: SaveTarget,
@@ -769,7 +950,7 @@ mod tests {
             self.save_as(document, SaveTarget::Current, true)
         }
 
-        fn save(&self, document: &mut Document) -> SaveReport {
+        pub(in crate::document) fn save(&self, document: &mut Document) -> SaveReport {
             self.save_to(document, SaveTarget::Current)
         }
 
@@ -787,17 +968,17 @@ mod tests {
             report.error.unwrap().to_string()
         }
 
-        fn is_work_empty(&self) -> bool {
+        pub(in crate::document) fn is_work_empty(&self) -> bool {
             fs::read_dir(self.work.path()).unwrap().next().is_none()
         }
 
-        fn read(&self, name: &str) -> Vec<u8> {
+        pub(in crate::document) fn read(&self, name: &str) -> Vec<u8> {
             fs::read(self.remote.path(name)).unwrap()
         }
     }
 
     /// Put `text` before everything else.
-    fn write(document: &mut Document, text: &str) {
+    pub(in crate::document) fn write(document: &mut Document, text: &str) {
         let range = TextRange::new(0, 0).unwrap();
         let edits = [Edit { range, text }];
         document
@@ -806,11 +987,11 @@ mod tests {
     }
 
     #[track_caller]
-    fn saved(report: &SaveReport) {
+    pub(in crate::document) fn saved(report: &SaveReport) {
         assert_eq!(report.outcome, SaveOutcome::Saved, "{:?}", report.error);
     }
 
-    fn mode(path: &Path) -> u32 {
+    pub(in crate::document) fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().mode() & 0o7777
     }
 
@@ -1006,7 +1187,7 @@ mod tests {
         }
     }
 
-    const SAVING: [Step; 12] = [
+    pub(in crate::document) const SAVING: [Step; 12] = [
         Step::Same,
         Step::Faithful,
         Step::Room,
@@ -1023,7 +1204,7 @@ mod tests {
     ];
 
     /// The new file of a save that is not over yet.
-    fn unfinished(folder: &Path) -> PathBuf {
+    pub(in crate::document) fn unfinished(folder: &Path) -> PathBuf {
         let mut names = fs::read_dir(folder).unwrap().map(|name| name.unwrap());
         let new = names.find(|name| name.file_name().to_string_lossy().starts_with(".ede-save-"));
         new.expect("a new file").path()

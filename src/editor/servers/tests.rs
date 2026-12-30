@@ -15,7 +15,7 @@ use crate::{
         Options,
         catalog::{
             Placement,
-            registry::{Change, CloseBatch, PlaceTo},
+            registry::{Approved, Change, CloseBatch, PlaceTo},
         },
         profile::transact,
     },
@@ -31,6 +31,7 @@ use crate::{
 use std::{fs, os::unix::fs::PermissionsExt, sync::mpsc::Receiver};
 
 mod entries;
+mod kept;
 mod removals;
 
 /// A window of its own on a profile, and a server that it can use.
@@ -107,11 +108,20 @@ impl Setup {
     }
 
     fn window_with(&self, options: OpenOptions) -> Window {
+        self.window_on(options, self.options())
+    }
+
+    /// A window with another storage in the profile.
+    fn window_of(&self, storage: Options) -> Window {
+        self.window_on(OpenOptions::default(), storage)
+    }
+
+    fn window_on(&self, options: OpenOptions, storage: Options) -> Window {
         let connections = Connections::new(self.remote.ssh.clone());
         let known = self.remote.fixture.home.join("known");
         let target = |name: &str| self.remote.server.target(name, &known);
         connections.configure(&config([target("web1"), target("web2")]));
-        let shared = Shared::new(self.options()).unwrap();
+        let shared = Shared::new(storage).unwrap();
         let options = OpenOptions {
             working_directory: Some(shared.work().to_owned()),
             ..options
@@ -699,7 +709,7 @@ fn a_file_of_a_launch_stays_without_a_connection() {
     );
     // The user's own login fails too, and says why.
     window.told();
-    window.act(Action::Reconnect(web1()));
+    window.reconnect();
     window.until("not ended", |window| {
         matches!(window.away(), Some(Away::NeedsUser(_)))
     });
@@ -715,7 +725,7 @@ fn a_file_of_a_launch_stays_without_a_connection() {
         .remote
         .server
         .make_known(&known, &setup.remote.server.host());
-    window.act(Action::Reconnect(web1()));
+    window.reconnect();
     window.settled();
     assert_eq!(window.text(), "two\n");
     window.close();
@@ -741,7 +751,7 @@ fn a_session_that_another_window_closes_ends_the_connection() {
         let change = Change::Close(CloseBatch {
             session: (survey.session.id, survey.session.membership),
             viewers: Vec::new(),
-            tabs: survey.tabs.iter().map(|tab| (tab.into(), None)).collect(),
+            tabs: survey.tabs.iter().map(Approved::of).collect(),
             destination: None,
             checkpoints: Vec::new(),
         });
@@ -749,6 +759,101 @@ fn a_session_that_another_window_closes_ends_the_connection() {
     });
     closed.unwrap();
     window.until("still connected", |_| setup.connections() == 0);
+    assert_eq!(window.told(), [""; 0]);
+    window.close();
+}
+
+/// Whoever reconnects a session is told when that does not succeed, also while ede
+/// goes on trying for another session on that server. That does not connect this
+/// one.
+#[test]
+fn a_reconnect_beside_a_lost_session_ends() {
+    let Some(setup) = Setup::new() else { return };
+    let one = setup.remote.write("one.txt", b"one\n");
+    let two = setup.remote.write("two.txt", b"two\n");
+    let mut window = setup.window();
+    let here = window.session();
+    window.open(&[&one]);
+    let first = window.session();
+    window.act(Action::SelectSession(here));
+    window.open(&[&two]);
+    let second = window.session();
+    window.close();
+
+    let mut window = setup.window();
+    window.act(Action::SelectSession(first));
+    window.connect();
+    window.lose(&setup);
+    window.act(Action::SelectSession(second));
+    window.reconnect();
+    assert!(window.local.unconnected().unwrap().connects);
+    window.until("no end", |window| {
+        !window.local.unconnected().unwrap().connects
+    });
+    let page = window.local.unconnected().unwrap();
+    assert!(page.failure[0].contains("Could not reach web1"), "{page:?}");
+    window.come_back(&setup);
+    window.settled();
+    assert!(window.local.unconnected().is_some());
+    window.connect();
+    assert_eq!(window.text(), "two\n");
+    window.close();
+}
+
+/// A Reconnect that the user ends with Disconnect says that, and not how an earlier
+/// login had ended.
+#[test]
+fn a_reconnect_tells_how_it_ended_itself() {
+    let Some(setup) = Setup::new() else { return };
+    let one = setup.remote.write("one.txt", b"one\n");
+    let two = setup.remote.write("two.txt", b"two\n");
+    let mut window = setup.window();
+    let here = window.session();
+    window.open(&[&one]);
+    let first = window.session();
+    window.act(Action::SelectSession(here));
+    window.open(&[&two]);
+    let second = window.session();
+    window.close();
+
+    let mut window = setup.window();
+    window.act(Action::SelectSession(first));
+    window.connect();
+    window.lose(&setup);
+    window.connections.hold(&web1()).reconnect();
+    window.until("no try failed", |window| {
+        window.connections.hold(&web1()).failure().is_some()
+    });
+    window.come_back(&setup);
+    window.connections.hold(&web1()).disconnect();
+    window.act(Action::SelectSession(second));
+    window.reconnect();
+    window.connections.hold(&web1()).disconnect();
+    window.until("no end", |window| {
+        !window.local.unconnected().unwrap().connects
+    });
+    let page = window.local.unconnected().unwrap();
+    assert_eq!(page.failure, ["disconnected by you"]);
+    window.close();
+}
+
+/// A session that is closed while it connects is not connected any more, and
+/// nothing is said about it.
+#[test]
+fn a_session_can_be_closed_while_it_connects() {
+    let Some(setup) = Setup::new() else { return };
+    let one = setup.remote.write("one.txt", b"one\n");
+    let mut window = setup.window();
+    window.open(&[&one]);
+    let session = window.session();
+    window.close();
+    let mut window = setup.window();
+    window.act(Action::SelectSession(session));
+    window.reconnect();
+    window.close_session(session);
+    window.until("goes on", |window| {
+        window.local.servers.joins.is_empty() && setup.connections() == 0
+    });
     assert_eq!(window.told(), [""; 0]);
     window.close();
 }
@@ -776,8 +881,8 @@ fn the_end_of_a_login_of_the_dialog_is_told() {
     window.close();
 }
 
-/// Until stage 11: a session on a server that comes back is not connected until
-/// the user wants that.
+/// C1, C3: a session on a server that comes back is not connected until the user
+/// wants that.
 #[test]
 fn a_session_that_comes_back_waits_for_the_user() {
     let Some(setup) = Setup::new() else { return };
@@ -789,20 +894,20 @@ fn a_session_that_comes_back_waits_for_the_user() {
 
     let mut window = setup.window();
     window.act(Action::SelectSession(session));
-    let shown = window.local.tab.screen.tab.unwrap();
     for _ in 0..50 {
         window.local.poll_background();
     }
-    window.local.publish();
-    let screen = &window.local.tab.screen;
-    let expected = "Not connected to web1. Press Enter to connect.";
-    assert_eq!(screen.unconnected, Some(vec![expected.to_owned()]));
+    let page = Unconnected {
+        session,
+        server: "web1".into(),
+        tabs: 1,
+        ..Unconnected::default()
+    };
+    assert_eq!(window.local.unconnected(), Some(page));
     assert_eq!((window.told(), setup.logins()), (Vec::new(), 1));
-    window.act(Action::Connect(shown));
-    window.settled();
+    window.connect();
     assert_eq!(window.text(), "one\n");
-    window.local.publish();
-    assert_eq!(window.local.tab.screen.unconnected, None);
+    assert_eq!(window.told(), ["Reconnected Session 1 @ web1"]);
     assert_eq!(setup.logins(), 2);
     window.close();
 }
@@ -1206,10 +1311,18 @@ impl Window {
         others.next().unwrap().id
     }
 
-    /// Enter in a tab that is not connected.
+    /// Reconnect for the session on screen.
+    fn reconnect(&mut self) {
+        self.act(Action::Reconnect(self.session()));
+    }
+
+    /// The same, until its server is there and the tab on screen has loaded.
     #[track_caller]
     fn connect(&mut self) {
-        self.act(Action::Connect(self.local.tab.screen.tab.unwrap()));
+        self.reconnect();
+        self.until("not connected", |window| {
+            window.local.unconnected().is_none()
+        });
         self.settled();
     }
 
@@ -1601,7 +1714,7 @@ fn a_second_save_takes_the_place_of_one_that_waits() {
         .remote
         .server
         .make_known(&known, &setup.remote.server.host());
-    window.act(Action::Reconnect(web1()));
+    window.reconnect();
     window.saved();
     assert_eq!(window.results(), [(tab, SaveResult::Saved)]);
     assert_eq!(fs::read(&notes).unwrap(), b"a b c d one\n");
@@ -1792,7 +1905,10 @@ fn a_save_that_is_cut_off_can_be_a_conflict() {
         }
         let expected = [SaveResult::Saved, SaveResult::Saved];
         assert_eq!(
-            results.iter().map(|result| result.1).collect::<Vec<_>>(),
+            results
+                .iter()
+                .map(|result| result.1.clone())
+                .collect::<Vec<_>>(),
             expected
         );
         assert_eq!(fs::read_to_string(&notes).unwrap(), window.text());
@@ -1993,7 +2109,7 @@ fn disconnect_leaves_the_text() {
         window.local.poll_background();
     }
     assert_eq!(setup.logins(), 1);
-    window.act(Action::Reconnect(web1()));
+    window.reconnect();
     window.saved();
     assert_eq!(window.told(), ["Reconnected to web1"]);
     assert_eq!(fs::read(&notes).unwrap(), b"a b one\n");
@@ -2331,11 +2447,16 @@ fn a_save_that_is_given_up_waits_no_more() {
 /// has the file.
 #[track_caller]
 fn cut_off(window: &mut Window, setup: &Setup, action: Action) {
+    cut_off_at(window, setup, Step::Confirm, action);
+}
+
+#[track_caller]
+fn cut_off_at(window: &mut Window, setup: &Setup, at: Step, action: Action) {
     window.connections.pass(Duration::ZERO);
     let files = window.connections.hold(&web1()).files().unwrap();
     let cut = files.clone();
     files.at_each_step(move |step| {
-        if step == Step::Confirm {
+        if step == at {
             cut.cut();
         }
         Ok(())

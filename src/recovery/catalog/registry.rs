@@ -29,8 +29,10 @@ use std::{
 use unicase::UniCase;
 
 mod closing;
-pub(crate) use closing::{ChooseAgain, CloseBatch, CloseSurvey, KeptElsewhere};
+pub(crate) use closing::{Approved, ChooseAgain, CloseBatch, CloseSurvey, KeptElsewhere};
 mod deletion;
+mod kept;
+pub(crate) use kept::{KeptCheckpoint, KeptId};
 mod maintenance;
 pub(super) use maintenance::refuse_older;
 mod movement;
@@ -368,7 +370,19 @@ impl Registry {
         #[cfg(test)]
         let expected =
             cfg!(debug_assertions).then(|| ede_0_4::rewritten(rows, &update, receipt, &instances));
-        let outcome = catalog.publish(&self.options, &operations)?;
+        let outcome = match catalog.publish(&self.options, &operations) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                // Nobody has the change, so nothing names its texts.
+                let texts = update
+                    .tabs
+                    .iter()
+                    .filter_map(|tab| tab.replacement.as_ref());
+                let texts = texts.flat_map(maintenance::objects_of).collect();
+                maintenance::reclaim(&self.options, catalog.records(), texts);
+                return Err(error);
+            }
+        };
         #[cfg(test)]
         if let Some(expected) = expected {
             assert!(
@@ -657,10 +671,10 @@ impl Update {
     fn obsolete_objects(&self, rows: &Records) -> Vec<(Id, Id)> {
         self.tabs
             .iter()
-            .filter_map(|tab| {
-                let old = maintenance::object_of(rows.tab(tab.replaces?)?)?;
-                let new = tab.replacement.as_ref().and_then(maintenance::object_of);
-                (new != Some(old)).then_some(old)
+            .filter_map(|tab| Some((rows.tab(tab.replaces?)?, tab.replacement.as_ref())))
+            .flat_map(|(old, new)| {
+                let new: Vec<_> = new.into_iter().flat_map(maintenance::objects_of).collect();
+                maintenance::objects_of(old).filter(move |old| !new.contains(old))
             })
             .collect()
     }

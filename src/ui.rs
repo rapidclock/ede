@@ -2,7 +2,7 @@
 use crate::settings::LineNumberStyle;
 use crate::text::{Span, View};
 use crate::{
-    app::{AppState, Modal, menu, settings_ui},
+    app::{Absence, AppState, Modal, menu, settings_ui},
     command::Command,
     editor::{After, LineEndingStatus, TabId, TabSummary},
     picker::{self, Mode},
@@ -36,6 +36,7 @@ mod ssh;
 mod strip;
 mod tab_menu;
 mod tabs;
+mod unconnected;
 pub(crate) use strip::{
     StripAnchor, StripKeys, StripStart, TabScroll, anchor_at, edge, has_anchor,
 };
@@ -132,6 +133,8 @@ pub(crate) enum Control {
     SessionRow(crate::recovery::Id),
     /// Reconnect in the row of a session.
     SessionReconnect(crate::recovery::Id),
+    /// Reconnect on the page of a session that is not connected.
+    Reconnect,
     SessionSwitch,
     SessionNew,
     SessionRename,
@@ -233,6 +236,12 @@ pub(crate) enum Control {
     SaveErrorAs,
     KeepEditing,
     OpenSavedVersion,
+    /// Put kept edits over the file that has changed on its server meanwhile.
+    Overwrite,
+    /// Keep the edits over a quit, as their server is not connected.
+    KeepEdits,
+    /// Write kept edits to a file on this computer before they are discarded.
+    SaveKeptCopy,
     KeepSeparateScratch,
     DiscardScratchEdits,
     /// The side panel header's **⚙** button: open Folder Options.
@@ -304,6 +313,7 @@ impl Control {
             | Self::FolderName
             | Self::FolderMenuItem(_)
             | Self::TabMenuItem(_) => None,
+            Self::Reconnect => Some(Command::ReconnectServer),
             Self::FolderOptions => Some(Command::FolderOptions),
             Self::FolderCollapse | Self::FolderExpand => Some(Command::ToggleFolderPanel),
             Self::FolderRetry => Some(Command::RefreshFolderPanel),
@@ -366,6 +376,8 @@ impl Control {
             | Self::DetailsCloseTab
             | Self::KeepEditing
             | Self::OpenSavedVersion
+            | Self::Overwrite
+            | Self::KeepEdits
             | Self::KeepSeparateScratch
             | Self::DiscardScratchEdits
             | Self::RecoveryErrorRetry => true,
@@ -465,7 +477,7 @@ impl Control {
             Self::Tabs => "Tabs",
             Self::Sessions => "Sessions",
             Self::SessionList | Self::SessionRow(_) => "",
-            Self::SessionReconnect(_) => "Reconnect",
+            Self::SessionReconnect(_) | Self::Reconnect => "Reconnect",
             Self::SessionSwitch => "Switch",
             Self::SessionNew => "New",
             Self::SessionRename => "Rename",
@@ -510,6 +522,9 @@ impl Control {
             Self::SaveErrorAs => "Save As",
             Self::KeepEditing => "Keep Editing",
             Self::OpenSavedVersion => "Open Saved Version",
+            Self::Overwrite => "Overwrite",
+            Self::KeepEdits => "Keep Edits",
+            Self::SaveKeptCopy => "Save Copy to This Computer…",
             Self::KeepSeparateScratch => "Keep as Separate Scratch",
             Self::DiscardScratchEdits => "Discard",
             Self::ConfirmDiscard => "Discard",
@@ -563,6 +578,8 @@ pub(crate) struct Signature {
     /// The session button's width follows the active session's name.
     /// The session's name, and how its connection stands.
     session: Option<(String, Option<&'static str>)>,
+    /// The page in place of a text, which has a button.
+    unconnected: Option<crate::editor::Unconnected>,
     /// Where the tab strip was scrolled to; `None` follows the active tab.
     strip_first: Option<StripStart>,
     /// The strip's pinned tabs and chips; empty under help or a dialog.
@@ -833,7 +850,9 @@ impl LayoutSnapshot {
             }
             Some(Modal::Confirm(after, _)) => (
                 3,
-                after.target().map_or(0, |tab| tab.0) << 1 | u64::from(may_save(app, *after)),
+                after.target().map_or(0, |tab| tab.0) << 2
+                    | u64::from(app.may_keep(*after)) << 1
+                    | u64::from(may_save(app, *after)),
             ),
             // The buttons depend on the named tab's state, which can
             // arrive after the dialog opened.
@@ -867,7 +886,10 @@ impl LayoutSnapshot {
             ),
             Some(Modal::SettingsDiagnostic { .. }) => (17, 0),
             Some(Modal::SaveError(_)) => (5, 0),
-            Some(Modal::SaveConflict(conflict, _)) => (19, conflict.tab.0),
+            Some(Modal::SaveConflict(conflict, _, short)) => {
+                (19, conflict.tab.0 << 1 | u64::from(short.is_some()))
+            }
+            Some(Modal::DiscardKept(dialog)) => (31, dialog.tab.0),
             Some(Modal::ScratchConflict(conflict, _)) => (22, conflict.tab.0),
             Some(Modal::PersistenceError(_)) => (10, 0),
             Some(Modal::Open(dialog)) => (6, dialog.highlight as u64),
@@ -947,9 +969,10 @@ impl LayoutSnapshot {
             session: app.screen.session.as_ref().map(|session| {
                 (
                     session.label.clone(),
-                    app.session_away().map(|it| it.word()),
+                    app.session_absence().map(|it| it.word()),
                 )
             }),
+            unconnected: app.screen.unconnected.clone(),
             strip_first: app.strip_first(),
             strip_sections: if strip_hidden {
                 Arc::default()
@@ -1032,7 +1055,10 @@ impl LayoutSnapshot {
                 });
                 result.add_workspace_buttons(Some(app));
                 result.add_tab_strip(app);
-                if result.signature.welcome {
+                if let Some(page) = &app.screen.unconnected {
+                    result.add(Control::Content, result.content());
+                    result.add_unconnected(page);
+                } else if result.signature.welcome {
                     for (offset, control) in [Control::WelcomeOpen, Control::WelcomeNew]
                         .into_iter()
                         .enumerate()
@@ -1115,7 +1141,13 @@ impl LayoutSnapshot {
             result.overlay_rect(64, 12)
         } else if let Some(Modal::FolderMenu(menu)) = app.surface() {
             folder::menu_rect(area, menu)
-        } else if matches!(app.surface(), Some(Modal::CloseSession(_))) && area.height < 12 {
+        } else if matches!(
+            app.surface(),
+            Some(
+                Modal::CloseSession(_) | Modal::DiscardKept(_) | Modal::SaveConflict(_, _, Some(_))
+            )
+        ) && area.height < 12
+        {
             // Consent text must stay readable at 40×8: use every row for the dialog.
             let width = result.overlay_rect(76, 22).width;
             Rect::new(
@@ -1665,19 +1697,61 @@ impl LayoutSnapshot {
                 }
             }
             Some(Modal::Confirm(after, _)) => {
-                if may_save(app, *after) {
+                // Save and Keep Edits can change places while the question is
+                // open. A click on them must not meet Discard then.
+                let could_keep = app.could_keep(*after);
+                let x = overlay.x + if could_keep { 14 } else { 9 };
+                if app.may_keep(*after) {
+                    result.add(Control::KeepEdits, Rect::new(overlay.x + 1, y, 12, 1));
+                } else if may_save(app, *after) {
                     result.add(Control::ConfirmSave, Rect::new(overlay.x + 1, y, 7, 1));
                 }
-                result.add(Control::ConfirmDiscard, Rect::new(overlay.x + 9, y, 10, 1));
-                result.add(Control::ConfirmCancel, Rect::new(overlay.x + 21, y, 10, 1));
+                result.add(Control::ConfirmDiscard, Rect::new(x, y, 10, 1));
+                result.add(Control::ConfirmCancel, Rect::new(x + 12, y, 10, 1));
+            }
+            Some(Modal::DiscardKept(_)) => {
+                // Beside each other where they fit, else the copy above.
+                let (_, copy) = button(Control::SaveKeptCopy);
+                let above = kept_buttons_wrap(overlay);
+                let x = overlay.x + 1;
+                result.add(
+                    Control::SaveKeptCopy,
+                    Rect::new(x, y - u16::from(above), copy, 1),
+                );
+                let x = if above { x } else { x + copy + 1 };
+                result.add(Control::ConfirmDiscard, Rect::new(x, y, 10, 1));
+                result.add(Control::ConfirmCancel, Rect::new(x + 12, y, 10, 1));
             }
             Some(Modal::SaveError(_)) => {
                 result.add(Control::SaveErrorAs, Rect::new(overlay.x + 1, y, 11, 1));
                 result.add(Control::PathCancel, Rect::new(overlay.x + 15, y, 10, 1));
             }
+            Some(Modal::SaveConflict(_, _, Some(_))) => {
+                let x = overlay.x + 1;
+                let wide = !conflict_buttons_wrap(overlay, true);
+                let above = y - u16::from(!wide);
+                result.add(Control::KeepEditing, Rect::new(x, above, 14, 1));
+                let mut x = if wide { x + 15 } else { x };
+                // The smallest terminal has room for the short name only.
+                let (_, saved) = button(Control::OpenSavedVersion);
+                let is_short = overlay.right() < x + saved + 23;
+                let saved = if is_short {
+                    compact_width(Control::OpenSavedVersion, saved)
+                } else {
+                    saved
+                };
+                for (control, width) in [
+                    (Control::OpenSavedVersion, saved),
+                    button(Control::SaveErrorAs),
+                    button(Control::Overwrite),
+                ] {
+                    result.add(control, Rect::new(x, y, width, 1));
+                    x += width + 1;
+                }
+            }
             Some(Modal::SaveConflict(..)) => {
                 let x = overlay.x + 1;
-                let wide = overlay.width >= 48;
+                let wide = !conflict_buttons_wrap(overlay, false);
                 result.add(
                     Control::KeepEditing,
                     Rect::new(x, y - u16::from(!wide), 14, 1),
@@ -2483,6 +2557,7 @@ fn compact_label(control: Control) -> Option<&'static str> {
     match control {
         Control::PickerChange => Some("Back"),
         Control::SessionClose => Some("Close"),
+        Control::OpenSavedVersion => Some("Open Saved"),
         _ => None,
     }
 }
@@ -2550,8 +2625,8 @@ fn session_name(
     most: u16,
 ) -> String {
     let name = safe(&session.label);
-    let word = app.session_away();
-    let word = word.map_or_else(String::new, |away| format!(" ({})", away.word()));
+    let word = app.session_absence();
+    let word = word.map_or_else(String::new, |absence| format!(" ({})", absence.word()));
     let room = cells.saturating_sub(word.width() as u16);
     if word.is_empty() || room < 4 {
         return fit_cells(&(name + &word), cells.min(most));
@@ -2569,16 +2644,44 @@ fn session_row(name: &str, state: &str, cells: u16) -> String {
     fit_cells(name, room) + state
 }
 
+/// Where the Sessions pane says that `row` is not connected, and what it says
+/// there. It is the same column for every such row, and what matters less gives
+/// way to the name.
+fn state_column(
+    app: &AppState,
+    layout: &LayoutSnapshot,
+    dialog: &crate::app::sessions::Dialog,
+    row: &crate::editor::shared::SessionRow,
+) -> Option<(u16, String)> {
+    let button = |row: &crate::editor::shared::SessionRow| {
+        layout.target_area(Control::SessionReconnect(row.id))
+    };
+    let start = layout.target_area(Control::SessionRow(row.id))?.x;
+    let end = button(row)?.x.checked_sub(3)?;
+    let fits = |x: &u16| *x >= start + SESSION_ROW_NAME + 3;
+    let absence = app.absence(row).filter(|_| row.waits)?;
+    let shown = dialog
+        .rows
+        .iter()
+        .filter(|row| row.waits && button(row).is_some());
+    let widest = shown.filter_map(|row| Some(app.absence(row)?.text().width() as u16));
+    let column = end.checked_sub(widest.max()?).filter(fits);
+    if let Some(x) = column {
+        return Some((x, absence.text()));
+    }
+    let word = absence.word();
+    let x = (end + 2).checked_sub(word.width() as u16).filter(fits)?;
+    Some((x, word.to_owned()))
+}
+
 /// The sessions in the pane that offer Reconnect.
 fn reconnect_rows(
     app: &AppState,
     dialog: &crate::app::sessions::Dialog,
 ) -> impl Iterator<Item = crate::recovery::Id> {
     let is_offered = !dialog.choosing() && !dialog.loading;
-    let rows = dialog.rows.iter().filter(move |row| {
-        let server = row.server.as_ref().filter(|_| is_offered);
-        server.is_some_and(|server| app.away(server).is_some())
-    });
+    let rows = dialog.rows.iter();
+    let rows = rows.filter(move |row| is_offered && app.absence(row).is_some());
     rows.map(|row| row.id)
 }
 
@@ -2588,6 +2691,22 @@ fn may_save(app: &AppState, after: After) -> bool {
     let tab = after.target().or(app.screen.tab);
     let quits = matches!(after, After::Quit | After::QuitTab(_));
     app.stream_confirmation.is_none() && !(quits && app.unconnected_server(tab).is_some())
+}
+
+/// Whether the buttons of a save conflict need two rows.
+fn conflict_buttons_wrap(overlay: Rect, may_overwrite: bool) -> bool {
+    overlay.width < if may_overwrite { 63 } else { 48 }
+}
+
+/// Whether the buttons of the question about kept edits need two rows.
+fn kept_buttons_wrap(overlay: Rect) -> bool {
+    overlay.width < button(Control::SaveKeptCopy).1 + 25
+}
+
+/// Lines from elsewhere as they can be shown.
+fn safe_lines<'a>(lines: impl Iterator<Item = &'a str>) -> String {
+    let lines: Vec<_> = lines.map(safe).collect();
+    lines.join("\n")
 }
 
 /// How many rows `text` takes when it wraps in `cells` cells.
@@ -2658,7 +2777,7 @@ fn fit_picker_buttons(
 }
 
 /// Fit `text` into `cells`, replacing its tail with `…` when it is too wide.
-fn fit_cells(text: &str, cells: u16) -> String {
+pub(crate) fn fit_cells(text: &str, cells: u16) -> String {
     let cells = usize::from(cells);
     if text.width() <= cells {
         return text.to_owned();
@@ -2824,9 +2943,8 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             Paragraph::new("Preparing tab view"),
             Rect::new(content.x, content.y, content.width, 1),
         );
-    } else if let Some(lines) = &app.screen.unconnected {
-        let lines: Vec<_> = lines.iter().map(|line| Line::raw(safe(line))).collect();
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), content);
+    } else if let Some(page) = &app.screen.unconnected {
+        unconnected::render(frame, page, content);
     } else if let Some(preview) = &app.screen.preview {
         let lines = preview.lines().take(usize::from(content.height));
         // The preview starts at the file's first line: number its rows too,
@@ -3134,6 +3252,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 " Discard stream history "
             }
             Some(Modal::Confirm(..)) => " Unsaved changes ",
+            Some(Modal::DiscardKept(_)) => " Kept edits ",
             Some(Modal::Details(..)) => " Details ",
             Some(Modal::SearchDetails(_)) => " Search Details ",
             Some(Modal::TabDetails { .. }) => " Tab Details ",
@@ -3175,7 +3294,10 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             overlay.height
                 - 3
                 - u16::from(
-                    (matches!(app.surface(), Some(Modal::SaveConflict(..))) && overlay.width < 48)
+                    matches!(app.surface(), Some(Modal::SaveConflict(_, _, short))
+                            if conflict_buttons_wrap(overlay, short.is_some()))
+                        || (matches!(app.surface(), Some(Modal::DiscardKept(_)))
+                            && kept_buttons_wrap(overlay))
                         || (matches!(app.surface(), Some(Modal::ScratchConflict(..)))
                             && overlay.width < 64)
                         || matches!(app.surface(), Some(Modal::CloseSession(_))
@@ -3284,26 +3406,48 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                             )
                         }
                         Some(server) if !may_save(app, *after) => {
-                            format!("{server} is not connected, so this file cannot be saved now.")
+                            format!(
+                                "{server} is not connected, so this file cannot be saved now. Keep \
+                                 Edits stores your text on this computer until you reconnect the \
+                                 Session."
+                            )
                         }
                         Some(server) => {
                             format!("{server} is not connected, so Save waits until it is.")
                         }
                         None => "Save your changes before continuing?".into(),
                     };
-                    format!("{verb} — {label}\n{guidance}")
+                    let failed = app.keep_failed.as_ref().map_or_else(String::new, |reason| {
+                        format!("Could not keep the edits: {}\n", safe(reason))
+                    });
+                    format!("{failed}{verb} — {label}\n{guidance}")
                 }
+            }
+            Some(Modal::SaveConflict(_, text, short)) => {
+                let fits = |text: &str| {
+                    let text = safe_lines(text.split('\n'));
+                    wrapped_rows(&text, inner.width) <= usize::from(inner.height)
+                };
+                match short {
+                    Some(short) if !fits(text) => safe_lines(short.text(inner.width).split('\n')),
+                    _ => safe_lines(text.split('\n')),
+                }
+            }
+            Some(Modal::DiscardKept(dialog)) => {
+                let mut lines = app.kept_question_text(dialog);
+                let rows = wrapped_rows(&lines.join("\n"), inner.width);
+                if rows > usize::from(inner.height) {
+                    // The question matters more than the end of a long name.
+                    lines[0] = fit_cells(&lines[0], inner.width);
+                }
+                safe_lines(lines.iter().map(String::as_str))
             }
             Some(Modal::TabDetails { .. }) => app.tab_details(),
             Some(Modal::About { .. }) => app.about(),
-            Some(Modal::SettingsDiagnostic { text, .. }) => {
-                let lines: Vec<_> = text.split('\n').map(safe).collect();
-                lines.join("\n")
-            }
+            Some(Modal::SettingsDiagnostic { text, .. }) => safe_lines(text.split('\n')),
             Some(
                 Modal::Details(text, _)
                 | Modal::SaveError(text)
-                | Modal::SaveConflict(_, text)
                 | Modal::ScratchConflict(_, text)
                 | Modal::PersistenceError(text),
             ) => safe(text),
@@ -3504,12 +3648,14 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                     } else {
                         ""
                     };
-                    let word = row.server.as_ref().and_then(|server| app.away(server));
-                    let word = word.map_or_else(String::new, |away| format!(" ({})", away.word()));
-                    let button = layout.target_area(Control::SessionReconnect(id));
-                    let cells = button.map_or(u16::MAX, |button| {
-                        button.x.saturating_sub(target.area.x + 1)
-                    });
+                    let word = match app.absence(row) {
+                        Some(Absence::Away(away)) => format!(" ({})", away.word()),
+                        _ => String::new(),
+                    };
+                    let end = state_column(app, layout, dialog, row)
+                        .map(|(x, _)| x.saturating_sub(1))
+                        .or_else(|| Some(layout.target_area(Control::SessionReconnect(id))?.x));
+                    let cells = end.map_or(u16::MAX, |end| end.saturating_sub(target.area.x + 1));
                     let name = format!("{marker} {}", safe(&row.label));
                     let state = format!("{word}{note}");
                     (session_row(&name, &state, cells), index == dialog.highlight)
@@ -3626,16 +3772,33 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 area.width = button.x.saturating_sub(area.x + 1);
             }
             let label_width = label.width() as u16;
+            let session = match (target.control, app.surface()) {
+                (Control::SessionRow(id), Some(Modal::Sessions(dialog))) => {
+                    let row = dialog.rows.iter().find(|row| row.id == id);
+                    row.map(|row| (dialog, row))
+                }
+                _ => None,
+            };
+            let dim = Style::default().add_modifier(Modifier::DIM);
+            let style = match session {
+                Some((_, row)) if row.waits && !focused => dim,
+                _ => style,
+            };
             frame.render_widget(Paragraph::new(label).style(style), target.area);
-            if let (Control::SessionRow(id), Some(Modal::Sessions(dialog))) =
-                (target.control, app.surface())
-                && let Some(row) = dialog.rows.iter().find(|row| row.id == id)
-            {
-                let away = row.server.as_ref().and_then(|server| app.away(server));
-                match away {
-                    Some(away) => {
-                        let style = Style::default().add_modifier(Modifier::DIM);
-                        let mut text = away.text();
+            if let Some((dialog, row)) = session {
+                match app.absence(row) {
+                    Some(Absence::NotConnected { .. }) => {
+                        if let Some((x, text)) = state_column(app, layout, dialog, row) {
+                            let buffer = frame.buffer_mut();
+                            let cells = usize::from(area.right().saturating_sub(x));
+                            buffer.set_stringn(x, area.y, &text, cells, dim);
+                            area.width = x.saturating_sub(area.x + 1);
+                        }
+                        render_session_folder(frame.buffer_mut(), area, label_width, row);
+                    }
+                    Some(absence) => {
+                        let style = dim;
+                        let mut text = absence.text();
                         let cells = area.width.saturating_sub(label_width + 2);
                         // What comes next matters more than what was.
                         if text.width() > usize::from(cells)
@@ -3715,6 +3878,10 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
             app.focus == Some(target.control),
             target.area,
         );
+        if target.control == Control::Sessions && app.waits() {
+            let dim = Style::default().add_modifier(Modifier::DIM);
+            frame.buffer_mut().set_style(target.area, dim);
+        }
     }
 }
 
@@ -3931,6 +4098,7 @@ fn render_actions(
         Command::DisconnectServer | Command::ReconnectServer if !app.is_offered(command) => {
             format!("{} (disabled)", command.label())
         }
+        _ if app.is_held_up(command) => format!("{} (disabled)", command.label()),
         _ => {
             let map = &app.settings.applied.map;
             let mut keys = map.shortcuts(Context::Global, command);
@@ -4052,7 +4220,8 @@ fn button_color(app: &AppState, control: Control) -> Option<Color> {
         | Control::CloseDiscardAll
         | Control::CloseConfirm
         | Control::FolderDeleteConfirm
-        | Control::FolderDeleteAnyway => Color::Red,
+        | Control::FolderDeleteAnyway
+        | Control::Overwrite => Color::Red,
         Control::SessionNew | Control::MoveHere | Control::GroupAdd => Color::Green,
         Control::PathSubmit
             if matches!(
@@ -5114,6 +5283,8 @@ mod tests {
             folder: None,
             folder_error: None,
             server: None,
+            waits: false,
+            kept: 0,
             panel: None,
         }
     }

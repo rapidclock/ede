@@ -10,8 +10,8 @@
 //! them to an existing destination.
 
 use super::{
-    Placement, Records, Registry, ScratchCheckpoint, Session, Tab, TabAuthority, TabUpdate, Update,
-    instance_is_live, invalid, placement::session_groups, tabs,
+    KeptId, Placement, Records, Registry, ScratchCheckpoint, Session, Tab, TabAuthority, TabUpdate,
+    Update, instance_is_live, invalid, placement::session_groups, tabs,
 };
 use crate::recovery::{
     Id, View,
@@ -94,14 +94,42 @@ pub(super) fn read_elsewhere(label: &str) -> String {
     format!("Another window has the text of {label}. Close it in that window.")
 }
 
+/// A row of the session that the user agreed to close.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Approved {
+    pub(crate) at: TabAuthority,
+    /// The content revision of a scratch.
+    pub(crate) content: Option<u64>,
+    /// The kept edits that go with it.
+    pub(crate) kept: Option<KeptId>,
+}
+
+impl Approved {
+    pub(crate) fn of(row: &Tab) -> Self {
+        Self {
+            at: TabAuthority::from(row),
+            content: scratch_content(row),
+            kept: row.kind.kept().map(|kept| kept.id()),
+        }
+    }
+
+    /// Whether nothing is in `row` that the user did not know of. Kept edits can
+    /// have been saved meanwhile.
+    fn covers(&self, row: &Tab) -> bool {
+        let now = Self::of(row);
+        (self.at, self.content) == (now.at, now.content)
+            && (now.kept.is_none() || now.kept == self.kept)
+    }
+}
+
 /// The exact state the user approved. Any difference at commit refuses the close.
 pub(crate) struct CloseBatch {
     /// Session identity and the membership revision observed by the survey.
     pub(crate) session: (Id, u64),
     /// Peer instances included in the viewer warning.
     pub(crate) viewers: Vec<Id>,
-    /// Every row with its membership authority and, for scratches, content revision.
-    pub(crate) tabs: Vec<(TabAuthority, Option<u64>)>,
+    /// Every row as the user saw it.
+    pub(crate) tabs: Vec<Approved>,
     /// **Move All** destination and its observed membership revision.
     pub(crate) destination: Option<(Id, u64)>,
     /// Newly prepared objects for scratches whose local text was not yet durable.
@@ -187,16 +215,9 @@ impl Registry {
         let rows = session_rows(records, id);
         // A peer that pins or groups a tab reorders the rows but changes
         // nothing the user approved, so compare them by identity.
-        let approved: HashMap<_, _> = batch
-            .tabs
-            .iter()
-            .map(|(at, content)| (at.id, (*at, *content)))
-            .collect();
-        if rows.len() != batch.tabs.len()
-            || rows.iter().any(|row| {
-                approved.get(&row.id) != Some(&(TabAuthority::from(row), scratch_content(row)))
-            })
-        {
+        let approved: HashMap<_, _> = batch.tabs.iter().map(|row| (row.at.id, row)).collect();
+        let is_approved = |row: &Tab| approved.get(&row.id).is_some_and(|known| known.covers(row));
+        if rows.len() != batch.tabs.len() || !rows.iter().all(is_approved) {
             return Err(changed());
         }
         let instances = self.options.root.join("instances");
@@ -516,11 +537,7 @@ pub(super) mod tests {
         Change::Close(CloseBatch {
             session: (survey.session.id, survey.session.membership),
             viewers: survey.viewers.clone(),
-            tabs: survey
-                .tabs
-                .iter()
-                .map(|tab| (TabAuthority::from(tab), scratch_content(tab)))
-                .collect(),
+            tabs: survey.tabs.iter().map(Approved::of).collect(),
             destination: destination.map(|session| (session.id, session.membership)),
             checkpoints: Vec::new(),
         })

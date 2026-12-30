@@ -53,7 +53,7 @@ impl Program {
 
     /// The program ends by itself.
     #[track_caller]
-    fn has_ended(&self) {
+    pub(super) fn has_ended(&self) {
         let end = deadline();
         while !self.thread.as_ref().unwrap().is_finished() {
             assert!(Instant::now() < end, "it goes on:\n{}", self.screen());
@@ -309,11 +309,11 @@ fn the_panel_of_a_saved_session_asks_first() {
     ede.click("site @ web1");
     ede.press(KeyCode::Enter);
     ede.has_closed();
-    ede.sees_tree(&["Not connected to web1", "[Retry]"]);
+    ede.sees_tree(&["Not connected"]);
     ede.command(Command::NewFolderFile);
     ede.sees("Warning: Not connected to web1");
     assert_eq!(desk.remote.server.logins(), 2, "one is the test's own");
-    ede.click("[Retry]");
+    ede.click("[Reconnect]");
     ede.sees_tree(&tree);
 
     let away = desk.remote.path("away");
@@ -1287,8 +1287,9 @@ fn a_folder_of_a_disconnected_server_offers_a_retry() {
     ede.click("site @ web1");
     ede.press(KeyCode::Enter);
     ede.has_closed();
-    ede.sees_tree(&["Not connected to web1", "[Retry]"]);
-    ede.click("[Retry]");
+    // This session waits for its own Reconnect.
+    ede.sees_tree(&["Not connected"]);
+    ede.click("[Reconnect]");
     ede.sees_tree(&["> logs"]);
     // The tree stays where the user has it, and a folder in it says the same.
     ede.command(Command::DisconnectServer);

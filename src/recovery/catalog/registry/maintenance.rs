@@ -5,7 +5,10 @@ use super::{
 };
 #[cfg(test)]
 use crate::document::IoPoint;
-use crate::{recovery::catalog::TabKind, ssh};
+use crate::{
+    recovery::catalog::{Kept, TabKind},
+    ssh,
+};
 use std::{
     collections::HashSet,
     fs::{self, DirBuilder},
@@ -15,10 +18,12 @@ use std::{
     thread,
 };
 
-/// The recovery-store object a row keeps alive: a scratch's text or a
-/// remote tab's cached body.
-pub(super) fn object_of(tab: &Tab) -> Option<(Id, Id)> {
-    match &tab.kind {
+/// The recovery-store objects a row keeps alive: a scratch's text, a remote
+/// tab's cached body, or the texts of kept edits.
+pub(super) fn objects_of(tab: &Tab) -> impl Iterator<Item = (Id, Id)> {
+    let kept = tab.kind.kept().into_iter().flat_map(Kept::texts);
+    let kept = kept.map(|text| (text.creator, text.object));
+    let one = match &tab.kind {
         TabKind::Scratch {
             creator, object, ..
         } => Some((*creator, *object)),
@@ -30,7 +35,8 @@ pub(super) fn object_of(tab: &Tab) -> Option<(Id, Id)> {
             .as_ref()
             .map(|cache| (cache.creator, cache.object)),
         _ => None,
-    }
+    };
+    one.into_iter().chain(kept)
 }
 
 /// Remove those of the `objects` that no tab has any more. One that cannot be
@@ -39,7 +45,7 @@ pub(super) fn reclaim(options: &Options, rows: &Records, objects: Vec<(Id, Id)>)
     if objects.is_empty() {
         return;
     }
-    let used: HashSet<_> = rows.tabs().filter_map(object_of).collect();
+    let used: HashSet<_> = rows.tabs().flat_map(objects_of).collect();
     for object in objects {
         if !used.contains(&object) {
             let _ = remove_file(&options.object_path(object.0, object.1));

@@ -32,6 +32,7 @@ use std::{
 };
 mod carets;
 mod clipboard;
+mod kept;
 pub(crate) mod polling;
 mod recovery;
 mod refresh;
@@ -39,13 +40,14 @@ pub(crate) mod remote_copy;
 use refresh::{Monitor, Watch};
 pub(crate) mod search;
 mod servers;
-pub(crate) use servers::{noted, refused_without_connection};
+pub(crate) use servers::{Unconnected, noted, refused_without_connection};
 mod session;
 pub(crate) mod shared;
 mod streams;
 pub(crate) use streams::{INCOMPLETE_DOWNLOAD, StreamStatus};
 #[path = "editor/syntax.rs"]
 mod syntax_state;
+pub(crate) use kept::{ShortWarning, warning_lines};
 pub(crate) use recovery::RecoveryPage;
 #[cfg(test)]
 pub(crate) use recovery::RecoveryRow;
@@ -188,9 +190,11 @@ impl ViewControl {
             | Action::RetryRefresh(tab)
             | Action::RemoveTab(tab)
             | Action::CancelOpen(tab) => Some(*tab),
-            Action::Guard(after) | Action::SaveGuard(after, _) | Action::Discard(after, _) => {
-                after.target().or(current)
-            }
+            Action::Guard(after)
+            | Action::SaveGuard(after, _)
+            | Action::KeepEdits(after)
+            | Action::DiscardKept(after)
+            | Action::Discard(after, _) => after.target().or(current),
             Action::GuardInSection(tab, ..) => Some(*tab),
             Action::RecoveryPage { .. }
             | Action::DiscardRetained { .. }
@@ -266,6 +270,9 @@ pub(crate) struct NamedConflict {
     pub(crate) tab: TabId,
     document: DocumentId,
     revision: document::Revision,
+    /// The number of the warning about a file that changed while edits were
+    /// kept, if it is about one. **Overwrite** is for the file of that warning.
+    warning: u64,
 }
 
 #[cfg(test)]
@@ -276,6 +283,7 @@ impl NamedConflict {
             tab,
             document: DocumentId(0),
             revision: document::Revision(0),
+            warning: 0,
         }
     }
 }
@@ -312,10 +320,8 @@ pub(crate) enum Action {
     OpenOnServer(Hold, PathBuf, PathBuf),
     /// Open a folder of a server in a new session.
     OpenFolderOnServer(Hold, PathBuf),
-    /// Log in to the server of a tab that is not connected, and load the tab.
-    Connect(TabId),
-    /// Log in to a server now, whatever ede tries by itself.
-    Reconnect(Server),
+    /// Connect this session to its server now, whatever ede tries by itself.
+    Reconnect(crate::recovery::Id),
     /// End the connection to a server, until the user wants it again.
     Disconnect(Server),
     Follow(PathBuf),
@@ -336,6 +342,9 @@ pub(crate) enum Action {
     /// Write the text of a tab of a server's session to a new file on this
     /// computer.
     SaveCopy(TabId, PathBuf),
+    /// The same with the kept edits of the tab, whatever its text is now. The
+    /// question that has asked about them goes on with [`Event::KeptCopied`].
+    SaveKeptCopy(TabId, PathBuf),
     New,
     Switch(TabId),
     CycleTab(bool),
@@ -393,12 +402,19 @@ pub(crate) enum Action {
     },
     ForTab(TabId, Box<Action>),
     OpenSavedVersion(NamedConflict),
+    /// Put the text of the tab over the file that the user was warned about.
+    Overwrite(NamedConflict),
     SaveConflictCopy(NamedConflict, PathBuf),
     KeepSeparateScratch(NamedConflict),
     DiscardScratchEdits(NamedConflict),
     FocusConflictTab(TabId),
     Save(Option<PathBuf>),
     SaveGuard(After, Option<PathBuf>),
+    /// Store the edits of the tab in the profile, as its server is not
+    /// connected, and go on.
+    KeepEdits(After),
+    /// Go on, although the tab has kept edits that go with it.
+    DiscardKept(After),
     Guard(After),
     /// Guard the close of a tab that a batch closes because of where it sits.
     /// The tab is skipped when another window has put it elsewhere. The last
@@ -548,6 +564,8 @@ impl Action {
             | Self::FollowOnServer(_, path)
             | Self::Save(Some(path))
             | Self::SaveConflictCopy(_, path)
+            | Self::SaveCopy(_, path)
+            | Self::SaveKeptCopy(_, path)
             | Self::SaveGuard(_, Some(path)) => path.capacity(),
             Self::OpenOnServer(_, path, leads_to) => path.capacity() + leads_to.capacity(),
             Self::ForTab(_, action) => action.bytes(),
@@ -655,6 +673,12 @@ pub(crate) enum Event {
     Exported(String),
     StreamGuard(u64, After, String),
     Guard(u64, After, bool),
+    /// The tab has kept edits, which closing it discards.
+    KeptGuard(u64, After),
+    /// Why the edits of the tab could not be kept.
+    NotKept(u64, After, String),
+    /// What came of [`Action::SaveKeptCopy`].
+    KeptCopied(TabId, String),
     QuitTabs(u64, Vec<(TabId, Arc<str>)>),
     Proceed(u64, After),
     /// A close target left its original session before the decision completed.
@@ -710,12 +734,15 @@ pub(crate) enum Event {
     FolderDelete(u64, shared::DeleteReply),
 }
 /// Save outcomes that require different handling while a discard is pending.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum SaveResult {
     Saved,
     Cancelled,
     Failed,
     Conflict(NamedConflict),
+    /// The tab has kept edits to a file that has changed since, and the user has
+    /// to say what becomes of that.
+    ChangedMeanwhile(NamedConflict, Arc<document::Warning>),
     Uncertain,
 }
 /// Most recent document state plus prepared immutable viewport.
@@ -757,9 +784,9 @@ pub(crate) struct Screen {
     /// The hinted occurrence the next Select Next Occurrence would take.
     pub hint_next: Option<std::ops::Range<u64>>,
     pub path: Option<PathBuf>,
-    /// What the tab shows in place of its text while its server is not
-    /// connected.
-    pub(crate) unconnected: Option<Vec<String>>,
+    /// What the session shows in place of a text while its server is not
+    /// connected. The document is `None` then, also when the tab has one.
+    pub(crate) unconnected: Option<Unconnected>,
     pub modified: bool,
     pub loading: bool,
     /// What the status row says for this tab.
@@ -1381,6 +1408,11 @@ struct Coordinator {
     completed_saves: VecDeque<document::Completion>,
     servers: servers::Servers,
     waiting_guard: Option<WaitingGuard>,
+    /// Edits that are being stored in the profile so that ede can be quit.
+    keeping: Option<kept::Keeping>,
+    /// Tabs whose kept edits are over and still on their rows, and when to take
+    /// them off.
+    ending_kept: Vec<(TabId, Instant)>,
     acknowledged: u64,
     active_open_admission: Option<(TabId, u64)>,
     summaries: Arc<[TabSummary]>,
@@ -1501,6 +1533,8 @@ impl Coordinator {
             completed_saves: VecDeque::new(),
             servers: servers::Servers::default(),
             waiting_guard: None,
+            keeping: None,
+            ending_kept: Vec::new(),
             acknowledged: 0,
             active_open_admission: None,
             summaries: Arc::default(),
@@ -1676,12 +1710,23 @@ impl Coordinator {
         self.tab.screen.settings_generation = self.settings_generation;
         self.tab.screen.can_replace = self.tab.capability == crate::search::Capability::Editable;
         self.tab.screen.exporting = self.export.is_some();
-        let shown = self.tab.screen.tab;
-        self.tab.screen.unconnected = shown.and_then(|tab| self.unconnected_text(tab));
         self.tab.screen.search = Arc::new(self.search.status.clone());
         self.summarize();
+        let mut screen = self.tab.screen.clone();
+        screen.unconnected = self.unconnected();
+        if let Some(page) = &screen.unconnected {
+            // Nothing works on a text that nobody sees.
+            if screen.is_routine() {
+                screen.report_routine(format!("Not connected to {}", page.server));
+            }
+            screen.stream = None;
+            screen.document = None;
+            screen.view = None;
+            screen.preview = None;
+            screen.loading = false;
+        }
         if let Ok(mut slot) = self.output.lock() {
-            *slot = Some(self.tab.screen.clone());
+            *slot = Some(screen);
         }
     }
     /// Tell why an action failed, in the status row and in an alert.
@@ -2106,6 +2151,7 @@ impl Coordinator {
                 | self.poll_streams()?
                 | self.poll_remote()?
                 | self.poll_export()?
+                | self.poll_keeping()
                 | self.poll_servers()?
                 | self.poll_opens()?
                 | self.poll_retention()?
@@ -2569,8 +2615,8 @@ impl Coordinator {
             self.folder_delete(request);
             return Ok(());
         }
-        if let Action::Reconnect(server) = &action {
-            return self.reconnect(server);
+        if let Action::Reconnect(session) = action {
+            return self.reconnect(session);
         }
         if let Action::Disconnect(server) = &action {
             self.servers.disconnect(server);
@@ -2595,11 +2641,12 @@ impl Coordinator {
         if self.tab.capability == crate::search::Capability::ReadOnly && search::mutates(&action) {
             return Err(Error::ReadOnly);
         }
-        if self.servers.are_used()
-            && search::mutates(&action)
-            && let Some(server) = self.session_server()
-        {
-            self.servers.try_again(&server, Cause::Typing);
+        if search::mutates(&action) {
+            // A tab that was moved there can have its text.
+            if self.waiting_server().is_some() {
+                return Ok(());
+            }
+            self.is_back(Cause::Typing);
         }
         if self.search.defer_lifecycle(&action, self.active_sequence) {
             return Ok(());
@@ -2650,6 +2697,8 @@ impl Coordinator {
                 | Action::Discard(..)
                 | Action::Save(_)
                 | Action::SaveGuard(..)
+                | Action::KeepEdits(_)
+                | Action::DiscardKept(_)
                 | Action::New
                 | Action::Open(_)
                 | Action::FieldPaste(..)
@@ -2805,7 +2854,6 @@ impl Coordinator {
             Action::OpenOnServer(hold, path, leads_to) => {
                 self.open_there(hold, path, leads_to)?;
             }
-            Action::Connect(tab) => self.connect(tab)?,
             Action::OpenSavedVersion(conflict) => self.open_saved_version(conflict)?,
             Action::SaveConflictCopy(conflict, path) => self.save_conflict_copy(conflict, path)?,
             Action::KeepSeparateScratch(conflict) => self.keep_separate_scratch(conflict)?,
@@ -2873,6 +2921,7 @@ impl Coordinator {
                 self.quit_ready = false;
                 self.stream_guard = None;
                 self.waiting_guard = None;
+                self.stop_keeping();
                 self.cancel_shared_quit();
                 self.capture_shared_close(None)?;
                 self.cancel_retained_close()?;
@@ -2898,6 +2947,10 @@ impl Coordinator {
                 self.guard_in_section(tab, section, beside)?;
             }
             Action::SaveGuard(after, path) => self.save_for_guard(after, path)?,
+            Action::KeepEdits(after) => self.keep_edits(after)?,
+            Action::DiscardKept(after) => self.discard_kept(after),
+            Action::Overwrite(conflict) => self.overwrite(conflict)?,
+            Action::SaveKeptCopy(tab, path) => self.save_kept_copy(tab, path)?,
             Action::Discard(after, acknowledged) => self.discard(after, acknowledged),
             Action::ForTab(tab, action) => self.tab_action(tab, *action)?,
             Action::Insert(text) => self.replace_selections(Replacement::Text(text))?,

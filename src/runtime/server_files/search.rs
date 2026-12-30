@@ -320,6 +320,9 @@ fn replace_all_after_the_connection_ended() {
 
 /// A server that ends its `grep` can leave files out. That is said, and Replace
 /// All does not claim to know all that it will change.
+///
+/// The name that comes last is not taken, because nothing shows that it is whole.
+/// Here it is that of the open file, whatever order the folder has.
 #[test]
 fn a_search_that_the_server_ended_early() {
     let Some(remote) = Remote::with_programs() else {
@@ -328,7 +331,7 @@ fn a_search_that_the_server_ended_early() {
     let desk = Desk::with_site(remote, &SITE);
     desk.remote.program(
         "grep",
-        "case $* in *needle*) /usr/bin/grep \"$@\"; kill -9 $$;; esac\n\
+        "case $* in *needle*) /usr/bin/grep \"$@\" | sort -r; kill -9 $$;; esac\n\
          exec /usr/bin/grep \"$@\"",
     );
     let mut ede = desk.start();

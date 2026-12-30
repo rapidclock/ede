@@ -301,6 +301,7 @@ impl AppState {
         self.conflict_copy = None;
         self.path_tab = tab;
         self.guarded_path = after;
+        self.kept_question = None;
         self.modal = Some(Modal::Open(Box::new(picker::Dialog::on(
             place.unwrap_or_default(),
             directory.clone(),
@@ -480,7 +481,12 @@ impl AppState {
             }
             picker::Mode::Export => Action::ExportRetained(self.path_tab.take()?, path),
             picker::Mode::SaveRemote => Action::SaveRemoteCopy(self.path_tab.take()?, path),
-            picker::Mode::Copy => Action::SaveCopy(self.path_tab.take()?, path),
+            picker::Mode::Copy => {
+                if let Some(intent) = self.copy_kept_to(&path) {
+                    return Some(intent);
+                }
+                Action::SaveCopy(self.path_tab.take()?, path)
+            }
         };
         if mode.destination() {
             self.focus = Some(Control::Content);

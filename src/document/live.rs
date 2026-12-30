@@ -1,7 +1,8 @@
 //! Append-only text for live captures, using the document store's paged source and index.
 
 use super::{
-    Cancellation, Document, Error, Format, Newline, OpenOptions, Revision, Snapshot,
+    Cancellation, Document, DocumentId, Error, Format, Newline, OpenOptions, Revision, SaveOutcome,
+    SaveReport, Snapshot, StoredText,
     history::{History, State},
     resources::Resources,
     source::{HISTORY, replacement_file},
@@ -9,6 +10,8 @@ use super::{
     types::identity,
 };
 use std::{
+    fs::File,
+    path::PathBuf,
     sync::{Arc, Condvar, Mutex},
     time::Duration,
 };
@@ -20,6 +23,15 @@ pub(crate) struct CaptureFactory {
     resources: Arc<Resources>,
     quota: Arc<Quota>,
     per_stream: u64,
+}
+
+/// A text in the profile that is to be copied: that of an unnamed tab, or kept
+/// edits.
+pub(crate) struct StoredCopy {
+    pub(crate) file: File,
+    /// The length of kept edits, and their CRC-32.
+    pub(crate) check: Option<(u64, u32)>,
+    pub(crate) format: Format,
 }
 
 /// Single-use handoff prepared at clean EOF. Failed admission leaves the capture owned here.
@@ -65,6 +77,49 @@ impl CaptureFactory {
             settled: Condvar::new(),
         });
         self
+    }
+
+    /// Write a text that is in the profile to a new file at `path` on this
+    /// computer. One with a check has to be as it was stored.
+    pub(crate) fn copy_stored(
+        &self,
+        text: StoredCopy,
+        path: PathBuf,
+        cancel: &Cancellation,
+    ) -> SaveReport {
+        let open = || {
+            let StoredCopy {
+                file,
+                check,
+                format,
+            } = text;
+            let file = match check {
+                None => file,
+                Some((len, check)) => {
+                    let text = StoredText { file, len, check };
+                    if !text.is_whole(format, cancel)? {
+                        return Err(Error::CorruptStorage);
+                    }
+                    text.file
+                }
+            };
+            let options = self.options.clone();
+            let resources = self.resources.clone();
+            let document = Document::open_pinned(file, options, resources, cancel, |_| {})?;
+            let snapshot = document.snapshot()?;
+            Ok((document, snapshot))
+        };
+        match open() {
+            Ok((_document, snapshot)) => {
+                snapshot.export_retained(path, [None; 2], Ok(None), false, cancel)
+            }
+            Err(error) => SaveReport {
+                document: DocumentId(0),
+                revision: Revision(0),
+                outcome: SaveOutcome::NotCommitted,
+                error: Some(error),
+            },
+        }
     }
 
     /// Allocate a private contiguous source on its own worker.

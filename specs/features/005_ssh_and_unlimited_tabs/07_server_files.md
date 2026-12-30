@@ -267,11 +267,9 @@ status line reads `Opened todo.txt in a new Session on this computer`.
 - `--follow ssh://…` is refused until stage 10: `ede: following a file on
   a server comes in a later version`.
 - ede never connects at launch unless an address was given.
-- **Until stage 11**, a server's Session that comes back when ede is
-  reopened is not connected. Its Tabs show `Not connected to web1. Press
-  Enter to connect.` in place of text; Enter logs in and loads the Tab.
-  When the login fails, the whole reason stands under that line, after a
-  blank line.
+- A server's Session that comes back when ede is reopened is not
+  connected, and says so in place of its Tabs' text ([stage
+  11](11_quit_and_reopen.md#after-reopening)).
 
 ## Reading a file
 

@@ -520,6 +520,13 @@ impl AppState {
             self.field_message(if follows { NO_FOLLOWING } else { NO_FOLDER });
             return None;
         }
+        if is_http(&text) && self.waits() {
+            // Nobody could see the tab. A file of a server connects the session.
+            let server = self.session_server();
+            let name = server.map_or("the server", |server| &server.name);
+            self.field_message(&format!("Not connected to {name}. Use Reconnect."));
+            return None;
+        }
         if is_http(&text) {
             return match self.remote_request(&text) {
                 Ok(request) => {

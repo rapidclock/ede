@@ -44,10 +44,7 @@ pub(crate) fn add_session(
 
 /// The file `n` of a project that need not exist.
 pub(crate) fn file(n: usize) -> TabKind {
-    TabKind::Named {
-        path: format!("/home/user/project/src/a/folder/file_{n}.rs").into(),
-        diagnostic: String::new(),
-    }
+    TabKind::named(format!("/home/user/project/src/a/folder/file_{n}.rs").into())
 }
 
 /// A scratch whose text nothing reads.

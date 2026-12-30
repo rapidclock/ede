@@ -224,11 +224,29 @@ pub(crate) mod tests {
         };
         let changed: Ask = |app, tab| {
             let conflict = NamedConflict::sample(TabId(tab));
-            app.modal = Some(Modal::SaveConflict(conflict, "changed".into()));
+            app.modal = Some(Modal::SaveConflict(conflict, "changed".into(), None));
         };
         let scratch: Ask = |app, tab| {
             let conflict = NamedConflict::sample(TabId(tab));
             app.modal = Some(Modal::ScratchConflict(conflict, "changed".into()));
+        };
+        let changed_meanwhile: Ask = |app, tab| {
+            let conflict = NamedConflict::sample(TabId(tab));
+            let found = crate::document::Found::File {
+                len: 1,
+                modified: 0,
+            };
+            let warning = crate::document::Warning {
+                number: 1,
+                again: false,
+                found,
+            };
+            let short = crate::editor::ShortWarning::new(&warning, "changed", "web1");
+            app.modal = Some(Modal::SaveConflict(conflict, "changed".into(), short));
+        };
+        let kept: Ask = |app, tab| {
+            app.expect_guard_for(tab, After::Close(TabId(tab)));
+            app.event(Event::KeptGuard(tab, After::Close(TabId(tab))));
         };
         // Closing failed, as the recovery files could not be written.
         let failed: Ask = |app, tab| {
@@ -245,6 +263,9 @@ pub(crate) mod tests {
             (Control::DiscardScratchEdits, scratch),
             (Control::KeepSeparateScratch, scratch),
             (Control::KeepEditing, scratch),
+            (Control::Overwrite, changed_meanwhile),
+            (Control::KeepEditing, changed_meanwhile),
+            (Control::ConfirmDiscard, kept),
         ] {
             let mut app = session("a b c", "a");
             ask(&mut app, 1);
@@ -254,10 +275,12 @@ pub(crate) mod tests {
                 Some(Intent::Editor(
                     Action::Guard(After::Close(tab))
                     | Action::SaveGuard(After::Close(tab), None)
-                    | Action::Discard(After::Close(tab), None),
+                    | Action::Discard(After::Close(tab), None)
+                    | Action::DiscardKept(After::Close(tab)),
                 )) => tab.0,
                 Some(Intent::Editor(
                     Action::OpenSavedVersion(conflict)
+                    | Action::Overwrite(conflict)
                     | Action::DiscardScratchEdits(conflict)
                     | Action::KeepSeparateScratch(conflict),
                 )) => conflict.tab.0,

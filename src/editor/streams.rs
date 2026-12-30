@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::{
+    document::StoredCopy,
+    recovery::catalog::{TabKind, registry::TabAuthority},
     ssh::address::Server,
     stream::{self, Phase, Source},
 };
@@ -120,6 +122,8 @@ pub(super) struct Export {
     /// The name of the tab whose text this copies to this computer (see
     /// [`Coordinator::save_copy`]).
     copied: Option<Arc<str>>,
+    /// Whether the question about the kept edits of the tab waits for this.
+    answers: bool,
     /// The file being written.
     written: PathBuf,
     /// The server it is on. `None` for this computer.
@@ -193,6 +197,10 @@ impl Coordinator {
     /// Write the text of `tab` as it stands to a new file on this computer. The
     /// tab stays what it is: this is for tabs of a session on a server.
     pub(super) fn save_copy(&mut self, tab: TabId, path: PathBuf) -> Result<(), Error> {
+        // Its text can be on this computer although its server is away.
+        if self.is_stored_only(tab) {
+            return self.copy_stored(tab, path, false);
+        }
         self.need(tab)?;
         let path = absolute(&self.launch_directory, &path);
         let state = self.state(tab).ok_or(Error::Closed)?;
@@ -210,6 +218,95 @@ impl Coordinator {
         }
         let name = self.tabs.with_id(tab).ok_or(Error::Closed)?.label.clone();
         self.start_export(tab, path, None, Some(name))
+    }
+
+    /// Whether the text of tab `id` is in the profile and can only come from
+    /// there: its server is not connected.
+    fn is_stored_only(&self, id: TabId) -> bool {
+        let state = self.state(id);
+        let is_loaded =
+            state.is_none_or(|state| state.screen.document.is_some() || state.live.is_some());
+        if is_loaded || self.is_unconnected(id).is_none() {
+            return false;
+        }
+        let row = self.tabs.with_id(id).and_then(|tab| tab.shared.as_ref());
+        row.is_some_and(|tab| match &tab.row().kind {
+            TabKind::Named { kept, .. } => kept.is_some(),
+            TabKind::Scratch { .. } => true,
+            TabKind::Stream { .. } => false,
+        })
+    }
+
+    /// Write the kept edits of tab `id` to a new file on this computer. The
+    /// question about them waits for that.
+    pub(super) fn save_kept_copy(&mut self, id: TabId, path: PathBuf) -> Result<(), Error> {
+        if let Err(error) = self.copy_stored(id, path, true) {
+            self.event(Event::KeptCopied(id, error.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Write the text that the profile has for tab `id` to a new file at `path`
+    /// on this computer.
+    fn copy_stored(&mut self, id: TabId, path: PathBuf, answers: bool) -> Result<(), Error> {
+        if self.export.is_some() {
+            return Err(Error::Busy);
+        }
+        let path = absolute(&self.launch_directory, &path);
+        if self.reserved(None, &path) {
+            return Err(Error::Server(super::remote_copy::DESTINATION_BUSY.into()));
+        }
+        if self.deleting(None, &path) {
+            return Err(Error::being_deleted());
+        }
+        let text = self.stored_copy(id)?;
+        let name = self.tabs.with_id(id).ok_or(Error::Closed)?.label.clone();
+        let cancel = Cancellation::default();
+        let mut running = self.view_cancel.export.lock();
+        let running = running.as_mut().map_err(|_| Error::CorruptStorage)?;
+        **running = Some(cancel.clone());
+        let (token, captures) = (cancel.clone(), self.service.captures());
+        let written = path.clone();
+        let worker = thread::Builder::new()
+            .name("ede-export".into())
+            .spawn(move || captures.copy_stored(text, path, &token))?;
+        self.export = Some(Export {
+            tab: id,
+            worker: Some(worker),
+            cancel,
+            deferred: None,
+            replace: None,
+            copied: Some(name),
+            answers,
+            written,
+            server: None,
+        });
+        Ok(())
+    }
+
+    fn stored_copy(&self, id: TabId) -> Result<StoredCopy, Error> {
+        let row = self.tabs.with_id(id).and_then(|tab| tab.shared.as_ref());
+        let row = row.ok_or(Error::Closed)?.row();
+        let at = TabAuthority::from(row);
+        let profile = self.shared.as_ref().ok_or(Error::Closed)?.profile();
+        if let TabKind::Scratch {
+            content, format, ..
+        } = row.kind
+        {
+            let (file, _) = profile.call(move |registry| registry.pin_scratch(at, content))?;
+            return Ok(StoredCopy {
+                file,
+                check: None,
+                format,
+            });
+        }
+        let pinned = profile.call(move |registry| registry.pin_kept(at))?;
+        let (_, text, _) = pinned.texts?;
+        Ok(StoredCopy {
+            file: text.file,
+            check: Some((text.len, text.check)),
+            format: pinned.kept.format,
+        })
     }
 
     /// Copy a stopped source's retained bytes to a new `path` on a worker.
@@ -253,6 +350,7 @@ impl Coordinator {
                     deferred: None,
                     replace,
                     copied,
+                    answers: false,
                     written,
                     server,
                 });
@@ -342,6 +440,7 @@ impl Coordinator {
             cancellation.take();
         }
         let result = export.worker.take().expect("finished export").join();
+        let answers = export.answers;
         let text = if let Some(copy) = export.replace.take() {
             self.settle_remote_copy(export.tab, copy, result)
         } else if let Some(name) = export.copied.take() {
@@ -363,7 +462,11 @@ impl Coordinator {
                 Err(_) => "Export worker stopped; publication may have occurred".into(),
             }
         };
-        self.event(Event::Exported(text));
+        self.event(if answers {
+            Event::KeptCopied(export.tab, text)
+        } else {
+            Event::Exported(text)
+        });
         if let Some((action, sequence)) = deferred {
             let current = std::mem::replace(&mut self.active_sequence, sequence);
             let result = self.action(action);
@@ -725,6 +828,7 @@ impl Coordinator {
             history_begin: 0,
             compaction_pending: false,
             file_observation: None,
+            changed_meanwhile: false,
         });
         live.snapshot = Some(snapshot);
         if !active

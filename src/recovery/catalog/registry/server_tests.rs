@@ -110,7 +110,7 @@ fn ede_0_4_refuses_a_server_session() {
     let close = Change::Close(CloseBatch {
         session: (there.id, survey.session.membership),
         viewers: Vec::new(),
-        tabs: vec![((&survey.tabs[0]).into(), None)],
+        tabs: vec![Approved::of(&survey.tabs[0])],
         destination: None,
         checkpoints: Vec::new(),
     });

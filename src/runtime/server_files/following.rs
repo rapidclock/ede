@@ -376,9 +376,20 @@ fn followers_share_four_places() {
     ede.sees("[Discard]");
     ede.click("[Discard]");
     ede.has_closed();
-    ede.command(Command::FollowFile);
-    ede.sees("here.log");
-    ede.press(KeyCode::Enter);
-    ede.has_closed();
-    ede.sees("1 here");
+    // The place is free when the reader of the closed tab has ended.
+    let end = deadline();
+    loop {
+        ede.command(Command::FollowFile);
+        ede.sees("here.log");
+        ede.press(KeyCode::Enter);
+        ede.until("no answer", |screen| {
+            screen.contains("1 here") || screen.contains(">Dismiss<")
+        });
+        if ede.screen().contains("1 here") {
+            break;
+        }
+        assert!(Instant::now() < end, "{}", ede.screen());
+        ede.press(KeyCode::Enter);
+        ede.has_closed();
+    }
 }

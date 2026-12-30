@@ -293,10 +293,7 @@ mod tests {
                 order: 1000 + index as u64,
                 membership: generation,
                 placement: Placement::Ungrouped,
-                kind: TabKind::Named {
-                    path: format!("/fill/{index}").into(),
-                    diagnostic: String::new(),
-                },
+                kind: TabKind::named(format!("/fill/{index}").into()),
                 view: None,
             }))
         }));

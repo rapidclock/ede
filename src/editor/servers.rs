@@ -6,9 +6,12 @@
 //! ([`Download`]) go on beside everything else. A file that was read is then
 //! opened like one on this computer, in its turn.
 //!
-//! A tab whose server is not connected has no text. It says so, and the user
-//! connects it ([`Coordinator::connect`]). ede connects by itself only for
-//! something that the user asked for: a file to open, or a save.
+//! ede connects only for something that the user asked for: a file to open, or a
+//! save. So a session that is there when ede starts is *not connected*, until
+//! the user reconnects it ([`Coordinator::reconnect`]). Each window has that for
+//! itself, and for each session: one can be connected while another one on the
+//! same server is not. Nothing in such a session is loaded, and in place of a
+//! text it has a page that says so ([`Unconnected`]).
 //!
 //! A connection that was there and dropped comes back by itself (see
 //! [`connections`](crate::ssh::connections)). Until then everything that needs
@@ -19,7 +22,7 @@ use super::{
     *,
 };
 use crate::{
-    document::Fetched,
+    document::{Fetched, There},
     recovery::{
         Id,
         catalog::{TabKind, folder},
@@ -33,7 +36,11 @@ use crate::{
     },
     stream::{HOME, OnServer},
 };
-use std::{io, sync::atomic::AtomicU64};
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    sync::atomic::AtomicU64,
+};
 
 mod entries;
 pub(crate) mod noted;
@@ -135,7 +142,7 @@ enum Stage {
     /// Waits for the login, or for its turn.
     Waiting,
     Running(Task<Box<Fetched>>),
-    Here(Box<Fetched>),
+    Here(Box<There>),
 }
 
 /// A tab that the user has just opened. When its file does not open, the tab
@@ -145,14 +152,48 @@ struct NewTab {
     made: Option<Made>,
 }
 
+/// What a session shows in place of a text while its server is not connected.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Unconnected {
+    pub(crate) session: Id,
+    /// The name of the server.
+    pub(crate) server: String,
+    /// Whether the user has asked for the connection, and it is not there yet.
+    pub(crate) connects: bool,
+    /// Why the last attempt failed, line by line.
+    pub(crate) failure: Vec<String>,
+    /// How many tabs the session has, and how many of them have kept edits.
+    pub(crate) tabs: usize,
+    pub(crate) kept: usize,
+    pub(crate) folder: Option<PathBuf>,
+    /// Whether the tab on screen has some.
+    pub(crate) has_kept: bool,
+}
+
+/// A session that is connected as soon as its server is.
+struct Join {
+    session: Id,
+    /// The name of the session, with its server.
+    label: String,
+    hold: Hold,
+}
+
 /// What the window has to do with servers.
 #[derive(Default)]
 pub(super) struct Servers {
     connections: Option<Connections>,
-    /// The servers in use. A connection stays as long as a session is on it.
+    /// The servers in use. A connection stays as long as a session is on it
+    /// that this window has connected.
     holds: Vec<Hold>,
-    /// The servers that sessions are on, as the catalog had them last.
-    in_catalog: Vec<Server>,
+    /// The sessions that are on servers, as the catalog had them last.
+    in_catalog: Vec<(Id, Server)>,
+    /// The sessions that this window has connected, or made. How their
+    /// connections stand is another matter.
+    joined: HashSet<Id>,
+    /// Those that the user is connecting.
+    joins: Vec<Join>,
+    /// Why others could not be connected.
+    failures: HashMap<Id, Vec<String>>,
     /// The last change of the connections that was looked at.
     seen: u64,
     /// The servers that were connected then.
@@ -193,6 +234,18 @@ impl Servers {
         if !self.holds.contains(&hold) {
             self.holds.push(hold);
         }
+    }
+
+    /// Whether the window has connected this session, which is on a server.
+    pub(super) fn has_joined(&self, session: Id) -> bool {
+        self.joined.contains(&session)
+    }
+
+    /// From now on this session is connected whenever its server is.
+    pub(super) fn join(&mut self, session: Id) {
+        self.joined.insert(session);
+        self.failures.remove(&session);
+        self.joins.retain(|join| join.session != session);
     }
 
     /// Whether the window can use servers at all.
@@ -252,7 +305,7 @@ impl Servers {
 
 /// What a tab without its text says.
 pub(super) fn not_connected(server: &Server) -> String {
-    format!("Not connected to {}. Press Enter to connect.", server.name)
+    format!("Not connected to {}. Use Reconnect.", server.name)
 }
 
 /// The files of a server, once the login that goes on has ended. For threads
@@ -281,21 +334,32 @@ fn amount(done: u64, total: u64) -> String {
 }
 
 impl Coordinator {
-    /// `servers` are those that sessions are on now.
-    pub(super) fn keep_servers(&mut self, servers: Vec<Server>) {
-        self.servers.in_catalog = servers;
+    /// `sessions` are those that are on servers now.
+    pub(super) fn keep_servers(&mut self, sessions: Vec<(Id, Server)>) {
+        let mut joins = std::mem::take(&mut self.servers.joins);
+        // One that was closed is not to be connected any more.
+        joins.retain(|join| sessions.iter().any(|(session, _)| *session == join.session));
+        self.servers.joins = joins;
+        self.servers.in_catalog = sessions;
         self.release_servers();
     }
 
     /// Let go of the connections that nothing needs any more.
     pub(super) fn release_servers(&mut self) {
+        let is_used = |session: Id| self.servers.has_joined(session);
         let here = self.session_server();
+        let here = here.filter(|_| self.session_scope().is_some_and(is_used));
         let saving = self.saving.iter().map(|save| &save.intent);
         let saves = saving.chain(&self.saves);
-        let mut needed: Vec<&Server> = self.servers.in_catalog.iter().collect();
+        let sessions = self.servers.in_catalog.iter();
+        let sessions = sessions.filter(|(session, _)| is_used(*session));
+        let mut needed: Vec<&Server> = sessions.map(|(_, server)| server).collect();
         needed.extend(here.as_deref());
+        needed.extend(self.servers.joins.iter().map(|join| join.hold.server()));
         // A session can be younger than what the catalog said.
-        needed.extend(self.tabs.iter().filter_map(|tab| tab.server.as_deref()));
+        let tabs = self.tabs.iter();
+        let tabs = tabs.filter(|tab| tab.scope.is_some_and(is_used));
+        needed.extend(tabs.filter_map(|tab| tab.server.as_deref()));
         needed.extend(saves.filter_map(|intent| intent.server.as_deref()));
         needed.extend(self.servers.looks.iter().map(|look| look.hold.server()));
         needed.extend(self.servers.entries.iter().map(|entry| &entry.order.server));
@@ -312,6 +376,38 @@ impl Coordinator {
     /// The server that the session on screen is on.
     pub(super) fn session_server(&self) -> Option<Arc<Server>> {
         Some(Arc::new(self.shared.as_ref()?.server()?.clone()))
+    }
+
+    /// The server that the session on screen is on, if that is connected.
+    fn joined_server(&self) -> Option<Arc<Server>> {
+        let session = self.session_scope()?;
+        self.servers.has_joined(session).then_some(())?;
+        self.session_server()
+    }
+
+    /// The same, if the user still has to connect it.
+    pub(super) fn waiting_server(&self) -> Option<Arc<Server>> {
+        let session = self.session_scope()?;
+        let server = self.session_server()?;
+        (!self.servers.has_joined(session)).then_some(server)
+    }
+
+    /// The user does something in the session on screen. A connection that it
+    /// has lost is worth a try now.
+    pub(super) fn is_back(&self, cause: Cause) {
+        if self.servers.are_used()
+            && let Some(server) = self.joined_server()
+        {
+            self.servers.try_again(&server, cause);
+        }
+    }
+
+    /// The server of `tab`, if its session waits for the user to connect it.
+    pub(super) fn awaited_server<'a>(&self, tab: &'a Tab) -> Option<&'a Arc<Server>> {
+        let session = tab.scope?;
+        tab.server
+            .as_ref()
+            .filter(|_| !self.servers.has_joined(session))
     }
 
     /// The server that has the file of `tab`, and where it is there. None when
@@ -360,14 +456,18 @@ impl Coordinator {
         Ok(hold.clone())
     }
 
-    /// Why the text of tab `id` does not come for now: ede was connected to its
-    /// server, and is not at the moment.
+    /// Why the text of tab `id` does not come for now: its session is not
+    /// connected, or ede was connected to its server, and is not at the moment.
     pub(super) fn held_up(&self, id: TabId) -> Option<String> {
         let state = self.state(id)?;
-        let server = self
-            .file_server(id)
-            .filter(|_| state.screen.document.is_none())?;
-        self.servers.away(&server)?;
+        let tab = self.tabs.with_id(id);
+        let tab = tab.filter(|_| state.screen.document.is_none())?;
+        let server = match (self.awaited_server(tab), self.file_on_server(tab)) {
+            (Some(server), _) => server,
+            (None, file) => file
+                .map(|(server, _)| server)
+                .filter(|server| self.servers.away(server).is_some())?,
+        };
         Some(format!("Not connected to {}", server.name))
     }
 
@@ -376,8 +476,12 @@ impl Coordinator {
         self.loads_file(id) && self.held_up(id).is_none()
     }
 
-    /// Whether tab `id` has no text because nobody has connected its server.
+    /// Whether tab `id` shows no text because nobody has connected its session,
+    /// or because the server of that could not be reached at all.
     pub(super) fn is_unconnected(&self, id: TabId) -> Option<Arc<Server>> {
+        if let Some(server) = self.awaited_server(self.tabs.with_id(id)?) {
+            return Some(server.clone());
+        }
         let rests = self.state(id)?.rest == Rest::NotLoaded;
         let server = self.file_server(id).filter(|_| rests)?;
         let is_there = matches!(
@@ -387,43 +491,130 @@ impl Coordinator {
         (!is_there).then_some(server)
     }
 
-    /// What tab `id` says in place of a text that is on a server which is not
-    /// connected, line by line.
-    pub(super) fn unconnected_text(&self, id: TabId) -> Option<Vec<String>> {
-        let server = self.is_unconnected(id)?;
-        let mut lines = vec![not_connected(&server)];
-        // The status line has no room for all of a longer reason.
-        if let State::Down(down) = self.servers.state(&server) {
-            lines.push(String::new());
-            lines.extend(down.lines(&server.name));
-        }
-        Some(lines)
-    }
-
-    /// Log in to `server` because the user asks for just that.
-    pub(super) fn reconnect(&mut self, server: &Server) -> Result<(), Error> {
-        let hold = self.servers.hold(server);
-        let hold = hold.cloned();
-        let hold = hold.ok_or_else(|| Error::Server("SSH is not available".into()))?;
-        // The tab on screen says that its server is not connected.
-        if let Some(shown) = self.tab.screen.tab
-            && let Some(own) = self.is_unconnected(shown)
-            && own.has_same_login(server)
-        {
-            hold.reconnect();
-            return self.load(shown);
-        }
-        hold.reconnect_and_tell();
-        Ok(())
-    }
-
-    /// Log in to the server of tab `id`, and load the tab.
-    pub(super) fn connect(&mut self, id: TabId) -> Result<(), Error> {
-        let Some(server) = self.is_unconnected(id) else {
-            return Ok(());
+    /// What the session on screen shows in place of the text of its tab, while
+    /// its server is not connected.
+    pub(super) fn unconnected(&self) -> Option<Unconnected> {
+        let shared = self.shared.as_ref()?;
+        let server = shared.server()?;
+        let session = self.session_scope()?;
+        let shown = self.tab.screen.tab;
+        let failure = if !self.servers.has_joined(session) {
+            self.servers.failures.get(&session).cloned()
+        } else if shown.and_then(|tab| self.is_unconnected(tab)).is_some() {
+            match self.servers.state(server) {
+                State::Down(down) => Some(down.lines(&server.name)),
+                _ => None,
+            }
+        } else {
+            return None;
         };
-        self.log_in(&server)?;
-        self.load(id)
+        let tabs = self.tabs.iter().filter(|tab| tab.scope == Some(session));
+        let has_kept = |tab: &&Tab| {
+            tab.shared
+                .as_ref()
+                .is_some_and(shared::AttachedTab::is_kept)
+        };
+        Some(Unconnected {
+            session,
+            server: server.name.clone(),
+            connects: self
+                .servers
+                .joins
+                .iter()
+                .any(|join| join.session == session),
+            failure: failure.unwrap_or_default(),
+            tabs: tabs.clone().count(),
+            kept: tabs.clone().filter(has_kept).count(),
+            folder: self.session_row().and_then(|row| row.folder),
+            has_kept: tabs.filter(has_kept).any(|tab| Some(tab.id) == shown),
+        })
+    }
+
+    /// Connect a session because the user asks for just that. It needs no login
+    /// when the window is connected to its server already.
+    pub(super) fn reconnect(&mut self, session: Id) -> Result<(), Error> {
+        let shared = self.shared.as_ref().ok_or(Error::InvalidRange)?;
+        let row = shared
+            .profile()
+            .call(move |registry| registry.session(session))?;
+        let server = row.server.as_ref().ok_or(Error::InvalidRange)?;
+        let hold = self.servers.hold(server).cloned();
+        let hold = hold.ok_or_else(|| Error::Server("SSH is not available".into()))?;
+        let is_shown = self.session_scope() == Some(session);
+        if self.servers.has_joined(session) {
+            // The tab on screen says that its server is not connected.
+            if is_shown
+                && let Some(shown) = self.tab.screen.tab
+                && self.is_unconnected(shown).is_some()
+            {
+                hold.reconnect();
+                return self.load(shown);
+            }
+            hold.reconnect_and_tell();
+            return Ok(());
+        }
+        self.servers.failures.remove(&session);
+        // The catalog may not have been read since the window uses servers.
+        let mut known = self.servers.in_catalog.iter();
+        if known.all(|(known, _)| *known != session) {
+            self.servers.in_catalog.push((session, server.clone()));
+        }
+        if hold.files().is_none() {
+            // The page of the session shows how it goes on.
+            if is_shown {
+                hold.reconnect();
+            } else {
+                hold.reconnect_and_tell();
+            }
+        }
+        self.servers.joins.retain(|join| join.session != session);
+        self.servers.joins.push(Join {
+            session,
+            label: row.label(),
+            hold,
+        });
+        self.poll_joins().map(drop)
+    }
+
+    /// Connect the sessions whose servers are there now, and tell those that
+    /// have to wait on why. Returns whether anything changed.
+    fn poll_joins(&mut self) -> Result<bool, Error> {
+        let mut changed = false;
+        for join in std::mem::take(&mut self.servers.joins) {
+            let name = &join.hold.server().name;
+            let why = |away: &Away| {
+                let failure = join.hold.failure();
+                failure.map_or_else(|| vec![away.text()], |down| down.lines(name))
+            };
+            let failure = match join.hold.state() {
+                State::LoggedIn(..) => {
+                    self.servers.join(join.session);
+                    self.event(Event::Outcome(format!("Reconnected {}", join.label)));
+                    if self.session_scope() == Some(join.session) {
+                        self.show_content()?;
+                    }
+                    changed = true;
+                    continue;
+                }
+                State::Down(down) => down.lines(name),
+                State::Away(away) if away.rests() => why(&away),
+                // This try was for the session. The next ones are for those that
+                // were connected.
+                State::Away(away @ Away::Reconnecting { next: Some(_), .. }) => why(&away),
+                State::New => vec![format!("Not connected to {name}")],
+                State::LoggingIn | State::Away(_) => {
+                    self.servers.joins.push(join);
+                    continue;
+                }
+            };
+            self.servers.failures.insert(join.session, failure);
+            changed = true;
+        }
+        if changed {
+            self.release_servers();
+            self.list_sessions_again()?;
+        }
+        Ok(changed)
     }
 
     /// Begin on a new session for the files of a server that were named at
@@ -494,6 +685,7 @@ impl Coordinator {
         if changed {
             self.follow_connections()?;
         }
+        changed |= self.poll_joins()?;
         changed |= self.poll_looks()?;
         changed |= self.poll_downloads()?;
         changed |= self.poll_new_tabs()?;
@@ -645,9 +837,10 @@ impl Coordinator {
         if self.is_elsewhere(made) {
             let (root, on) = (root.to_path_buf(), server.clone());
             let shared = self.shared.as_ref().ok_or(Error::InvalidRange)?;
-            shared.profile().call(move |registry| {
+            let session = shared.profile().call(move |registry| {
                 create_session(registry, String::new(), Some(root), Some(on))
             })?;
+            self.servers.join(session);
             let name_of = &server.name;
             self.event(Event::Notice(format!(
                 "{name} is open in its Session on {name_of}"
@@ -675,15 +868,27 @@ impl Coordinator {
         self.create_and_attach(String::new(), Some(root), Some(server.clone()))?;
         // It has no tab that would keep the connection when the user goes to
         // another session before the catalog is read again.
-        self.servers.in_catalog.push(server.clone());
+        let row = self.session_row().ok_or(Error::InvalidRange)?;
+        self.servers.in_catalog.push((row.id, server.clone()));
         // With its number, when there are several of one name.
-        let name = self.session_row().and_then(|row| row.name);
+        let name = row.name;
         let name = name.unwrap_or_default();
         self.event(Event::Notice(format!(
             "Opened {name} in a new Session on {}",
             server.name
         )));
         Ok(())
+    }
+
+    /// Whether a file of `server` comes into the session on screen. That is
+    /// connected by it, as the user wants to use it.
+    fn goes_here(&mut self, server: &Server) -> bool {
+        let here = self.session_server();
+        let is_here = here.is_some_and(|here| here.has_same_login(server));
+        if is_here && let Some(session) = self.session_scope() {
+            self.servers.join(session);
+        }
+        is_here
     }
 
     /// The tab for the file `path` of a server, which leads to `leads_to`. It
@@ -696,8 +901,7 @@ impl Coordinator {
         leads_to: &Path,
         made: &mut Option<Made>,
     ) -> Result<TabId, Error> {
-        let here = self.session_server();
-        if made.is_none() && !here.is_some_and(|here| here.has_same_login(server)) {
+        if made.is_none() && !self.goes_here(server) {
             let before = self.session_scope();
             self.create_and_attach(String::new(), None, Some(server.clone()))?;
             *made = self.session_scope().map(|session| Made { session, before });
@@ -777,8 +981,7 @@ impl Coordinator {
         let server = hold.server().clone();
         self.servers.keep(hold.clone());
         let source = crate::stream::Source::FollowOnServer(hold, path.to_owned());
-        let here = self.session_server();
-        if here.is_some_and(|here| here.has_same_login(&server)) {
+        if self.goes_here(&server) {
             return self.follow_in(source, None);
         }
         let before = self.session_scope();
@@ -916,11 +1119,11 @@ impl Coordinator {
     }
 
     /// The file that was read for tab `id`.
-    pub(super) fn take_download(&mut self, id: TabId) -> Option<Box<Fetched>> {
+    pub(super) fn take_download(&mut self, id: TabId) -> Option<Box<There>> {
         let downloads = &mut self.servers.downloads;
         let place = downloads.iter().position(|download| download.tab == id)?;
         match downloads.remove(place).stage {
-            Stage::Here(fetched) => Some(fetched),
+            Stage::Here(there) => Some(there),
             _ => None,
         }
     }
@@ -947,6 +1150,8 @@ impl Coordinator {
     }
 
     fn poll_download(&mut self, id: TabId) -> Result<bool, Error> {
+        // Kept edits come back whatever the server has.
+        let is_kept = self.awaits_kept(id);
         let servers = &mut self.servers;
         let mut downloads = servers.downloads.iter();
         let Some(place) = downloads.position(|download| download.tab == id) else {
@@ -997,7 +1202,7 @@ impl Coordinator {
                     }
                 }
                 Some(Ok(fetched)) => {
-                    download.stage = Stage::Here(fetched);
+                    download.stage = Stage::Here(Box::new(There::File(fetched)));
                     return Ok(true);
                 }
                 // It begins again when the server is back.
@@ -1006,6 +1211,13 @@ impl Coordinator {
                     download.progress = Arc::default();
                     return Ok(true);
                 }
+                Some(Err(error)) if is_kept => match There::of(Err(error)) {
+                    Ok(there) => {
+                        download.stage = Stage::Here(Box::new(there));
+                        return Ok(true);
+                    }
+                    Err(error) => failed = Some((error, false)),
+                },
                 Some(Err(error)) => failed = Some((error, false)),
             },
         }

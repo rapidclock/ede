@@ -100,6 +100,7 @@ fn decode_tab(data: &mut &[u8], placement: Placement) -> io::Result<Tab> {
         1 => TabKind::Named {
             path: std::ffi::OsString::from_vec(data.field()?.to_vec()).into(),
             diagnostic: data.string()?,
+            kept: None,
         },
         2 => TabKind::Scratch {
             content: data.word()?,

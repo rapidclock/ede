@@ -436,6 +436,11 @@ impl Coordinator {
         }
     }
 
+    /// The same for a row whose tab stays as it is.
+    pub(in crate::editor) fn adopt_row(&mut self, tab: TabId, row: CatalogTab) {
+        self.adopt_own_row(tab, |attached| attached.row = row);
+    }
+
     /// Guard the close of a tab that is closed because it sits in `section`.
     ///
     /// The catalog is read at the tab's turn, since another window may have

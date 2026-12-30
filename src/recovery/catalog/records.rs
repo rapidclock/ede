@@ -346,7 +346,10 @@ impl Records {
             Record::Tab(tab) => {
                 let session = self.session(tab.session);
                 session.map_or(!self.uses.tabs.contains_key(&tab.session), |session| {
-                    self.has_focus(session)
+                    // `tab` can be what was there before.
+                    let is_there = self.tab(tab.id) == Some(tab);
+                    let has_kept = is_there && tab.kind.kept().is_some();
+                    self.has_focus(session) && (!has_kept || session.server.is_some())
                 }) && match tab.placement {
                     Placement::Group(group) => self.is_whole(tab.session, group),
                     _ => true,
@@ -391,8 +394,11 @@ fn is_valid(row: &Record, generation: u64, first: bool) -> bool {
                 && revision(tab.membership)
                 && (tab.placement == Placement::Ungrouped || !tab.kind.is_retained())
                 && match &tab.kind {
-                    TabKind::Named { path, .. } => {
+                    TabKind::Named { path, kept, .. } => {
                         path.is_absolute()
+                            && kept
+                                .as_ref()
+                                .is_none_or(|kept| kept.noted.resolved.is_absolute())
                             && !path.as_os_str().as_bytes().contains(&0)
                             && tab
                                 .view
@@ -532,10 +538,7 @@ mod tests {
                             label: self.pick(&["log", "log", ""]).into(),
                             remote: None,
                         },
-                        _ => TabKind::Named {
-                            path: self.pick(&["/a", "/a", "/a", "a"]).into(),
-                            diagnostic: String::new(),
-                        },
+                        _ => TabKind::named(self.pick(&["/a", "/a", "/a", "a"]).into()),
                     };
                     Record::Tab(Tab {
                         id: self.tab(),
