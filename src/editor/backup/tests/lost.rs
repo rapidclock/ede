@@ -220,6 +220,8 @@ fn undone_edits_of_a_lost_tab_stay() {
         }
     }
     texts.sort();
-    assert_eq!(texts, [(false, "wordx \n".into()), (true, "text\n".into())]);
+    // What does not contain them has not taken their place.
+    let expected = [(false, "text\n".to_owned()), (true, "wordx \n".to_owned())];
+    assert_eq!(texts, expected);
     window.kill();
 }
