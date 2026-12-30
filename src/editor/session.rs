@@ -424,6 +424,11 @@ impl After {
             Self::Quit => None,
         }
     }
+
+    /// Whether it is a question of Quit.
+    pub(crate) fn quits(self) -> bool {
+        matches!(self, Self::Quit | Self::QuitTab(_))
+    }
 }
 
 /// Join native path spellings without normalizing separators, dots, or symlink aliases.
@@ -2056,7 +2061,7 @@ impl Coordinator {
             self.start_keeping(guard.after, guard.tab, guard.sequence);
             return Ok(());
         }
-        let quits = matches!(guard.after, After::Quit | After::QuitTab(_));
+        let quits = guard.after.quits();
         if matches!(guard.decision, WaitForSave::Save) && !quits {
             // It is a save like any other now.
             for save in self.saves.iter_mut().filter(|save| save.tab == guard.tab) {
@@ -2351,8 +2356,8 @@ impl Coordinator {
                     | SaveResult::ChangedMeanwhile(..)
                     | SaveResult::Uncertain
             ) || state.uncertain.is_some();
-            if is_for_all && result == SaveResult::Saved {
-                // The user reads what came of all of them.
+            if is_for_all {
+                // The user reads what came of all of them when it is through.
                 state.screen.report_routine(message.as_str());
             } else {
                 state.screen.message.clone_from(&message);
@@ -2735,6 +2740,7 @@ impl Coordinator {
         if after == After::Quit {
             self.quit_decided.clear();
         }
+        self.begin_questions(after);
         if let After::Close(id) = after
             && !self.close_target_in_scope(id)
         {
@@ -2976,7 +2982,7 @@ impl Coordinator {
                     return;
                 }
             }
-            if matches!(after, After::Quit | After::QuitTab(_)) {
+            if after.quits() {
                 self.end_kept(id);
                 self.quit_decided.insert(id);
             }

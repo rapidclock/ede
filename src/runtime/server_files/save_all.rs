@@ -248,7 +248,7 @@ fn quit_offers_save_all_for_each_session() {
     ede.asks_about("/a");
     let first = "Save your changes before continuing? Save All saves the 3 unsaved";
     assert_eq!(ede.dialog()[2..4], [first, "files in Session 1."]);
-    ede.sees("[Save]  [Save All] [Discard]   >Cancel<");
+    ede.sees("[Save]  [Discard]  [Save All]  >Cancel<");
     ede.click("[Discard]");
     ede.asks_about("/b");
     ede.sees("Save All saves the 2 unsaved");
@@ -330,6 +330,46 @@ fn a_close_offers_save_all() {
     ede.quits();
 }
 
+/// C9: a user who answers one question after the other presses the same place, or
+/// the same keys, each time. None of them meets another button there, whatever the
+/// session of the file, its server and how many unsaved files are left.
+#[test]
+fn no_button_takes_the_place_of_another() {
+    for size in [WIDE, SMALL] {
+        let Some(desk) = Desk::new() else { return };
+        desk.remote.write("b.txt", b"b.txt");
+        let mut ede = start_with(&desk, WIDE, &["a"]);
+        ede.edits(&["a"]);
+        ede.new_session("Docs");
+        for name in ["x", "y"] {
+            ede.opens(&desk, name);
+            ede.write("mine ");
+        }
+        open(&mut ede, &desk, "b.txt");
+        ede.write("mine ");
+        ede.resize(size);
+        ede.command(Command::Quit);
+        let buttons = ["[Save]", "[Discard]", "[Save All]", ">Cancel<"];
+        let mut places = None;
+        let questions = ["/a", "/x", "/y", "/b.txt on web1"];
+        for question in questions {
+            ede.asks_about(question);
+            let now = buttons.map(|button| ede.place(button));
+            assert_eq!(*places.get_or_insert(now), now, "{question}");
+            if question != questions[3] {
+                ede.clicks_later("[Save]");
+            }
+        }
+        thread::sleep(crate::input::CLICK_INTERVAL);
+        ede.ends_with_click("[Save]");
+        for name in ["a", "x", "y"] {
+            assert_eq!(read(&desk, name), format!("mine {name}"));
+        }
+        let text = fs::read_to_string(desk.remote.path("b.txt")).unwrap();
+        assert_eq!(text, "mine b.txt");
+    }
+}
+
 /// C13, C15: the question on a server as the connection goes and comes. What stands
 /// where Discard is never changes.
 #[test]
@@ -350,12 +390,12 @@ fn keep_all_takes_the_place_of_save_all() {
         ede.write("mine ");
     }
     ede.command(Command::Quit);
-    let with_save = "[Save]       [Save All] [Discard]   >Cancel<";
+    let with_save = "[Save]       [Discard]  [Save All]  >Cancel<";
     ede.sees(with_save);
     ede.sees("Save All saves the 3 unsaved");
     let place = ede.place("[Discard]");
     ede.lose(&desk);
-    ede.sees("[Keep Edits] [Keep All] [Discard]   >Cancel<");
+    ede.sees("[Keep Edits] [Discard]  [Keep All]  >Cancel<");
     assert_eq!(ede.place("[Discard]"), place);
     assert_eq!(
         ede.dialog()[2..5],
@@ -370,14 +410,14 @@ fn keep_all_takes_the_place_of_save_all() {
         ede.dialog()[2..5],
         [
             "Keep All keeps 3 unsaved files.",
-            "[Keep Edits] [Keep All]",
-            "[Discard]   >Cancel<",
+            "[Keep Edits] [Discard]",
+            "[Keep All]  >Cancel<",
         ]
     );
     let small = ede.place("[Discard]");
     desk.remote.server.come_back();
     ede.connections.pass(ede.hold().next_try());
-    ede.sees("[Save]       [Save All]");
+    ede.sees("[Save]       [Discard]");
     assert_eq!(ede.dialog()[2], "Save All saves 3 unsaved files.");
     assert_eq!(ede.place("[Discard]"), small);
     ede.resize(WIDE);
@@ -396,7 +436,9 @@ fn keep_all_takes_the_place_of_save_all() {
     desk.faults.set(None);
     // A second click as quick as this is none.
     ede.click("[Keep All]");
-    ede.press(KeyCode::Tab);
+    for _ in 0..2 {
+        ede.press(KeyCode::Tab);
+    }
     ede.sees(">Keep All<");
     ede.ends_with(KeyCode::Enter);
     desk.remote.server.come_back();
@@ -445,22 +487,32 @@ fn save_all_says_what_it_waits_for() {
         assert_eq!(read(name), format!("mine {name}"));
     }
 
-    // The list does not come up over another dialog.
+    // What the tab on screen said before is no news. The list does not come up over
+    // another dialog.
+    ede.click("a.txt ×");
+    ede.sees("1 mine a.txt");
+    ede.has_loaded();
     ede.write("more ");
+    ede.click("b.txt ×");
+    ede.sees("1 mine b.txt");
+    ede.has_loaded();
+    ede.write("more ");
+    ede.command(Command::Save);
+    ede.sees("Saved b.txt to web1");
     ede.lose(&desk);
     ede.sees("Connection to web1 lost");
     ede.command(Command::SaveAll);
     ede.sees("Save All waits for web1: 1 file to go");
-    fs::write(desk.remote.path("b.txt"), "theirs").unwrap();
+    fs::write(desk.remote.path("a.txt"), "theirs").unwrap();
     ede.command(Command::Menu);
     ede.sees("Actions");
     desk.remote.server.come_back();
-    ede.sees_after_tries("Save All: 0 saved, 1 not saved: b.txt");
+    ede.sees_after_tries("Save All: 0 saved, 1 not saved: a.txt");
     ede.sees("Actions");
     ede.press(KeyCode::Esc);
     ede.has_closed();
     ede.command(Command::Quit);
-    ede.asks_about("/b.txt on web1");
+    ede.asks_about("/a.txt on web1");
     ede.ends_with_click("[Discard]");
-    assert_eq!(read("b.txt"), "theirs");
+    assert_eq!(read("a.txt"), "theirs");
 }

@@ -69,7 +69,8 @@ impl Window {
             for event in window.inbox.try_iter() {
                 heard = Some(match event {
                     Event::Unsaved(_, _, unsaved) => {
-                        offer = Some(unsaved.files);
+                        let offers = unsaved.buttons.for_all && unsaved.files > 0;
+                        offer = offers.then_some(unsaved.files);
                         continue;
                     }
                     Event::Guard(_, _, true) => Heard::Question(offer.take()),
@@ -283,7 +284,7 @@ fn keep_all_is_for_one_session() {
     assert_eq!(window.hear(Action::Guard(b)), Heard::GoesOn);
     assert_eq!(window.hear(Action::Guard(c)), Heard::Question(Some(2)));
     assert_eq!(window.hear(Action::KeepEdits(c)), Heard::GoesOn);
-    assert_eq!(window.hear(Action::Guard(d)), Heard::Question(None));
+    assert_eq!(window.hear(Action::Guard(d)), Heard::Question(Some(1)));
     assert_eq!(setup.stored_texts().len(), 6);
     window.close();
 }
@@ -314,7 +315,7 @@ fn keep_all_ends_with_a_failure_or_a_connection() {
             assert!(reason.contains("No space left on device"), "{reason}");
             faults.set(None);
             assert_eq!(window.hear(Action::KeepEdits(b)), Heard::GoesOn);
-            assert_eq!(window.hear(Action::Guard(c)), Heard::Question(None));
+            assert_eq!(window.hear(Action::Guard(c)), Heard::Question(Some(1)));
         } else {
             window.come_back(&setup);
             assert_eq!(window.hear(Action::Guard(b)), Heard::Question(Some(2)));

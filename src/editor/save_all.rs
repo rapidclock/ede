@@ -116,9 +116,23 @@ pub(crate) struct SaveAllProgress {
 /// the question and the others of its session.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Unsaved {
+    /// None when the question is not about such a file.
     pub(crate) files: usize,
     /// The name of the session.
     pub(crate) label: String,
+    pub(crate) buttons: Buttons,
+}
+
+/// What the questions of one quit or close have in common, so that no button takes
+/// the place of another one from one question to the next: a user who answers many
+/// of them presses the same place, or the same keys, each time.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Buttons {
+    /// Some of them settle several files at once. All of them have that button then,
+    /// also for the last file.
+    pub(crate) for_all: bool,
+    /// Some of them can offer Keep Edits, which is wider than Save.
+    pub(crate) to_keep: bool,
 }
 
 /// Why tab was not saved, for a list that has its name beside it.
@@ -314,6 +328,17 @@ impl Coordinator {
         }
     }
 
+    /// A quit or close asks about its first tab.
+    pub(super) fn begin_questions(&mut self, after: After) {
+        match after {
+            After::Quit => self.quit_buttons = Buttons::default(),
+            After::CloseSession(_) if self.approved_in_close().is_empty() => {
+                self.close_buttons = Buttons::default();
+            }
+            _ => {}
+        }
+    }
+
     /// Tell how many files the question that comes next could settle at once.
     pub(super) fn offer_all(&mut self, after: After, sequence: u64) {
         if let Some(unsaved) = self.unsaved_beside(after) {
@@ -321,25 +346,36 @@ impl Coordinator {
         }
     }
 
-    /// How many files the question could settle at once, if that is more than the
-    /// one that it is about.
-    fn unsaved_beside(&self, after: After) -> Option<Unsaved> {
-        if matches!(after, After::Close(_)) {
-            return None;
-        }
+    fn unsaved_beside(&mut self, after: After) -> Option<Unsaved> {
         let id = after.target().or(self.tab.screen.tab)?;
-        let tab = self
-            .tabs
-            .with_id(id)
-            .filter(|tab| self.is_unsaved_file(tab))?;
         let decided = self.decided_for(after);
-        let files = self.tabs.iter().filter(|other| {
-            other.scope == tab.scope && !decided.contains(&other.id) && self.is_unsaved_file(other)
-        });
-        let files = files.count();
-        (files > 1).then(|| Unsaved {
+        let mut buttons = match after {
+            After::Close(_) => return None,
+            After::Quit | After::QuitTab(_) => self.quit_buttons,
+            After::CloseSession(_) => self.close_buttons,
+        };
+        let tab = self.tabs.with_id(id)?;
+        let is_undecided = |tab: &&Tab| !decided.contains(&tab.id) && self.is_unsaved_file(tab);
+        let mut in_session = HashMap::new();
+        for other in self.tabs.iter().filter(is_undecided) {
+            if after.quits() || other.scope == tab.scope {
+                *in_session.entry(other.scope).or_insert(0) += 1;
+                buttons.to_keep |= after.quits() && other.server.is_some();
+            }
+        }
+        buttons.for_all |= in_session.values().any(|files| *files > 1);
+        let files = in_session.get(&tab.scope).copied();
+        let files = files.filter(|_| self.is_unsaved_file(tab)).unwrap_or(0);
+        let label = self.session_label(tab.scope);
+        if after.quits() {
+            self.quit_buttons = buttons;
+        } else {
+            self.close_buttons = buttons;
+        }
+        Some(Unsaved {
             files,
-            label: self.session_label(tab.scope),
+            label,
+            buttons,
         })
     }
 
@@ -736,7 +772,7 @@ impl Coordinator {
     /// Whether the user has already said that the edits of tab `id` are to be kept.
     /// With its server connected, or after one could not be kept, they decide anew.
     pub(super) fn is_to_be_kept(&mut self, after: After, id: TabId) -> bool {
-        let quits = matches!(after, After::Quit | After::QuitTab(_));
+        let quits = after.quits();
         let is_away = |server: Arc<Server>| {
             let state = self.servers.state(&server);
             !matches!(state, crate::ssh::connections::State::LoggedIn(..))

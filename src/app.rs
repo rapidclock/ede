@@ -1491,7 +1491,6 @@ impl AppState {
                 self.guard_busy = false;
                 self.discarding = false;
                 self.guard_after = Some(after);
-                self.unsaved = None;
                 self.capture = None;
                 self.modal = Some(Modal::Confirm(after, Some(job)));
                 self.focus = Some(Control::ConfirmCancel);
@@ -4617,8 +4616,10 @@ impl AppState {
             .map_or(screen.message.as_str(), |feedback| {
                 feedback.message.as_str()
             });
-        // What a tab says by itself is no news beside that.
-        match screen.save_all_status().filter(|_| screen.is_routine()) {
+        // What a tab says by itself is no news beside that, nor is what it said
+        // before the user asked for it.
+        let is_read = screen.is_routine() || self.notices.is_read();
+        match screen.save_all_status().filter(|_| is_read) {
             Some(progress) => self.input_status(&progress),
             None => self.input_status(message),
         }

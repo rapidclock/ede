@@ -5,7 +5,7 @@
 use super::{AppState, Control, Intent, LayoutSnapshot, Modal};
 use crate::{
     command::{Command, Movement},
-    editor::{Action, After, NotSaved, SaveAllReport, Screen, search::folder::plural},
+    editor::{Action, After, Buttons, NotSaved, SaveAllReport, Screen, search::folder::plural},
     input::CLICK_INTERVAL,
     status::{Severity, StatusMessage},
 };
@@ -46,7 +46,7 @@ impl Dialog {
 }
 
 /// `1 file`, `12 files`.
-fn count_of(count: usize, one: &'static str, many: &'static str) -> String {
+pub(crate) fn count_of(count: usize, one: &'static str, many: &'static str) -> String {
     format!("{count} {}", plural(count as u64, one, many))
 }
 
@@ -200,7 +200,16 @@ impl AppState {
     /// The files that the question about `after` could settle at once.
     pub(crate) fn unsaved_files(&self, after: After) -> Option<&crate::editor::Unsaved> {
         let (asked, unsaved) = self.unsaved.as_ref()?;
-        (*asked == after && self.stream_confirmation.is_none()).then_some(unsaved)
+        let is_asked = *asked == after && self.stream_confirmation.is_none();
+        (is_asked && unsaved.files > 0 && unsaved.buttons.for_all).then_some(unsaved)
+    }
+
+    /// The buttons that this question has room for.
+    pub(crate) fn question_buttons(&self, after: After) -> Buttons {
+        let asked = self.unsaved.as_ref().filter(|(asked, _)| *asked == after);
+        let mut buttons = asked.map_or_else(Buttons::default, |(_, unsaved)| unsaved.buttons);
+        buttons.to_keep |= self.could_keep(after);
+        buttons
     }
 
     /// The answer to the question that settles all of them.

@@ -59,6 +59,8 @@ pub(super) struct Notices {
     news: Option<News>,
     /// The last news of the shown tab. Saying it again is no news.
     told: String,
+    /// The shown tab said its message since the user last did something.
+    is_new: bool,
     /// What an event told, which the message of the shown tab can tell too. That
     /// is no news either.
     heard: String,
@@ -85,6 +87,11 @@ impl Notices {
         self.notice.as_ref().or(news.map(|news| &news.status))
     }
 
+    /// Whether the user has gone on since the shown tab said what it says.
+    pub(super) fn is_read(&self) -> bool {
+        !self.is_new
+    }
+
     /// Take note of `next`, which is about to replace the screen `last`. News
     /// ends the notice, unless it says the same.
     ///
@@ -95,6 +102,7 @@ impl Notices {
         let status = StatusMessage::new(Severity::Info, &next.message);
         if last.tab != next.tab {
             self.news = None;
+            self.is_new = false;
             self.told.clone_from(&next.message);
             self.heard.clear();
             return;
@@ -114,6 +122,7 @@ impl Notices {
         if news {
             self.heard.clear();
         }
+        self.is_new = news || self.is_new && last.message == next.message;
         if news || !routine {
             self.told.clone_from(&next.message);
         }
@@ -138,6 +147,7 @@ impl Notices {
 
     /// The user has gone on from what the row showed.
     fn end(&mut self) {
+        self.is_new = false;
         if self.notice.take().is_none() {
             self.news.take_if(|news| news.shown);
         }

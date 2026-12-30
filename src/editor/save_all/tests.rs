@@ -187,7 +187,10 @@ impl Desk {
                 match event {
                     Event::Unsaved(at, _, unsaved) if at == sequence => offer = Some(unsaved),
                     Event::Guard(at, _, true) if at == sequence => {
-                        asked = Some(Asked::Question(offer.take().map(|offer| offer.files)));
+                        asked = Some(Asked::Question(offer.take().and_then(|offer| {
+                            let offers = offer.buttons.for_all && offer.files > 0;
+                            offers.then_some(offer.files)
+                        })));
                     }
                     Event::QuitTabs(at, _) | Event::Guard(at, _, false) | Event::Proceed(at, _)
                         if at == sequence =>
@@ -590,6 +593,9 @@ fn quit_saves_all_but_what_was_discarded() {
     desk.edit("c", "more ");
     desk.guard(After::Quit, 7);
     assert_eq!(desk.guard(a, 8), Asked::Question(Some(2)));
+    // Every question of a quit has it as soon as one has, also the last one.
+    assert_eq!(desk.answer(Action::SaveGuard(a, None), 8), Asked::GoesOn);
+    assert_eq!(desk.guard(c, 9), Asked::Question(Some(1)));
 }
 
 /// C10: it does not go on when something is left.

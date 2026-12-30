@@ -39,7 +39,7 @@ mod refresh;
 pub(crate) mod remote_copy;
 use refresh::{Monitor, Watch};
 mod save_all;
-pub(crate) use save_all::{NotSaved, SaveAllProgress, SaveAllReport, Unsaved};
+pub(crate) use save_all::{Buttons, NotSaved, SaveAllProgress, SaveAllReport, Unsaved};
 pub(crate) mod search;
 mod servers;
 pub(crate) use servers::{Unconnected, noted, refused_without_connection};
@@ -1434,6 +1434,10 @@ struct Coordinator {
     save_all: Vec<save_all::SaveAll>,
     /// Tabs whose edits the user has given up or kept since Quit began.
     quit_decided: HashSet<TabId>,
+    /// What the questions of this quit have in common, and those of the close of a
+    /// session.
+    quit_buttons: Buttons,
+    close_buttons: Buttons,
     /// The session of which all edits are to be kept in this quit.
     keep_all: Option<Option<crate::recovery::Id>>,
     /// Edits that are being stored in the profile so that ede can be quit.
@@ -1563,6 +1567,8 @@ impl Coordinator {
             waiting_guard: None,
             save_all: Vec::new(),
             quit_decided: HashSet::new(),
+            quit_buttons: Buttons::default(),
+            close_buttons: Buttons::default(),
             keep_all: None,
             keeping: None,
             ending_kept: Vec::new(),

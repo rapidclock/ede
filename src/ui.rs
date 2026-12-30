@@ -1724,31 +1724,34 @@ impl LayoutSnapshot {
                 }
             }
             Some(Modal::Confirm(after, _)) => {
-                // Save and Keep Edits can change places while the question is
-                // open. A click on them must not meet Discard then.
-                let could_keep = app.could_keep(*after);
-                let has_all = app.unsaved_files(*after).is_some();
-                let wraps = confirm_buttons_wrap(app, *after, overlay);
+                // Save and Keep Edits can change places while the question is open,
+                // and from one question of a quit to the next. A click on them must
+                // not meet Discard then.
+                let buttons = app.question_buttons(*after);
+                let wraps = confirm_buttons_wrap(buttons, overlay);
+                let (keeps, saves) = (app.may_keep(*after), may_save(app, *after));
+                let settles_all = app.unsaved_files(*after).is_some();
+                let left = overlay.x + 1;
                 let first = y - u16::from(wraps);
-                let all = overlay.x + if could_keep { 14 } else { 9 };
-                if app.may_keep(*after) {
-                    result.add(Control::KeepEdits, Rect::new(overlay.x + 1, first, 12, 1));
-                    if has_all {
-                        result.add(Control::KeepAllEdits, Rect::new(all, first, 10, 1));
-                    }
-                } else if may_save(app, *after) {
-                    result.add(Control::ConfirmSave, Rect::new(overlay.x + 1, first, 7, 1));
-                    if has_all {
-                        result.add(Control::ConfirmSaveAll, Rect::new(all, first, 10, 1));
-                    }
+                if keeps {
+                    result.add(Control::KeepEdits, Rect::new(left, first, 12, 1));
+                } else if saves {
+                    result.add(Control::ConfirmSave, Rect::new(left, first, 7, 1));
                 }
-                let x = match (wraps, has_all) {
-                    (true, _) => overlay.x + 1,
-                    (false, true) => all + 11,
-                    (false, false) => all,
+                let discard = left + if buttons.to_keep { 13 } else { 8 };
+                result.add(Control::ConfirmDiscard, Rect::new(discard, first, 10, 1));
+                let all = if wraps { left } else { discard + 11 };
+                if keeps && settles_all {
+                    result.add(Control::KeepAllEdits, Rect::new(all, y, 10, 1));
+                } else if saves && settles_all {
+                    result.add(Control::ConfirmSaveAll, Rect::new(all, y, 10, 1));
+                }
+                let cancel = if buttons.for_all {
+                    all + 12
+                } else {
+                    discard + 12
                 };
-                result.add(Control::ConfirmDiscard, Rect::new(x, y, 10, 1));
-                result.add(Control::ConfirmCancel, Rect::new(x + 12, y, 10, 1));
+                result.add(Control::ConfirmCancel, Rect::new(cancel, y, 10, 1));
             }
             Some(Modal::NotSaved(dialog)) => {
                 let width = overlay.width - 2;
@@ -2756,31 +2759,30 @@ fn reconnect_rows(
 /// wait for a server that is away.
 fn may_save(app: &AppState, after: After) -> bool {
     let tab = after.target().or(app.screen.tab);
-    let quits = matches!(after, After::Quit | After::QuitTab(_));
-    app.stream_confirmation.is_none() && !(quits && app.unconnected_server(tab).is_some())
+    app.stream_confirmation.is_none() && !(after.quits() && app.unconnected_server(tab).is_some())
 }
 
 /// What the question about unsaved changes says of the button that settles all
 /// files of a session at once, and the same where that has no room.
 fn settles_all(unsaved: &crate::editor::Unsaved, keeps: bool) -> (String, String) {
-    let (files, label) = (unsaved.files, safe(&unsaved.label));
+    let label = safe(&unsaved.label);
+    let count = crate::app::save_all::count_of(unsaved.files, "unsaved file", "unsaved files");
     if keeps {
         (
-            format!("Keep All does so for the {files} unsaved files in {label}."),
-            format!("Keep All keeps {files} unsaved files."),
+            format!("Keep All does so for the {count} in {label}."),
+            format!("Keep All keeps {count}."),
         )
     } else {
         (
-            format!("Save All saves the {files} unsaved files in {label}."),
-            format!("Save All saves {files} unsaved files."),
+            format!("Save All saves the {count} in {label}."),
+            format!("Save All saves {count}."),
         )
     }
 }
 
 /// Whether the buttons of the question about unsaved changes need two rows.
-fn confirm_buttons_wrap(app: &AppState, after: After, overlay: Rect) -> bool {
-    let needed = if app.could_keep(after) { 48 } else { 43 };
-    app.unsaved_files(after).is_some() && overlay.width < needed
+fn confirm_buttons_wrap(buttons: crate::editor::Buttons, overlay: Rect) -> bool {
+    buttons.for_all && overlay.width < if buttons.to_keep { 48 } else { 43 }
 }
 
 /// Whether the buttons of a save conflict need two rows.
@@ -3386,7 +3388,7 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 - 3
                 - u16::from(
                     matches!(app.surface(), Some(Modal::Confirm(after, _))
-                            if confirm_buttons_wrap(app, *after, overlay))
+                            if confirm_buttons_wrap(app.question_buttons(*after), overlay))
                         || matches!(app.surface(), Some(Modal::SaveConflict(_, _, short))
                             if conflict_buttons_wrap(overlay, short.is_some()))
                         || (matches!(app.surface(), Some(Modal::DiscardKept(_)))
