@@ -25,6 +25,8 @@ use crate::{
 
 /// Routine frames are limited to approximately 60 Hz; idle input waits never exceed 20 ms.
 const FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
+/// How long ede waits for the last backup of what is unsaved.
+const LAST_BACKUP: Duration = Duration::from_secs(2);
 /// Upper bound on signal latency caused by waiting for a terminal event.
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
@@ -223,12 +225,16 @@ pub(crate) fn run(
     // Before the editor gives up the profile, in which the ssh folder is.
     ssh.close();
     let streamed = editor.streamed();
-    let worker = editor.shutdown();
+    // After a Quit the user has decided about everything. The end can also come from
+    // outside. Then what was typed last is backed up, once the user has the terminal
+    // back.
+    let editor = editor.leave();
     let picker_worker = picker.shutdown();
     let restoration = host.session.restore();
     let output_lost = host.session.output_lost();
-    let bounded_cleanup = streamed || output_lost;
     highlighting.pause();
+    let (worker, is_backed_up) = editor.wait(LAST_BACKUP);
+    let bounded_cleanup = streamed || output_lost || !is_backed_up;
     if !bounded_cleanup {
         host.ingress.join();
     }

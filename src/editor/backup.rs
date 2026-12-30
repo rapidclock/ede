@@ -261,6 +261,28 @@ impl Coordinator {
         Ok(changed)
     }
 
+    /// Back up all that is unsaved, in files and scratches, and wait for that. ede
+    /// ends without having asked the user. What does not work is not tried again.
+    pub(super) fn last_backup(&mut self) {
+        self.last_rounds();
+        // What the round before had was read earlier.
+        self.backups.hurry();
+        self.last_rounds();
+        self.last_checkpoints();
+    }
+
+    /// The tabs that are waiting, or all when none is and it is time to compare.
+    fn last_rounds(&mut self) {
+        while !self.stop.load(Ordering::Acquire) && self.poll_backups().is_ok() {
+            let backups = &self.backups;
+            let is_idle = !backups.is_busy && backups.queue.is_empty() && backups.notes.is_empty();
+            if is_idle {
+                return;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// Take note of what the thread has done.
     fn take_backed_up(&mut self) -> bool {
         let mut changed = false;

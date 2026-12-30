@@ -203,6 +203,23 @@ impl Coordinator {
         }
     }
 
+    /// Store all scratches that have changed, and wait for that. ede ends then.
+    pub(in crate::editor) fn last_checkpoints(&mut self) {
+        self.hasten_checkpoints();
+        while !self.stop.load(Ordering::Acquire) {
+            let Ok(has_changed) = self.poll_checkpoints() else {
+                return;
+            };
+            let is_done = self.shared.as_ref().is_none_or(|shared| {
+                shared.checkpoint.is_none() && Instant::now() < shared.checkpoint_due
+            });
+            if is_done && !has_changed {
+                return;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     pub(in crate::editor) fn cancel_shared_checkpoint(&mut self, id: TabId) {
         if let Some(checkpoint) = self
             .shared

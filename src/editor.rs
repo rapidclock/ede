@@ -111,6 +111,8 @@ struct ViewControl {
     search_navigation: Arc<AtomicU64>,
     search_replacing: AtomicBool,
     streamed: AtomicBool,
+    /// The coordinator has backed up what is unsaved, and goes.
+    has_left: AtomicBool,
     export: Mutex<Option<Cancellation>>,
     clipboard: Mutex<Option<ClipboardTransfer>>,
     /// Serializes successful copies with admission to the terminal clipboard transport.
@@ -1382,13 +1384,44 @@ impl Editor {
         acknowledged < self.sequence
     }
     /// Stop new work and hand orderly joining to the caller after terminal restoration.
+    /// Unsaved edits are left as they are in their latest backup.
     pub fn shutdown(mut self) -> Option<JoinHandle<()>> {
         self.stop.store(true, Ordering::Release);
         self.cancel();
         self.sender.take();
         self.worker.take()
     }
+
+    /// Accept no more actions and listen to nothing. What was accepted is done, all
+    /// that is unsaved is backed up, and then the editor ends by itself.
+    pub(crate) fn leave(mut self) -> Leaving {
+        self.sender.take();
+        self.events = mpsc::sync_channel(1).1;
+        Leaving(self)
+    }
 }
+
+/// An editor that is about to end.
+pub(crate) struct Leaving(Editor);
+
+impl Leaving {
+    /// Wait for the last backup, and end the editor without it when that takes longer
+    /// than `limit`. The second value says whether it was done, or had not to be.
+    pub(crate) fn wait(self, limit: Duration) -> (Option<JoinHandle<()>>, bool) {
+        let Self(editor) = self;
+        let until = Instant::now() + limit;
+        let has_left = || {
+            editor.view_cancel.has_left.load(Ordering::Acquire)
+                || editor.worker.as_ref().is_none_or(JoinHandle::is_finished)
+        };
+        while !has_left() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(2));
+        }
+        let is_done = has_left();
+        (editor.shutdown(), is_done)
+    }
+}
+
 impl Drop for Editor {
     /// Panic/error paths request cancellation without waiting in raw terminal mode.
     fn drop(&mut self) {
@@ -1705,7 +1738,22 @@ impl Coordinator {
                 Err(_) => break,
             }
         }
+        self.back_up_and_leave();
         self.close();
+    }
+    /// ede ends. When the user has not decided about something, that is stored now, as
+    /// in the backups before.
+    fn back_up_and_leave(&mut self) {
+        if !self.stop.load(Ordering::Acquire) {
+            self.last_backup();
+        }
+        self.view_cancel.has_left.store(true, Ordering::Release);
+        self.stop.store(true, Ordering::Release);
+        for cancel in [&self.activity, &self.view_cancel.active] {
+            if let Ok(cancel) = cancel.lock() {
+                cancel.cancel();
+            }
+        }
     }
     /// End every worker, in an order that lets each hand its working files
     /// to the next, and close the profile last. Closing it removes the

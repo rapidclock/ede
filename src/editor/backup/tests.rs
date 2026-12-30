@@ -1620,3 +1620,136 @@ fn another_start_says_where_the_edits_are() {
     assert_eq!(window.notices, [told]);
     assert_eq!(window.text("a.txt"), "other\n");
 }
+
+impl Place {
+    /// The editor as the program has it, whose backups do not come during a test.
+    fn editor(&self, startup: Startup) -> Editor {
+        crate::provide_descriptor_headroom();
+        let options = Options {
+            root: self.profile(),
+            interval: Duration::from_secs(3600),
+            ..Options::default()
+        };
+        let mut editor = Editor::new(
+            self.root.path().to_owned(),
+            startup,
+            crate::recovery::Startup::Profile(options),
+            None,
+            None,
+            crate::working_folder::WorkingFolder::default(),
+        )
+        .unwrap();
+        shown(&mut editor, |screen| {
+            !screen.loading && screen.document.is_some()
+        });
+        editor
+    }
+}
+
+/// Wait until the editor shows this.
+#[track_caller]
+fn shown(editor: &mut Editor, mut is_done: impl FnMut(&Screen) -> bool) -> Screen {
+    let deadline = crate::test_support::deadline();
+    loop {
+        if let Some(screen) = editor.screen()
+            && is_done(&screen)
+        {
+            return screen;
+        }
+        while editor.events.try_recv().is_ok() {}
+        assert!(Instant::now() < deadline, "not shown");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// End the editor as when the terminal is gone. It has two seconds for that.
+#[track_caller]
+fn leave(editor: Editor) {
+    let (worker, is_backed_up) = editor.leave().wait(Duration::from_secs(2));
+    assert!(is_backed_up);
+    worker.unwrap().join().unwrap();
+}
+
+/// C8: what the editor has accepted is backed up before it ends, long before the time
+/// for a backup: typed text, a paste, and the text of a tab without a file.
+#[test]
+fn the_end_of_the_terminal_takes_nothing() {
+    let place = Place::new();
+    place.write("a.txt", "file\n");
+    let mut editor = place.editor(Startup {
+        paths: vec!["a.txt".into()],
+        ..Startup::default()
+    });
+    for text in ["my ", "own "] {
+        assert!(editor.submit(Action::Insert(text.into())));
+    }
+    let long = "0123456789\n".repeat(100_000);
+    let mut spool = crate::spool::Spool::temporary();
+    spool.append(long.as_bytes()).unwrap();
+    assert!(editor.submit(Action::Paste(Arc::new(spool))));
+    assert!(editor.submit(Action::Insert("end ".into())));
+    assert!(editor.submit(Action::New));
+    assert!(editor.submit(Action::Insert("a note".into())));
+    leave(editor);
+    assert_eq!(place.read("a.txt"), "file\n");
+
+    let mut window = place.start(&["a.txt"]);
+    assert_eq!(window.text("a.txt"), format!("my own {long}end file\n"));
+    let labels = window.labels();
+    let note = labels.iter().find(|label| *label != "a.txt").unwrap();
+    assert_eq!(window.text(note), "a note");
+}
+
+/// C8: the same while Stdin is read, which nobody can wait for.
+#[test]
+fn the_end_of_the_terminal_takes_nothing_beside_a_stream() {
+    let place = Place::new();
+    place.write("a.txt", "file\n");
+    let (source, _writer) = std::io::pipe().unwrap();
+    let source = fs::File::from(std::os::fd::OwnedFd::from(source));
+    let mut editor = place.editor(Startup {
+        paths: vec!["a.txt".into()],
+        source: Some(crate::stream::Source::Stdin(source)),
+        ..Startup::default()
+    });
+    let screen = shown(&mut editor, |screen| {
+        let mut tabs = screen.tabs.iter();
+        tabs.any(|tab| &*tab.label == "a.txt")
+    });
+    let mut tabs = screen.tabs.iter();
+    let tab = tabs.find(|tab| &*tab.label == "a.txt").unwrap().id;
+    assert!(editor.submit(Action::Switch(tab)));
+    shown(&mut editor, |screen| {
+        screen.tab == Some(tab) && !screen.loading
+    });
+    assert!(editor.submit(Action::Insert("my ".into())));
+    leave(editor);
+    assert_eq!(place.after_start("a.txt"), unsaved("my file\n"));
+}
+
+/// C8: after a Quit nothing is left, and nothing is backed up any more.
+#[test]
+fn a_quit_leaves_nothing() {
+    let place = Place::new();
+    place.write("a.txt", "file\n");
+    let mut editor = place.editor(Startup {
+        paths: vec!["a.txt".into()],
+        ..Startup::default()
+    });
+    assert!(editor.submit(Action::Insert("my ".into())));
+    for action in [
+        Action::Guard(After::Quit),
+        Action::Discard(After::Quit, None),
+        Action::FinishQuit,
+    ] {
+        assert!(editor.submit(action));
+        let deadline = crate::test_support::deadline();
+        while editor.events.try_recv().is_err() {
+            assert!(Instant::now() < deadline, "no answer");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    leave(editor);
+    assert_eq!(place.left(), (0, 0));
+    assert_eq!(place.after_start("a.txt"), saved("file\n"));
+}
