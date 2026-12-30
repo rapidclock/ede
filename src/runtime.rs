@@ -662,7 +662,9 @@ fn effect(
                     Action::Guard(after)
                     | Action::Discard(after, _)
                     | Action::SaveGuard(after, _)
+                    | Action::SaveAllGuard(after)
                     | Action::KeepEdits(after)
+                    | Action::KeepAllEdits(after)
                     | Action::DiscardKept(after) => Some(after),
                     Action::GuardInSection(tab, ..) => Some(After::Close(tab)),
                     _ => None,

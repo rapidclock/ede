@@ -402,6 +402,13 @@ pub(super) struct WaitingGuard {
     decision: WaitForSave,
 }
 
+impl WaitingGuard {
+    /// Whether it waits for a save of tab `id`.
+    pub(super) fn is_for(&self, id: TabId) -> bool {
+        self.tab == id
+    }
+}
+
 enum WaitForSave {
     Clean,
     Save,
@@ -416,6 +423,11 @@ impl After {
             Self::Close(tab) | Self::QuitTab(tab) | Self::CloseSession(tab) => Some(tab),
             Self::Quit => None,
         }
+    }
+
+    /// Whether it is a question of Quit.
+    pub(crate) fn quits(self) -> bool {
+        matches!(self, Self::Quit | Self::QuitTab(_))
     }
 }
 
@@ -460,6 +472,7 @@ impl Coordinator {
         if matches!(self.stream_guard, Some(After::CloseSession(_))) {
             self.stream_guard = None;
         }
+        self.drop_save_all_guards(|after| matches!(after, After::CloseSession(_)));
     }
 
     #[cfg(test)]
@@ -1833,8 +1846,14 @@ impl Coordinator {
                 format!("Save of {name} was cut off. ede checks it when {server} is back.{user}")
             };
             if intent.told != text {
+                // The window says what a Save All waits for.
+                let is_for_all = self.has_save_all_turn(intent.tab);
                 if let Some(state) = self.state_mut(intent.tab) {
-                    state.screen.report_news(text.clone());
+                    if is_for_all {
+                        state.screen.report_routine(text.clone());
+                    } else {
+                        state.screen.report_news(text.clone());
+                    }
                 }
                 intent.told = text;
             }
@@ -2042,7 +2061,7 @@ impl Coordinator {
             self.start_keeping(guard.after, guard.tab, guard.sequence);
             return Ok(());
         }
-        let quits = matches!(guard.after, After::Quit | After::QuitTab(_));
+        let quits = guard.after.quits();
         if matches!(guard.decision, WaitForSave::Save) && !quits {
             // It is a save like any other now.
             for save in self.saves.iter_mut().filter(|save| save.tab == guard.tab) {
@@ -2283,8 +2302,8 @@ impl Coordinator {
     /// for it go with it.
     fn refuse_save(&mut self, id: TabId, message: String) {
         self.saves.retain(|next| next.tab != id);
-        self.waiting_guard.take_if(|guard| guard.tab == id);
         self.report_save(id, SaveResult::Failed, message);
+        self.waiting_guard.take_if(|guard| guard.tab == id);
     }
 
     /// Admit a save that waited for the file-save lock, once it is due.
@@ -2323,6 +2342,7 @@ impl Coordinator {
     }
 
     fn report_save(&mut self, id: TabId, result: SaveResult, mut message: String) {
+        let is_for_all = self.note_for_save_all(id, &result, &message);
         if self.tab.screen.tab != Some(id)
             && let Some(tab) = self.tabs.with_id(id)
         {
@@ -2336,10 +2356,17 @@ impl Coordinator {
                     | SaveResult::ChangedMeanwhile(..)
                     | SaveResult::Uncertain
             ) || state.uncertain.is_some();
-            state.screen.message.clone_from(&message);
+            if is_for_all {
+                // The user reads what came of all of them when it is through.
+                state.screen.report_routine(message.as_str());
+            } else {
+                state.screen.message.clone_from(&message);
+            }
             state.watch.uncertain = (result == SaveResult::Uncertain).then(|| message.clone());
         }
-        self.event(Event::Saved(id, result, message));
+        if !is_for_all {
+            self.event(Event::Saved(id, result, message));
+        }
     }
 
     /// Keep the exact reservation until its cleanup or membership acknowledgement succeeds.
@@ -2703,9 +2730,17 @@ impl Coordinator {
     /// Start quit as an ordered list of decisions. The UI commits only after all resolve.
     pub(super) fn guard(&mut self, after: After) -> Result<(), Error> {
         self.waiting_guard = None;
+        self.drop_save_all_guards(|_| true);
         self.stop_keeping();
         self.stream_guard = None;
         self.close_beside = None;
+        if !matches!(after, After::QuitTab(_)) {
+            self.keep_all = None;
+        }
+        if after == After::Quit {
+            self.quit_decided.clear();
+        }
+        self.begin_questions(after);
         if let After::Close(id) = after
             && !self.close_target_in_scope(id)
         {
@@ -2778,7 +2813,7 @@ impl Coordinator {
         }) || self.save_in_progress(tab.id)
     }
 
-    fn check_guard(&mut self, after: After, sequence: u64) -> Result<(), Error> {
+    pub(super) fn check_guard(&mut self, after: After, sequence: u64) -> Result<(), Error> {
         if self.skip_departed_close(after, sequence) {
             return Ok(());
         }
@@ -2831,6 +2866,15 @@ impl Coordinator {
                 return Ok(());
             }
             self.approve_close_guard(after);
+        }
+        if dirty && let Some(id) = id {
+            if self.waits_for_save_all(after, id, sequence) {
+                return Ok(());
+            }
+            if self.is_to_be_kept(after, id) {
+                return self.keep_edits(after, sequence);
+            }
+            self.offer_all(after, sequence);
         }
         self.event(Event::Guard(sequence, after, dirty));
         Ok(())
@@ -2903,6 +2947,8 @@ impl Coordinator {
             .and_then(|state| state.uncertain)
             .filter(|job| Some(*job) != acknowledged)
         {
+            // That question begins on Cancel, so those after it do.
+            self.quit_buttons.from_cancel |= after.quits();
             self.event(Event::Uncertain(sequence, after, job));
         } else {
             if let Err(error) = self.settle_pending_save(id, true) {
@@ -2937,8 +2983,11 @@ impl Coordinator {
                     return;
                 }
             }
-            if matches!(after, After::Quit | After::QuitTab(_)) {
+            // The text is given up for good only now.
+            self.give_up_in_save_all(id);
+            if after.quits() {
                 self.end_kept(id);
+                self.quit_decided.insert(id);
             }
             self.approve_close_guard(after);
             self.event(Event::Proceed(sequence, after));
@@ -2950,6 +2999,9 @@ impl Coordinator {
         let sequence = self.active_sequence;
         if self.skip_departed_close(after, sequence) {
             return;
+        }
+        if let Some(id) = after.target() {
+            self.leave_out_of_save_all(id);
         }
         self.approve_close_guard(after);
         self.event(Event::Proceed(sequence, after));

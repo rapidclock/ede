@@ -39,6 +39,7 @@ mod notice;
 pub(crate) mod open_remote;
 pub(crate) mod question;
 pub(crate) mod recovery;
+pub(crate) mod save_all;
 pub(crate) mod search;
 mod servers;
 pub(crate) use servers::Absence;
@@ -314,6 +315,8 @@ pub(crate) enum Modal {
     /// was read from, and what to say about it. When **Overwrite** is offered,
     /// also what to say where the whole of that has no room.
     SaveConflict(NamedConflict, String, Option<ShortWarning>),
+    /// The tabs that Save All could not save.
+    NotSaved(Box<save_all::Dialog>),
     /// Whether to discard the kept edits of a tab that is to close.
     DiscardKept(Box<kept::Dialog>),
     ScratchConflict(NamedConflict, String),
@@ -579,6 +582,10 @@ pub(crate) struct AppState {
     guarded_path: Option<After>,
     /// Why the edits that the question at Quit is about could not be kept.
     pub(crate) keep_failed: Option<String>,
+    /// The files that the open question about unsaved changes could settle at once.
+    unsaved: Option<(After, crate::editor::Unsaved)>,
+    /// The same for the next question.
+    unsaved_next: Option<(After, crate::editor::Unsaved)>,
     /// The question that the choice of a file on screen goes back to.
     kept_question: Option<Box<kept::Dialog>>,
     discarding: bool,
@@ -687,6 +694,8 @@ impl AppState {
             chip_used: None,
             guarded_path: None,
             keep_failed: None,
+            unsaved: None,
+            unsaved_next: None,
             kept_question: None,
             discarding: false,
             guard_after: None,
@@ -1283,7 +1292,7 @@ impl AppState {
     }
     /// Consume asynchronous guard/save events without allowing a stale save to close work.
     pub fn event(&mut self, event: Event) -> Option<Intent> {
-        if matches!(&event, Event::StreamGuard(sequence,..)|Event::Guard(sequence,..)|Event::KeptGuard(sequence,..)|Event::NotKept(sequence,..)|Event::QuitTabs(sequence,..)|Event::Proceed(sequence,..)|Event::CloseSkipped(sequence,..)|Event::Uncertain(sequence,..)|Event::QuitReady(sequence) if self.guard_request!=Some(*sequence))
+        if matches!(&event, Event::StreamGuard(sequence,..)|Event::Guard(sequence,..)|Event::KeptGuard(sequence,..)|Event::NotKept(sequence,..)|Event::Unsaved(sequence,..)|Event::QuitTabs(sequence,..)|Event::Proceed(sequence,..)|Event::CloseSkipped(sequence,..)|Event::Uncertain(sequence,..)|Event::QuitReady(sequence) if self.guard_request!=Some(*sequence))
         {
             return None;
         }
@@ -1459,17 +1468,16 @@ impl AppState {
                 self.guard_busy = false;
                 self.discarding = false;
                 self.guard_after = Some(after);
+                self.unsaved = self.unsaved_next.take();
                 self.keep_failed = None;
                 self.help = false;
                 self.modal = Some(Modal::Confirm(after, None));
-                self.focus = Some(if self.may_keep(after) {
-                    Control::KeepEdits
-                } else {
-                    Control::ConfirmCancel
-                });
+                self.focus = Some(self.first_answer(after));
                 self.capture = None;
                 self.dirty = true;
             }
+            Event::Unsaved(_, after, unsaved) => self.unsaved_next = Some((after, unsaved)),
+            Event::SavedAll(sequence, report) => return self.saved_all(sequence, &report),
             Event::NotKept(_, after, reason) => self.show_not_kept(after, reason),
             Event::KeptGuard(_, after) => self.ask_about_kept(after),
             Event::KeptCopied(tab, text) => self.kept_copied(tab, text),
@@ -1783,6 +1791,8 @@ impl AppState {
     fn abort_guard(&mut self) {
         self.stream_confirmation = None;
         self.keep_failed = None;
+        self.unsaved = None;
+        self.unsaved_next = None;
         self.kept_question = None;
         self.guard_request = None;
         self.guarded_path = None;
@@ -2237,6 +2247,9 @@ impl AppState {
             self.pointer_cell = (mouse.column, mouse.row);
         }
         let focused = self.editor_focused();
+        if self.is_typed_before(&input) {
+            return None;
+        }
         if notice::is_deliberate(&input) {
             self.end_notice();
         }
@@ -2853,7 +2866,7 @@ impl AppState {
             if self.back_to_kept_question() {
                 return Some(Intent::CancelPicker);
             }
-            if self.return_to_parent() {
+            if self.return_to_parent() || self.close_not_saved() {
                 return None;
             }
             if let Some(Modal::SaveConflict(conflict, ..) | Modal::ScratchConflict(conflict, _)) =
@@ -2920,6 +2933,9 @@ impl AppState {
                 });
             }
             self.capture = None;
+            if let Some(stop) = self.stop_save_all() {
+                return Some(stop);
+            }
             return self
                 .ready()
                 .then_some(Intent::Editor(Action::ClearSelection));
@@ -2956,6 +2972,9 @@ impl AppState {
             Some(Modal::Recovery(_) | Modal::DiscardRecovery(..))
         ) {
             return self.recovery_command(command, layout);
+        }
+        if matches!(self.modal, Some(Modal::NotSaved(_))) {
+            return self.not_saved_command(command, layout);
         }
         if self.help && matches!(command, Command::Move(..)) {
             if let Command::Move(movement, _) = command {
@@ -3057,6 +3076,12 @@ impl AppState {
                         self.guard_busy = true;
                         self.dirty = true;
                         return Some(Intent::Editor(Action::SaveGuard(after, None)));
+                    }
+                    Some(Control::KeepAllEdits) if self.may_keep(after) => {
+                        return self.settle_all(after, true);
+                    }
+                    Some(Control::ConfirmSaveAll) if !self.may_keep(after) => {
+                        return self.settle_all(after, false);
                     }
                     Some(Control::ConfirmDiscard) => {
                         if self.guard_busy {
@@ -3531,6 +3556,7 @@ impl AppState {
                 }
                 Some(Intent::Editor(Action::Save(None)))
             }
+            Command::SaveAll if self.switching.is_none() => Some(Intent::Editor(Action::SaveAll)),
             Command::GoTo if self.ready() => {
                 self.open_go_to();
                 None
@@ -3765,6 +3791,14 @@ impl AppState {
                 && (!valid
                     || dialog.click.is_some_and(|(id, line, _)| {
                         hit != Some(Control::SessionRow(id)) || mouse.row != line
+                    }))
+            {
+                dialog.click = None;
+            }
+            if let Some(Modal::NotSaved(dialog)) = &mut self.modal
+                && (!valid
+                    || dialog.click.is_some_and(|(row, line, _)| {
+                        hit != Some(Control::NotSavedRow(row)) || mouse.row != line
                     }))
             {
                 dialog.click = None;
@@ -4016,6 +4050,7 @@ impl AppState {
                             | Control::ServerRow(_)
                             | Control::TabsRow(_)
                             | Control::SessionRow(_)
+                            | Control::NotSavedRow(_)
                             | Control::GroupRow(_)
                             | Control::GroupNew
                             | Control::MenuItem(_)
@@ -4157,6 +4192,12 @@ impl AppState {
                         }
                         if let Control::SessionRow(id) = capture.control {
                             return self.session_click(id, mouse.row);
+                        }
+                        if let Control::NotSavedRow(row) = capture.control {
+                            return self.not_saved_click(row, mouse.row, layout);
+                        }
+                        if capture.control == Control::NotSavedList {
+                            return None;
                         }
                         if capture.control == Control::SessionList {
                             // Below the last row there is no session to choose.
@@ -4574,7 +4615,13 @@ impl AppState {
             .map_or(screen.message.as_str(), |feedback| {
                 feedback.message.as_str()
             });
-        self.input_status(message)
+        // What a tab says by itself is no news beside that, nor is what it said
+        // before the user asked for it.
+        let is_read = screen.is_routine() || self.notices.is_read();
+        match screen.save_all_status().filter(|_| is_read) {
+            Some(progress) => self.input_status(&progress),
+            None => self.input_status(message),
+        }
     }
     /// Short feedback escapes through StatusMessage's safe bounded representation.
     /// The status row for the published `message`, prefixed with

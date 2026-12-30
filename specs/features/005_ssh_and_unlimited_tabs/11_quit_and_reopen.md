@@ -123,7 +123,8 @@ on. If the connection drops during that save, the question below follows.
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Keep Edits** has the focus, and takes the place of a save that waits.
+- **Keep Edits** has the focus (since [stage 11a](11a_save_all.md#quit) only in a
+  Quit in which no file can be saved), and takes the place of a save that waits.
   **Discard** drops the edits (and a waiting save). **Cancel** stops
   quitting, as today.
 - Closing a single Tab or a Session in that situation asks as stage 08

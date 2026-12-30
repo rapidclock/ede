@@ -15,7 +15,7 @@ const SESSION: &str = "Session 1 @ web1";
 impl Program {
     /// Give the last answer, after which nothing is drawn.
     #[track_caller]
-    fn ends_with(self, code: KeyCode) {
+    pub(super) fn ends_with(self, code: KeyCode) {
         let key = KeyEvent::new(code, KeyModifiers::NONE);
         self.keys.send(Input::Key(key)).unwrap();
         self.has_ended();
@@ -78,7 +78,7 @@ impl Program {
 
 impl Desk {
     /// How many files ede's profile has for what it keeps.
-    fn stored(&self) -> usize {
+    pub(super) fn stored(&self) -> usize {
         let folder = self.root.path().join("state/objects");
         fs::read_dir(folder).map_or(0, Iterator::count)
     }
@@ -146,13 +146,23 @@ fn edits_are_kept_at_quit() {
         let first = format!("Quit — HOME/{name} on web1");
         ede.until(name, |_| ede.has_dialog() && ede.text()[0] == first);
         assert_eq!(ede.head().0, "Unsaved changes");
-        assert_eq!(ede.text()[1..], rest);
-        assert_eq!(ede.buttons(), [">Keep Edits< [Discard]   [Cancel]"]);
         if name == "notes.txt" {
-            ede.resize(SMALL);
-            assert_eq!(ede.buttons(), [">Keep Edits< [Discard]   [Cancel]"]);
-            ede.resize(WIDE);
+            let all = "Keep All does so for the 2 unsaved files in Session 1 @ web1.";
+            assert_eq!(ede.text()[1..], [rest[0], rest[1], all]);
+            assert_eq!(
+                ede.buttons(),
+                [">Keep Edits< [Discard]  [Keep All]  [Cancel]"]
+            );
             ede.press(KeyCode::Enter);
+        } else {
+            assert_eq!(ede.text()[1..], rest);
+            for size in [SMALL, WIDE] {
+                ede.resize(size);
+                let buttons = ede.buttons().join(" ");
+                let words: Vec<_> = buttons.split_whitespace().collect();
+                let expected = ">Keep Edits< [Discard] [Keep All] [Cancel]";
+                assert_eq!(words.join(" "), expected);
+            }
         }
     }
     assert_eq!(desk.stored(), 2);
@@ -316,7 +326,16 @@ fn a_save_at_quit_that_is_cut_off_can_be_kept() {
         ede.click("[Save]");
         ede.until("not cut", |_| ede.away().is_some());
         desk.remote.server.go();
-        ede.sees_buttons(&[">Keep Edits< [Discard]   [Cancel]"]);
+        // The question about the save began on Cancel, and so does this one.
+        ede.sees_buttons(&["[Keep Edits] [Discard]   >Cancel<"]);
+        // Until the save has ended, the question about it looks the same.
+        ede.sees(if arrives {
+            "was cut off."
+        } else {
+            "waits for web1"
+        });
+        ede.press(KeyCode::Tab);
+        ede.sees(">Keep Edits<");
         ede.ends_with(KeyCode::Enter);
         assert_eq!(desk.stored(), 2, "{at:?}");
         let there = fs::read_to_string(&notes).unwrap();

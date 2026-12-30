@@ -117,7 +117,7 @@ impl Files {
 
     fn loss_by_command(&self, path: &Path, stop: Stop) -> Result<Loss, Error> {
         let Some(is_mac) = self.is_mac(stop)? else {
-            return Ok(Loss::Unknown);
+            return self.no_answer(path, stop);
         };
         // `-q` keeps a line break in the name from looking like another line.
         let options = if is_mac { "-lndeq" } else { "-lnd" };
@@ -125,8 +125,18 @@ impl Files {
         command.extend(quoted_bytes(path.as_os_str().as_bytes()));
         match self.commands().run_shortly(&command, SHORTLY, stop)? {
             Ran::Done { status: 0, output } => Ok(of_command(&output, is_mac)),
-            Ran::Done { .. } | Ran::NoAnswer(_) => Ok(Loss::Unknown),
+            Ran::Done { .. } | Ran::NoAnswer(_) => self.no_answer(path, stop),
             Ran::Stopped => Err(self.stopped(stop)),
+        }
+    }
+
+    /// A command gave no answer, or failed. That says something about the server only
+    /// when it is still there: the end of a connection ends the commands on it, and
+    /// can do so before anybody has noticed it. The next question about a file tells.
+    fn no_answer(&self, path: &Path, stop: Stop) -> Result<Loss, Error> {
+        match self.look(path, stop) {
+            Err(error @ (Error::Gone | Error::Stopped)) => Err(error),
+            Ok(_) | Err(_) => Ok(Loss::Unknown),
         }
     }
 
@@ -321,6 +331,26 @@ mod tests {
                 return;
             }
             assert_eq!(files.loss(&path, ON).unwrap(), expected);
+        }
+    }
+
+    /// The server ends the connection while it is asked.
+    #[test]
+    fn a_connection_that_ends_says_nothing_about_a_file() {
+        for program in ["uname", "ls"] {
+            let Some(remote) = Remote::with_programs() else {
+                return;
+            };
+            // The `sshd` that this program runs under.
+            let ends = "id=$$\n\
+                while [ \"$id\" -gt 1 ]; do\n\
+                case $(ps -o comm= -p \"$id\") in *sshd*) kill -9 \"$id\"; exit;; esac\n\
+                id=$(ps -o ppid= -p \"$id\" | tr -d ' ')\n\
+                done";
+            remote.program(program, ends);
+            let path = remote.write("file", b"text");
+            let loss = remote.connection.files().loss(&path, ON);
+            assert!(matches!(loss, Err(Error::Gone)), "{program}: {loss:?}");
         }
     }
 

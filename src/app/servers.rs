@@ -81,6 +81,7 @@ impl AppState {
                 | Command::ReplaceAll
                 | Command::Save
                 | Command::SaveAs
+                | Command::SaveAll
                 | Command::GoTo
                 | Command::Language
                 | Command::ToggleFollow
