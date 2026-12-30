@@ -201,12 +201,12 @@ impl Coordinator {
         if self.is_stored_only(tab) {
             return self.copy_stored(tab, path, false);
         }
-        self.need(tab)?;
+        self.need_newest(tab)?;
         let path = absolute(&self.launch_directory, &path);
         let state = self.state(tab).ok_or(Error::Closed)?;
         let is_here = state.live.as_ref().map(|live| live.snapshot.is_some());
         let refusal = if !is_here.unwrap_or_else(|| !self.settling(tab)) {
-            if self.state(tab).is_some_and(|state| state.is_in_backup) {
+            if self.gets_edits_back(tab) {
                 return Err(self.opened_again(tab));
             }
             Some(super::remote_copy::WAIT_FOR_DOWNLOAD)

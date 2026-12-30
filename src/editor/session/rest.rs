@@ -425,6 +425,7 @@ impl Coordinator {
         }
         if let Some(state) = self.state_mut(id) {
             state.lacks_newest = is_older;
+            state.is_loss_untold = is_older;
         }
         // Without room for it now it is tried again while it is on screen.
         let loaded = self.load(id);
@@ -438,18 +439,45 @@ impl Coordinator {
         }
     }
 
+    /// The tab on screen tells the user what is lost, if its status text says so.
+    pub(in crate::editor) fn has_told_loss(&mut self) {
+        if self
+            .tab
+            .screen
+            .message
+            .ends_with(document::NEWER_EDITS_LOST)
+        {
+            self.tab.is_loss_untold = false;
+        }
+    }
+
+    /// Like [`Self::need`], to save the text of tab `id` or to keep it. When the newest
+    /// edits are lost, and only the storage or a search has noticed that, this fails once
+    /// with [`Error::NewestEditsLost`]. The user decides then.
+    pub(in crate::editor) fn need_newest(&mut self, id: TabId) -> Result<(), Error> {
+        let needed = match self.state(id).map(|state| state.rest) {
+            Some(Rest::Awake) | None => Ok(()),
+            Some(_) => self.need(id),
+        };
+        let state = self.state_mut(id);
+        let is_untold = state.is_some_and(|state| std::mem::take(&mut state.is_loss_untold));
+        match is_untold {
+            true => Err(Error::NewestEditsLost),
+            false => needed,
+        }
+    }
+
     /// Why nothing can be done yet with the text of tab `id`, which is opened again.
     pub(in crate::editor) fn opened_again(&self, id: TabId) -> Error {
         let name = self.shared_name(id);
-        let is_in_backup = self.state(id).is_some_and(|state| state.is_in_backup);
         let server = self.file_server(id).filter(|_| self.held_up(id).is_some());
         match server {
-            _ if !is_in_backup => Error::Busy,
+            _ if !self.gets_edits_back(id) => Error::Busy,
             Some(server) => Error::Server(format!(
-                "{name} is opened again from its backup when {} is back",
+                "{name} is opened again with its edits when {} is back",
                 crate::text::safe(&server.name)
             )),
-            None => Error::Server(format!("{name} is opened again from its backup")),
+            None => Error::Server(format!("{name} is opened again with its edits")),
         }
     }
 
@@ -658,6 +686,7 @@ impl Coordinator {
             }
         }
         self.finish_quick_load(id)?;
+        self.has_told_loss();
         if self.tab.screen.document.is_some() {
             self.layout(false)?;
         }

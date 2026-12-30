@@ -247,13 +247,14 @@ failure, so Quit and Save All wait for the Tab and save its edits.
 When that entry can not be written, or the newest text is lost too, ede loads what the
 last entry or the row has, and the status row adds `Edits made after its last backup are
 lost.` What the user has just asked for, such as Save in the question of Quit, stops with
-the same sentence, and Save All lists the Tab with it. So nobody saves older edits without
-having been told; to save them is the next decision. When there is no entry either,
-nothing is left that could come back.
+the same sentence, and Save All lists the Tab with it. That is also so later, when a
+search had met the Tab first, until the Tab was on screen. So nobody saves older edits
+without having been told; to save them is the next decision. When there is no entry
+either, nothing is left that could come back.
 
-While the server of such a Tab is away, its edits are safe in the list, but the Tab has no
-text yet that Keep Edits or Save Copy could take. Both say `app.conf is opened again from
-its backup when web1 is back`.
+While the server of such a Tab is away, its edits are safe in the list or on its row, but
+the Tab has no text yet that Keep Edits or Save Copy could take. Both say `app.conf is
+opened again with its edits when web1 is back`.
 
 ## How ede ends
 
@@ -664,7 +665,7 @@ rare cases of weight and about ten smaller points):
 From the third review, of that:
 
 - **Quit, Close Tab and Save All** saved the older edits of such a Tab and said `Saved`,
-  when the newest ones were lost. They stop now.
+  when the newest ones were lost. They stop now, also when a search had met it before.
 - **Undone edits in such a Tab** stayed after a save. They end with it, as in other Tabs.
 - **When the documents could not be asked** at that moment, ede forgot that the list has an
   entry, and did not end it with a discard.

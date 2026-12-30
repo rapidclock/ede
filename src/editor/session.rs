@@ -218,9 +218,11 @@ pub(super) struct TabState {
     /// The document is lost with its working files. Its unsaved edits are opened again
     /// from what the backup list names of them.
     pub(super) is_in_backup: bool,
-    /// What the tab is opened from again does not have the newest edits, and the tab has
-    /// not said so yet.
+    /// What the tab is opened from again does not have the newest edits. Its status text
+    /// says so when it has loaded.
     pub(super) lacks_newest: bool,
+    /// The user has not been told of that yet. See [`Coordinator::need_newest`].
+    pub(super) is_loss_untold: bool,
     /// Why the row still has some that are over, as far as the user was told.
     pub(super) kept_told: String,
     /// While no tab is shown, the status text that says so. Any other message
@@ -1730,9 +1732,7 @@ impl Coordinator {
         if state.capability == crate::search::Capability::ReadOnly {
             return Err(Error::ReadOnly);
         }
-        if state.rest != Rest::Awake {
-            self.need(id)?;
-        }
+        self.need_newest(id)?;
         let loads = self.settling(id);
         let server = self.tabs.with_id(id).and_then(|tab| tab.server.clone());
         // The file of a Save As that was cut off is that of the tab.
@@ -1996,7 +1996,7 @@ impl Coordinator {
             return Err(Error::ReadOnly);
         }
         // The user picks a path meanwhile.
-        self.need(id)?;
+        self.need_newest(id)?;
         let state = self.state(id).ok_or(Error::Closed)?;
         if path.is_none()
             && state.screen.path.is_none()

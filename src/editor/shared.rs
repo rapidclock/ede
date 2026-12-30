@@ -1629,6 +1629,7 @@ impl Coordinator {
             None if old.is_some() => state.screen.report_routine("Refreshed from session"),
             None => state.screen.message = READY.into(),
         }
+        self.has_told_loss();
         self.acknowledge_shared_open(id);
         // A rename this window observed while the open was under way: the
         // open read the file at its old path, and the row names the new

@@ -75,7 +75,7 @@ impl Window {
                 let tab = window.tab(name);
                 window.local.state(tab).unwrap().rest == Rest::Asleep
             };
-            names().into_iter().find(is_asleep)
+            names().into_iter().rfind(is_asleep)
         };
         self.until("nobody sleeps", |window| asleep(window).is_some());
         let name = asleep(self).unwrap();
@@ -99,18 +99,36 @@ impl Window {
 #[test]
 fn older_edits_are_not_saved_unasked() {
     let is = |place: &Place, name: &str, text: &str| place.read(name) == text;
-    let place = Place::new();
-    let mut window = changed(&place);
-    let name = window.lose_newest();
-    let after = After::QuitTab(window.tab(&name));
-    let save = |window: &mut Window| window.local.action(Action::SaveGuard(after, None));
-    let error = save(&mut window).unwrap_err();
-    assert!(error.to_string().ends_with(NEWER_EDITS_LOST), "{error}");
-    assert!(is(&place, &name, "word\n"));
-    let tab = window.tab(&name);
-    window.until("not opened again", |window| !window.local.settling(tab));
-    save(&mut window).unwrap();
-    window.until("not saved", |_| is(&place, &name, "text\n"));
+    // A search can have met the tab before, or the user has seen it.
+    for first in ["", "search", "show"] {
+        let place = Place::new();
+        let mut window = changed(&place);
+        let name = window.lose_newest();
+        let tab = window.tab(&name);
+        match first {
+            "search" => {
+                window.replace("newest", "last");
+                assert_ne!(window.local.tab.screen.tab, Some(tab));
+                assert!(window.local.state(tab).unwrap().screen.document.is_some());
+            }
+            "show" => {
+                window.show(&name);
+                window.show("0.txt");
+                assert_ne!(window.local.tab.screen.tab, Some(tab));
+            }
+            _ => {}
+        }
+        let after = After::QuitTab(tab);
+        let save = |window: &mut Window| window.local.action(Action::SaveGuard(after, None));
+        if first != "show" {
+            let error = save(&mut window).unwrap_err();
+            assert!(error.to_string().ends_with(NEWER_EDITS_LOST), "{error}");
+            assert!(is(&place, &name, "word\n"));
+        }
+        window.until("not opened again", |window| !window.local.settling(tab));
+        save(&mut window).unwrap();
+        window.until("not saved", |_| is(&place, &name, "text\n"));
+    }
 
     let place = Place::new();
     let mut window = changed(&place);
@@ -306,25 +324,38 @@ fn undone_edits_of_a_lost_tab_stay() {
     window.until("not ended", |window| window.local.ending_kept.is_empty());
     assert!(window.local.kept_on_row(window.tab(&name)).is_none());
 
-    let place = Place::new();
-    let (mut window, name) = undone(&place);
-    window.back_up();
-    window.kill();
-    let mut window = place.start(&[]);
-    let session = window.with_kept(&name);
-    window.act(Action::SelectSession(session));
-    window.settle();
-    let recovered = window.session("Recovered edits");
-    let mut texts = Vec::new();
-    for session in window.sessions() {
-        window.act(Action::SelectSession(session));
-        if window.labels().contains(&name) {
-            texts.push((session == recovered, window.text(&name)));
+    // The user can also undo them after the tab is back.
+    let undone_later = |place: &Place| {
+        let mut window = restored(place);
+        window.replace("text", "more");
+        let name = window.lose_histories();
+        assert_eq!(window.text(&name), "more\n");
+        window.command(Command::Undo);
+        window.act(Action::Insert("x ".into()));
+        let text = window.text(&name);
+        (window, name, text)
+    };
+    let first = |place: &Place| {
+        let (window, name) = undone(place);
+        (window, name, "wordx \n".to_owned())
+    };
+    for undone in [&first as &dyn Fn(&Place) -> _, &undone_later] {
+        let place = Place::new();
+        let (mut window, name, typed) = undone(&place);
+        window.back_up();
+        window.kill();
+        let mut window = place.start(&[]);
+        let recovered = window.session("Recovered edits");
+        let mut texts = Vec::new();
+        for session in window.sessions() {
+            window.act(Action::SelectSession(session));
+            if window.labels().contains(&name) {
+                texts.push((session == recovered, window.text(&name)));
+            }
         }
+        texts.sort();
+        // What does not contain them has not taken their place.
+        assert_eq!(texts, [(false, "text\n".to_owned()), (true, typed)]);
+        window.kill();
     }
-    texts.sort();
-    // What does not contain them has not taken their place.
-    let expected = [(false, "text\n".to_owned()), (true, "wordx \n".to_owned())];
-    assert_eq!(texts, expected);
-    window.kill();
 }

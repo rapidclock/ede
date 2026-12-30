@@ -95,8 +95,8 @@ impl OwnKept {
     /// Whether they are in the text that is described there.
     pub(super) fn is_in_text(&self, unsaved: &Unsaved) -> bool {
         match self.part {
-            Part::CameBack => !unsaved.is_without_kept,
-            Part::Stored | Part::InBackup => true,
+            Part::CameBack | Part::InBackup => !unsaved.is_without_kept,
+            Part::Stored => true,
             Part::Undone => false,
         }
     }
@@ -373,7 +373,10 @@ impl Coordinator {
     fn store_edits(&mut self, after: After, id: TabId, sequence: u64) -> Result<Keeping, Error> {
         let document = self.state(id).and_then(|state| state.screen.document);
         let document = document.ok_or_else(|| self.opened_again(id))?;
-        self.need_document(document)?;
+        self.need_newest(id)?;
+        if self.state(id).and_then(|state| state.screen.document) != Some(document) {
+            return Err(self.opened_again(id));
+        }
         let request = Request::KeptEdits {
             document,
             cut: self.cut_off_text(id),
@@ -775,6 +778,13 @@ impl Coordinator {
         let is_in_backup = |state: &TabState| state.is_in_backup;
         self.state(id).is_some_and(is_new)
             && (self.kept_to_load(id).is_some() || self.state(id).is_some_and(is_in_backup))
+    }
+
+    /// Whether tab `id` has no text now and gets unsaved edits with it.
+    pub(super) fn gets_edits_back(&self, id: TabId) -> bool {
+        let state = self.state(id);
+        let is_empty = state.is_some_and(|state| state.screen.document.is_none());
+        is_empty && self.awaits_kept(id)
     }
 
     /// The kept edits that belong to the text of tab `id` when its row is loaded.

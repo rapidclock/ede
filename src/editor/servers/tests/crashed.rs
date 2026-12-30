@@ -290,34 +290,45 @@ fn what_is_kept_ends_undone_edits() {
 /// so.
 #[test]
 fn a_lost_tab_waits_for_its_server() {
-    let Some(setup) = Setup::new() else {
-        return;
-    };
-    let notes = setup.remote.write("notes.txt", b"one\n");
-    let other = setup.remote.write("other.txt", b"other\n");
-    let mut window = setup.window();
-    window.open(&[&notes]);
-    window.insert("mine ");
-    let tab = window.tab("notes.txt");
-    window.open(&[&other]);
-    assert_eq!(window.local.put_to_sleep(&[tab]), 1);
-    let work = window.local.shared.as_ref().unwrap().work().to_owned();
-    for folder in fs::read_dir(work).unwrap() {
-        let folder = folder.unwrap().path();
-        // Only what sleeps has that.
-        if folder.join("view").exists() {
-            fs::write(folder.join("history"), "").unwrap();
+    for is_restored in [false, true] {
+        let Some(setup) = Setup::new() else {
+            return;
+        };
+        let mut window = if is_restored {
+            crashed(&setup, false);
+            let mut window = setup.next_window();
+            window.connect();
+            window
+        } else {
+            let notes = setup.remote.write("notes.txt", b"one\n");
+            let mut window = setup.window();
+            window.open(&[&notes]);
+            window.insert("mine ");
+            window
+        };
+        assert_eq!(window.text(), "mine one\n");
+        let tab = window.tab("notes.txt");
+        let other = setup.remote.write("other.txt", b"other\n");
+        window.open(&[&other]);
+        assert_eq!(window.local.put_to_sleep(&[tab]), 1);
+        let work = window.local.shared.as_ref().unwrap().work().to_owned();
+        for folder in fs::read_dir(work).unwrap() {
+            let folder = folder.unwrap().path();
+            // Only what sleeps has that.
+            if folder.join("view").exists() {
+                fs::write(folder.join("history"), "").unwrap();
+            }
         }
+        window.lose(&setup);
+        let reason = "notes.txt is opened again with its edits when web1 is back";
+        for _ in 0..2 {
+            assert_eq!(window.keep_of(tab), Err(reason.to_owned()));
+        }
+        setup.remote.server.come_back();
+        window.act(Action::Switch(tab));
+        window.until("not opened again", |window| {
+            window.local.tab.screen.document.is_some()
+        });
+        assert_eq!(window.text(), "mine one\n");
     }
-    window.lose(&setup);
-    let reason = "notes.txt is opened again from its backup when web1 is back";
-    for _ in 0..2 {
-        assert_eq!(window.keep_of(tab), Err(reason.to_owned()));
-    }
-    setup.remote.server.come_back();
-    window.act(Action::Switch(tab));
-    window.until("not opened again", |window| {
-        window.local.tab.screen.document.is_some()
-    });
-    assert_eq!(window.text(), "mine one\n");
 }
