@@ -436,7 +436,7 @@ as an ordinary user.
 | `Save of … waits` counts as news of the Tab | `save_all_goes_on_after_a_drop` |
 | News is hidden behind the progress; old news hides it | `news_come_before_save_all`, `save_all_says_what_it_waits_for` |
 | Buttons of an earlier quit; places that follow each question | `quit_offers_save_all_for_each_session`, `no_button_takes_the_place_of_another`, `a_question_without_save_all_keeps_the_places` |
-| The focus is on Keep Edits after a question that began on Cancel, or before one | `a_save_at_quit_that_is_cut_off_can_be_kept`, `the_same_keys_do_not_save_what_is_to_be_discarded` |
+| The focus is on Keep Edits after a question that began on Cancel, or before one | `questions_begin_as_the_one_about_a_cut_save`, `the_same_keys_do_not_save_what_is_to_be_discarded` |
 | A key does not extend the half second; a password is taken for one; the half second runs on under it | `a_list_takes_keys_after_a_pause`, `a_password_goes_on_over_the_list_of_save_all` |
 | The first click after Show Tab counts as the second of a double click | `what_is_not_saved_can_be_shown` |
 | The shortcuts replace those of older settings | `the_keys_of_save_all_yield_to_older_shortcuts` |
