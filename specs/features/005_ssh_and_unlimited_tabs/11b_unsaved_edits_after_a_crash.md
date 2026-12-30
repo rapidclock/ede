@@ -36,6 +36,14 @@ out on purpose. These places said so, and are replaced by this stage:
 - The limit of the first release in
   [05 — Scratch recovery](../001_initial_mvp/05_scratch_recovery.md): "General
   recovery of unsaved named-file edits is outside this stage."
+- [Sessions](../002_sessions/overview.md): "`ede a.txt b.txt` creates one new session
+  with the listed files", and [folder
+  Sessions](../003_folders/01_folder_sessions.md): "no launch attaches an existing
+  folder session". After a crash a start can show the Session that has the edits
+  ([below](#what-the-user-sees)). When that Session's folder is gone, the panel says
+  so as for a switch to it, and the Tabs work.
+- Stage 11: a Tab that shows the kept edits of its row unchanged kept its text when
+  another window ended them. Now it follows its row.
 
 **What stays.** Quit asks about unsaved files as before. Edits that were discarded
 never come back. The save that Keep Edits takes the place of at Quit is still not
@@ -139,8 +147,7 @@ that applies then. A record is
   edits have ended with them, as long as the row still has them;
 - **"same"**: the text of the Tab is that of the kept edits with this number. Taking
   over does nothing for it, whatever the row has by then. So two windows that have
-  the same restored edits do not leave them twice. When these kept edits leave the
-  row and the Tab still has unsaved changes, an entry follows.
+  the same restored edits do not leave them twice.
 
 Several can be appended and synced together. When the list is larger than 1 MiB and
 less than half of it counts, it is written anew beside the old one, synced and renamed
@@ -189,7 +196,7 @@ that looked at it has failed.
 | Discard while a Session is closed | Nothing until all questions are answered. Then "ended" for all its Tabs together, then the Session goes. |
 | Discard at Quit | Nothing until Quit has asked everything: the user can still cancel. **This changes stage 11**, where Discard at Quit took kept edits off the row at once. |
 | Keep Edits at Quit | An entry that names the kept edits to come as part of its text, then the kept edits on the row, then "ended" |
-| Quit has asked everything | "Ended" for all Tabs together, with the kept edits that were discarded; then the rows; then the list is removed; then the working files. From the first of these on nothing is written into the list any more, also no last backup. |
+| Quit has asked everything | "Ended" for all Tabs together, with the kept edits that were discarded; then the rows; then the list is removed; then the working files. What can fail and is no part of this, such as taking the window off the profile's list, comes before it. From the first of these on nothing is written into the list any more, also no last backup. When Quit fails after all and the user goes on editing, rule 1 applies again and the Tabs that are still unsaved are backed up at once. |
 
 - When "ended" can not be written for a **close**, the Tab or Session is not closed,
   and the alert says why, as when its row can not be written.
@@ -299,16 +306,21 @@ free; the list and the folders wait as long as it takes).
   renamed in ede meanwhile, and what is noted about it follows, as for other kept
   edits.
 
-**The Session `Recovered edits`** is made in the same change, one for this computer
-and one for each target that needs it. A Session can not have the same file twice,
-so a second text for a file needs another one. Its Tabs are like all Tabs with kept
-edits: they know their file and what it was, and Save compares before it writes. The
-status row says `Other unsaved edits to app.conf are in the Session Recovered edits`.
+**The Session `Recovered edits`** is made in the same change. There is one for this
+computer and one for each target that needs it, and one more for each further text of
+the same file, because a Session can not have a file twice. The name of a Session is
+unique in the profile, so when it is taken the next one is `Recovered edits (2)`, as
+with folder Sessions. Its Tabs are like all Tabs with kept edits: they know their
+file and what it was, and Save compares before it writes. The status row says `Other
+unsaved edits to app.conf are in the Session Recovered edits`, with the name that it
+got.
 
 **A damaged list.** A record whose bytes are wrong is left out, and the others are
 taken over. In step 3 the list gets another name and is not removed. The cleaning
 spares an Instance with such a file, and nobody takes it over again. ede says once
-which folder it is. A list with a newer version number stays as it is.
+which folder it is, and that the user can delete it. It does not count as edits that
+wait, so ede 0.4.x can open the profile. A list with a newer version number stays as
+it is.
 
 ## What the user sees
 
@@ -331,13 +343,22 @@ status row says
 
 **Starting ede with the same file again.** `ede a.txt` makes a new Session each time.
 After a crash that would show the old text, while the edits lie in the Session of the
-run before. So when a start names files or a folder of this computer, and a Session
-has kept edits **from a crash** to the first of these files, or in this folder's
-Session, ede shows that Session in place of a new one, with that file in front. Files
-that it does not have yet are opened there. When several Sessions have such edits,
-the one with the newest is taken. After Keep Edits at Quit, and for an address on a
-server, a start makes a new Session as before, and the status row names the Session
-with the edits.
+run before. So a start shows that Session in place of a new one, with the first named
+file in front, when
+
+- it names files of this computer, a Session has kept edits **from a crash** to the
+  first of them, and that file is as it was or has the text already; or
+- it names a folder of this computer, and a Session of that folder has kept edits
+  from a crash.
+
+Files that the Session does not have yet are opened there. When several Sessions
+qualify, the one with the newest edits is taken. For this choice a file with the
+size and the times that are noted counts as it was, without being read.
+
+In all other cases a start makes a new Session as before, and the status row names
+the one with the edits: after Keep Edits at Quit, when the file has another text now
+(a program such as `git commit` writes the same file anew each time and wants an
+answer to that), with piped Stdin, with `--follow`, and for an address on a server.
 
 **Each Tab** says when it is shown first what became of its file. On this computer
 ede compares, as on a server, the contents with the base and where the path leads.
@@ -352,6 +373,10 @@ restored backup:
 | Has another text | `Restored your unsaved edits to a.txt. The file changed on disk meanwhile, so Save will not write over it.` | Save shows the conflict with **Keep Editing**, **Open Saved Version**, **Save As**. |
 | Is gone | `Restored your unsaved edits to a.txt. The file is gone, Save As writes it again.` | The same conflict, or Save As. |
 | Can not be read, is no file any more, or is a link that leads elsewhere now | `Restored your unsaved edits to a.txt. The file could not be compared (REASON), so Save will not write over it.` | The same conflict, or Save As. |
+
+A start checks the named files before it loads them, and marks a Tab as failed when
+its file can not be opened. It does not do that for a Tab with kept edits: this table
+applies to it.
 
 In the last three rows the Tab has stage 11's mark *changed meanwhile*, on this
 computer too: the file is not loaded again by itself, not even after Undo, and
@@ -385,11 +410,16 @@ edits first; other Tabs that were not loaded yet are still read from their files
 question.
 
 **In a window that was open all the time**, a Tab of the file gets the edits from a
-crash when it has no unsaved changes, no save under way and no key waiting: its
+crash when nothing was changed in it here, no save is under way and no key waits: its
 document is closed, and it is loaded again like a Tab after the start, at once when
 it is on screen, otherwise when it is shown. Its undo history begins anew. A Tab with
-unsaved changes of its own keeps those; closing it asks about the others, as stage 11
-says for edits that another window kept.
+changes made here keeps those; closing it asks about the others, as stage 11 says for
+edits that another window kept.
+
+A Tab whose text is exactly the kept edits of its row counts as not changed here. So
+it **follows its row**: when another window saves or discards these edits, or has
+edited them further and ends, the Tab is loaded again and shows what is right then.
+Otherwise an older text would stay in it and come back later as a second one.
 
 ## Privacy, space, older versions
 
@@ -446,9 +476,9 @@ end removes nothing.
 | --- | --- |
 | C1 | **A crash loses no backed-up edit.** Type into a local file, wait for the backup, kill, start: the file is unchanged, the Tab has `*`, the text and the caret, one Undo gives the file, Save writes it. The same with an edit by Replace All in 20 Tabs, most of them asleep, over two Sessions. |
 | C2 | **On a server.** The same with files on a server: not connected after the start, `2 kept edits`, Save Copy writes the text, Reconnect brings it back. With the file changed on the server: the warning, and Overwrite. After a rename in ede and a kill: as if it had not been renamed. |
-| C3 | **Every row of the table of outcomes** for a local file, with its text, and what Save does then. No outcome writes to the file without the user. The same size and time with another content counts as changed; another inode and time with the same content does not; a link that leads to an equal file elsewhere is not written through. With a changed file, Undo to the base and a wait: the edits are still there with Redo. |
+| C3 | **Every row of the table of outcomes** for a local file, through a real start with and without its name on the command line, with its text, and what Save does then. No outcome writes to the file without the user. The same size and time with another content counts as changed; another inode and time with the same content does not; a link that leads to an equal file elsewhere is not written through. With a changed file, Undo to the base and a wait: the edits are still there with Redo. |
 | C4 | **Discarded stays discarded**, with and without kept edits on the row before: Discard when closing a Tab, when closing a Session, and in a completed Quit, each followed by a kill at every step after it, and by a signal between the end of Quit and that of ede. With the list not writable, Close is refused with the reason, and Quit leaves nothing. With the catalog not writable at Quit, the next start completes it. Closed in one window while another shows the same restored edits, then that one is killed: they do not come back. |
-| C5 | **Not decided comes back**, with and without kept edits on the row before. A kill while Quit or Close Session asks its second question, after Discard for the first file: both are back. Discard at Quit, Cancel, kill: back. A kill at every step of Keep Edits and after it: once, not twice. |
+| C5 | **Not decided comes back**, with and without kept edits on the row before. A kill while Quit or Close Session asks its second question, after Discard for the first file: both are back. Discard at Quit, Cancel, kill: back. Quit fails at its last step on a full disk, Cancel, wait, kill: all that is still unsaved is back. A kill at every step of Keep Edits and after it: once, not twice. |
 | C6 | **Saved is saved**, with and without kept edits on the row before. A kill at every step of a save, on this computer and on a server, with and without more typing before and meanwhile: the outcome is one of the first three rows of the table, never "changed meanwhile". A save goes on when the backup before it fails; only then it can be. Save As of another name after a conflict, then a kill: the original has no unsaved edits. |
 | C7 | **Undo.** To the saved text, then a kill: nothing comes back, or the kept edits that the row had before, also when a close was refused in between. Back to the text of the row's kept edits after more typing, then a kill: that text. |
 | C8 | **The closed terminal.** SIGHUP, SIGTERM and SIGINT as soon as the editor has accepted an edit, and during a paste that it has accepted, long before the interval ends: the text is there at the next start. The same with piped Stdin that is still read, with a lost terminal, and with 200 changed Tabs. With a disk that hangs, ede ends after the limit and the backup before is there. Quit leaves no folder of the Instance and no list. |
@@ -456,8 +486,8 @@ end removes nothing.
 | C10 | **Working files that move.** A kill before, during and after a compaction, a Replace All and a refresh of a backed-up Tab: the last backup can be read. The same on a file system without hard links (injected). A Tab that sleeps between edit and backup is backed up and stays asleep. |
 | C11 | **Taking over can be interrupted.** A kill at each step of it; a change of the catalog that fails, and one that the disk does not confirm; then another start: every edit is there once, and no folder that is needed was cleaned up. Two starts at the same time: the same. |
 | C12 | **A second window.** Two Instances show the same Session, one is killed: within 5 seconds the other has the edits in a Tab without changes, awake, asleep or on screen, and keeps its own in one with changes. Closing the Tab or the Session in it at once, before it has noticed, and just after a third window took the edits over: it asks, or has the edits, and loses none. |
-| C13 | **Two texts for one file** from two Instances that are taken over together: the newer in the Tab, the older in the Session Recovered edits, and the status row says where. One after the other: those on the row stay. A Tab or Session that is gone: in Recovered edits, for a server's file on its target. Then one of them is saved or discarded and ede started again: it does not come back. |
-| C14 | **Twice.** Restored, more typed, backed up, killed again: the newest text, once. Restored, not changed, killed again; restored, quit without showing it: still there. Restored in two windows, not changed, both killed: once. |
+| C13 | **Two texts for one file** from two Instances that are taken over together: the newer in the Tab, the older in the Session Recovered edits, and the status row says where. One after the other: those on the row stay. A Tab or Session that is gone: in Recovered edits, for a server's file on its target. Then one of them is saved or discarded and ede started again: it does not come back. All are taken over also when a Session `Recovered edits` exists already, from the crash before or made by the user, when this computer and a target need one in the same pass, and with three texts for one file. |
+| C14 | **Twice.** Restored, more typed, backed up, killed again: the newest text, once. Restored, not changed, killed again; restored, quit without showing it: still there. Restored in two windows, not changed, both killed: once. Restored in two windows, edited further in one, that one killed, then the other: the newest text, once. The same with a save or a discard in the first: nothing comes back, and the second window shows the file. |
 | C15 | **Damage.** A changed byte in a record, a missing file in a folder that is there, a cut `tree`, bytes in `text` that are no UTF-8 or change the number of lines, a newer version number: the others are restored, once, also after more starts; the Tab opens its file with the message, nothing is removed. A folder that is gone: no message. |
 | C16 | **A failing backup** is told once for each reason, tried again and then right. After a failed sync of a working file, by the backup or by anything else, the Tab does not count as backed up until it has new files. |
 | C17 | **Order.** While a round of the backup is held up after looking at a Tab, the user discards, saves or undoes: the entry of that round does not count afterwards. A close that is refused because another window works in the Tab: it is backed up again without another key. |
@@ -467,7 +497,7 @@ end removes nothing.
 | C21 | **Private.** Folders 0700 and files 0600 at every place, also with another umask; a link put in the place of a folder or file is not followed. After saving or discarding nothing of the text is left in the profile. |
 | C22 | **Random orders.** A random test with a model: edits in several Tabs and Instances, saves, undo, discards, closes, moves between Sessions, renames, sleep, compaction, Quit and Close Session with each answer, kills at any moment, failing writes, other programs changing files, starts. After each start every text that was backed up and not decided is in exactly one Tab, no text that was discarded is anywhere, and no file has changed without a save. |
 | C23 | **Find, Replace All, Delete, Save All** with kept edits in Tabs of this computer that were not loaded: matches are those of the text with the edits, Delete asks its second question, Save All saves them. |
-| C24 | **The same command again.** `ede a.txt`, `ede a.txt b.txt` and `ede FOLDER`, edits, kill, the same command: the Session of before with the edits, no new one. With edits from Keep Edits, with a server's address, and without edits: a new Session, and in the first two cases the status row names the other. |
+| C24 | **The same command again.** `ede a.txt`, `ede a.txt b.txt` and `ede FOLDER`, edits, kill, the same command: the Session of before with the edits, no new one. With edits from Keep Edits, with the file changed meanwhile, with a server's address, with piped Stdin or `--follow` beside it, and without edits: a new Session, and in all but the last case the status row names the other. |
 | C25 | Terminal tests: type, wait, `kill -9`, start; close the terminal; with a changed file the conflict dialog. |
 | Regression | The tests of stages 01, 03, 11 and 11a, and of scratches. The check of stage 01 "no working files left after a crash" now applies to Tabs without unsaved edits. The rule of stage 11 that only files on a server have kept edits, in the audit and in its tests, goes. |
 
@@ -481,7 +511,8 @@ Mutation checks:
 - With the list left at the end of Quit, C4 fails. With a backup after it, too.
 - With the list removed at Quit although the rows are not done, C4 fails.
 - Without "ended" for a Tab that another window closed, C4 fails.
-- With an entry in place of "same", C14 fails.
+- With an entry in place of "same", C14 fails. Without a Tab that follows its row, too.
+- With one fixed name for the Session of recovered edits, C13 fails.
 - With discard at Quit ending the backup or the kept edits at once, C5 fails.
 - With the entry before Keep Edits left out, C5 fails.
 - With the text of a running save left out of the entry, C6 fails.
