@@ -385,7 +385,7 @@ GitHub follow.
 | C13 | `keep_all_keeps_the_edits_of_a_session`, `keep_all_ends_with_a_failure_or_a_connection`, `keep_all_is_for_one_session`, `keep_all_takes_the_place_of_save_all` |
 | C14 | `keep_all_keeps_the_edits_of_a_session`, `damaged_kept_edits_are_listed_until_something_is_saved`, `a_kept_file_is_left_out_of_save_all` |
 | C15 | `keep_all_takes_the_place_of_save_all`, `what_is_not_saved_can_be_shown`, `a_list_keeps_the_chosen_row_on_screen`, `a_last_question_is_whole_in_the_smallest_window` |
-| C16 | `save_all_in_random_orders`: 240 runs with different seeds, no fault. `save_all_in_random_orders_with_drops`, with a real `sshd` that goes and comes back: 144 runs after the last fix |
+| C16 | `save_all_in_random_orders`: 240 runs with different seeds, no fault. `save_all_in_random_orders_with_drops`, with a real `sshd` that goes and comes back: 48 runs at the final code, after 240 on the way there |
 | C17 | `save_all_from_the_menu_and_with_its_shortcut`, `quit_saves_all_of_two_sessions`; 20 times beside six busy loops on 4 cores |
 
 The whole unit test suite and all terminal tests passed, the tests of this stage also
