@@ -1,7 +1,10 @@
 //! Unsaved edits in random orders of everything that can happen to them.
 
 use super::*;
-use crate::command::Movement;
+use crate::{
+    command::Movement,
+    editor::shared::{EntryKind, EntryRequest, MoveRequest},
+};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     os::unix::fs::MetadataExt,
@@ -96,8 +99,10 @@ impl Drop for Play {
 
 impl Play {
     fn new(seed: u64) -> Self {
+        let place = Place::new();
+        fs::create_dir(place.path("files")).unwrap();
         let mut play = Self {
-            place: Place::new(),
+            place,
             seed: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
             count: 0,
             files: BTreeMap::new(),
@@ -113,7 +118,7 @@ impl Play {
             play.write(name, format!("{name} file"));
         }
         play.files(None);
-        play.start(&["a", "b"]);
+        play.start_in_folder();
         play
     }
 
@@ -144,7 +149,7 @@ impl Play {
     }
 
     fn write(&mut self, name: &str, text: String) {
-        self.place.write(name, &text);
+        fs::write(self.path(name), &text).unwrap();
         self.texts
             .entry(name.into())
             .or_default()
@@ -152,10 +157,35 @@ impl Play {
         self.files.insert(name.into(), text);
     }
 
-    fn start(&mut self, names: &[&str]) {
+    fn path(&self, name: &str) -> PathBuf {
+        self.place.path("files").join(name)
+    }
+
+    /// `ede` with some files, or with the folder in which they are.
+    fn start(&mut self) {
+        let names: Vec<_> = self.files.keys().cloned().collect();
+        let count = self.random(4);
+        match count {
+            3 => self.start_in_folder(),
+            _ => self.start_with(Startup {
+                paths: names[..count].iter().map(|name| self.path(name)).collect(),
+                ..Startup::default()
+            }),
+        }
+    }
+
+    fn start_in_folder(&mut self) {
+        self.start_with(Startup {
+            folder: Some(self.place.path("files")),
+            ..Startup::default()
+        });
+    }
+
+    fn start_with(&mut self, startup: Startup) {
         let number = self.number();
-        self.log(format!("window {number} starts with {names:?}"));
-        let mut window = self.place.start(names);
+        let (paths, folder) = (&startup.paths, &startup.folder);
+        self.log(format!("window {number} starts with {paths:?}, {folder:?}"));
+        let mut window = self.place.start_with(startup);
         window.local.awake_limit = 2;
         window.may_fail = true;
         self.open.push(Open {
@@ -280,8 +310,8 @@ impl Play {
     #[track_caller]
     fn files(&mut self, at: Option<usize>) {
         for (name, had) in self.files.clone() {
-            let text = self.place.read(&name);
-            let inode = fs::metadata(self.place.path(&name)).unwrap().ino();
+            let text = fs::read_to_string(self.path(&name)).unwrap();
+            let inode = fs::metadata(self.path(&name)).unwrap().ino();
             let is_new = self.inodes.insert(name.clone(), inode) != Some(inode);
             if text == had {
                 if is_new {
@@ -419,12 +449,123 @@ impl Play {
         let names: Vec<_> = names.cloned().collect();
         if let Some(name) = self.one_of(&names) {
             self.log(format!("open {name}"));
-            let path = self.place.path(&name);
+            let path = self.path(&name);
             let window = &mut self.open[at].window;
             let opened = window.local.open_and_switch(&path);
             window.settle();
             let number = self.open[at].number;
             self.log(format!("window {number}: {opened:?}"));
+        }
+    }
+
+    /// Rename a file in the folder of the session.
+    fn rename(&mut self, at: usize) {
+        let names: Vec<_> = self.files.keys().cloned().collect();
+        let old = self.one_of(&names).unwrap();
+        let new = format!("{}{}", &old[..1], self.number());
+        self.log(format!("rename {old} to {new}"));
+        let kind = EntryKind::Rename {
+            from: self.path(&old),
+            name: (&new).into(),
+        };
+        let folder = fs::canonicalize(self.place.path("files")).unwrap();
+        let window = &mut self.open[at].window;
+        window.inbox.try_iter().for_each(drop);
+        window.act(Action::FolderEntry(EntryRequest {
+            id: 7,
+            kind,
+            server: None,
+            location: Some(folder),
+        }));
+        let answer = window.inbox.try_iter().find_map(|event| match event {
+            Event::FolderEntry(7, answer) => Some(answer),
+            _ => None,
+        });
+        self.log(format!("{answer:?}"));
+        if !answer.unwrap().is_ok() {
+            return;
+        }
+        let renamed = |key: &Key| match key.1 == old {
+            true => (key.0, new.clone()),
+            false => key.clone(),
+        };
+        let content = self.files.remove(&old).unwrap();
+        self.files.insert(new.clone(), content);
+        let texts = self.texts.remove(&old).unwrap();
+        self.texts.insert(new.clone(), texts);
+        let inode = self.inodes.remove(&old).unwrap();
+        self.inodes.insert(new.clone(), inode);
+        for kept in self.kept.iter_mut().chain(&mut self.ended) {
+            kept.at = renamed(&kept.at);
+        }
+        for open in &mut self.open {
+            open.tabs = open
+                .tabs
+                .drain()
+                .map(|(key, tab)| (renamed(&key), tab))
+                .collect();
+            if open.written_again.remove(&old) {
+                open.written_again.insert(new.clone());
+            }
+        }
+    }
+
+    /// Move a tab to another session.
+    fn move_tab(&mut self, at: usize) {
+        let Some(key) = self.show(at) else { return };
+        let shared = self.open[at].window.local.shared.as_ref().unwrap();
+        let sessions = shared.profile().call(|registry| registry.page(None));
+        let sessions: Vec<_> = sessions
+            .unwrap()
+            .iter()
+            .map(|session| (session.id, session.membership))
+            .collect();
+        let destination = self.one_of(&sessions).unwrap();
+        let source = sessions.iter().find(|session| session.0 == key.0);
+        if destination.0 == key.0 {
+            return;
+        }
+        self.log(format!("move {} to {destination:?}", key.1));
+        let gate = Arc::default();
+        let window = &mut self.open[at].window;
+        window.inbox.try_iter().for_each(drop);
+        let request = Action::MoveTabs(MoveRequest {
+            source: *source.unwrap(),
+            destination,
+            tabs: vec![window.tab(&key.1)],
+            group: None,
+            gate: Arc::clone(&gate),
+        });
+        if let Err(error) = window.local.action(request) {
+            return self.log(format!("not moved: {error}"));
+        }
+        let deadline = crate::test_support::deadline();
+        let moved = loop {
+            let mut events = window.inbox.try_iter();
+            let moved = events.find_map(|event| match event {
+                Event::Moved(of, result) if Arc::ptr_eq(&of, &gate) => Some(result),
+                _ => None,
+            });
+            if let Some(moved) = moved {
+                break moved;
+            }
+            assert!(Instant::now() < deadline, "not moved");
+            window.step_unheard();
+        };
+        self.log(format!("moved: {moved:?}"));
+        if moved.is_err() {
+            return;
+        }
+        let there = (destination.0, key.1.clone());
+        for kept in self.kept.iter_mut().chain(&mut self.ended) {
+            if kept.at == key {
+                kept.at = there.clone();
+            }
+        }
+        for open in &mut self.open {
+            if let Some(tab) = open.tabs.remove(&key) {
+                open.tabs.insert(there.clone(), tab);
+            }
         }
     }
 
@@ -654,7 +795,7 @@ impl Play {
         let mut found: Vec<(Key, String, String)> = Vec::new();
         for (name, content) in &self.files {
             let shared = looker.local.shared.as_ref().unwrap();
-            let sought = Sought::File(None, self.place.path(name));
+            let sought = Sought::File(None, self.path(name));
             let look = move |registry: &mut Registry| registry.with_edits(&sought);
             for with in shared.profile().call(look).unwrap() {
                 looker.act(Action::SelectSession(with.session));
@@ -747,11 +888,10 @@ impl Play {
 
     fn act(&mut self) {
         if self.open.is_empty() {
-            let names = self.random(3);
-            self.start(&["a", "b"][..names.min(2)]);
+            self.start();
         }
         let at = self.random(self.open.len());
-        match self.random(40) {
+        match self.random(43) {
             0..=9 => self.edit(at),
             10..=13 => self.undo(at),
             14..=16 => self.save(at),
@@ -763,10 +903,7 @@ impl Play {
             27 | 28 => self.close(at),
             29 => self.close_session(at),
             30 => self.quit(at),
-            31 | 32 if self.open.len() < 3 => {
-                let names = self.random(3);
-                self.start(&["a", "b"][..names]);
-            }
+            31 | 32 if self.open.len() < 3 => self.start(),
             33 => {
                 self.kill_in_save(at);
                 self.after_crash();
@@ -779,6 +916,8 @@ impl Play {
                 }
                 self.after_crash();
             }
+            36 => self.rename(at),
+            37 | 38 => self.move_tab(at),
             _ => self.poll(at, 60),
         }
         self.files(None);

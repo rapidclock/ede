@@ -370,6 +370,12 @@ impl<'a> Plan<'a> {
             self.changed.insert(tab.id, tab);
             return Ok(true);
         }
+        // A rename in ede changes the row, and the edits can be older than that.
+        let renamed = self.tab(entry.tab).and_then(|tab| match &tab.kind {
+            TabKind::Named { path, .. } if self.is_near(tab, &entry) => Some(path.clone()),
+            _ => None,
+        });
+        let path = renamed.unwrap_or_else(|| entry.path.clone());
         let mut tab = Tab {
             id: fresh_id(self.rows)?,
             // Both follow.
@@ -378,9 +384,9 @@ impl<'a> Plan<'a> {
             membership: self.generation,
             placement: Placement::Ungrouped,
             kind: TabKind::Named {
-                path: entry.path.clone(),
+                path: path.clone(),
                 diagnostic: String::new(),
-                kept: Some(Box::new(kept(instance, &entry, &entry.path))),
+                kept: Some(Box::new(kept(instance, &entry, &path))),
             },
             view: entry.view,
         };
@@ -388,7 +394,7 @@ impl<'a> Plan<'a> {
             return Ok(false);
         }
         let has = |tab: &Tab| match &tab.kind {
-            TabKind::Named { path, .. } => path.as_os_str() == entry.path.as_os_str(),
+            TabKind::Named { path: other, .. } => other.as_os_str() == path.as_os_str(),
             _ => false,
         };
         let is_free = |(session, tabs): &(Session, Vec<Tab>)| {
@@ -413,11 +419,16 @@ impl<'a> Plan<'a> {
         Ok(true)
     }
 
+    /// Whether the tab is on the computer where these edits were made.
+    fn is_near(&self, tab: &Tab, entry: &Entry) -> bool {
+        let server = self.rows.server(tab.session);
+        retarget::is_same_computer(server, entry.server.as_ref())
+    }
+
     /// The tab of these edits with them, unless they would displace others.
     fn with(&self, instance: Id, entry: &Entry) -> Option<Tab> {
         let mut tab = self.tab(entry.tab)?.clone();
-        let server = self.rows.server(tab.session);
-        if !retarget::is_same_computer(server, entry.server.as_ref()) {
+        if !self.is_near(&tab, entry) {
             return None;
         }
         let TabKind::Named { path, kept: on, .. } = &mut tab.kind else {
@@ -956,22 +967,29 @@ mod tests {
         work.wait_for_folders(&names);
     }
 
-    /// A tab whose file was renamed in ede keeps the new name.
+    /// A tab whose file was renamed in ede keeps the new name, and so do edits that
+    /// find others on it.
     #[test]
     fn edits_follow_a_rename() {
         let mut work = Work::new();
-        let ended = work.open();
-        back_up(&ended, work.edits(1));
+        let ended = [work.open(), work.open()];
+        for (id, ended) in [2, 1].into_iter().zip(&ended) {
+            back_up(ended, work.edits(id));
+        }
         let spellings = vec![(PathBuf::from("/srv"), PathBuf::from("/new"))];
         let change = Change::RetargetPaths {
             spellings,
             server: None,
         };
         transact(work.here(), change).unwrap();
-        ended.kill();
+        ended.into_iter().for_each(Registry::kill);
         work.here().take_over().unwrap();
         let renamed = PathBuf::from("/new/app.conf");
-        assert_eq!(work.kept(), Some((1, renamed.clone())));
+        let (on_row, apart) = (work.kept().unwrap(), work.apart());
+        assert_eq!(on_row.1, renamed);
+        let other = 3 - on_row.0;
+        let named = vec![(other, renamed.clone())];
+        assert_eq!(apart, [("Recovered edits".to_owned(), named)]);
         let rows = work.rows();
         let kept = rows.tab(work.tab.id).unwrap().kind.kept().unwrap();
         assert_eq!(kept.noted.resolved, renamed);
