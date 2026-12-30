@@ -46,7 +46,7 @@ mod retarget;
 pub(crate) use retarget::{Renamed, Resolved, Spellings, rebase};
 mod tabs;
 mod takeover;
-pub(crate) use takeover::{Recovered, RecoveredEdits};
+pub(crate) use takeover::{Recovered, RecoveredEdits, Sought, WithEdits};
 mod work;
 pub(crate) use tabs::{
     CatalogView, DeadStream, FileBatch, NewTab, ObjectWriter, ScratchCheckpoint, TabAuthority,
@@ -561,7 +561,14 @@ impl Registry {
     #[cfg(test)]
     pub(crate) fn kill(self) {
         let ended = std::mem::ManuallyDrop::new(self);
-        unlock(&ended.lease);
+        ended.seem_dead();
+    }
+
+    /// For the others it is as if this Instance had been killed. It has to be
+    /// forgotten then.
+    #[cfg(test)]
+    pub(crate) fn seem_dead(&self) {
+        unlock(&self.lease);
     }
 }
 

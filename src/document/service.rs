@@ -159,6 +159,9 @@ pub enum Request {
     /// Where the unsaved edits of these documents are in their working files. A
     /// document that sleeps goes on sleeping. Answers with [`Response::BackedUp`].
     BackUp(Vec<DocumentId>),
+    /// Whether these edits still suit their file, which is on this computer. Answers
+    /// with [`Response::Suits`].
+    Suits(Box<super::OpenKept>),
     /// Reclaim unreachable working data; external leases must first be released.
     Compact(DocumentId),
     /// Follow a rename on disk: a saved path at or inside `from` moves to the
@@ -223,13 +226,13 @@ pub enum Request {
 impl Request {
     /// Whether it is about several documents.
     fn is_shared(&self) -> bool {
-        matches!(self, Self::Unsaved | Self::BackUp(_))
+        matches!(self, Self::Unsaved | Self::BackUp(_) | Self::Suits(_))
     }
 
     /// Originating identity, except when opening/creating a new one.
     fn document(&self) -> Option<DocumentId> {
         match self {
-            Self::Unsaved | Self::BackUp(_) => None,
+            Self::Unsaved | Self::BackUp(_) | Self::Suits(_) => None,
             Self::Open(_)
             | Self::OpenFetched(_)
             | Self::OpenKept(_)
@@ -333,6 +336,8 @@ pub enum Response {
     /// Where each document has its unsaved edits, or `None` when it has none any
     /// more. A document that was closed is left out.
     BackedUp(Vec<(DocumentId, Result<Option<super::Backup>, Error>)>),
+    /// Whether the edits are to the file as it is now, or in it already.
+    Suits(bool),
     /// Compaction finished without changing text, revision, or undo semantics.
     Compacted,
     /// The document's files are closed.
@@ -1745,6 +1750,10 @@ fn execute(
                 .filter(|(_, backup)| !matches!(backup, Err(Error::Closed)));
             Ok(Response::BackedUp(backups.collect()))
         }
+        Request::Suits(kept) => {
+            let suits = kept.suits(options, &documents.resources, &envelope.cancel)?;
+            Ok(Response::Suits(suits))
+        }
         Request::Wake(id) => documents.wake(id, options),
         Request::ClosedText(id) => documents.closed_text(id, options),
         request => {
@@ -1840,6 +1849,7 @@ fn execute(
                 | Request::ClosedText(_)
                 | Request::Unsaved
                 | Request::BackUp(_)
+                | Request::Suits(_)
                 | Request::Wake(_) => unreachable!("routed before executing a document mutation"),
             }
         }

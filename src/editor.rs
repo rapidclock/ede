@@ -35,6 +35,7 @@ mod carets;
 mod clipboard;
 mod kept;
 pub(crate) mod polling;
+mod recovered;
 mod recovery;
 mod refresh;
 pub(crate) mod remote_copy;
@@ -1451,6 +1452,10 @@ struct Coordinator {
     /// Tabs whose kept edits are over and still on their rows, and when to take
     /// them off.
     ending_kept: Vec<(TabId, Instant)>,
+    /// Tabs whose rows have other kept edits than their texts, to look at.
+    following: HashSet<TabId>,
+    /// Unsaved edits that came back, to be told once the tab on screen has its.
+    untold: Option<recovered::Untold>,
     /// The unsaved edits that would survive a crash now.
     backups: backup::Backups,
     acknowledged: u64,
@@ -1581,6 +1586,8 @@ impl Coordinator {
             keep_all: None,
             keeping: None,
             ending_kept: Vec::new(),
+            following: HashSet::new(),
+            untold: None,
             backups: backup::Backups::default(),
             acknowledged: 0,
             active_open_admission: None,
@@ -1622,27 +1629,24 @@ impl Coordinator {
         }
     }
     /// Process lifecycle commands and asynchronous results in admission order.
-    fn run(mut self, launch_directory: PathBuf, startup: crate::stream::Startup) {
+    fn run(mut self, launch_directory: PathBuf, mut startup: crate::stream::Startup) {
         self.launch_directory = launch_directory.clone();
-        let attached = match startup.on_server {
-            Some(files) => self.start_on_server(files),
-            None => self.attach_startup(
-                startup.source.is_some() || !startup.paths.is_empty() || !startup.urls.is_empty(),
-                startup.folder,
-            ),
+        let elsewhere = match self.attach_for(&mut startup) {
+            Ok(elsewhere) => elsewhere,
+            Err(error) => {
+                self.event(Event::ProfileUnavailable(error.to_string()));
+                self.stop.store(true, Ordering::Release);
+                self.close();
+                return;
+            }
         };
-        if let Err(error) = attached {
-            self.event(Event::ProfileUnavailable(error.to_string()));
-            self.stop.store(true, Ordering::Release);
-            self.close();
-            return;
-        }
         if let Some(source) = startup.source
             && let Err(error) = self.add_stream(source, false)
         {
             self.event(Event::OpenFailed(error.to_string()));
         }
         self.start(launch_directory, startup.paths);
+        self.tell_at_start(elsewhere);
         self.syntax.reload();
         self.publish();
         let mut pending = None;
@@ -2206,6 +2210,7 @@ impl Coordinator {
                 | self.poll_remote()?
                 | self.poll_export()?
                 | self.poll_keeping()
+                | self.poll_following()?
                 | self.poll_servers()?
                 | self.poll_opens()?
                 | self.poll_retention()?

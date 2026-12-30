@@ -349,7 +349,7 @@ impl Coordinator {
     }
 
     /// Which row the tab has, when it is a file.
-    fn file_row(&self, id: TabId) -> Option<Id> {
+    pub(super) fn file_row(&self, id: TabId) -> Option<Id> {
         let row = self.tabs.with_id(id)?.shared.as_ref()?.row();
         matches!(row.kind, TabKind::Named { .. }).then_some(row.id)
     }
@@ -753,3 +753,6 @@ impl Coordinator {
         Ok(false)
     }
 }
+
+#[cfg(test)]
+mod tests;

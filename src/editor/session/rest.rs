@@ -381,6 +381,30 @@ impl Coordinator {
     /// failed to open now. Retry loads its file, or the last checkpoint of a
     /// scratch.
     fn lose_working_copy(&mut self, id: TabId) {
+        self.give_up_document(id);
+        self.charge_at_rest(id);
+        self.shared_open_failed(id, &Error::WorkingCopyLost);
+    }
+
+    /// Close the document of tab `id`, and load what its row says once somebody
+    /// needs it, as after a start.
+    pub(in crate::editor) fn load_anew(&mut self, id: TabId) {
+        self.give_up_document(id);
+        if let Some(state) = self.state_mut(id) {
+            state.rest = Rest::NotLoaded;
+            state.screen.message = WAITING.into();
+        }
+        if let Some(attached) = self.entry_mut(id).and_then(|tab| tab.shared.as_mut()) {
+            attached.pending_load = true;
+        }
+        self.charge_at_rest(id);
+        if self.tab.screen.tab == Some(id) {
+            self.show_due = Some(Instant::now());
+        }
+    }
+
+    /// Tab `id` has nothing from its document any more.
+    fn give_up_document(&mut self, id: TabId) {
         let Some(state) = self.state_mut(id) else {
             return;
         };
@@ -406,9 +430,7 @@ impl Coordinator {
         if self.tab.screen.tab == Some(id) {
             self.cache = Checkpoints::default();
         }
-        self.charge_at_rest(id);
         self.forget_loaded(id);
-        self.shared_open_failed(id, &Error::WorkingCopyLost);
     }
 
     /// What tab `id` has reserved from the tab allowance.

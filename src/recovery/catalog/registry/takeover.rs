@@ -14,8 +14,8 @@
 //! finds the numbers of the edits on the rows and only removes the list.
 
 use super::{
-    Id, Image, Options, Records, Registry, Server, Session, Tab, TabUpdate, Update, fresh_id,
-    instance_is_live,
+    Id, Image, Options, Records, Registry, Server, Session, Tab, TabAuthority, TabUpdate, Update,
+    fresh_id, instance_is_live,
     maintenance::{self, Dead},
     next_generation, retarget, tabs,
 };
@@ -63,6 +63,26 @@ pub(crate) struct RecoveredEdits {
     /// The tab that they were made in has other edits or is gone, so they have a
     /// new one, in a new session.
     pub(crate) is_apart: bool,
+}
+
+/// What a start of ede names, and a session may have unsaved edits to.
+#[derive(Clone, Debug)]
+pub(crate) enum Sought {
+    /// A file, on this computer when there is no server.
+    File(Option<Server>, PathBuf),
+    Folder(Option<Server>, PathBuf),
+}
+
+/// A session with such edits.
+#[derive(Clone, Debug)]
+pub(crate) struct WithEdits {
+    pub(crate) session: Id,
+    /// The name of the session as the user sees it.
+    pub(crate) label: String,
+    pub(crate) at: TabAuthority,
+    pub(crate) path: PathBuf,
+    /// When they were backed up, if they come from an ede that ended without a Quit.
+    pub(crate) time: Option<u64>,
 }
 
 /// What there is to tell, until somebody asks.
@@ -478,6 +498,51 @@ impl Registry {
         drop(catalog);
         maintenance::remove_dead(self.options.clone(), rest.dead);
         Ok(())
+    }
+
+    /// The sessions with unsaved edits to what is `sought`, those with the newest
+    /// first. Those that the user had kept at Quit come last.
+    pub(crate) fn with_edits(&self, sought: &Sought) -> io::Result<Vec<WithEdits>> {
+        let catalog = self.catalog.verify()?;
+        let records = catalog.records();
+        let is_on = |session: &Session, server: &Option<Server>| match (&session.server, server) {
+            (None, None) => true,
+            (Some(one), Some(other)) => one.is_same(other),
+            _ => false,
+        };
+        let is_sought = |session: &Session, path: &Path| match sought {
+            Sought::File(server, file) => {
+                is_on(session, server) && path.as_os_str() == file.as_os_str()
+            }
+            Sought::Folder(server, root) => {
+                let folder = session.folder.as_ref();
+                is_on(session, server) && folder.is_some_and(|folder| folder.root == *root)
+            }
+        };
+        let sessions: HashMap<Id, &Session> = records
+            .sessions()
+            .map(|session| (session.id, session))
+            .collect();
+        let found = records.tabs().filter_map(|tab| {
+            let TabKind::Named { path, kept, .. } = &tab.kind else {
+                return None;
+            };
+            let kept = kept.as_ref()?;
+            let session = sessions.get(&tab.session)?;
+            is_sought(session, path).then(|| WithEdits {
+                session: session.id,
+                label: session.label(),
+                at: TabAuthority::from(tab),
+                path: path.clone(),
+                time: match &kept.texts {
+                    KeptIn::Left(left) => Some(left.time),
+                    KeptIn::Stored { .. } => None,
+                },
+            })
+        });
+        let mut found: Vec<_> = found.collect();
+        found.sort_by_key(|edits| Reverse(edits.time));
+        Ok(found)
     }
 
     /// What was taken over since this was asked the last time, if there is

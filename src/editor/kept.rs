@@ -15,7 +15,7 @@ use crate::{
     document::{Found, OpenKept, Restored, There, Warning},
     recovery::{
         catalog::{
-            TabKind,
+            KeptIn, TabKind,
             registry::{KeptCheckpoint, KeptId, TabAuthority, TabChange},
         },
         profile::transact_tab_made,
@@ -64,8 +64,22 @@ impl Drop for Keeping {
     }
 }
 
-/// What the tab says when it has its kept edits back, or not.
-pub(super) fn restored_message(outcome: &Restored, name: &str, server: &str) -> String {
+/// What a tab does whose row has other kept edits.
+enum Following {
+    /// Something is under way in it. It is looked at again then.
+    Waits,
+    /// Changes were made in it here, or it has what the row has.
+    Stays,
+    Reloads,
+}
+
+/// What the tab says when it has its kept edits back, or not. Those to a file on
+/// this computer, which has no `server`, were never kept by the user. They come from
+/// an ede that ended without a Quit.
+pub(super) fn restored_message(outcome: &Restored, name: &str, server: Option<&str>) -> String {
+    let Some(server) = server else {
+        return recovered_message(outcome, name);
+    };
     let done = format!("Restored your kept edits to {name}");
     match outcome {
         Restored::Unchanged => done,
@@ -82,6 +96,25 @@ pub(super) fn restored_message(outcome: &Restored, name: &str, server: &str) -> 
         ),
         Restored::Damaged => {
             format!("The kept edits to {name} could not be read and were left in the profile")
+        }
+    }
+}
+
+fn recovered_message(outcome: &Restored, name: &str) -> String {
+    let done = format!("Restored your unsaved edits to {name}");
+    match outcome {
+        Restored::Unchanged => done,
+        Restored::AlreadyThere => format!("Your edits to {name} are already saved"),
+        Restored::Changed => {
+            format!("{done}. The file changed on disk meanwhile, so Save will not write over it.")
+        }
+        Restored::Gone => format!("{done}. The file is gone, Save As writes it again."),
+        Restored::Unclear(reason) => format!(
+            "{done}. The file could not be compared ({}), so Save will not write over it.",
+            safe(reason.trim_end_matches('.'))
+        ),
+        Restored::Damaged => {
+            format!("The unsaved edits to {name} could not be read and were left in the profile")
         }
     }
 }
@@ -167,6 +200,15 @@ fn with_commas(number: u64) -> String {
         text.push(digit);
     }
     text
+}
+
+/// What opens a file that came from its server.
+pub(super) fn fetched(there: There) -> Result<Request, Error> {
+    match there {
+        There::File(file) => Ok(Request::OpenFetched(file)),
+        There::Gone => Err(io::Error::from(io::ErrorKind::NotFound).into()),
+        There::Unclear(reason) => Err(Error::Server(reason)),
+    }
 }
 
 impl Coordinator {
@@ -523,12 +565,14 @@ impl Coordinator {
         Ok(true)
     }
 
-    /// What tab `id` is opened from: the file that came from its server, or its
-    /// kept edits together with that. The second value tells which edits.
-    pub(super) fn kept_or_fetched(
+    /// What tab `id` is opened from: its kept edits together with what is `there` on
+    /// its server, or its file, which `file` asks for on this computer. The second
+    /// value tells which edits.
+    pub(super) fn kept_or_file(
         &mut self,
         id: TabId,
-        there: There,
+        there: Option<There>,
+        file: Request,
     ) -> Result<(Request, Option<KeptId>), Error> {
         if self.awaits_kept(id) {
             let at = self.kept_authority(id).ok_or(Error::Closed)?;
@@ -547,7 +591,7 @@ impl Coordinator {
                         texts: pinned.texts,
                         format: pinned.kept.format,
                         noted: pinned.kept.noted,
-                        there: Some(there),
+                        there,
                     }));
                     return Ok((request, Some(kept)));
                 }
@@ -556,11 +600,82 @@ impl Coordinator {
                 Err(error) => return Err(error.into()),
             }
         }
-        match there {
-            There::File(file) => Ok((Request::OpenFetched(file), None)),
-            There::Gone => Err(io::Error::from(io::ErrorKind::NotFound).into()),
-            There::Unclear(reason) => Err(Error::Server(reason)),
+        Ok((there.map_or(Ok(file), fetched)?, None))
+    }
+
+    /// Look at the tabs whose rows have other kept edits than before.
+    ///
+    /// A tab in which nothing was changed here follows its row: it is loaded again,
+    /// with the edits from a window that has ended, or without those that another
+    /// one has saved or discarded. Otherwise an older text would stay in it and
+    /// come back later as a second one.
+    pub(super) fn poll_following(&mut self) -> Result<bool, Error> {
+        let mut changed = false;
+        for id in std::mem::take(&mut self.following) {
+            match self.follow_kept(id)? {
+                Following::Waits => {
+                    self.following.insert(id);
+                }
+                Following::Stays => self.tell_without(id, true),
+                Following::Reloads => {
+                    self.load_anew(id);
+                    self.search.invalidate_documents();
+                    changed = true;
+                }
+            }
         }
+        Ok(changed)
+    }
+
+    fn follow_kept(&mut self, id: TabId) -> Result<Following, Error> {
+        if self.settling(id) || self.save_in_progress(id) {
+            return Ok(Following::Waits);
+        }
+        let Some(state) = self.state(id) else {
+            return Ok(Following::Stays);
+        };
+        let Some(document) = state.screen.document else {
+            return Ok(Following::Stays);
+        };
+        if state.pending_edit.is_some() || state.input.pending.load(Ordering::Acquire) != 0 {
+            return Ok(Following::Waits);
+        }
+        let own = state.own_kept.iter().rfind(|own| !own.is_over);
+        let own = own.map(|own| own.id);
+        let is_unsaved = state.screen.modified || state.uncertain.is_some();
+        let unreadable = state.unreadable_kept;
+        let is_unchanged = match own {
+            Some(own) => self.kept_on_row(id) != Some(own) && self.is_as_kept(document)?,
+            // Those that another window has kept at Quit are not taken unasked.
+            None => {
+                let there = self.kept_from_crash(id);
+                let is_new = |kept| Some(kept) != unreadable && !self.is_over(id, kept);
+                !is_unsaved && there.is_some_and(is_new)
+            }
+        };
+        Ok(if is_unchanged {
+            Following::Reloads
+        } else {
+            Following::Stays
+        })
+    }
+
+    /// The kept edits on the row of tab `id` if they come from an ede that ended
+    /// without a Quit.
+    fn kept_from_crash(&self, id: TabId) -> Option<KeptId> {
+        let row = self.tabs.with_id(id)?.shared.as_ref()?.row();
+        let kept = row.kind.kept()?;
+        matches!(kept.texts, KeptIn::Left(_)).then(|| kept.id())
+    }
+
+    /// Whether the text of `document` is exactly that of the kept edits it came from.
+    fn is_as_kept(&mut self, document: DocumentId) -> Result<bool, Error> {
+        let Response::Unsaved(unsaved) = self.call_background(Request::Unsaved)? else {
+            return Err(Error::CorruptStorage);
+        };
+        let mut unsaved = unsaved.iter();
+        let of_it = unsaved.find(|(id, _)| *id == document);
+        Ok(of_it.is_some_and(|(_, unsaved)| unsaved.is_as_kept))
     }
 
     /// Whether tab `id` gets kept edits when it is loaded.
@@ -576,7 +691,18 @@ impl Coordinator {
             return;
         };
         let server = tab.server.as_ref().map(|server| safe(&server.name));
-        let text = restored_message(outcome, &tab.label, &server.unwrap_or_default());
+        let label = tab.label.clone();
+        let mut text = restored_message(outcome, &label, server.as_deref());
+        // The others that came back with it are named in the same sentence.
+        let alone = restored_message(&Restored::Unchanged, &label, server.as_deref());
+        match text.strip_prefix(&alone).map(str::to_owned) {
+            Some(rest) => {
+                if let Some(all) = self.restored_with_others(id, &label) {
+                    text = all + &rest;
+                }
+            }
+            None => self.tell_without(id, false),
+        }
         let Some(state) = self.state_mut(id) else {
             return;
         };

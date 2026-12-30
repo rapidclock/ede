@@ -508,11 +508,18 @@ impl Coordinator {
     /// Establish startup order before admitting the first named preparation.
     pub(super) fn start(&mut self, directory: PathBuf, paths: Vec<PathBuf>) {
         self.launch_directory = directory;
+        let named = paths.first().cloned();
         self.add_files(paths);
         for tab in self.tabs.iter_mut() {
             tab.startup = true;
         }
         self.check_startup_files();
+        // The session can be one that had other tabs before.
+        if let Some(named) = named
+            && let Err(error) = self.show_file(&named)
+        {
+            self.event(Event::Failure(error.to_string()));
+        }
         let opens = |tab: &&Tab| {
             let state = self.state_of(tab);
             self.visible(tab) && state.is_some_and(|state| !state.open_failed)
@@ -529,6 +536,19 @@ impl Coordinator {
         }
         if self.tab.screen.tab.is_none() {
             self.tab = self.nothing_shown();
+        }
+    }
+
+    /// Show the file of this computer in the session on screen, if it opens.
+    fn show_file(&mut self, path: &Path) -> Result<(), Error> {
+        let path = absolute(&self.launch_directory, path);
+        let mut files = self.session_files().into_iter();
+        let Some((_, id)) = files.find(|(open, _)| same_path(open, &path)) else {
+            return Ok(());
+        };
+        match self.state(id) {
+            Some(state) if !state.open_failed => self.switch_tab(id),
+            _ => Ok(()),
         }
     }
 
@@ -1091,6 +1111,8 @@ impl Coordinator {
             .tabs
             .iter()
             .filter(|tab| tab.startup)
+            // Unsaved edits come back whatever became of their file.
+            .filter(|tab| !tab.shared.as_ref().is_some_and(|tab| tab.is_kept()))
             .filter_map(|tab| Some((tab.id, tab.state.as_deref()?)))
             .filter(|(_, state)| state.rest == Rest::NotLoaded)
             .filter_map(|(id, state)| Some((id, state.screen.path.clone()?)))
@@ -1410,15 +1432,19 @@ impl Coordinator {
                 )
             };
             // Its path is one of the server, where the file came from.
-            let (request, kept) = match self.take_download(tab) {
-                None => (request, None),
-                Some(there) => match self.kept_or_fetched(tab, *there) {
-                    Ok(from) => from,
-                    Err(error) => {
-                        self.shared_open_failed(tab, &error);
-                        return Ok(true);
-                    }
-                },
+            let there = self.take_download(tab).map(|there| *there);
+            let from = match shared {
+                None => there
+                    .map_or(Ok(request), |there| kept::fetched(there))
+                    .map(|it| (it, None)),
+                Some(_) => self.kept_or_file(tab, there, request),
+            };
+            let (request, kept) = match from {
+                Ok(from) => from,
+                Err(error) => {
+                    self.shared_open_failed(tab, &error);
+                    return Ok(true);
+                }
             };
             match self.service.submit(self.counter, request) {
                 Ok(job) => {
@@ -2805,7 +2831,7 @@ impl Coordinator {
     }
 
     /// Whether a save of tab `id` is running or waits for its turn.
-    fn save_in_progress(&self, id: TabId) -> bool {
+    pub(super) fn save_in_progress(&self, id: TabId) -> bool {
         self.saving_for(id) || self.queued_for(id)
     }
 

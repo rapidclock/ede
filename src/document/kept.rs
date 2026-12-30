@@ -645,6 +645,45 @@ impl Document {
     }
 }
 
+impl OpenKept {
+    /// Whether the file, which is on this computer, is the one that these edits
+    /// were made to or has them already. One with the size and the times that were
+    /// noted is taken for the same without being read.
+    pub(super) fn suits(
+        self,
+        options: &OpenOptions,
+        resources: &Arc<Resources>,
+        cancel: &Cancellation,
+    ) -> Result<bool, Error> {
+        let Now::File {
+            bytes,
+            resolved,
+            version,
+            ..
+        } = Now::here(&self.path)?
+        else {
+            return Ok(false);
+        };
+        let noted = &self.noted;
+        if !leads_to(&resolved, &noted.resolved, noted.moved, &self.path) {
+            return Ok(false);
+        }
+        let of = |version: NamedVersion| (version.len, version.modified, version.changed);
+        if noted.here.map(of) == Some(of(version.named())) {
+            return Ok(true);
+        }
+        let Ok(texts) = self.texts else {
+            return Ok(false);
+        };
+        let Some((mut base, text, cut)) = texts.whole(self.format, options, resources, cancel)?
+        else {
+            return Ok(false);
+        };
+        let found = find(&bytes, &text, &mut base, cut, cancel)?;
+        Ok(!matches!(found, Known::Nothing))
+    }
+}
+
 /// Which text of the kept edits a file has.
 enum Known {
     /// The edited one.

@@ -7,8 +7,8 @@ use crate::recovery::{
         Binding, FolderPanel, Placement, SavedView as BoundView, Session, StreamSource,
         Tab as CatalogTab, TabKind, folder,
         registry::{
-            CatalogView, Change, CloseBatch, FileBatch, KeptId, NewTab, OtherKept, TabAuthority,
-            TabChange, ViewBatch, Work,
+            CatalogView, Change, CloseBatch, FileBatch, KeptId, NewTab, OtherKept, Recovered,
+            TabAuthority, TabChange, ViewBatch, Work,
         },
     },
     profile::{
@@ -16,7 +16,7 @@ use crate::recovery::{
         transact_tab_made,
     },
 };
-use crate::ssh::address::Server;
+use crate::{document::Restored, ssh::address::Server};
 use std::{
     collections::{HashMap, HashSet},
     io,
@@ -52,6 +52,8 @@ mod shown;
 pub(super) use save::{PendingSave, SaveReservation, SaveSettlement};
 
 const POLL: Duration = Duration::from_millis(250);
+/// How often to look whether another ede has ended and left unsaved edits.
+const TAKE_OVER: Duration = Duration::from_secs(2);
 
 /// User-visible identity of a session without transferring its tabs into the terminal loop.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -226,6 +228,8 @@ struct Observation {
     /// Only read when the catalog is another one than the last time, and this
     /// window uses a server.
     servers: Option<OnServers>,
+    /// Unsaved edits of an ede that ended meanwhile.
+    recovered: Option<Recovered>,
 }
 
 /// The startup refusal for a recovery profile. It names the root, since
@@ -255,6 +259,8 @@ pub(super) struct Shared {
     groups: HashMap<Id, placement::SessionGroups>,
     observation: Option<Receiver<io::Result<Observation>>>,
     due: Instant,
+    /// When to look for another ede that has ended and left unsaved edits.
+    take_over_due: Instant,
     failures: u8,
     quitting: Option<u64>,
     checkpoint_due: Instant,
@@ -328,6 +334,7 @@ impl Shared {
             groups: HashMap::new(),
             observation: None,
             due: Instant::now(),
+            take_over_due: Instant::now(),
             failures: 0,
             quitting: None,
             checkpoint_due: Instant::now() + checkpoint_interval,
@@ -588,7 +595,7 @@ impl Coordinator {
 
     /// Attach to `target`, retrying while a peer's commit between the
     /// snapshot and the attach makes the catalog answer `WouldBlock`.
-    fn attach_retrying(&mut self, target: Option<Id>) -> Result<(), Error> {
+    pub(super) fn attach_retrying(&mut self, target: Option<Id>) -> Result<(), Error> {
         for _ in 0..4 {
             match self.attach_session(target) {
                 Err(Error::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => continue,
@@ -1335,6 +1342,7 @@ impl Coordinator {
     }
 
     pub(super) fn shared_open_failed(&mut self, id: TabId, error: &Error) {
+        self.tell_without(id, false);
         match self.give_up_new(id, error) {
             Ok(true) => return,
             Ok(false) => {}
@@ -1476,6 +1484,10 @@ impl Coordinator {
                         .is_some_and(|observation| observation.session_version() == version),
                 } =>
             {
+                view.view
+            }
+            // It was noted together with these edits.
+            (None, Some(view)) if outcome.as_ref().is_some_and(|it| *it != Restored::Damaged) => {
                 view.view
             }
             _ => Default::default(),
@@ -1724,12 +1736,15 @@ impl Coordinator {
         let entry = self.tabs.with_id_mut(id).ok_or(Error::Closed)?;
         let current = entry.shared.as_mut().ok_or(Error::Closed)?;
         current.adopt_placement(&row);
-        // Another window has kept edits there, or has ended them. The text here
-        // stays what it is.
+        // Another window has kept edits there, or has ended them, or has ended itself.
+        let is_other =
+            current.row.kind.kept().map(|kept| kept.id()) != row.kind.kept().map(|kept| kept.id());
         if let (TabKind::Named { kept: old, .. }, TabKind::Named { kept: new, .. }) =
             (&mut current.row.kind, &row.kind)
+            && is_other
         {
             old.clone_from(new);
+            self.following.insert(id);
         }
         // Another window renamed this tab's file or a folder containing it:
         // the row keeps its membership and only its path changes. Follow it
@@ -1864,8 +1879,12 @@ impl Coordinator {
                     view,
                     departed: (absent, rows),
                     servers,
+                    recovered,
                 }) => {
                     shared.failures = 0;
+                    if let Some(recovered) = recovered {
+                        self.tell_recovered(recovered, None);
+                    }
                     changed |= self.follow_parked_renames(&rows)?;
                     changed |= self.release_departed(&absent, rows)?;
                     // The tabs of a session that is gone need no server.
@@ -1948,6 +1967,11 @@ impl Coordinator {
             let uses_servers = self.servers.are_used();
             let is_other = generation != shared.servers_at;
             let events = self.events.clone();
+            let now = Instant::now();
+            let looks_for_ended = now >= shared.take_over_due;
+            if looks_for_ended {
+                shared.take_over_due = now + TAKE_OVER;
+            }
             shared.observation = Some(shared.profile.submit(move |registry| {
                 if !settle(registry)? {
                     let _ = events.try_send(Event::Notice(NOT_KEPT.into()));
@@ -1956,6 +1980,10 @@ impl Coordinator {
                 }
                 if has_streams && let Some(session) = scope {
                     reap_streams(registry, session)?;
+                }
+                if looks_for_ended {
+                    // It is tried again, and what fails is told with the rest.
+                    let _ = registry.take_over();
                 }
                 let view = registry.snapshot(scope, generation)?;
                 let departed = if view.is_some() && !parked.is_empty() {
@@ -1975,6 +2003,7 @@ impl Coordinator {
                     } else {
                         None
                     },
+                    recovered: registry.recovered(),
                 })
             })?);
             shared.due = Instant::now() + POLL;
