@@ -41,8 +41,14 @@ pub(crate) struct Ingress {
 /// What the reader queues for ede.
 enum Report {
     Input(Input),
-    /// A key whose character waits in the vault. Here it is a blank.
-    Hidden(KeyEvent),
+    /// A key for the question with this number, whose character waits in the vault.
+    /// Here it is a blank.
+    Hidden(u64, KeyEvent),
+}
+
+/// What came while the question with this number was open.
+fn for_question(question: u64, input: Input) -> Input {
+    Input::ForQuestion(question, Box::new(input))
 }
 
 impl Report {
@@ -50,9 +56,9 @@ impl Report {
     fn open(self, vault: &Vault) -> Option<Input> {
         match self {
             Self::Input(input) => Some(input),
-            Self::Hidden(mut key) => {
+            Self::Hidden(question, mut key) => {
                 key.code = KeyCode::Char(vault.take_key()?);
-                Some(Input::Key(key))
+                Some(for_question(question, Input::Key(key)))
             }
         }
     }
@@ -144,30 +150,37 @@ fn send(
     }
 }
 
-/// Send what the terminal reported. A character goes into the vault first when it
-/// can be one of a secret.
+/// Send what the terminal reported. A key is only for the question that is open now,
+/// if there is one, and a character goes into the vault first when it can be one of a
+/// secret.
 fn send_input(
     sender: &SyncSender<io::Result<Report>>,
     input: Input,
     vault: &Vault,
     stop: &AtomicBool,
 ) -> bool {
-    let mut report = Report::Input(input);
-    if let Report::Input(Input::Key(key)) = &mut report
-        && let KeyCode::Char(ch) = key.code
-    {
-        let held = loop {
-            match vault.hold_key(ch) {
-                Held::Full if stop.load(Ordering::Acquire) => return false,
-                Held::Full => thread::sleep(Duration::from_millis(1)),
-                held => break held,
-            }
+    let Input::Key(mut key) = input else {
+        return send(sender, Ok(Report::Input(input)), stop);
+    };
+    let held = loop {
+        let held = match key.code {
+            KeyCode::Char(ch) => vault.hold_key(ch),
+            _ => Held::No(vault.question()),
         };
-        if held == Held::Yes {
-            key.code = KeyCode::Char(' ');
-            report = Report::Hidden(*key);
+        match held {
+            Held::Full if stop.load(Ordering::Acquire) => return false,
+            Held::Full => thread::sleep(Duration::from_millis(1)),
+            held => break held,
         }
-    }
+    };
+    let report = match held {
+        Held::Yes(question) => {
+            key.code = KeyCode::Char(' ');
+            Report::Hidden(question, key)
+        }
+        Held::No(Some(question)) => Report::Input(for_question(question, Input::Key(key))),
+        _ => Report::Input(Input::Key(key)),
+    };
     send(sender, Ok(report), stop)
 }
 
@@ -319,6 +332,8 @@ fn paste_byte(prefix: &mut Vec<u8>, byte: u8, mut store: impl FnMut(u8)) -> bool
 /// A paste into a question of `ssh`. It may be a password, so none of it goes
 /// to a file, and its bytes are overwritten here.
 struct SecretPaste {
+    /// The question that was open when the paste began.
+    question: u64,
     /// Holds the longest answer and the line break that a copied line ends
     /// with. It never grows, so that no copy of it stays behind.
     text: Vec<u8>,
@@ -329,8 +344,9 @@ struct SecretPaste {
 impl SecretPaste {
     const LIMIT: usize = secret::BYTES + 2;
 
-    fn new() -> Self {
+    fn new(question: u64) -> Self {
         Self {
+            question,
             text: Vec::with_capacity(Self::LIMIT),
             prefix: Vec::with_capacity(PASTE_END.len()),
             is_too_long: false,
@@ -372,7 +388,7 @@ impl SecretPaste {
             return rejected("no memory for it".into());
         };
         secret.push(text);
-        Input::Secret(Arc::new(secret))
+        for_question(self.question, Input::Secret(Arc::new(secret)))
     }
 }
 
@@ -641,8 +657,8 @@ impl Parser {
         if self.pending == b"\x1b[200~" {
             self.pending.clear();
             self.reclaim();
-            if self.vault.is_typing() {
-                self.secret = Some(SecretPaste::new());
+            if let Some(question) = self.vault.question() {
+                self.secret = Some(SecretPaste::new(question));
                 return vec![];
             }
             let cancel = Cancellation::default();
@@ -1085,6 +1101,7 @@ fn decode(bytes: &[u8]) -> Decoded {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ssh::secret::Typing;
 
     impl Default for Parser {
         /// A parser that can stage pastes at once, in the system's temporary
@@ -1148,16 +1165,25 @@ mod tests {
             (KeyCode::Char('Q'), KeyModifiers::SHIFT),
         ];
         for is_secret in [false, true] {
-            let _typing = is_secret.then(|| vault.typing());
+            let typing = is_secret.then(|| vault.typing());
             for (code, modifiers) in typed {
                 assert!(send_input(&sender, press(code, modifiers), &vault, &stop));
             }
+            let question = typing.as_ref().map(Typing::question);
+            drop(typing);
             for (code, modifiers) in typed {
                 let report = inbox.recv().unwrap().unwrap();
                 let hidden =
-                    matches!(&report, Report::Hidden(key) if key.code == KeyCode::Char(' '));
+                    matches!(&report, Report::Hidden(_, key) if key.code == KeyCode::Char(' '));
                 assert_eq!(hidden, is_secret && matches!(code, KeyCode::Char(_)));
-                let Some(Input::Key(key)) = report.open(&vault) else {
+                let input = report.open(&vault).unwrap();
+                // Each key says which question it is for, also when that has closed.
+                let (of, input) = match input {
+                    Input::ForQuestion(question, input) => (Some(question), *input),
+                    input => (None, input),
+                };
+                assert_eq!(of, question);
+                let Input::Key(key) = input else {
                     panic!("no key");
                 };
                 assert_eq!((key.code, key.modifiers), (code, modifiers));
@@ -1291,7 +1317,10 @@ mod tests {
             assert_eq!(events.len(), 1, "{events:?}");
             assert!(parser.outstanding.is_none() && parser.paste.is_none());
             match events.remove(0) {
-                Input::Secret(secret) => Ok(secret.read(str::to_owned)),
+                Input::ForQuestion(1, input) => match *input {
+                    Input::Secret(secret) => Ok(secret.read(str::to_owned)),
+                    other => panic!("{other:?}"),
+                },
                 Input::PasteRejected(reason) => Err(reason),
                 other => panic!("{other:?}"),
             }
@@ -1331,15 +1360,22 @@ mod tests {
         }
         assert!(vault.is_wiped());
 
-        // A paste that began while the question was open stays one.
-        assert!(feed(&mut parser, b"\x1b[200~late").is_empty());
         drop(typing);
-        let events = feed(&mut parser, b"r\x1b[201~");
-        assert!(
-            matches!(events.as_slice(), [Input::Secret(_)]),
-            "{events:?}"
-        );
-        drop(events);
+        // A paste that began while the question was open stays one, and stays one for
+        // that question, whatever is open at its end.
+        for next in [None, Some(vault.clone())] {
+            let typing = vault.typing();
+            assert!(feed(&mut parser, b"\x1b[200~late").is_empty());
+            let question = typing.question();
+            drop(typing);
+            let _next = next.map(|vault| vault.typing());
+            let events = feed(&mut parser, b"r\x1b[201~");
+            assert!(
+                matches!(events.as_slice(), [Input::ForQuestion(of, input)]
+                    if *of == question && matches!(**input, Input::Secret(_))),
+                "{events:?}"
+            );
+        }
         let events = feed(&mut parser, b"\x1b[200~plain\x1b[201~");
         assert!(matches!(
             events.as_slice(),
@@ -1351,7 +1387,7 @@ mod tests {
     /// What the reader had in its own memory is overwritten.
     #[test]
     fn the_buffer_of_a_paste_is_overwritten() {
-        let mut paste = SecretPaste::new();
+        let mut paste = SecretPaste::new(1);
         for byte in b"password" {
             assert!(!paste.push(*byte));
         }

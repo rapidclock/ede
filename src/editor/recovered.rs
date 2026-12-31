@@ -159,11 +159,16 @@ impl Coordinator {
         if !apart.is_empty() {
             texts.push(apart_text(&apart));
         }
-        for folder in recovered.damaged {
+        for damaged in recovered.damaged {
+            let advice = if damaged.is_needed {
+                ". Do not delete it: other unsaved edits are still there"
+            } else {
+                ", which you can delete"
+            };
             texts.push(format!(
-                "Some unsaved edits of an ede that ended could not be read. They were left in {}, \
-                 which you can delete",
-                safe(&folder.to_string_lossy())
+                "Some unsaved edits of an ede that ended could not be read. They were left in \
+                 {}{advice}",
+                safe(&damaged.folder.to_string_lossy())
             ));
         }
         if let Some(reason) = recovered.failure {

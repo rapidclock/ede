@@ -30,6 +30,10 @@ pub(crate) enum Input {
     PasteStarted(Cancellation),
     /// A paste into a question of `ssh`, which never was in a file.
     Secret(Arc<Secret>),
+    /// A key or a paste that came while a question of `ssh` was open. It is for
+    /// the one with this number (see [`Vault::typing`](crate::ssh::secret::Vault::typing)),
+    /// and for nothing else when that has closed.
+    ForQuestion(u64, Box<Self>),
     Notice(String),
     PasteRejected(String),
     KeyboardSupported,

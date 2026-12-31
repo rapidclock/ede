@@ -149,11 +149,19 @@ pub(crate) struct Dialog {
     since: Instant,
     /// It did not take a key that was meant for something else, and has said so.
     has_ignored: bool,
-    /// Keeps a paste out of files.
-    _typing: Option<Typing>,
+    /// When the user last typed something for it.
+    typed: Option<Instant>,
+    /// Keeps a paste out of files, and tells what comes from the terminal for this
+    /// dialog from what came for another one.
+    typing: Option<Typing>,
 }
 
 impl Dialog {
+    /// The number of its question for what comes from the terminal.
+    fn question(&self) -> Option<u64> {
+        self.typing.as_ref().map(Typing::question)
+    }
+
     /// Where the answer is typed.
     pub(crate) fn field(&self) -> Option<&Secret> {
         match &self.about {
@@ -202,6 +210,10 @@ pub(crate) struct Questions {
     /// When the user last typed something that was not for a dialog, or that was
     /// ignored because it belongs to that.
     typed: Option<Instant>,
+    /// The last dialog, when it closed without the user: the number of its question,
+    /// and when the user last typed something for it. What follows at once is the
+    /// rest of that, which can be a password, and is for nothing else.
+    left: Option<(Option<u64>, Option<Instant>)>,
     /// See [`UNSEEN`].
     unseen: Duration,
 }
@@ -248,6 +260,9 @@ impl AppState {
             None if self.questions.waiting.is_empty() => {}
             _ => {
                 let closed = self.questions.open.take();
+                if let Some(dialog) = &closed {
+                    self.questions.left = Some((dialog.question(), dialog.typed));
+                }
                 self.next_question(closed.is_some());
             }
         }
@@ -289,8 +304,40 @@ impl AppState {
             is_ticked: is_password,
             scroll: 0,
             press: None,
-            _typing: self.ssh.as_ref().map(|ssh| ssh.vault().typing()),
+            typed: None,
+            typing: self.ssh.as_ref().map(|ssh| ssh.vault().typing()),
         });
+    }
+
+    /// What came from the terminal while a question was open is for that one alone.
+    /// `None` when it has closed: then nothing else gets a part of a password.
+    pub(super) fn for_open_question(&mut self, input: Input) -> Option<Input> {
+        let Input::ForQuestion(question, input) = input else {
+            return Some(input);
+        };
+        let questions = &mut self.questions;
+        let open = questions.open.as_ref().and_then(Dialog::question);
+        if open == Some(question) {
+            return Some(*input);
+        }
+        if let Some((left, typed)) = &mut questions.left
+            && *left == Some(question)
+            && can_be_typed(&input)
+        {
+            *typed = Some(Instant::now());
+        }
+        let what = match *input {
+            Input::Secret(_) => "paste",
+            Input::Key(key) if text(key).is_some() => "typing",
+            _ => return None,
+        };
+        self.dropped(what);
+        None
+    }
+
+    fn dropped(&mut self, what: &str) {
+        self.message(&format!("The question is closed; {what} dropped"));
+        self.dirty = true;
     }
 
     /// Whether `input` belongs to what the user was typing for something else as
@@ -305,6 +352,18 @@ impl AppState {
             return false;
         }
         let questions = &mut self.questions;
+        let is_quick = |typed: Instant| now < typed + QUIET;
+        if let Some((_, Some(typed))) = &mut questions.left
+            && is_quick(*typed)
+        {
+            *typed = now;
+            if questions.open.is_none() {
+                self.dropped("typing");
+                return true;
+            }
+        } else {
+            questions.left = None;
+        }
         let Some(dialog) = &mut questions.open else {
             let is_enter = matches!(input, Input::Key(key) if key.code == KeyCode::Enter);
             let is_in_text = self.focus == Some(Control::Content)
@@ -316,9 +375,10 @@ impl AppState {
             questions.typed = (is_in_text || !is_enter).then_some(now);
             return false;
         };
-        let is_quick = |typed: Instant| now < typed + QUIET;
         let ignores = now.saturating_duration_since(dialog.since) < questions.unseen
+            || questions.left.is_some()
             || questions.typed.is_some_and(is_quick);
+        dialog.typed = Some(now);
         if ignores {
             questions.typed = Some(now);
             if !std::mem::replace(&mut dialog.has_ignored, true) {
@@ -807,6 +867,93 @@ mod tests {
         window.text("secret");
         window.press(KeyCode::Enter);
         assert_eq!(window.answer().as_deref(), Some("secret true"));
+    }
+
+    /// The terminal can have a key or a paste for a question that closes before ede
+    /// takes it. That is a part of a password: it is for no other question, and not
+    /// for the document.
+    #[test]
+    fn what_is_typed_for_a_question_is_for_nothing_else() {
+        let key = |code| Input::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        let mut window = Window::new(USUAL);
+        window.app.focus = Some(Control::Content);
+        window.app.screen.tab = Some(crate::editor::TabId(1));
+        let paste = |window: &Window| {
+            let mut secret = window.vault().secret().unwrap();
+            assert!(secret.push("pasted"));
+            Input::Secret(Arc::new(secret))
+        };
+        let send = |window: &mut Window, question: u64, input| {
+            window.input(Input::ForQuestion(question, Box::new(input)))
+        };
+        let status = |window: &Window| {
+            let status = window.app.screen_status(&window.app.screen.clone());
+            status.text().to_owned()
+        };
+        // Whether something has been typed before `ssh` stops waiting.
+        for has_typed in [false, true] {
+            window.ask(Class::Password, PASSWORD, |_| {});
+            let one = window.vault().question().unwrap();
+            if has_typed {
+                assert!(send(&mut window, one, key(KeyCode::Char('p'))).is_none());
+                assert_eq!(window.typed(), "p");
+            }
+            window.is_open.store(false, Ordering::Release);
+            window.app.poll_questions();
+            assert!(window.app.question().is_none() && window.vault().question().is_none());
+            if !has_typed {
+                assert!(send(&mut window, one, key(KeyCode::Char('x'))).is_none());
+                assert!(status(&window).contains("typing dropped"));
+            }
+            // The user goes on until the end of the password.
+            for code in [KeyCode::Char('y'), KeyCode::Backspace, KeyCode::Enter] {
+                assert!(window.input(key(code)).is_none());
+                assert!(status(&window).contains("typing dropped"));
+            }
+            for code in [KeyCode::Enter, KeyCode::Backspace, KeyCode::Esc] {
+                assert!(send(&mut window, one, key(code)).is_none());
+            }
+            let pasted = paste(&window);
+            assert!(send(&mut window, one, pasted).is_none());
+            assert!(status(&window).contains("paste dropped"));
+            assert!(window.vault().is_wiped());
+            std::thread::sleep(QUIET);
+            let intent = window.input(key(KeyCode::Char('z')));
+            assert!(
+                matches!(&intent, Some(Intent::Editor(Action::Insert(text))) if text == "z"),
+                "{intent:?}"
+            );
+            std::thread::sleep(QUIET);
+        }
+
+        // The question of another server is there by then.
+        window.ask(Class::Password, PASSWORD, |_| {});
+        let one = window.vault().question().unwrap();
+        let is_open = window.is_open.clone();
+        window.ask(Class::Password, PASSWORD, |_| {});
+        assert!(send(&mut window, one, key(KeyCode::Char('p'))).is_none());
+        is_open.store(false, Ordering::Release);
+        window.app.poll_questions();
+        let two = window.vault().question().unwrap();
+        assert_ne!(one, two);
+        let pasted = paste(&window);
+        send(&mut window, one, pasted);
+        for code in [KeyCode::Char('x'), KeyCode::Enter, KeyCode::Esc] {
+            send(&mut window, one, key(code));
+        }
+        // The rest of what was typed for the first one.
+        send(&mut window, two, key(KeyCode::Char('y')));
+        send(&mut window, two, key(KeyCode::Enter));
+        assert_eq!((window.typed(), window.answer()), (String::new(), None));
+        std::thread::sleep(QUIET);
+        send(&mut window, two, key(KeyCode::Char('q')));
+        let pasted = paste(&window);
+        send(&mut window, two, pasted);
+        send(&mut window, two, key(KeyCode::Enter));
+        assert_eq!(window.answer().as_deref(), Some("qpasted true"));
+        // What the user ends is over at once.
+        let intent = window.input(key(KeyCode::Char('z')));
+        assert!(matches!(intent, Some(Intent::Editor(Action::Insert(_)))));
     }
 
     /// Save All can end while the user types a password. The list that comes up below

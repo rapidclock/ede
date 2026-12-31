@@ -1786,6 +1786,54 @@ fn damaged_edits_are_left_where_they_are() {
     }
 }
 
+/// C15: a part of the list is damaged. The edits that could be read are in the same
+/// folder as the others until they are saved, so nobody is told to delete it.
+#[test]
+fn a_folder_with_restored_edits_is_not_to_be_deleted() {
+    for is_other_there in [true, false] {
+        let place = Place::new();
+        let mut window = place.edited("a.txt");
+        let list = |place: &Place| {
+            let instances = fs::read_dir(place.profile().join("instances")).unwrap();
+            let lists = instances.map(|instance| instance.unwrap().path().join("backup"));
+            let lists: Vec<_> = lists.filter(|list| list.exists()).collect();
+            <[PathBuf; 1]>::try_from(lists).unwrap()
+        };
+        let [path] = list(&place);
+        let first = fs::metadata(&path).unwrap().len() as usize;
+        window.edit("a.txt", "own ");
+        window.back_up();
+        let second = fs::metadata(&path).unwrap().len() as usize;
+        if is_other_there {
+            place.write("b.txt", "other\n");
+            window.act(Action::Open("b.txt".into()));
+            window.edit("b.txt", "my ");
+            window.back_up();
+        }
+        window.kill();
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[first - 1] ^= 1;
+        bytes[second - 1] ^= 1;
+        fs::write(&path, &bytes).unwrap();
+
+        let mut window = place.start(&[]);
+        window.until("no notice", |window| !window.notices.is_empty());
+        let message = window.notices.join("\n");
+        assert!(message.contains("could not be read"), "{message}");
+        let folder = path.parent().unwrap().to_str().unwrap();
+        assert!(message.contains(folder), "{message}");
+        let is_to_go = message.contains("you can delete");
+        assert_eq!(is_to_go, !is_other_there, "{message}");
+        assert_eq!(message.contains("Do not delete it"), is_other_there);
+        if is_other_there {
+            let session = window.with_kept("b.txt");
+            window.act(Action::SelectSession(session));
+            assert_eq!(window.text("b.txt"), "my other\n");
+        }
+        window.kill();
+    }
+}
+
 /// C9: the disk has the working files before the note about them, and the note before
 /// anybody counts on it. An end is written before the row changes, and a new list has
 /// its name only when all is in it.

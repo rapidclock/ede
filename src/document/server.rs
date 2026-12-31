@@ -20,6 +20,7 @@ use crate::ssh::{
 };
 use std::{
     cell::Cell,
+    ffi::OsStr,
     fs::File,
     io,
     os::unix::fs::FileExt,
@@ -347,7 +348,7 @@ impl ServerSave<'_> {
         }
         // As long as nobody could look, the text can be there.
         *committed = true;
-        if let Some(saved) = self.arrived(&SaveTarget::Current, Some(baseline))? {
+        if let Some(saved) = self.arrived(&SaveTarget::Current, Some(&expected))? {
             return Ok(saved);
         }
         let stop = &|| self.is_stopped();
@@ -435,7 +436,9 @@ impl ServerSave<'_> {
         Ok((warning, mark))
     }
 
-    /// The file as the earlier try left it, if that has put the text there.
+    /// The file as the earlier try left it, if that has put the text there. A file
+    /// that has the same text elsewhere is another one: the path can be a link, or
+    /// go through one, that leads there only since.
     fn arrived(
         &self,
         target: &SaveTarget,
@@ -456,6 +459,11 @@ impl ServerSave<'_> {
         let Some((resolved, version)) = look()? else {
             return Ok(None);
         };
+        if matches!(target, SaveTarget::Current)
+            && !baseline.is_some_and(|baseline| is_place_of(baseline, &resolved))
+        {
+            return Ok(None);
+        }
         match self.compare(&resolved, Content::Text(self.state), stop) {
             Err(Error::SaveConflict) => return Ok(None),
             compared => compared?,
@@ -510,28 +518,11 @@ impl ServerSave<'_> {
         self.check_stays(&baseline.resolved)?;
         self.compare(&baseline.resolved, content, stop)?;
 
-        let is_unclear = || {
-            Error::Server(format!(
-                "Save As required: unable to check hard links and ACLs on {server}"
-            ))
-        };
         files.step(Step::Faithful)?;
         if baseline.version.mode & 0o7000 != 0 {
             return Err(Error::SaveAsRequired("special permissions or flags"));
         }
-        match files.loss(&baseline.resolved, stop)? {
-            Loss::None => {}
-            Loss::Links => return Err(Error::SaveAsRequired("multiple hard links")),
-            Loss::AccessList => {
-                return Err(Error::SaveAsRequired(
-                    "extended attributes, ACLs or filesystem flags",
-                ));
-            }
-            Loss::Flags => {
-                return Err(Error::SaveAsRequired("special permissions or flags"));
-            }
-            Loss::Unknown => return Err(is_unclear()),
-        }
+        self.check_no_loss(&baseline.resolved, stop)?;
         if !files.can_replace()? {
             return Err(Error::Server(format!(
                 "Save As required: {server} cannot replace a file in one step"
@@ -544,7 +535,7 @@ impl ServerSave<'_> {
         // list count.
         match files.inherited(new.path(), stop)? {
             Loss::None | Loss::Flags => {}
-            Loss::Unknown => return Err(is_unclear()),
+            Loss::Unknown => return Err(self.is_unclear()),
             Loss::Links | Loss::AccessList => {
                 return Err(Error::Server(format!(
                     "Save As required: the folder on {server} gives a new file an access list"
@@ -567,6 +558,9 @@ impl ServerSave<'_> {
         let last = self.patience();
         let stop = &|| self.is_stopped() || last.is_at_its_end();
         files.step(Step::SameAgain)?;
+        // Somebody can have given the file another name while the text was on its way,
+        // and nothing else shows that. A file that has changed says so first.
+        let has_no_loss = self.check_no_loss(&baseline.resolved, stop);
         // A change in the same second as the one before it leaves no sign in
         // the time. When the file is as young as this save, its text tells.
         let age = written
@@ -578,13 +572,36 @@ impl ServerSave<'_> {
             self.compare(&baseline.resolved, content, stop)?;
         }
         self.check_same(baseline, stop)?;
+        has_no_loss?;
         self.cancel.check()?;
 
         files.step(Step::Swap)?;
         self.named(&last, committed, |stop| {
             new.replace(&baseline.resolved, stop)
         })?;
-        self.confirm(&baseline.supplied, &baseline.resolved, &written, &last)
+        let supplied = &baseline.supplied;
+        let place = (&**supplied, None);
+        self.confirm(supplied, place, &baseline.resolved, &written, &last)
+    }
+
+    /// Another file can take the place of `path` without a loss.
+    fn check_no_loss(&self, path: &Path, stop: files::Stop) -> Result<(), Error> {
+        Err(match self.files.loss(path, stop)? {
+            Loss::None => return Ok(()),
+            Loss::Links => Error::SaveAsRequired("multiple hard links"),
+            Loss::AccessList => {
+                Error::SaveAsRequired("extended attributes, ACLs or filesystem flags")
+            }
+            Loss::Flags => Error::SaveAsRequired("special permissions or flags"),
+            Loss::Unknown => self.is_unclear(),
+        })
+    }
+
+    fn is_unclear(&self) -> Error {
+        Error::Server(format!(
+            "Save As required: unable to check hard links and ACLs on {}",
+            self.files.server()
+        ))
     }
 
     /// Wait until no other save on a server is at its last steps. A connection
@@ -642,7 +659,13 @@ impl ServerSave<'_> {
         let written = regular(new.look(stop)?)?;
         self.check_written(&written)?;
         new.finish(stop)?;
-        self.check_free(&resolved)?;
+        files.step(Step::SameAgain)?;
+        // The folder can be a link that leads elsewhere by now.
+        let (now, there) = files.resolve_and_look(folder, &resolved, stop)?;
+        if !is_same_path(&now?.join(name), &resolved) {
+            return Err(Error::SaveConflict);
+        }
+        is_free(there)?;
         self.cancel.check()?;
 
         files.step(Step::Swap)?;
@@ -654,7 +677,8 @@ impl ServerSave<'_> {
             let taken = is_refused.then(|| self.check_free(&resolved).err());
             return Err(taken.flatten().unwrap_or(error));
         }
-        self.confirm(path, &resolved, &written, &last)
+        // Only the folder: some file systems store the name in another form.
+        self.confirm(path, (folder, Some(name)), &resolved, &written, &last)
     }
 
     /// Give the new file its name with `rename`. When that has no answer, it can
@@ -702,11 +726,7 @@ impl ServerSave<'_> {
 
     /// Nothing may have this name on the server.
     fn check_free(&self, path: &Path) -> Result<(), Error> {
-        match self.files.look(path, &|| self.is_stopped()) {
-            Ok(_) => Err(Error::SaveConflict),
-            Err(files::Error::NoSuchFile) => Ok(()),
-            Err(error) => Err(error.into()),
-        }
+        is_free(self.files.look(path, &|| self.is_stopped()))
     }
 
     /// The path leads to the same file as it did, and that looks the same.
@@ -715,9 +735,7 @@ impl ServerSave<'_> {
     fn check_same(&self, baseline: &Baseline, stop: files::Stop) -> Result<PathBuf, Error> {
         let (resolved, version) =
             observe(self.files, &baseline.supplied, stop).map_err(changed_when_missing)?;
-        // Compared by bytes: `Path` takes some different texts for the same.
-        let is_there = baseline.moved || resolved.as_os_str() == baseline.resolved.as_os_str();
-        if !is_there || version != baseline.version {
+        if !is_place_of(baseline, &resolved) || version != baseline.version {
             return Err(Error::SaveConflict);
         }
         Ok(resolved)
@@ -785,18 +803,26 @@ impl ServerSave<'_> {
         written.map_err(|error| kept.unwrap_or_else(|| error.into()))
     }
 
-    /// Look at the file that has the user's name now. The save has happened.
+    /// Look at the file that has the user's name now, which is `resolved`. The save
+    /// has happened. `place` is what has to lead there still: a path, or that of a
+    /// folder and a name in it.
     fn confirm(
         &self,
         supplied: &Path,
+        (path, name): (&Path, Option<&OsStr>),
         resolved: &Path,
         written: &Version,
         last: &Patience,
     ) -> Result<Baseline, Error> {
         let stop = &|| last.is_at_its_end();
         self.files.step(Step::Confirm)?;
-        let version = regular(self.answered(self.files.look(resolved, stop))?)?;
-        let is_written = version.len == self.text().len()
+        let found = self.files.resolve_and_look(path, resolved, stop);
+        let (now, there) = self.answered(found)?;
+        let version = regular(there?)?;
+        let mut now = now?;
+        now.extend(name);
+        let is_written = is_same_path(&now, resolved)
+            && version.len == self.text().len()
             && (version.mode, version.uid, version.gid) == (written.mode, written.uid, written.gid);
         if !is_written {
             return Err(Error::SaveConflict);
@@ -815,6 +841,27 @@ impl ServerSave<'_> {
             moved: false,
         })
     }
+}
+
+/// Nothing may be where a new file is to be.
+fn is_free(there: Result<Attributes, files::Error>) -> Result<(), Error> {
+    match there {
+        Ok(_) => Err(Error::SaveConflict),
+        Err(files::Error::NoSuchFile) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Whether the file of `baseline`, whose path leads to `resolved` now, can still be
+/// there. After a rename in the path nobody knows where that is, and the text has to
+/// tell.
+fn is_place_of(baseline: &Baseline, resolved: &Path) -> bool {
+    baseline.moved || is_same_path(&baseline.resolved, resolved)
+}
+
+/// Compared by bytes: `Path` takes some different texts for the same.
+fn is_same_path(one: &Path, other: &Path) -> bool {
+    one.as_os_str() == other.as_os_str()
 }
 
 /// A file that is not there, or is no file any more, has changed.
@@ -1970,6 +2017,195 @@ pub(super) mod tests {
         assert_eq!(there.read("one"), b"new one");
         assert_eq!(there.read("two"), b"new one");
         assert_eq!(there.remote.names(), ["link", "one", "two"]);
+    }
+
+    /// While the connection was gone, the link got another target, which has the
+    /// text of the save. The file that the user edits does not have it.
+    #[test]
+    fn a_link_that_moved_does_not_end_a_save_that_was_cut_off() {
+        let Some(mut there) = There::new() else {
+            return;
+        };
+        fs::create_dir(there.remote.path("a")).unwrap();
+        fs::create_dir(there.remote.path("b")).unwrap();
+        // The file is a link, or it is in a folder that is one.
+        for (link, name, [from, to]) in [
+            ("link", "link", ["a/file", "b/file"]),
+            ("folder", "folder/file", ["a", "b"]),
+        ] {
+            let point_to = |there: &There, target: &str| {
+                let _ = fs::remove_file(there.remote.path(link));
+                symlink(target, there.remote.path(link)).unwrap();
+            };
+            // A text that arrived is found through the link, and through a folder
+            // that was renamed since.
+            for (has_arrived, now, is_saved) in
+                [(false, to, false), (true, to, false), (true, from, true)]
+            {
+                there.remote.write("a/file", b"text");
+                there.remote.write("b/file", b"new text");
+                point_to(&there, from);
+                let mut document = there.open(name);
+                write(&mut document, "new ");
+                let at = [Step::Swap, Step::Confirm][usize::from(has_arrived)];
+                let files = there.remote.files();
+                let cut = files.clone();
+                files.at_each_step(move |step| {
+                    if step == at {
+                        cut.cut();
+                    }
+                    Ok(())
+                });
+                let report = there.save(&mut document);
+                let uncertain = SaveOutcome::CommittedDurabilityUncertain;
+                assert_eq!(report.outcome, uncertain);
+                point_to(&there, now);
+                there.remote.connect_again();
+                let report = there.save_again(&mut document);
+                assert_eq!(document.is_dirty(), !is_saved);
+                if is_saved {
+                    saved(&report);
+                } else {
+                    assert_eq!(report.outcome, SaveOutcome::NotCommitted);
+                    assert!(matches!(report.error, Some(Error::SaveConflict)));
+                }
+                let text: &[u8] = if has_arrived { b"new text" } else { b"text" };
+                assert_eq!(there.read("a/file"), text);
+                assert_eq!(there.read("b/file"), b"new text");
+            }
+        }
+    }
+
+    /// The same after a rename of the folder in ede, which the document knows of.
+    #[test]
+    fn a_save_that_was_cut_off_is_found_after_a_rename() {
+        let Some(mut there) = There::new() else {
+            return;
+        };
+        fs::create_dir(there.remote.path("real")).unwrap();
+        symlink("real", there.remote.path("link")).unwrap();
+        for through in ["real", "link"] {
+            let path = |name: &str| there.remote.path(through).join(name);
+            let (old, new) = (path("old"), path("new"));
+            fs::create_dir(&old).unwrap();
+            fs::write(old.join("file"), "text").unwrap();
+            let mut document = there.open_path(&old.join("file")).unwrap();
+            write(&mut document, "new ");
+            let files = there.remote.files();
+            let cut = files.clone();
+            files.at_each_step(move |step| {
+                if step == Step::Confirm {
+                    cut.cut();
+                }
+                Ok(())
+            });
+            let uncertain = SaveOutcome::CommittedDurabilityUncertain;
+            assert_eq!(there.save(&mut document).outcome, uncertain);
+            fs::rename(&old, &new).unwrap();
+            document.retarget(&old, &new);
+            there.remote.connect_again();
+            saved(&there.save_again(&mut document));
+            assert!(!document.is_dirty());
+            assert_eq!(document.path(), Some(&*new.join("file")));
+            fs::remove_dir_all(new).unwrap();
+        }
+    }
+
+    /// Save As through a folder that is a link: the text has to be where the user
+    /// said, whenever the link changes.
+    #[test]
+    fn a_new_file_is_where_the_user_said() {
+        let Some(there) = There::new() else {
+            return;
+        };
+        fs::create_dir(there.remote.path("a")).unwrap();
+        fs::create_dir(there.remote.path("b")).unwrap();
+        let link = there.remote.path("link");
+        let point_to = |link: &Path, target: &str| {
+            let _ = fs::remove_file(link);
+            symlink(target, link).unwrap();
+        };
+        there.remote.write("file", b"text");
+        let mut document = there.open("file");
+        write(&mut document, "new ");
+        for (at, outcome) in [
+            (Step::Write, SaveOutcome::NotCommitted),
+            (Step::SameAgain, SaveOutcome::NotCommitted),
+            // The file has its name already.
+            (Step::Confirm, SaveOutcome::CommittedDurabilityUncertain),
+        ] {
+            point_to(&link, "a");
+            let moved = link.clone();
+            there.remote.files().at_each_step(move |step| {
+                if step == at {
+                    point_to(&moved, "b");
+                }
+                Ok(())
+            });
+            let new = link.join("new");
+            let report = there.save_to(&mut document, SaveTarget::New(new.clone()));
+            assert_eq!(report.outcome, outcome, "{at:?}");
+            assert!(matches!(report.error, Some(Error::SaveConflict)), "{at:?}");
+            assert!(document.is_dirty(), "{at:?}");
+            assert_eq!(document.path(), Some(&*there.remote.path("file")));
+            assert!(!new.exists(), "{at:?}");
+            let left = fs::read_dir(there.remote.path("a")).unwrap().count();
+            assert_eq!(left, usize::from(at == Step::Confirm), "{at:?}");
+        }
+        // The next try looks where the path leads to now.
+        there.remote.files().at_each_step(|_| Ok(()));
+        let target = SaveTarget::New(link.join("new"));
+        saved(&there.save_as(&mut document, target, true));
+        assert_eq!(there.read("b/new"), b"new text");
+        assert_eq!(document.path(), Some(&*link.join("new")));
+        assert!(!document.is_dirty());
+        // A link that moves with the swap leaves the text where it was.
+        point_to(&link, "b");
+        write(&mut document, "more ");
+        let moved = link.clone();
+        there.remote.files().at_each_step(move |step| {
+            if step == Step::Confirm {
+                point_to(&moved, "a");
+            }
+            Ok(())
+        });
+        let report = there.save(&mut document);
+        let uncertain = SaveOutcome::CommittedDurabilityUncertain;
+        assert_eq!(report.outcome, uncertain);
+        assert!(document.is_dirty());
+        assert_eq!(there.read("b/new"), b"more new text");
+    }
+
+    /// Somebody gives the file another name while the new text is on its way.
+    /// That name would keep the old text.
+    #[test]
+    fn another_name_that_is_made_during_the_save_refuses_it() {
+        // The second server allows no commands.
+        for options in ["Subsystem sftp internal-sftp\n", FILE_TRANSFER_ONLY] {
+            let Some(there) = There::with(options) else {
+                return;
+            };
+            for at in [Step::Write, Step::SameAgain] {
+                let path = there.remote.write("file", b"text");
+                let mut document = there.open("file");
+                write(&mut document, "new ");
+                let other = there.remote.path("other");
+                there.remote.files().at_each_step(move |step| {
+                    if step == at {
+                        fs::hard_link(&path, &other).unwrap();
+                    }
+                    Ok(())
+                });
+                assert_eq!(
+                    there.refused(&mut document),
+                    "Save As required: multiple hard links"
+                );
+                assert_eq!(there.read("file"), b"text");
+                assert_eq!(there.read("other"), b"text");
+                assert_eq!(there.remote.names(), ["file", "other"]);
+                fs::remove_file(there.remote.path("other")).unwrap();
+            }
+        }
     }
 
     /// Another program writes the file after the text was compared.

@@ -1371,6 +1371,30 @@ mod tests {
         }
     }
 
+    /// C21: the file of the warning is not at its path any more, and what is there has
+    /// the text of the overwrite. This one did not put it there.
+    #[test]
+    fn a_link_does_not_end_an_overwrite_that_was_cut_off() {
+        let Some(mut server) = Server::new() else {
+            return;
+        };
+        let (path, mut document) = warned(&server);
+        // A rename in the path does not change that.
+        document.retarget(&path, &path);
+        cut_at(&server, Step::Swap);
+        let uncertain = SaveOutcome::CommittedDurabilityUncertain;
+        assert_eq!(overwrite(&server, &mut document).outcome, uncertain);
+        fs::rename(&path, path.with_file_name("theirs")).unwrap();
+        server.remote.write("other", b"new text\n");
+        symlink("other", &path).unwrap();
+        server.remote.connect_again();
+        let report = server.save_as(&mut document, SaveTarget::Overwrite(1), true);
+        assert_eq!(found(report).found, Found::Elsewhere);
+        assert!(document.is_dirty() && document.is_marked());
+        assert_eq!(server.read("theirs"), b"theirs\n");
+        assert_eq!(server.read("other"), b"new text\n");
+    }
+
     /// C21: an overwrite loses nothing that a save would not lose.
     #[test]
     fn an_overwrite_refuses_what_a_save_refuses() {

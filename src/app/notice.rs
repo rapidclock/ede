@@ -31,6 +31,7 @@ pub(super) fn is_deliberate(input: &Input) -> bool {
                 | MouseEventKind::Moved
         ),
         Input::Command(_) | Input::Text(_) | Input::PasteStarted(_) | Input::Secret(_) => true,
+        Input::ForQuestion(_, input) => is_deliberate(input),
         Input::Paste(_)
         | Input::PasteRejected(_)
         | Input::Notice(_)

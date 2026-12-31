@@ -44,11 +44,20 @@ const NAME: &str = "Recovered edits";
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Recovered {
     pub(crate) edits: Vec<RecoveredEdits>,
-    /// The folders of Instances whose list was damaged. What could be read of it
-    /// is among the edits. Nobody looks at the rest again.
-    pub(crate) damaged: Vec<PathBuf>,
+    /// The Instances whose list was damaged. What could be read of it is among the
+    /// edits. Nobody looks at the rest again.
+    pub(crate) damaged: Vec<Damaged>,
     /// Why there are edits that could not be taken over. ede tries it again.
     pub(crate) failure: Option<String>,
+}
+
+/// What an Instance has left whose list was damaged.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Damaged {
+    /// The folder of the Instance.
+    pub(crate) folder: PathBuf,
+    /// The edits of a tab are only there. Nobody may remove the folder.
+    pub(crate) is_needed: bool,
 }
 
 /// Edits that are on the row of a tab now.
@@ -169,7 +178,13 @@ pub(super) fn take_over(
                     if let Err(error) = ended.finish(options) {
                         rest.stuck = Some(error);
                     } else if ended.notes.is_damaged {
-                        news.recovered.damaged.push(ended.directory);
+                        let kept = image.records().tabs().filter_map(|tab| tab.kind.kept());
+                        news.recovered.damaged.push(Damaged {
+                            is_needed: kept
+                                .filter_map(Kept::left)
+                                .any(|left| left.instance == ended.instance),
+                            folder: ended.directory,
+                        });
                     } else {
                         finished.push(ended.instance);
                     }
@@ -1158,7 +1173,12 @@ mod tests {
         fs::write(&path, &bytes).unwrap();
         work.here().take_over().unwrap();
         let news = work.here().recovered().unwrap();
-        assert_eq!(news.damaged, std::slice::from_ref(&directory));
+        // The edits that could be read are in the same folder.
+        let damaged = Damaged {
+            folder: directory.clone(),
+            is_needed: true,
+        };
+        assert_eq!(news.damaged, [damaged]);
         assert_eq!(news.edits.len(), 1);
         assert_eq!(work.kept(), Some(file(1)));
         // Nobody looks at it again, whoever ends the edits.
@@ -1176,6 +1196,30 @@ mod tests {
         assert_eq!(work.folders(), ["ede-2", "ede-3"]);
         assert!(directory.join("backup.damaged").exists());
         assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    /// C15: nothing of the list can be read, so no tab needs what its Instance left.
+    #[test]
+    fn a_folder_that_no_tab_needs_can_go() {
+        let mut work = Work::new();
+        let ended = work.open();
+        back_up(&ended, work.edits(1));
+        let directory = ended.directory();
+        ended.kill();
+        let path = directory.join("backup");
+        let mut bytes = fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        // Another note comes after it, so it had been written.
+        bytes.extend(bytes[8..].to_vec());
+        fs::write(&path, &bytes).unwrap();
+        work.here().take_over().unwrap();
+        let news = work.here().recovered().unwrap();
+        assert_eq!((work.kept(), news.edits.len()), (None, 0));
+        let damaged = Damaged {
+            folder: directory,
+            is_needed: false,
+        };
+        assert_eq!(news.damaged, [damaged]);
     }
 
     /// Edits whose folder is not there were not needed any more.

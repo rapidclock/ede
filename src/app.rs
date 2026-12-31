@@ -2279,7 +2279,7 @@ impl AppState {
     /// Route one input to the owning modal, control, or text surface.
     pub fn input(&mut self, input: Input, layout: &LayoutSnapshot) -> Option<Intent> {
         self.click_interval = CLICK_INTERVAL;
-        let input = match input {
+        let input = match self.for_open_question(input)? {
             Input::MissedPress(press, at) => {
                 // It was not meant for what came up under the pointer since.
                 if self.target_changed.is_some_and(|changed| changed > at) {
@@ -2537,11 +2537,8 @@ impl AppState {
                 self.dirty = true;
                 None
             }
-            Input::Secret(_) => {
-                self.message("The question is closed; paste dropped");
-                self.dirty = true;
-                None
-            }
+            // Nothing that is for a question comes here, see `for_open_question`.
+            Input::Secret(_) | Input::ForQuestion(..) => None,
             Input::PasteRejected(message) => {
                 self.paste = None;
                 // A quick worker update must not erase rejection before it is drawn.
