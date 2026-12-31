@@ -1755,6 +1755,61 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
         assert!(!ssh.vault().remembers(&web1().owner), "it was refused");
     }
 
+    /// One login gets one answer from memory. Another question in it may come
+    /// from a server that only wants to have them all.
+    #[test]
+    fn a_login_gets_one_remembered_answer() {
+        let fixture = stand_in(&format!(
+            "if [ -e \"$0.both\" ]; then ask \"{PASSWORD}\"; ask '(rt@h) Password: '; greet; serve; exit; fi\n\
+             if [ -e \"$0.other\" ]; then ask '(rt@h) Password: '; greet; serve; exit; fi\n\
+             ask \"{PASSWORD}\"; greet; serve"
+        ));
+        let ssh = fixture.ssh();
+        let file = |name: &str| fixture.root().join(name);
+        assert!(log_in_with(&ssh, web1(), "one"));
+        fs::write(file("ssh.other"), "").unwrap();
+        assert!(log_in_with(&ssh, web1(), "other"));
+        assert!(!log_in_with(&ssh, web1(), ""), "both are remembered");
+        fs::remove_file(file("ssh.other")).unwrap();
+        assert!(!log_in_with(&ssh, web1(), ""), "both are remembered");
+
+        fs::write(file("ssh.both"), "").unwrap();
+        let connection = ssh.connect(web1()).unwrap();
+        let question = asked(&connection);
+        assert_eq!(question.text, "(rt@h) Password: ");
+        type_in(question, "other", true);
+        assert!(!logged_in(&connection));
+    }
+
+    /// What is remembered is for a server that `ssh` recognizes. The options can
+    /// change after that.
+    #[test]
+    fn an_unchecked_server_gets_no_remembered_password() {
+        let fixture = stand_in(&format!(
+            "[ ! -e \"$0.line\" ] || own \"$(cat \"$0.line\")\"\nask \"{PASSWORD}\"; greet; serve"
+        ));
+        let ssh = fixture.ssh();
+        assert!(log_in_with(&ssh, web1(), "right"));
+        let script = fs::read_to_string(fixture.root().join("ssh")).unwrap();
+        let blind = script.replace("userknownhostsfile /k", "userknownhostsfile /dev/null");
+        let line = "debug1: Forcing accepting of host key for loopback/localhost.";
+        for has_no_file in [true, false] {
+            if has_no_file {
+                fixture.program("ssh", &blind);
+            } else {
+                fixture.program("ssh", &script);
+                fs::write(fixture.root().join("ssh.line"), line).unwrap();
+            }
+            let connection = ssh.connect(web1()).unwrap();
+            let question = asked(&connection);
+            assert_eq!(question.remember, Remember::UnknownServer);
+            type_in(question, "right", true);
+            assert!(!logged_in(&connection));
+        }
+        fs::remove_file(fixture.root().join("ssh.line")).unwrap();
+        assert!(!log_in_with(&ssh, web1(), ""), "it is still remembered");
+    }
+
     /// A server whose key `ssh` did not know before gets no remembered
     /// password, also when the messages of `ssh` are read late.
     #[test]

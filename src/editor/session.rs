@@ -2651,13 +2651,25 @@ impl Coordinator {
                     if saving.intent.destination.is_none()
                         && matches!(report.error, Some(Error::SaveConflict)) =>
                 {
-                    (
-                        SaveResult::Conflict(conflict(&report)),
-                        format!(
-                            "{name} changed on {}. Your edits are still in this Tab.",
-                            server.as_deref().unwrap_or("disk")
+                    // On this computer it takes no time to say which of the two.
+                    let path = current.and_then(|info| info.path.as_ref());
+                    let is_gone = |path: &PathBuf| {
+                        let found = path.symlink_metadata();
+                        found.is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+                    };
+                    let text = match server.as_deref() {
+                        Some(server) => {
+                            format!("{name} changed on {server}. Your edits are still in this Tab.")
+                        }
+                        None if path.is_some_and(is_gone) => format!(
+                            "{name} is gone from the disk. Your edits are still in this Tab. \
+                             Save As writes them to a file."
                         ),
-                    )
+                        None => {
+                            format!("{name} changed on disk. Your edits are still in this Tab.")
+                        }
+                    };
+                    (SaveResult::Conflict(conflict(&report)), text)
                 }
                 SaveOutcome::NotCommitted => (
                     SaveResult::Failed,

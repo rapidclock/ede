@@ -4,11 +4,11 @@
 //! for a host. Neither connects. Both are given a time limit, because the
 //! user's ssh config can start programs (`Match exec`) and look up names.
 
-use super::{options::Origin, pipe::never_wait};
+use super::{options::Origin, pipe::never_wait, process::end_with};
 use nix::{
     poll::{PollFd, PollFlags, PollTimeout, poll},
     sys::signal::{Signal, killpg},
-    unistd::Pid,
+    unistd::{Pid, getpid},
 };
 use std::{
     io::{self, Read},
@@ -146,6 +146,12 @@ pub(super) fn run(
 ) -> io::Result<Ended> {
     // In a process group of its own, so that a `Match exec` program can be
     // ended with it, and so that Ctrl+C in ede's terminal does not reach it.
+    let ede = getpid();
+    // SAFETY: this can be called between `fork` and `exec`. It takes no memory
+    // and no lock.
+    unsafe {
+        command.pre_exec(move || end_with(ede));
+    }
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
