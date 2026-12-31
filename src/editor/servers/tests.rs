@@ -494,6 +494,11 @@ impl Window {
     /// them, each with the folder after it.
     fn rows(&mut self) -> Vec<String> {
         self.act(Action::ListSessions(None));
+        self.listed()
+    }
+
+    /// The same as of the last listing.
+    fn listed(&self) -> Vec<String> {
         let rows = self.inbox.try_iter().filter_map(|event| match event {
             Event::Sessions(rows, _) => Some(rows),
             _ => None,
@@ -619,6 +624,16 @@ fn a_folder_of_a_server_can_be_named_at_launch() {
         window.close_session(session);
         window.close();
     }
+
+    // The Sessions pane that was opened meanwhile lists the new one.
+    let mut window = setup.window();
+    window.launch(&[&site]);
+    window.act(Action::ListSessions(None));
+    window.settled();
+    assert_eq!(window.listed(), [format!("site @ web1 {}", site.display())]);
+    let session = window.session();
+    window.close_session(session);
+    window.close();
 
     // One that comes late does not disturb.
     let mut window = setup.window();

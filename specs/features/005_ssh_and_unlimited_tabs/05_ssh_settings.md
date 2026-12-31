@@ -89,7 +89,7 @@ Host *                          4. Global options, then ede's defaults
   quotes and once as a pattern; `\"` inside quotes is not understood by
   the oldest supported versions; `%` and `$` are refused because versions
   of `ssh` differ in whether they give them a meaning in `Include`). ede
-  then writes no file and says `ssh can not include PATH: its name holds a
+  then writes no file and says `ssh cannot include PATH: its name holds a
   character with a special meaning. ede needs a plain path to your ssh
   config.` Values in effect shows this in place of the values. Settings
   can still be saved; the options are then not checked

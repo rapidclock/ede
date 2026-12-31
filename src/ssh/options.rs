@@ -492,7 +492,7 @@ impl Text {
         // what `%` and `$` mean here.
         if bytes.iter().any(|byte| b"*?[\"\\%$\n\r\0".contains(byte)) {
             return Err(format!(
-                "ssh can not include {}: its name holds a character with a special meaning. \
+                "ssh cannot include {}: its name holds a character with a special meaning. \
                  ede needs a plain path to your ssh config.",
                 path.display()
             ));
@@ -1017,7 +1017,7 @@ Match final all
                 .generate(Some(Path::new(path)), None, Place::First)
                 .unwrap_err();
             assert!(
-                error.starts_with(&format!("ssh can not include {path}: its name holds")),
+                error.starts_with(&format!("ssh cannot include {path}: its name holds")),
                 "{error}"
             );
         }

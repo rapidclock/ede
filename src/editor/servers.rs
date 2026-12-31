@@ -767,8 +767,20 @@ impl Coordinator {
         Ok(changed)
     }
 
-    /// The server has said what was named at launch.
+    /// The server has said what was named at launch. The Sessions pane that the
+    /// user has opened meanwhile stays, and shows what became of the session.
     fn open_found(
+        &mut self,
+        look: Look,
+        found: Result<Vec<Result<Found, Error>>, Error>,
+    ) -> Result<(), Error> {
+        let shared = self.shared.as_ref();
+        let pane = shared.and_then(super::shared::Shared::listed_page);
+        self.open_what_was_found(look, found)?;
+        pane.map_or(Ok(()), |after| self.list_sessions(after))
+    }
+
+    fn open_what_was_found(
         &mut self,
         look: Look,
         found: Result<Vec<Result<Found, Error>>, Error>,

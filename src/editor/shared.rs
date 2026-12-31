@@ -329,6 +329,11 @@ impl Shared {
         &self.profile
     }
 
+    /// The page of sessions that the open Sessions pane shows.
+    pub(super) fn listed_page(&self) -> Option<Option<crate::recovery::catalog::registry::Cursor>> {
+        self.sessions_page
+    }
+
     pub(super) fn new(options: Options) -> io::Result<Self> {
         let checkpoint_interval = options.interval;
         let root = options.root.clone();
@@ -461,7 +466,7 @@ impl Coordinator {
 
     /// List the sessions again if the pane with them is open.
     pub(super) fn list_sessions_again(&mut self) -> Result<(), Error> {
-        let page = self.shared.as_ref().and_then(|shared| shared.sessions_page);
+        let page = self.shared.as_ref().and_then(Shared::listed_page);
         page.map_or(Ok(()), |after| self.list_sessions(after))
     }
 

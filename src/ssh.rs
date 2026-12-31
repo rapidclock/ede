@@ -932,7 +932,7 @@ pub(crate) mod tests {
                 Answer::Unavailable(reason) if !works => assert_eq!(
                     reason,
                     format!(
-                        "ssh can not include {}: its name holds a character with a special \
+                        "ssh cannot include {}: its name holds a character with a special \
                          meaning. ede needs a plain path to your ssh config.",
                         fixture.home.join(".ssh/config").display()
                     )

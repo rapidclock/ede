@@ -113,7 +113,7 @@ impl From<Refused> for Error {
         let text = String::from_utf8_lossy(&refused.text).replace('\n', " ");
         let text: String = outcome::clean(&text).chars().take(REASON).collect();
         Self::Refused(match (text.trim(), refused.code) {
-            ("", Refused::UNSUPPORTED) => "The server can not do that".into(),
+            ("", Refused::UNSUPPORTED) => "The server cannot do that".into(),
             ("", Refused::END) => "The file ended".into(),
             ("", code) => format!("Failure ({code})"),
             (text, _) => text.into(),
@@ -1876,7 +1876,7 @@ pub(crate) mod tests {
         assert_eq!(refused(2, "Saved"), "No such file");
         assert_eq!(refused(3, "Saved"), "Permission denied");
         assert_eq!(refused(4, ""), "Failure (4)");
-        assert_eq!(refused(8, ""), "The server can not do that");
+        assert_eq!(refused(8, ""), "The server cannot do that");
         assert_eq!(refused(4, "a\x1b[2J\nb\u{202e}\r"), "a[2J b");
         assert_eq!(refused(4, &"x".repeat(999)).len(), REASON);
     }
