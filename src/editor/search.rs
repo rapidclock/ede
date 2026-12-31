@@ -444,6 +444,8 @@ pub(super) struct State {
     /// Tabs whose files the last search found that ede cannot open. They are
     /// not loaded, so nothing else tells.
     unopenable: HashSet<TabId>,
+    /// Tabs in which every match that the last search found is this text already.
+    same: (String, HashSet<TabId>),
     /// When all results were compared with their tabs, and what the tabs that
     /// are awake were like ([`Coordinator::awake_state`]).
     checked: Option<(Instant, u64)>,
@@ -587,6 +589,8 @@ struct ScanResult {
     top: u64,
     left: u64,
     index: Receipt,
+    /// Whether the replacement changes one of the matches.
+    changes: bool,
 }
 
 /// What the matches of one tab, in their order, come to.
@@ -973,6 +977,7 @@ impl State {
             self.results.changes.clear();
             self.unread.clear();
             self.unopenable.clear();
+            self.same.1.clear();
             self.clear_folder();
             self.reveal = None;
             self.tab_message = None;
@@ -1256,6 +1261,7 @@ impl State {
                 self.results.live.clear();
                 self.unread.clear();
                 self.unopenable.clear();
+                self.same = (run.request.replacement.clone(), HashSet::new());
                 self.found_at_rest.clear();
             }
             if same_search && replacing {
@@ -2162,7 +2168,7 @@ impl State {
                             extent: scan.extent,
                             tally: scan.tally,
                             index: scan.index,
-                            changes: false,
+                            changes: scan.changes,
                         };
                         self.take_matches(owner, &mut run, tab, place, seen);
                         if owner.tab.screen.tab == Some(tab) {
@@ -2293,7 +2299,14 @@ impl State {
                     }
                     let document = prepared.before().document();
                     let expected = prepared.before().revision();
-                    let result = owner.admit_shared_edit(tab).and_then(|()| {
+                    // A tab whose text stays needs no room among those with
+                    // unsaved changes.
+                    let admitted = if prepared.changes_text() {
+                        owner.admit_shared_edit(tab)
+                    } else {
+                        Ok(())
+                    };
+                    let result = admitted.and_then(|()| {
                         owner.call_background(Request::FinishEdit { document, prepared })
                     });
                     let report = match result {
@@ -2597,6 +2610,7 @@ impl State {
                         top,
                         left,
                         index: (None, false),
+                        changes: false,
                     };
                     request
                         .query
@@ -2610,6 +2624,8 @@ impl State {
                                 ..ScanOptions::default()
                             },
                             |range| {
+                                result.changes = result.changes
+                                    || replacement_changes(&snapshot, &request, range, &cancel)?;
                                 let range = range.start().0..range.end().0;
                                 if change_start.is_some_and(|start| range.start < start) {
                                     before_change += 1;
@@ -2690,7 +2706,8 @@ impl State {
             let document = state.screen.document;
             let text = match state.rest {
                 super::session::Rest::Awake => {
-                    let counts = run.plan.as_ref().is_some_and(|plan| plan.count);
+                    let counts = run.plan.as_ref().is_some_and(|plan| plan.count)
+                        || self.unopenable.contains(&tab);
                     let (Some(document), true) = (document, counts && open < AWAKE_AT_ONCE) else {
                         break;
                     };
@@ -2770,11 +2787,12 @@ impl State {
             };
             let state = owner.state(tab);
             let editable = state.is_some_and(|state| run.is_editable(tab, state));
+            let is_left_out = self.unopenable.contains(&tab);
             let Some(plan) = &mut run.plan else {
                 return Err(Error::CorruptStorage);
             };
             if state.is_none_or(|state| state.rest == super::session::Rest::Awake) {
-                if plan.count && editable {
+                if (plan.count || is_left_out) && editable {
                     if owner.arrives(tab) {
                         self.run = Some(run);
                         return Ok(false);
@@ -2786,8 +2804,14 @@ impl State {
                         return Ok(true);
                     }
                 }
-                // It is at hand, and says for itself what there is to change.
-                plan.tabs.push(tab);
+                let has_failed = state.is_some_and(|state| state.open_failed);
+                if is_left_out && editable && !has_failed {
+                    // It is being edited, so its matches are not known.
+                    self.pass_left_out(tab);
+                } else {
+                    // It is at hand, and says for itself what there is to change.
+                    plan.tabs.push(tab);
+                }
                 run.next += 1;
                 continue;
             }
@@ -2810,7 +2834,7 @@ impl State {
                 run.load = Some(tab);
                 continue;
             }
-            if !plan.count {
+            if !plan.count && !is_left_out {
                 plan.tabs.push(tab);
                 run.next += 1;
                 continue;
@@ -2872,14 +2896,8 @@ impl State {
         if let Some(plan) = &mut run.plan
             && seen.tally.count != 0
         {
-            if self.unopenable.remove(&tab) {
-                // Nobody was told of its matches.
-                self.status.outcomes.push(Outcome {
-                    tab,
-                    count: 0,
-                    revision: None,
-                    message: "Skipped: changed since the search".into(),
-                });
+            if self.unopenable.contains(&tab) {
+                self.pass_left_out(tab);
                 return;
             }
             plan.tabs.push(tab);
@@ -2915,6 +2933,11 @@ impl State {
         place: usize,
         seen: Seen,
     ) {
+        if seen.changes {
+            self.same.1.remove(&tab);
+        } else {
+            self.same.1.insert(tab);
+        }
         let (index, failed) = seen.index;
         if self.query.as_ref() == Some(&run.request.query) && self.result_scope.is_some() {
             if let Some(index) = index {
@@ -2986,6 +3009,18 @@ impl State {
             count: 0,
             revision: None,
             message: format!("Skipped: {UNAVAILABLE}"),
+        });
+    }
+
+    /// Pass by a tab that [`Self::leave_out`] left out of the search. It has a text
+    /// by now, but nobody was told of the matches in that.
+    fn pass_left_out(&mut self, tab: TabId) {
+        self.unopenable.remove(&tab);
+        self.status.outcomes.push(Outcome {
+            tab,
+            count: 0,
+            revision: None,
+            message: "Skipped: changed since the search".into(),
         });
     }
 
@@ -3455,12 +3490,17 @@ impl State {
             return Ok(Ok(()));
         }
         if let Some(room) = owner.room_for_unsaved()? {
+            let (same, stay) = &self.same;
+            let stays = |tab: &TabId| *same == request.replacement && stay.contains(tab);
             let counted = self.status.outcomes.iter().filter(|outcome| {
                 outcome.count != 0
                     && owner.replaceable(outcome.tab)
                     && !owner.may_have_unsaved(outcome.tab)
+                    && !stays(&outcome.tab)
             });
-            let new = self.results.files.len() + counted.count();
+            let files = self.results.files.iter();
+            let files = files.filter(|file| file.changes(&request.replacement));
+            let new = files.count() + counted.count();
             if new > room {
                 return Ok(Err(too_many(new, room)));
             }
@@ -3472,7 +3512,7 @@ impl State {
         owner.add_files(files.iter().map(|file| file.path.clone()).collect());
         let tabs = owner.session_files();
         let expected = files.iter().map(|file| {
-            let tab = tabs.get(file.path.as_path()).copied();
+            let tab = tabs.get(file.path.as_os_str()).copied();
             (tab, file.label.clone(), file.count)
         });
         self.expect = expected.collect();

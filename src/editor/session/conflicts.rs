@@ -200,11 +200,16 @@ impl Coordinator {
         state.attention = false;
         state.watch = Watch::default();
         state.apply_info(info);
+        let is_resolved = matches!(reopen, Reopen::ResolvedConflict(..));
         state.screen.message = match reopen {
             Reopen::Comparison => "Saved version (read-only)",
             Reopen::ResolvedConflict(..) => "Copy saved; original reloaded",
         }
         .into();
+        if is_resolved {
+            // The edits are in the copy, and no longer in this tab.
+            self.note_saved(id);
+        }
         self.search.invalidate_documents();
         if self.tab.screen.tab == Some(id) {
             self.cache = Checkpoints::default();

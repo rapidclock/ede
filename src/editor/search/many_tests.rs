@@ -107,7 +107,7 @@ impl Many {
         let (mut worker, events) = window(root.path(), awake);
         worker.add_files(paths.clone());
         let open = worker.session_files();
-        let tabs: Vec<_> = paths.iter().map(|path| open[path.as_path()]).collect();
+        let tabs: Vec<_> = paths.iter().map(|path| open[path.as_os_str()]).collect();
         let mut many = Self {
             root,
             worker,
@@ -465,7 +465,7 @@ fn folder(open: usize, closed: usize) -> Many {
     let (mut worker, events) = window(root.path(), 12);
     worker.add_files(paths[..open].to_vec());
     let named = worker.session_files();
-    let tabs = paths[..open].iter().map(|path| named[path.as_path()]);
+    let tabs = paths[..open].iter().map(|path| named[path.as_os_str()]);
     Many {
         tabs: tabs.collect(),
         root,
@@ -478,20 +478,39 @@ fn folder(open: usize, closed: usize) -> Many {
 impl Many {
     /// Replace all in the tabs and the other files of the folder.
     fn replace_folder(&mut self) {
+        self.replace_folder_with("thread", |_| ());
+    }
+
+    /// The same with this replacement. `meanwhile` is what happens after the
+    /// count, before the user confirms it.
+    fn replace_folder_with(&mut self, replacement: &str, meanwhile: impl FnOnce(&mut Self)) {
+        self.search_folder(Operation::List, Some(1), replacement);
+        meanwhile(self);
+        self.search_folder(Operation::ReplaceAll, None, replacement);
+    }
+
+    fn search_folder(&mut self, operation: Operation, count: Option<u64>, replacement: &str) {
         let folder = Scope {
             root: self.root.path().join("files"),
             show_hidden: false,
             server: None,
         };
-        for (operation, count) in [(Operation::List, Some(1)), (Operation::ReplaceAll, None)] {
-            let request = SearchRequest {
-                folder: Some(folder.clone()),
-                count,
-                ..request(operation)
-            };
-            self.worker.action(Action::Search(request)).unwrap();
-            self.settle();
-        }
+        let mut request = SearchRequest {
+            folder: Some(folder),
+            count,
+            replacement: replacement.into(),
+            ..request(operation)
+        };
+        request.query.match_case = false;
+        self.worker.action(Action::Search(request)).unwrap();
+        self.settle();
+    }
+
+    /// What the last Replace All says about tab `n`.
+    fn replaced(&self, n: usize) -> Option<(u64, &str)> {
+        let mut outcomes = self.worker.search.status.replacement_outcomes.iter();
+        let outcome = outcomes.find(|outcome| outcome.tab == self.tabs[n]);
+        outcome.map(|outcome| (outcome.count, outcome.message.as_str()))
     }
 
     /// Leave room for only `left` more tabs with unsaved changes.
@@ -585,15 +604,8 @@ fn replace_all_names_the_tabs_whose_files_changed() {
     fs::write(unopenable, format!("{TEXT}\n")).unwrap();
     many.search(Operation::ReplaceAll);
 
-    let status = &many.worker.search.status;
-    let said = |n: usize| {
-        let mut outcomes = status.replacement_outcomes.iter();
-        let outcome = outcomes.find(|outcome| outcome.tab == many.tabs[n]);
-        outcome.map(|outcome| (outcome.count, outcome.message.as_str()))
-    };
-    assert_eq!(changed.map(|n| said(n).unwrap().0), [1, 0, 3]);
-    let skipped = (0, "Skipped: changed since the search");
-    assert_eq!(said(opens_now), Some(skipped));
+    assert_eq!(changed.map(|n| many.replaced(n).unwrap().0), [1, 0, 3]);
+    assert_eq!(many.replaced(opens_now), Some(LEFT_OUT));
     assert_eq!(
         many.worker.search.status.notices,
         [
@@ -610,6 +622,100 @@ fn replace_all_names_the_tabs_whose_files_changed() {
     many.search(Operation::ReplaceAll);
     assert_eq!(many.worker.search.status.notices, [""; 0]);
     assert!(many.modified(opens_now));
+}
+
+/// What a Replace All says about a tab that the search could not read.
+const LEFT_OUT: (u64, &str) = (0, "Skipped: changed since the search");
+
+/// The user confirms a number of matches. Those of a file that could not be
+/// opened for the search are not among them, so they stay, whether the file is
+/// read where it is by then, has to be loaded for that, or is open.
+#[test]
+fn replace_all_leaves_what_was_not_counted() {
+    let small = format!("{TEXT} at last\n");
+    let large = format!(
+        "{}{TEXT}\n",
+        "some text to fill it\n".repeat((17 << 20) / 21)
+    );
+    for text in [&small, &large] {
+        for (is_open, is_scarce) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut many = folder(2, 1);
+            let file = many.root.path().join("files/0001.txt");
+            fs::write(&file, format!("{TEXT}\0")).unwrap();
+            if is_scarce {
+                // Every tab is looked at first then.
+                many.fill_claims(2);
+            }
+            many.replace_folder_with("thread", |many| {
+                let (_, counts) = many.worker.search.status.counted.unwrap();
+                assert!(counts.complete);
+                assert_eq!((counts.tab_matches, counts.file_matches), (1, 1));
+                fs::write(&file, text).unwrap();
+                if is_open {
+                    many.worker.switch_tab(many.tabs[1]).unwrap();
+                    let tab = many.tabs[1];
+                    many.until("it was not loaded", |worker| !worker.loads_file(tab));
+                }
+            });
+            let case = format!("{} bytes, open: {is_open}, scarce: {is_scarce}", text.len());
+            let status = &many.worker.search.status;
+            assert_eq!(status.rows.error, None, "{case}");
+            assert_eq!((status.changed, status.processed), (2, 2), "{case}");
+            assert_eq!(many.replaced(1), Some(LEFT_OUT), "{case}");
+            assert!(many.modified(0) && !many.modified(1), "{case}");
+            assert!(many.contents(1) == **text, "{case}");
+        }
+    }
+}
+
+/// A match that is the replacement already stays as it is. It counts as one, and
+/// its tab needs no room among those with unsaved changes.
+#[test]
+fn replace_all_needs_room_only_for_what_changes() {
+    let write = |many: &Many, n: usize, text: &str| {
+        fs::write(many.root.path().join(format!("files/{n:04}.txt")), text).unwrap();
+    };
+    for is_awake in [false, true] {
+        let mut many = folder(3, 2);
+        write(&many, 1, "NEEDLE and needle\n");
+        for n in [0, 2, 3, 4] {
+            write(&many, n, "needle needle\n");
+        }
+        if is_awake {
+            for n in 0..3 {
+                many.worker.switch_tab(many.tabs[n]).unwrap();
+            }
+        }
+        many.fill_claims(1);
+        many.replace_folder_with(TEXT, |_| ());
+        let status = &many.worker.search.status;
+        assert_eq!(status.rows.error, None, "{}", status.message);
+        assert_eq!((status.changed, status.processed), (1, 10));
+        assert!(status.notices.is_empty(), "{:?}", status.notices);
+        assert_eq!(many.replaced(0), Some((2, UNCHANGED)));
+        assert_eq!(many.replaced(2), Some((2, UNCHANGED)));
+        assert!(!many.modified(0) && many.modified(1) && !many.modified(2));
+        assert_eq!(many.contents(1), "needle and needle\n");
+
+        // A file that is not open and has one other match needs room as well.
+        let mut many = folder(2, 2);
+        write(&many, 0, "NEEDLE\n");
+        write(&many, 1, "needle\n");
+        write(&many, 2, "needle NEEDLE\n");
+        write(&many, 3, "needle\n");
+        many.fill_claims(1);
+        let tabs = many.worker.tabs.len();
+        many.replace_folder_with(TEXT, |_| ());
+        assert_eq!(many.worker.search.status.message, too_many(2, 1));
+        assert_eq!(many.worker.tabs.len(), tabs);
+        // With another text each of them changes, also when that was not the one
+        // of the count.
+        many.replace_folder_with("thread", |_| ());
+        assert_eq!(many.worker.search.status.message, too_many(4, 1));
+        many.search_folder(Operation::List, Some(1), TEXT);
+        many.search_folder(Operation::ReplaceAll, None, "thread");
+        assert_eq!(many.worker.search.status.message, too_many(4, 1));
+    }
 }
 
 /// What the search found stays known when its rows are dropped, and over a

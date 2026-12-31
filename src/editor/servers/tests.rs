@@ -1924,6 +1924,27 @@ fn a_save_that_is_cut_off_goes_on() {
     window.close();
 }
 
+/// The files of the server as soon as it is connected again. The window has not looked
+/// yet then, so no save has begun.
+#[track_caller]
+fn files_again(connections: &Connections, hold: &Hold) -> Files {
+    let until = deadline();
+    loop {
+        if let Some(files) = hold.files() {
+            return files;
+        }
+        if let Some(Away::Reconnecting {
+            next: Some(next), ..
+        }) = connections.away(&web1())
+        {
+            connections.pass(next);
+        }
+        assert!(Instant::now() < until);
+        connections.poll();
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// The disk of a server can hang for one file. Then every try to save that file
 /// ends the connection. The other files are saved, and the tries have an end. A
 /// network that is gone again and again is no such reason.
@@ -1937,22 +1958,7 @@ fn a_save_without_an_answer_is_not_tried_for_ever() {
     let hold = connections.hold(&web1());
     // The save with this number, from 0, has no answer.
     let hangs = |at: usize, is_network: bool| {
-        // The window has not looked yet, so no save has begun.
-        let until = deadline();
-        let files = loop {
-            if let Some(files) = hold.files() {
-                break files;
-            }
-            if let Some(Away::Reconnecting {
-                next: Some(next), ..
-            }) = connections.away(&web1())
-            {
-                connections.pass(next);
-            }
-            assert!(Instant::now() < until);
-            connections.poll();
-            thread::sleep(Duration::from_millis(1));
-        };
+        let files = files_again(&connections, &hold);
         let (hung, saves) = (files.clone(), AtomicUsize::new(0));
         files.at_each_step(move |step| {
             if step == Step::Faithful && saves.fetch_add(1, Ordering::Relaxed) == at {
@@ -2025,6 +2031,78 @@ fn a_save_without_an_answer_is_not_tried_for_ever() {
     );
     assert_eq!(fs::read_to_string(&big).unwrap(), "mine one\n");
     assert_eq!(fs::read_to_string(&copy).unwrap(), "mine new one\n");
+    window.close();
+}
+
+/// A save that was cut off at its last step is tried until ede knows what became of
+/// it. When it is known that the text is not there, the tries have an end again.
+#[test]
+fn a_save_that_did_not_arrive_is_not_tried_for_ever() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    let copy = setup.remote.path("copy.txt");
+    let mut window = setup.window();
+    window.open(&[&notes]);
+    window.insert("mine ");
+    let id = window.tab("notes.txt");
+    let hold = window.connections.hold(&web1());
+    let connections = window.connections.clone();
+    // The connection ends at this step, or the server does not answer there.
+    let ends = |at: Step, is_network: bool| {
+        let files = files_again(&connections, &hold);
+        let end = files.clone();
+        files.at_each_step(move |step| {
+            match step == at {
+                true if is_network => end.cut(),
+                true => end.give_up(),
+                false => {}
+            }
+            Ok(())
+        });
+    };
+    let cut = |window: &mut Window| {
+        window.until("not cut", |window| {
+            window.away().is_some() && window.local.saving.is_none()
+        });
+    };
+    for (to, waits_at) in [(None, Step::Faithful), (Some(&copy), Step::Room)] {
+        let name = to.map_or("notes.txt", |_| "copy.txt");
+        ends(Step::Swap, true);
+        window.act(Action::Save(to.cloned()));
+        cut(&mut window);
+        assert!(window.local.tab.uncertain.is_some());
+        // Nobody could look yet, and that has no end.
+        for _ in 0..3 {
+            ends(Step::Arrived, false);
+            cut(&mut window);
+            assert!(window.local.tab.uncertain.is_some());
+        }
+        // It is not there, and what holds it up now is the network.
+        for _ in 0..3 {
+            ends(waits_at, true);
+            cut(&mut window);
+            assert!(window.local.tab.uncertain.is_none());
+            window.local.poll_background();
+            assert_eq!(window.message(), format!("Save of {name} waits for web1"));
+        }
+        assert_eq!(window.results(), []);
+        ends(waits_at, false);
+        cut(&mut window);
+        assert_eq!(window.results(), [(id, SaveResult::Failed)]);
+        assert_eq!(
+            window.message(),
+            "Save failed: web1 stopped answering twice. Your edits are still in this Tab."
+        );
+        window.come_back(&setup);
+        assert!(window.local.saves.is_empty());
+        assert!(window.local.tab.screen.modified);
+        assert_eq!(fs::read_to_string(&notes).unwrap(), "one\n");
+        assert!(!copy.exists());
+        window.connections.pass(Duration::from_secs(60));
+        window.local.poll_background();
+    }
+    window.save(None);
+    assert_eq!(fs::read_to_string(&notes).unwrap(), "mine one\n");
     window.close();
 }
 

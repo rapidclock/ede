@@ -1348,6 +1348,70 @@ fn edits_saved_as_another_file_stay_away() {
     }
 }
 
+/// Edits that were saved as a copy are over once the tab has the text of its file, also
+/// when a crash comes before the next comparison. Those that are still in the tab stay.
+#[test]
+fn edits_saved_as_a_copy_end_with_the_reload() {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum After {
+        Reloaded,
+        NotReloaded,
+        Typed,
+    }
+    for after in [After::Reloaded, After::NotReloaded, After::Typed] {
+        let place = Place::new();
+        place.write("a.txt", "file\n");
+        let startup = Startup {
+            paths: vec!["a.txt".into()],
+            ..Startup::default()
+        };
+        // Nothing is compared but when the test asks for it.
+        let mut window = place.start_at(Duration::from_secs(3_600), startup);
+        window.edit("a.txt", "my ");
+        window.back_up();
+        place.write("a.txt", "theirs\n");
+        let SaveResult::Conflict(conflict) = window.save() else {
+            panic!("{}", window.message());
+        };
+        if after == After::NotReloaded {
+            fs::remove_file(place.path("a.txt")).unwrap();
+            window.may_fail = true;
+        }
+        window.act(Action::SaveConflictCopy(conflict, place.path("b.txt")));
+        if after == After::Typed {
+            window.act(Action::Insert("more ".into()));
+        }
+        let id = window.tab("a.txt");
+        window.until("no copy", |window| {
+            let local = &window.local;
+            let state = local.state(id).unwrap();
+            let is_idle = local.saving.is_none() && local.opening.is_none();
+            is_idle && state.reopen.is_none() && place.path("b.txt").exists()
+        });
+        let message = &window.local.state(id).unwrap().screen.message;
+        let is_reloaded = message == "Copy saved; original reloaded";
+        assert_eq!(is_reloaded, after == After::Reloaded, "{message}");
+        if after == After::Typed {
+            window.back_up();
+        }
+        window.until("no note", |window| window.local.backups.is_settled());
+        let session = window.local.session_scope().unwrap();
+        window.kill();
+        assert_eq!(place.read("b.txt"), "my file\n");
+        let expected = match after {
+            After::Reloaded => saved("theirs\n"),
+            After::NotReloaded => unsaved("my file\n"),
+            After::Typed => unsaved("my more file\n"),
+        };
+        // `ede a.txt` would open a changed file in another session.
+        let mut window = place.start(&[]);
+        window.act(Action::SelectSession(session));
+        let there = (window.text("a.txt"), window.is_modified("a.txt"));
+        assert_eq!(there, expected, "{after:?}");
+        window.kill();
+    }
+}
+
 /// C6: a save goes on although its backup fails.
 #[test]
 fn a_save_does_not_depend_on_its_backup() {

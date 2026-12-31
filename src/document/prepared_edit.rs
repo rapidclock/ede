@@ -170,6 +170,10 @@ impl PreparedEdit {
     pub fn before(&self) -> &Snapshot {
         &self.data.as_ref().expect("live candidate").before
     }
+    /// Whether the edit changes the text.
+    pub(crate) fn changes_text(&self) -> bool {
+        self.data.as_ref().expect("live candidate").changed
+    }
     /// Have the report of this edit bring the text from before it, instead of
     /// removing that once the edit is made.
     pub fn keep_before(&mut self) {

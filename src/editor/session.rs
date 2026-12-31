@@ -332,8 +332,8 @@ pub(super) struct SaveIntent {
     /// The text to save to a server, from when the save was asked for. The
     /// document keeps it, as the server can be away for long.
     kept: Option<document::Revision>,
-    /// An earlier try had no answer to its last step, so that the server can
-    /// have the text already.
+    /// The last try had no answer to its last step, or could not look what became of
+    /// that, so that the server can have the text already.
     was_cut: bool,
     /// How often its server stopped answering while it ran.
     unanswered: u32,
@@ -534,13 +534,12 @@ impl Coordinator {
         let wanted: HashSet<OsString> = paths.iter().map(name).collect();
         // The session can be one that had other tabs before. Those of named files are
         // loaded when the user looks at them, like the new ones.
-        let had = self.session_files().into_keys();
-        let had: HashSet<&OsStr> = had.map(Path::as_os_str).collect();
-        let is_new = |path: &PathBuf| !had.contains(&*name(path));
+        let had = self.session_files();
+        let is_new = |path: &PathBuf| !had.contains_key(&*name(path));
         let new = paths.into_iter().filter(is_new).collect();
         self.add_files(new);
         let files = self.session_files().into_iter();
-        let others = files.filter(|(path, _)| !wanted.contains(path.as_os_str()));
+        let others = files.filter(|(path, _)| !wanted.contains(*path));
         let others: HashSet<TabId> = others.map(|(_, id)| id).collect();
         for tab in self.tabs.iter_mut() {
             // Nobody has asked what became of the other files of the session. Input and
@@ -576,8 +575,7 @@ impl Coordinator {
     /// Show the file of this computer in the session on screen, if it opens.
     fn show_file(&mut self, path: &Path) -> Result<(), Error> {
         let path = absolute(&self.launch_directory, path);
-        let mut files = self.session_files().into_iter();
-        let Some((_, id)) = files.find(|(open, _)| same_path(open, &path)) else {
+        let Some(id) = self.session_files().get(path.as_os_str()).copied() else {
             return Ok(());
         };
         match self.state(id) {
@@ -1050,11 +1048,12 @@ impl Coordinator {
         state.screen.path.as_deref().filter(|_| opens)
     }
 
-    /// The files that this session has open, each with its tab.
-    pub(super) fn session_files(&self) -> HashMap<&Path, TabId> {
+    /// The files that this session has open, each with its tab. Two spellings of a path
+    /// are two files here ([`same_path`]), which they would not be as a [`Path`].
+    pub(super) fn session_files(&self) -> HashMap<&OsStr, TabId> {
         let scope = self.session_scope();
         let tabs = self.tabs.iter().filter(|tab| tab.scope == scope);
-        tabs.filter_map(|tab| Some((self.file_of(tab)?, tab.id)))
+        tabs.filter_map(|tab| Some((self.file_of(tab)?.as_os_str(), tab.id)))
             .collect()
     }
 
@@ -1063,9 +1062,8 @@ impl Coordinator {
     pub(super) fn add_files(&mut self, paths: Vec<PathBuf>) {
         let (scope, server) = (self.session_scope(), self.session_server());
         let open = self.session_files().into_iter();
-        let mut open: HashMap<OsString, TabId> = open
-            .map(|(path, id)| (path.as_os_str().to_owned(), id))
-            .collect();
+        let mut open: HashMap<OsString, TabId> =
+            open.map(|(path, id)| (path.to_owned(), id)).collect();
         let mut added = Vec::new();
         for path in paths {
             let path = absolute(&self.launch_directory, &path);
@@ -2540,8 +2538,14 @@ impl Coordinator {
                 let _ = self.release_finished_save(id, reservation);
             }
         }
-        intent.was_cut |= is_unknown;
+        // A save that comes further than its first look has seen that the text of the
+        // try before is not there.
+        let is_settled = intent.was_cut && !is_unknown;
+        intent.was_cut = is_unknown;
         intent.told.clear();
+        if is_settled && let Some(state) = self.state_mut(id) {
+            state.uncertain = None;
+        }
         if intent.overwrites.is_some() && !intent.was_cut {
             self.refresh_tab(id, completion.document)?;
             self.did_not_overwrite(&intent)?;
@@ -2557,7 +2561,7 @@ impl Coordinator {
             && intent.destination.is_none()
             && self.saves.iter().any(is_newer);
         intent.unanswered += u32::from(is_silent);
-        let is_over = intent.unanswered >= UNANSWERED && !intent.was_cut;
+        let is_over = is_silent && intent.unanswered >= UNANSWERED && !intent.was_cut;
         let server = intent.server.clone().filter(|_| is_over && !is_replaced);
         if !is_replaced && !is_over {
             // Never behind a later save of the same tab.
@@ -3484,6 +3488,10 @@ mod tests {
         assert_eq!(worker.tab.screen.tab, Some(first));
         worker.add_named(Path::new("./file"), true).unwrap();
         assert_ne!(worker.tab.screen.tab, Some(first));
+        let second = worker.tab.screen.tab.unwrap();
+        let files = worker.session_files();
+        let tab = |name: &str| files.get(temp.path().join(name).as_os_str()).copied();
+        assert_eq!((tab("file"), tab("./file")), (Some(first), Some(second)));
         for n in 2..400 {
             worker
                 .add_named(Path::new(&format!("file-{n}")), false)
@@ -3494,6 +3502,27 @@ mod tests {
         worker.add_new().unwrap();
         assert_eq!(worker.tabs.len(), 401);
         assert!(worker.tab.screen.document.is_some());
+    }
+
+    /// A start with two spellings of a path shows the first one, which the user has
+    /// named first.
+    #[test]
+    fn a_start_tells_spellings_of_a_path_apart() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("file"), "text").unwrap();
+        let names = ["file", "./file"];
+        for order in [[0, 1], [1, 0]] {
+            let (mut worker, _, _) = gated(document::IoPoint::Publish);
+            let paths = order.map(|n| PathBuf::from(names[n]));
+            worker.start(temp.path().to_owned(), paths.to_vec());
+            assert_eq!(worker.tabs.len(), 2);
+            let shown = worker.tab.screen.path.as_deref();
+            let expected = temp.path().join(&paths[0]);
+            assert!(
+                shown.is_some_and(|shown| same_path(shown, &expected)),
+                "{shown:?}"
+            );
+        }
     }
 
     /// C9: a full undo history and the tab's own state fit its charge.
