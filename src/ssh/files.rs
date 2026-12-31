@@ -146,6 +146,10 @@ pub(crate) enum Step {
     Search(usize),
     /// Whether the file stayed the same meanwhile.
     LookAgain,
+    /// Rename and Delete: whether another name is one of the same entry, and
+    /// which of the two its folder lists.
+    OtherName,
+    Listed,
     /// Saving: whether a save that was cut off has put its text there.
     Arrived,
     /// Whether it is still the file that was opened.
