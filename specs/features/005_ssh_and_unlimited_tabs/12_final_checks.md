@@ -440,6 +440,12 @@ check of [stage 06](06_logging_in.md#acceptance-and-checks) unless a stage is na
   terminal tests. The limit is 30 minutes now.
 - `replace_all_opens_hundreds_of_files` gave up on a slow machine of GitHub during the look
   at all files that follows a Replace All. It now waits as long as that goes on.
+- On a machine of GitHub with a very slow disk, `piped_input_is_kept_in_the_profile` and
+  `quitting_while_following_leaves_no_working_directory` found the folder of an ede that
+  had ended. ede gives its last work 250 ms when it has read Stdin or followed a file, and
+  its next start removes what is left ([01](01_working_files.md), "Removal"). With 130 ms more
+  for each sync of a file, both failed here in the same way. They now allow for an end that
+  took so long, and check that the next start removes the folder.
 - For each correction there is a test that fails without it.
 
 ### Requirement trace
