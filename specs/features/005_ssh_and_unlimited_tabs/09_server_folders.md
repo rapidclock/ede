@@ -483,6 +483,19 @@ The list that a deletion reads from also waits for the disk every 8 MiB, as all
 that writes much does since
 [Replace All was corrected](../../defects/replace_all_memory.md).
 
+### From the final checks
+
+[Stage 12](12_final_checks.md) corrected these:
+
+- **Another spelling of a name.** On a server that takes two names for one entry
+  (capitals, or an accent as a character of its own), Rename and Delete know a Tab
+  that was opened under the other name, and a folder that was. The server says the
+  same about both names and lists only one of them. Names are asked about only when
+  they differ in capitals or in the form of their accents.
+- **The heading** keeps a part of the server's name when the panel is narrow:
+  `site… @ we…`.
+- **Counting for Delete** keeps at most 64 MiB of paths and is refused beyond that.
+
 ## Validation record
 
 Status: implemented on `stage/server_folders` at `0.5.0-dev.9`, based on

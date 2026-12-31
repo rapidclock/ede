@@ -642,6 +642,19 @@ A second look at these fixes found more:
   earlier failure. In a terminal of 40 by 8, long names of the file and of the
   server left no room for the question.
 
+### From the final checks
+
+[Stage 12](12_final_checks.md) corrected these:
+
+- **Close Session** of a Session that is not connected offers no **Save
+  Individually**, which could not go on there. The dialog says `Reconnect to web1 to
+  save them there.`
+- **Closing an untitled Tab** in such a Session shows the dialog for kept edits,
+  whose Save Copy to This Computer works without the server.
+- **Enter** reconnects also on the page of a Session without Tabs.
+- **`ede ssh://web1/folder`** with a Session that has that folder: an open Sessions
+  pane listed the Session that ede had made for the launch and then given up.
+
 ## Validation record
 
 Status: implemented on `stage/quit_and_reopen` at `0.5.0-dev.11`, based on

@@ -413,7 +413,7 @@ restored backup:
 | Has the text already, because a save was just done | `Your edits to a.txt are already saved` | The Tab has no unsaved changes. |
 | Has the text of a save that was under way, and the user had gone on typing | `Restored your unsaved edits to a.txt` | That text is the base. |
 | Has another text | `Restored your unsaved edits to a.txt. The file changed on disk meanwhile, so Save will not write over it.` | Save shows the conflict with **Keep Editing**, **Open Saved Version**, **Save As**. |
-| Is gone | `Restored your unsaved edits to a.txt. The file is gone, Save As writes it again.` | The same conflict, or Save As. |
+| Is gone | `Restored your unsaved edits to a.txt. The file is gone, Save As writes it again.` | Save says that the file is gone, with **Save As**. |
 | Can not be read, is no file any more, or is a link that leads elsewhere now | `Restored your unsaved edits to a.txt. The file could not be compared (REASON), so Save will not write over it.` | The same conflict, or Save As. |
 
 A start checks the named files before it loads them, and marks a Tab as failed when
@@ -724,6 +724,12 @@ From the tests on a Mac:
 - **After Save As or a rename in a path with a link**, a crash within five seconds and a
   change by another program, the reason that the Tab gives is `its link leads elsewhere`.
   ede can not tell that from a changed file there. Nothing is written over.
+
+### From the final checks
+
+[Stage 12](12_final_checks.md): what is typed into an untitled Tab while its Save As
+runs is backed up at once when the save ends, and the status row does not say that the
+scratch is retained while that save is still running.
 
 ## Validation record
 

@@ -351,7 +351,8 @@ the server. The old file stays whole until the new one is complete.
    [the SFTP client](#the-sftp-client). A profile has one such file for all
    servers. So a server that stops answering at step 8 can hold up the saves
    on other servers, in every Instance of the profile, for up to those 60
-   seconds.
+   seconds, and one that sends a large old text once more over a slow line for
+   up to the 10 minutes.
 8. **Swap.** `posix-rename@openssh.com` of the new file onto the old path.
    This is the one step that changes the user's file.
 9. **Confirm.** `LSTAT` the path: a regular file of the size written, with
@@ -464,6 +465,7 @@ locally, ede refuses and offers Save As:
 | More than one hard link | Below | `Save As required: multiple hard links` |
 | Set-user-ID, set-group-ID or sticky bit | The permissions from `LSTAT` | `Save As required: special permissions or flags` |
 | An ACL | Below | `Save As required: extended attributes, ACLs or filesystem flags` (the text of a local save) |
+| A file flag of macOS, such as `hidden` | Below | `Save As required: special permissions or flags` |
 | The check gave no usable answer | Below | `Save As required: unable to check hard links and ACLs on web1` |
 
 This is the list of the approved rules: ACLs, several hard links, special
@@ -483,10 +485,15 @@ The check runs before every save over an existing file.
   and not a login that allows only file transfer. A login whose commands
   give no usable answer (stage 06) is treated like one that allows only
   file transfer. The
-  Connection asks `uname -s` once. The command is `LC_ALL=C ls -lnd --
-  PATH`, and `LC_ALL=C ls -lndeq -- PATH` when the answer was `Darwin`.
-  There `-q` keeps a line break in the name from looking like another
-  line of output.
+  Connection asks `uname -s` once. The command is `[ -e PATH ] || exit 44`
+  and then `LC_ALL=C LS_BLOCK_SIZE=1 BLOCK_SIZE=1 ls -lnd -- PATH`, with
+  `-lndeqO` when the answer was `Darwin`. There `-q` keeps a line break in
+  the name from looking like another line of output, and `-O` shows the
+  file flags. What `ls` says counts only when it is about the file that
+  SFTP sees: nothing at the path (status 44), another owner or group, or
+  another size mean that the commands of this server see other folders, and
+  the login is treated like one that allows only file transfer. An ACL is
+  refused also when only the size differs.
   The path is written into the script inside single quotes by one
   function, which turns each single quote of the path into `'\''`;
   nothing else of a path can end the quotes. The function is `quoted`
@@ -611,7 +618,7 @@ The check runs before every save over an existing file.
   60 seconds, the Connection is ended and counts as dropped (stage 08). With
   a drop time above 60 seconds the limit is the time after which `ssh` itself
   ends a silent connection, `ServerAliveInterval` times one more than
-  `ServerAliveCountMax`.
+  `ServerAliveCountMax`, and 2 seconds.
   Answers to other requests do not count: a server must not be able to hold
   up a save by answering something else. A file transfer program that hangs
   while the connection itself still answers is not noticed by `ssh`.
@@ -849,7 +856,8 @@ Two other rules are built as approved:
   so, but not what follows. A server that stops answering at step 8
   holds up the last steps of saves to other servers, in other Instances
   with the same profile, for at most 60 seconds, or for the 10 minutes
-  of steps 7 to 9 while the server's disk finishes a write (stage 12). It
+  of steps 7 to 9 while the text of a large file is read once more over a slow
+  line (stage 12). It
   never holds up a save on this computer. Known and left as it is. Why: a lock for each
   server would need to know when two names lead to the same computer.
 - **Save As of an HTTP(S) Tab** in a server's Session says `Saved
@@ -989,6 +997,30 @@ Known, and left:
 - **Mutations.** Two were added: the hosts of the ssh config never
   taken in, and a press on `[Change]` lost when a list arrives.
 
+### From the final checks
+
+[Stage 12](12_final_checks.md) corrected these:
+
+- **`fsync` has ten times the limit of another request,** 10 minutes at first.
+  The disk of a server can take more than 60 seconds for a large file. The first
+  text ended the Connection then, and the save began again, for ever.
+- **A save that a silent server cuts off twice is given up** with `Save failed:
+  web1 stopped answering twice. Your edits are still in this Tab.` The saves of
+  other Tabs go first after the first time. A drop of the network does not count.
+  A save that was cut off at the swap is not given up, because only the server
+  can say which text the file has.
+- **A server whose commands see other folders than its file transfer,** as some
+  storage devices have it. Every save over a file was refused there.
+- **File flags of a Mac server** were lost without a word.
+- **The Tab of a file knows it under another spelling.** On a Mac, `README.md`
+  and `readme.MD` are one file. See [stage 09](09_server_folders.md#from-the-final-checks).
+- **An address typed as the Path** of a server's file list opens that address.
+- **A path of the server has fewer than 4,096 bytes and a name at most 1,024.**
+  There was no bound.
+- **When another Tab is shown,** the look at the server's file and the reading of
+  its new text end, so that a server that does not answer does not hold up those
+  of others.
+
 ## Validation record
 
 Status: implemented on `stage/server_files` at `0.5.0-dev.7`, based on
@@ -1039,7 +1071,7 @@ none. The server of a test is this computer.
 | C18 | dialogs: `open_remote_lists_the_servers` (100, 60 and 40 columns), `open_remote_without_servers_asks_for_an_address`, `open_remote_takes_an_address`, `open_remote_with_http_turned_off`, `a_path_on_a_server`, `change_goes_back_to_the_servers`, `a_login_for_the_dialog`, `a_list_that_is_slow` (`Reading…`), `a_folder_that_is_not_there_any_more`, `a_folder_with_very_many_files`, `save_as_on_a_server`, `a_copy_on_this_computer`, `open_in_a_session_on_a_server`, `the_files_of_a_server_in_a_small_window`, `a_folder_of_a_server_in_pages`, `save_copy_in_the_menu`. Open's padding and the background of an error: `picker_layout_has_message_row_rule_and_right_aligned_buttons`, `picker_messages_style_errors_and_notes` ([`src/ui.rs`](../../../src/ui.rs)). **Without a test:** that the background of an error of several rows ends with its text. |
 | C19 | terminal: `ssh_server_file_is_opened_from_the_menu_and_saved`, `ssh_addresses_open_at_launch`. |
 | Until a later stage | editor: `a_session_that_comes_back_waits_for_the_user`, `a_save_connects_again`. dialogs: `a_tab_that_is_not_connected`, `a_server_whose_key_changed`. |
-| The lock | document: `two_instances_do_not_save_over_each_other`, `a_server_that_waits_holds_up_nothing_else`. editor: `a_save_here_does_not_wait_for_a_server`. **Without a test:** two servers in one profile, where a server that stops answering at step 8 holds up the last steps of a save to the other for at most 60 seconds, or 10 minutes with a slow disk (known and left, see the notes). In the test each server has a profile, and so a lock file, of its own. |
+| The lock | document: `two_instances_do_not_save_over_each_other`, `a_server_that_waits_holds_up_nothing_else`. editor: `a_save_here_does_not_wait_for_a_server`. **Without a test:** two servers in one profile, where a server that stops answering at step 8 holds up the last steps of a save to the other for at most 60 seconds, or 10 minutes with a slow line (known and left, see the notes). In the test each server has a profile, and so a lock file, of its own. |
 | Speed | document: `how_long_files_take`, ignored in ordinary runs. |
 | Regression | The tests of Open Remote File of 0.4.0 run under the new name in [`tests/terminal.rs`](../../../tests/terminal.rs) and `src/app.rs`. |
 

@@ -1071,8 +1071,9 @@ Save checks the previously acknowledged destination for external changes. If the
 file changed on disk, Save stops with `NAME changed on disk. Your edits are
 still in this Tab.` **Keep Editing** returns to the tab. **Open Saved Version**
 opens the disk version in a separate read-only tab for comparison. **Save As**
-writes your edits to a new file. Editing can continue during saving; a save of
-older content leaves newer edits unsaved.
+writes your edits to a new file. When the file is gone, Save stops as well and
+offers only **Save As**. Editing can continue during saving; a save of older
+content leaves newer edits unsaved.
 Close protects every scratch, including empty ones, with Save / Discard / Cancel
 and Cancel selected initially. Quit automatically retains scratches and checks
 modified named tabs in tab order. Canceling a later prompt cancels Quit. When a session
@@ -1224,7 +1225,7 @@ ede compares the file with the one that you had edited:
 | --- | --- |
 | has not changed | You go on, and Save works as usual. |
 | already has your text | The tab has nothing to save any more. |
-| has changed, is gone or cannot be read | The status row says so. Save writes nothing over it, and offers **[Open Saved Version]** and **[Save As]**. For a file on a server see [below](#edits-kept-when-you-quit). |
+| has changed, is gone or cannot be read | The status row says so. Save writes nothing over it, and offers **[Save As]**, and **[Open Saved Version]** when there still is one. For a file on a server see [below](#edits-kept-when-you-quit). |
 
 **How long they are kept.** Until you save the tab, or save it under another name, or
 choose **[Discard]** when you close it or quit. A second crash changes nothing about that.

@@ -253,12 +253,17 @@ starts that program with the question as its one argument.
 **The helper.** `ede` started with both variables set and exactly one
 argument does nothing but this, before any other start-up work:
 
-1. Turns off crash dumps for itself.
-2. Connects to the socket and sends the token, the value of
+1. Connects to the socket and sends the token, the value of
    `SSH_ASKPASS_PROMPT` (empty, `confirm` or `none`) and the question.
+2. Waits for one byte, which ede sends once it knows who asks. Then it turns
+   off crash dumps for itself, which on Linux also closes it to other programs.
 3. Waits for the answer. An answer is printed to standard output with a
    line break and the helper exits with status 0. A refusal, a closed
    socket or any error exits with status 1 and prints nothing.
+
+Step 2 has this order since [stage 12](#from-the-final-checks): on a Linux
+system that shows users only their own programs (`hidepid`), ede can not look
+at a helper that has closed itself.
 
 Frames on the socket: `u32` length (big-endian, at most 16 KiB) then the
 bytes. Request: token, prompt kind (one byte: `0` empty, `1` confirm, `2`
@@ -1471,6 +1476,25 @@ last fixes at `c559fb5`.
   `ssh -G`.
 - **Mutations.** Two of the list are caught by a table test and not by
   the case that the first text named. Twelve were added.
+
+### From the final checks
+
+[Stage 12](12_final_checks.md) corrected these:
+
+- **`hidepid`.** ede asked no question on a system with it, and the login failed.
+- **Keys typed for something else.** A question takes no key in the first 0.3
+  seconds, and none until the user has paused for half a second. The status row
+  says `Not taken: typed as the question came up. Type it again.` Before, a letter
+  meant for the text became part of a password, and a blank pressed a button.
+  Escape and the mouse work at once.
+- **What is typed into a secret field** waits in the locked memory as well, on its
+  way from the terminal to the field.
+- **`ssh -G` and `ssh -V`** end with an ede that is killed, on Linux.
+- **What `ssh` leaves running stays.** At a normal end ede ends the `ssh` that it
+  started. A program that a `ProxyCommand` of the user has moved into the
+  background, or a shared connection for a jump host, is left as `ssh` leaves it.
+- **A changed key is told once at a launch.** The dialog came a second time as the
+  text of the failed open.
 
 ## Validation record
 

@@ -968,8 +968,12 @@ fn the_file_is_compared_before_a_save() {
                 assert_eq!(place.read("a.txt"), "my one\n", "{what}");
             }
             _ => {
+                // There is no saved version to open when the file is gone.
                 assert!(
-                    matches!(result, SaveResult::Conflict(_)),
+                    match since {
+                        Gone => matches!(result, SaveResult::Failed),
+                        _ => matches!(result, SaveResult::Conflict(_)),
+                    },
                     "{what}: {result:?}"
                 );
                 assert!(window.is_modified("a.txt"), "{what}");

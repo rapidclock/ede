@@ -320,7 +320,7 @@ file, and a matching file behind a chain of four links.
 
 | Check | Criterion |
 | --- | --- |
-| C1 | **Same results as locally.** For a table of queries (ASCII and not, Match case on and off, Whole Word on and off, with Tab and line break, with a single quote, `$(reboot)` and a backslash), the results in the server's folder Session equal, entry for entry and in order, the results of the same tree in a local folder Session, with one stated exception: the file behind the chain of four links is found on the server with commands and not locally. Run against the server with commands and the one without (which walks as the local search does and gives the local result exactly). |
+| C1 | **Same results as locally.** For a table of queries (ASCII and not, Match case on and off, Whole Word on and off, with Tab and line break, with a single quote, `$(reboot)` and a backslash), the results in the server's folder Session equal, entry for entry and in order, the results of the same tree in a local folder Session, with one stated exception: the file behind the chain of four links is found on the server and not locally. Run against the server with commands and the one without. |
 | C2 | **Only candidates are read.** With commands, a search in a tree of 3,000 files of which 4 match sends read requests for at most the candidate files (counted by the fault hook); without commands every file that is not left out is read. |
 | C3 | **Folding.** With Match case off, `ks` finds a file that holds only `ſ` and the Kelvin sign forms; a unit test derives, from ede's matcher, every character outside ASCII that matches an ASCII letter and fails when the list in the code differs. A query with `é` and Match case off is not given to `grep` and still finds `É`. |
 | C4 | **Left out.** `.git`, hidden entries (per the option), the large file, the binary file and the non-UTF-8 file give no result in either mode. The file behind the link `vendor` gives no result in either mode, as locally: it lies in a `.git` folder. The file behind the link `conf` is found in both modes, as locally: hidden names are judged on the way from the opened folder. The Summary's skip counts for files ede read are right. |
@@ -412,6 +412,13 @@ something else. No approved rule and no decision of the user is changed.
 - **The number in the limit's notice** is the one that was reached. 8 MiB
   of names can come before 100,000 files.
 - **`GREP_OPTIONS`** of the account is not used. It could colour the names.
+
+- **From the [final checks](12_final_checks.md).** What a server names has a
+  bound in memory: 128 MiB for the names of a walk, which then ends with
+  `Stopped: too many or too long names in the folder`, 64 MiB for what `find`
+  picks, and the messages of a program count with its output. A save during a
+  search waits for its turn on a server that allows few commands at a time
+  (`MaxSessions`), and is no longer refused.
 
 ### Following
 
