@@ -80,7 +80,8 @@ jobs:
           ${{ fromJSON(needs.scope.outputs.full == 'true'
             && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    # On a slow Mac the tests alone need about 20 minutes, on others 12.
+    timeout-minutes: 30
     steps:
       - name: Check out repository
         uses: actions/checkout@v6

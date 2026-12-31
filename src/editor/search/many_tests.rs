@@ -186,22 +186,24 @@ impl Many {
 
     /// Run the editor until the search has ended. How long hundreds of files
     /// take depends on the machine, so this gives up only when no match is
-    /// processed within the time for a wait.
+    /// processed within the time for a wait. After a Replace All all files are looked
+    /// at once more, and then each of those counts.
     fn settle(&mut self) {
-        let mut done = (0, 0);
+        let mut done = (0, 0, 0);
         let mut deadline = crate::test_support::deadline();
         while self.worker.search.busy() || self.worker.search.scanning() {
             let status = &self.worker.search.status;
-            let now = (status.processed, status.changed);
+            let now = (status.processed, status.changed, status.outcomes.len());
             if now != done {
                 done = now;
                 deadline = crate::test_support::deadline();
             }
             assert!(
                 Instant::now() < deadline,
-                "the search did not go on after {} matches and {} changed tabs",
+                "the search did not go on after {} matches, {} changed tabs and {} others",
                 done.0,
                 done.1,
+                done.2,
             );
             self.poll();
             thread::yield_now();

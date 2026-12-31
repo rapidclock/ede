@@ -86,11 +86,12 @@ impl FaultInjector for Disk {
     fn check(&self, point: IoPoint) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
         state.done.push(point);
+        // Others who come by another point meanwhile do not change that.
         while state.holds == Some(point) && !state.is_dead {
             state.is_held = true;
             state = self.changed.wait(state).unwrap();
+            state.is_held = false;
         }
-        state.is_held = false;
         state.is_dead |= state.dies == Some(point);
         let is_over = state.passes == 0;
         if state.fails == Some(point) && !is_over {
@@ -205,6 +206,21 @@ impl Place {
             }
         }
         (lists, folders)
+    }
+}
+
+impl Coordinator {
+    /// End as with `kill -9`: all files stay as they are. `cut` ends what its threads
+    /// still do. They end as well: a process on a Mac can have a few thousand, and the
+    /// tests kill hundreds of windows.
+    pub(in crate::editor) fn kill(mut self, cut: impl FnOnce()) {
+        let shared = self.shared.as_mut().unwrap();
+        shared.kill();
+        cut();
+        shared.backup.rounds = None;
+        self.service.abandon();
+        drop((self.monitor.take(), self.server_monitor.take()));
+        std::mem::forget(self);
     }
 }
 
@@ -353,17 +369,12 @@ impl Window {
 
     /// End as with `kill -9`.
     fn kill(self) {
-        let shared = self.local.shared.as_ref().unwrap();
-        let end = |registry: &mut Registry| {
-            registry.seem_dead();
-            Ok(())
-        };
-        shared.profile().call(end).unwrap();
-        // What its threads still do comes to nothing.
-        self.profile.set(|state| state.is_dead = true);
-        self.files.set(|state| state.is_dead = true);
-        self.local.service.abandon();
-        std::mem::forget(self);
+        self.local.kill(|| {
+            // What its threads still do comes to nothing.
+            self.profile.set(|state| state.is_dead = true);
+            self.files.set(|state| state.is_dead = true);
+        });
+        std::mem::forget(self.inbox);
     }
 
     /// Have the editor do this as the interface asks for it, and wait for what it says
@@ -968,8 +979,12 @@ fn the_file_is_compared_before_a_save() {
                 assert_eq!(place.read("a.txt"), "my one\n", "{what}");
             }
             _ => {
+                // There is no saved version to open when the file is gone.
                 assert!(
-                    matches!(result, SaveResult::Conflict(_)),
+                    match since {
+                        Gone => matches!(result, SaveResult::Failed),
+                        _ => matches!(result, SaveResult::Conflict(_)),
+                    },
                     "{what}: {result:?}"
                 );
                 assert!(window.is_modified("a.txt"), "{what}");
@@ -1469,7 +1484,7 @@ fn a_tab_with_changes_keeps_its_own() {
     let mut second = first.beside(&place, "a.txt");
     second.edit("a.txt", "her ");
     first.kill();
-    let told = "Other unsaved edits to a.txt are kept with its tab. Closing it asks about them";
+    let told = "Other unsaved edits to a.txt are kept with its Tab. Closing it asks about them";
     second.until("not told", |window| window.notices == [told]);
     assert_eq!(second.text("a.txt"), "her file\n");
     second.back_up();

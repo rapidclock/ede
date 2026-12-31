@@ -544,6 +544,46 @@ fn typing_beside_a_save_is_backed_up() {
     assert_eq!(place.after_start("a.txt"), unsaved("my more file\n"));
 }
 
+/// The same in a tab without a file name while its Save As runs: the profile has the
+/// text at any time, and right after the save the backup of the new file has it.
+#[test]
+fn typing_beside_the_save_as_of_an_untitled_tab_is_backed_up() {
+    let untitled = |interval: Duration, point: IoPoint| {
+        let place = Place::new();
+        let mut window = place.start_at(interval, Startup::default());
+        window.act(Action::New);
+        window.settle();
+        window.act(Action::Insert("note ".into()));
+        window.files.hold(point);
+        window.inbox.try_iter().for_each(drop);
+        window.act(Action::Save(Some(place.path("b.txt"))));
+        window.until("no save", |window| window.files.is_held());
+        window.act(Action::Insert("more ".into()));
+        (place, window)
+    };
+    for point in [IoPoint::Publish, IoPoint::Verify] {
+        let (place, mut window) = untitled(INTERVAL, point);
+        let tab = window.local.tab.screen.tab.unwrap();
+        window.until("not stored", |window| window.local.is_stored(tab));
+        window.kill();
+        let mut window = place.start(&[]);
+        let label = window.labels().pop().unwrap();
+        assert_eq!(window.text(&label), "note more ", "{point:?}");
+        assert_eq!(place.path("b.txt").exists(), point == IoPoint::Verify);
+        window.kill();
+    }
+
+    let (place, mut window) = untitled(Duration::from_secs(3600), IoPoint::Verify);
+    window.files.release();
+    assert_eq!(window.saved(), SaveResult::Saved);
+    let tab = window.tab("b.txt");
+    window.until("no backup", |window| {
+        window.local.backup_of(tab).unwrap().is_some()
+    });
+    window.kill();
+    assert_eq!(place.after_start("b.txt"), unsaved("note more "));
+}
+
 /// C24: what became of the other files of a session is told when the user looks at them,
 /// also when a start names its folder.
 #[test]

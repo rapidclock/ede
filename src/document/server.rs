@@ -151,6 +151,7 @@ pub(super) fn observe(
     path: &Path,
     stop: files::Stop,
 ) -> Result<(PathBuf, Version), Error> {
+    files.step(Step::Watch)?;
     let resolved = files.resolve(path, stop)?;
     let version = regular(files.look(&resolved, stop)?)?;
     Ok((resolved, version))
@@ -526,6 +527,9 @@ impl ServerSave<'_> {
                     "extended attributes, ACLs or filesystem flags",
                 ));
             }
+            Loss::Flags => {
+                return Err(Error::SaveAsRequired("special permissions or flags"));
+            }
             Loss::Unknown => return Err(is_unclear()),
         }
         if !files.can_replace()? {
@@ -539,7 +543,7 @@ impl ServerSave<'_> {
         // Before the text is there, and before the permissions that make such a
         // list count.
         match files.inherited(new.path(), stop)? {
-            Loss::None => {}
+            Loss::None | Loss::Flags => {}
             Loss::Unknown => return Err(is_unclear()),
             Loss::Links | Loss::AccessList => {
                 return Err(Error::Server(format!(

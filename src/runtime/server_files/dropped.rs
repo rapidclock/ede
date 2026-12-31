@@ -441,10 +441,11 @@ fn a_silent_server_holds_up_no_key() {
     // A message says so too, but a key takes it away, and the last one can have
     // come after it.
     ede.sees("[Session 1 @ web1 (reconnecting)]");
-    // Other tests use the processor too, so a few may take longer.
+    // Other tests use the processor too, so a few may take longer, and none waits for
+    // as long as the server does. Alone it is 25 ms.
     waits.sort_unstable();
     let most = waits[waits.len() * 95 / 100];
-    assert!(most < Duration::from_millis(100), "{most:?}");
+    assert!(most < Duration::from_millis(300), "{most:?}");
     let line = "x".repeat(waits.len().min(60));
     ede.sees(&line);
     desk.remote.server.come_back();

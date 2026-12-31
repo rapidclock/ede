@@ -805,6 +805,57 @@ fn change_goes_back_to_the_servers() {
     ede.has_closed();
 }
 
+/// C18: a session on a server starts with the files there. An address that is
+/// typed as the Path is one, and not a file with a strange name.
+#[test]
+fn an_address_can_be_typed_as_the_path() {
+    let Some(desk) = Desk::new() else { return };
+    desk.remote.write("notes.txt", b"one\n");
+    desk.remote.write("other.txt", b"two\n");
+    fs::create_dir(desk.remote.path("site")).unwrap();
+    desk.configure("[remote]\nenabled = false\n");
+    let mut ede = desk.start();
+    open(&mut ede, &desk, "notes.txt");
+    ede.command(Command::TabDetails);
+    ede.sees("notes.txt on web1");
+    ede.press(KeyCode::Esc);
+    ede.has_closed();
+
+    let path = |ede: &mut Program, text: &str| {
+        ede.command(Command::OpenUrl);
+        ede.sees("[Change]");
+        ede.sees("other.txt");
+        ede.press(KeyCode::Tab);
+        ede.replace(text);
+    };
+    let home = desk.remote.home().to_owned();
+    // Nothing is looked for under that name while it is typed.
+    path(&mut ede, "missing/other.txt");
+    ede.sees("No such file");
+    ede.replace(&format!("ssh://web1{home}/other.txt"));
+    let has_error = |ede: &Program| ede.screen().contains("No such file");
+    ede.until("still an error", |screen| !screen.contains("No such file"));
+    thread::sleep(Duration::from_millis(300));
+    assert!(!has_error(&ede), "{}", ede.screen());
+    ede.press(KeyCode::Enter);
+    ede.has_closed();
+    ede.sees("Opened other.txt from web1");
+    path(&mut ede, "HTTPS://example.com/a.md");
+    ede.press(KeyCode::Enter);
+    let expected = "HTTP(S) is turned off. Turn it on in Settings > Remote > HTTP.";
+    ede.sees(expected);
+    assert_eq!(ede.row("Address"), "HTTPS://example.com/a.md");
+    ede.press(KeyCode::Esc);
+    path(&mut ede, "ssh://");
+    ede.press(KeyCode::Enter);
+    ede.sees("Not an ssh:// address: no server name");
+    ede.press(KeyCode::Esc);
+    path(&mut ede, &format!("ssh://web1{home}/site"));
+    ede.click("[Open Folder]");
+    ede.has_closed();
+    ede.sees("site @ web1");
+}
+
 /// C2 and C18: a login that is given up, and one that fails.
 #[test]
 fn a_login_for_the_dialog() {

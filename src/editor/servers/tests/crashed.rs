@@ -1,7 +1,6 @@
 //! Unsaved edits to files of a server after an ede that was killed.
 
 use super::{entries::rename, *};
-use crate::recovery::catalog::registry::Registry;
 
 impl Window {
     /// Wait until the disk has all that there is to back up.
@@ -14,14 +13,8 @@ impl Window {
 
     /// End as with `kill -9`.
     pub(super) fn kill(self) {
-        let shared = self.local.shared.as_ref().unwrap();
-        let end = |registry: &mut Registry| {
-            registry.seem_dead();
-            Ok(())
-        };
-        shared.profile().call(end).unwrap();
-        self.local.service.abandon();
-        std::mem::forget(self);
+        self.local.kill(|| {});
+        std::mem::forget((self.inbox, self.connections));
     }
 
     fn saved_as(&mut self) -> SaveResult {

@@ -10,7 +10,10 @@
 //! [`Vault`](crate::ssh::secret::Vault), character by character, and from there
 //! to the helper that `ssh` waits for. It is never in a string of ede's own.
 
-use super::{AppState, Command, PasteTarget};
+use super::{
+    AppState, Command, PasteTarget,
+    save_all::{QUIET, can_be_typed},
+};
 use crate::{
     command::Movement,
     input::{Input, text},
@@ -26,7 +29,10 @@ use crate::{
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 /// Lines of the text that the wheel moves.
 const WHEEL_LINES: isize = 3;
@@ -140,6 +146,9 @@ pub(crate) struct Dialog {
     pub(crate) scroll: usize,
     /// Where the left button went down.
     press: Option<Spot>,
+    since: Instant,
+    /// It did not take a key that was meant for something else, and has said so.
+    has_ignored: bool,
     /// Keeps a paste out of files.
     _typing: Option<Typing>,
 }
@@ -190,6 +199,25 @@ pub(crate) struct Questions {
     count: u64,
     /// What had the focus under the dialog.
     below: Option<Control>,
+    /// When the user last typed something that was not for a dialog, or that was
+    /// ignored because it belongs to that.
+    typed: Option<Instant>,
+    /// See [`UNSEEN`].
+    unseen: Duration,
+}
+
+/// How long a dialog takes no keys after it has come up. Nobody has read it by then,
+/// so what is typed is meant for what was there before.
+const UNSEEN: Duration = Duration::from_millis(300);
+
+impl Questions {
+    pub(super) fn new() -> Self {
+        Self {
+            // Tests answer at once.
+            unseen: if cfg!(test) { Duration::ZERO } else { UNSEEN },
+            ..Self::default()
+        }
+    }
 }
 
 impl AppState {
@@ -254,6 +282,8 @@ impl AppState {
         self.questions.count += 1;
         self.questions.open = Some(Dialog {
             id: self.questions.count,
+            since: Instant::now(),
+            has_ignored: false,
             about,
             focus,
             is_ticked: is_password,
@@ -261,6 +291,41 @@ impl AppState {
             press: None,
             _typing: self.ssh.as_ref().map(|ssh| ssh.vault().typing()),
         });
+    }
+
+    /// Whether `input` belongs to what the user was typing for something else as
+    /// the dialog came up. It would become a part of a password, or press a
+    /// button. The dialog takes keys once the user has paused.
+    pub(super) fn is_typed_below(&mut self, input: &Input) -> bool {
+        self.is_typed_below_at(input, Instant::now())
+    }
+
+    fn is_typed_below_at(&mut self, input: &Input, now: Instant) -> bool {
+        if !can_be_typed(input) {
+            return false;
+        }
+        let questions = &mut self.questions;
+        let Some(dialog) = &mut questions.open else {
+            let is_enter = matches!(input, Input::Key(key) if key.code == KeyCode::Enter);
+            let is_in_text = self.focus == Some(Control::Content)
+                && self.modal.is_none()
+                && self.screen.tab.is_some()
+                && self.screen.unconnected.is_none();
+            // Enter ends what is typed anywhere else, and can be what the dialog
+            // comes from.
+            questions.typed = (is_in_text || !is_enter).then_some(now);
+            return false;
+        };
+        let is_quick = |typed: Instant| now < typed + QUIET;
+        let ignores = now.saturating_duration_since(dialog.since) < questions.unseen
+            || questions.typed.is_some_and(is_quick);
+        if ignores {
+            questions.typed = Some(now);
+            if !std::mem::replace(&mut dialog.has_ignored, true) {
+                self.message("Not taken: typed as the question came up. Type it again.");
+            }
+        }
+        ignores
     }
 
     /// Keep the text of the dialog within its lines after a change of size.
@@ -495,7 +560,6 @@ mod tests {
         atomic::{AtomicBool, Ordering},
         mpsc::Receiver,
     };
-    use std::time::Duration;
 
     const USUAL: Rect = Rect::new(0, 0, 80, 24);
     const NARROW: Rect = Rect::new(0, 0, 60, 24);
@@ -674,6 +738,75 @@ mod tests {
                 other => format!("{other:?}"),
             })
         }
+    }
+
+    /// A question that comes up while the user types into the document takes nothing of
+    /// that: a letter would be a part of the password, and a Space press [Cancel].
+    #[test]
+    fn a_question_takes_keys_after_a_pause() {
+        let letter = |ch| Input::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        let enter = || Input::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let shown = Instant::now();
+        let at = |after: u64| shown + Duration::from_millis(after);
+        let mut window = Window::new(USUAL);
+        let ignores = |window: &mut Window, input: Input, after: u64| {
+            window.app.is_typed_below_at(&input, at(after))
+        };
+        // Nothing was typed before.
+        window.ask(Class::Password, PASSWORD, |_| {});
+        assert!(!ignores(&mut window, letter('a'), 0));
+        window.click(Spot::Button(Answer::Cancel));
+        // Enter ends what was typed in a dialog, or presses the button that this
+        // comes from.
+        window.app.focus = Some(Control::Sessions);
+        assert!(!ignores(&mut window, letter('a'), 0));
+        assert!(!ignores(&mut window, enter(), 100));
+        window.ask(Class::Password, PASSWORD, |_| {});
+        assert!(!ignores(&mut window, letter('a'), 200));
+        window.click(Spot::Button(Answer::Cancel));
+        // Any key goes on in the text, Enter as well.
+        window.app.focus = Some(Control::Content);
+        window.app.screen.tab = Some(crate::editor::TabId(1));
+        assert!(!ignores(&mut window, enter(), 300));
+        window.ask(Class::Password, PASSWORD, |_| {});
+        assert!(ignores(&mut window, letter('b'), 700));
+        assert!(
+            window
+                .app
+                .screen_status(&window.app.screen.clone())
+                .text()
+                .contains("Not taken")
+        );
+        assert!(ignores(&mut window, enter(), 1_100));
+        let escape = Input::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!ignores(&mut window, escape, 1_200));
+        assert!(ignores(&mut window, Input::Text("x".into()), 1_500));
+        assert!(!ignores(&mut window, letter('c'), 2_000));
+        assert!(!ignores(&mut window, letter('d'), 2_010));
+        window.click(Spot::Button(Answer::Cancel));
+
+        // Nobody answers a dialog that has just come up.
+        window.app.questions.typed = None;
+        window.app.questions.unseen = UNSEEN;
+        window.ask(Class::Password, PASSWORD, |_| {});
+        let since = window.app.questions.open.as_ref().unwrap().since;
+        let mut at = |after| {
+            let at = since + Duration::from_millis(after);
+            window.app.is_typed_below_at(&letter('e'), at)
+        };
+        assert_eq!([100, 500, 1_000].map(&mut at), [true, true, false]);
+
+        // The same in the program, whose clock goes on.
+        let mut window = Window::new(USUAL);
+        window.input(letter('t'));
+        window.ask(Class::Password, PASSWORD, |_| {});
+        window.text("ext ");
+        window.press(KeyCode::Enter);
+        assert_eq!((window.typed(), window.answer()), (String::new(), None));
+        std::thread::sleep(QUIET);
+        window.text("secret");
+        window.press(KeyCode::Enter);
+        assert_eq!(window.answer().as_deref(), Some("secret true"));
     }
 
     /// Save All can end while the user types a password. The list that comes up below
@@ -1285,6 +1418,7 @@ mod tests {
         assert_eq!(focus, Some(Control::PathField));
         window.ask(Class::Password, PASSWORD, |_| {});
         assert_eq!(window.app.key_context(), Context::Dialog);
+        std::thread::sleep(QUIET);
         window.text("bcd");
         assert_eq!(window.typed(), "bcd");
         window.press(KeyCode::Up);

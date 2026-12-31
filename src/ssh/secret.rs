@@ -3,8 +3,9 @@
 //!
 //! A [`Vault`] is one small area of memory that is kept out of swap and out of
 //! crash dumps. A [`Secret`] is a text in it. The text being typed is in the
-//! area from its first character, and goes from there straight into the socket
-//! of the helper that `ssh` waits for. What is given back or dropped is
+//! area from its first character, also while a key waits for ede to look at it,
+//! and goes from there straight into the socket of the helper that `ssh` waits
+//! for. What is given back or dropped is
 //! overwritten with zeros.
 //!
 //! The vault also remembers passwords until ede closes, when the user wants
@@ -34,7 +35,9 @@ const SLOTS: usize = 16;
 /// How many of them can be remembered. The others are for the answer that is
 /// being typed and for those that no server has accepted yet.
 const REMEMBERED: usize = 12;
-const AREA: NonZeroUsize = NonZeroUsize::new(SLOTS * BYTES).expect("a size");
+/// How many typed characters can wait behind the answers.
+const KEYS: usize = BYTES / 4;
+const AREA: NonZeroUsize = NonZeroUsize::new((SLOTS + 1) * BYTES).expect("a size");
 
 /// A target as ede knows it. An ede target and a host of the ssh config can
 /// have the same name and are not the same.
@@ -81,11 +84,13 @@ struct System {
     hide: fn(),
 }
 
-/// Anonymous memory for [`SLOTS`] texts.
+/// Anonymous memory for [`SLOTS`] texts and [`KEYS`] characters.
 struct Area {
     start: NonNull<u8>,
     /// How many bytes of each slot are in use. `None` for a free slot.
     lengths: [Option<usize>; SLOTS],
+    /// Which place has the oldest character that waits, and how many wait.
+    keys: (usize, usize),
     is_locked: bool,
 }
 
@@ -167,6 +172,7 @@ impl Area {
         Some(Self {
             start: start.cast(),
             lengths: [None; SLOTS],
+            keys: (0, 0),
             is_locked: (system.lock)(start, AREA.get()),
         })
     }
@@ -179,6 +185,11 @@ impl Area {
 
     fn slot(&mut self, slot: usize) -> &mut [u8] {
         &mut self.all()[slot * BYTES..][..BYTES]
+    }
+
+    /// The place of a character that waits.
+    fn key(&mut self, at: usize) -> &mut [u8] {
+        &mut self.all()[SLOTS * BYTES + at % KEYS * 4..][..4]
     }
 
     fn free(&mut self, slot: usize) {
@@ -306,6 +317,41 @@ impl Vault {
         self.state().typing > 0
     }
 
+    /// Hold a typed character until ede looks at it, because it can be one of a
+    /// [`Secret`]: the queue of what comes from the terminal is ordinary memory.
+    pub(crate) fn hold_key(&self, ch: char) -> Held {
+        let mut state = self.state();
+        if state.typing == 0 || state.closed {
+            return Held::NoSecret;
+        }
+        let Some(area) = &mut state.area else {
+            return Held::NoSecret;
+        };
+        let (first, waiting) = area.keys;
+        if waiting == KEYS {
+            return Held::Full;
+        }
+        area.key(first + waiting)
+            .copy_from_slice(&u32::from(ch).to_ne_bytes());
+        area.keys.1 += 1;
+        Held::Yes
+    }
+
+    /// Take the oldest character that waits. `None` once everything was wiped.
+    pub(crate) fn take_key(&self) -> Option<char> {
+        let mut state = self.state();
+        let area = state.area.as_mut()?;
+        let (first, waiting) = area.keys;
+        if waiting == 0 {
+            return None;
+        }
+        let place = area.key(first);
+        let ch = char::from_u32(u32::from_ne_bytes((&*place).try_into().ok()?));
+        wipe(place);
+        area.keys = ((first + 1) % KEYS, waiting - 1);
+        ch
+    }
+
     /// Remember `secret` for `key` until ede closes, in the place of what was
     /// remembered for it before. `is_wanted` is asked at a moment when nobody
     /// can wipe anything.
@@ -380,6 +426,7 @@ impl Vault {
         if let Some(area) = &mut state.area {
             wipe(area.all());
             area.lengths = [None; SLOTS];
+            area.keys = (0, 0);
         }
     }
 
@@ -390,6 +437,16 @@ impl Vault {
         let area = state.area.as_mut();
         area.is_none_or(|area| area.all().iter().all(|byte| *byte == 0))
     }
+}
+
+/// What became of a typed character (see [`Vault::hold_key`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Held {
+    Yes,
+    /// ede has to take one first.
+    Full,
+    /// Nobody types a secret.
+    NoSecret,
 }
 
 /// Exists while the user types into a [`Secret`] (see [`Vault::typing`]).
@@ -608,12 +665,76 @@ mod tests {
         assert!(!vault.is_typing());
     }
 
+    /// Typed characters wait in the area, in their order, and only while a
+    /// secret is typed.
+    #[test]
+    fn typed_characters_wait_in_the_area() {
+        let vault = Vault::for_tests(true);
+        assert_eq!(vault.hold_key('a'), Held::NoSecret, "no question");
+        let secret = vault.secret().unwrap();
+        assert_eq!(vault.hold_key('a'), Held::NoSecret, "nobody types");
+        let typing = vault.typing();
+        assert_eq!(vault.take_key(), None);
+        for round in 0..3 {
+            let text: Vec<_> = ('ä'..).take(KEYS - round).collect();
+            for ch in &text {
+                assert_eq!(vault.hold_key(*ch), Held::Yes);
+            }
+            if round == 0 {
+                assert_eq!(vault.hold_key('b'), Held::Full);
+            }
+            let taken: Vec<_> = std::iter::from_fn(|| vault.take_key()).collect();
+            assert_eq!(taken, text, "{round}");
+            assert!(vault.is_wiped(), "{round}");
+        }
+        // What was typed before the question closed is not lost.
+        vault.hold_key('x');
+        drop(typing);
+        assert_eq!(vault.hold_key('y'), Held::NoSecret);
+        assert_eq!(vault.take_key(), Some('x'));
+
+        let _typing = vault.typing();
+        vault.hold_key('z');
+        vault.close();
+        assert!(vault.is_wiped());
+        assert_eq!(vault.take_key(), None);
+        assert_eq!(vault.hold_key('z'), Held::NoSecret);
+        drop(secret);
+    }
+
     #[test]
     fn the_system_locks_the_area() {
         let vault = Vault::with(System { lock, hide: || {} });
         let secret = typed(&vault, "a");
         assert!(vault.can_remember());
         drop(secret);
+    }
+
+    /// What the system itself says about the area: not in swap, not in a crash
+    /// dump, and not in the programs that ede starts.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_area_is_kept_out_of_swap_and_dumps() {
+        let vault = Vault::with(System { lock, hide: || {} });
+        let _secret = typed(&vault, "a");
+        let start = vault.state().area.as_ref().unwrap().start.as_ptr() as usize;
+        let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut is_here = false;
+        let flags = maps.lines().find_map(|line| {
+            let range = line.split(' ').next().unwrap().split_once('-');
+            let range = range.map(|(from, to)| {
+                let address = |text| usize::from_str_radix(text, 16);
+                (address(from), address(to))
+            });
+            if let Some((Ok(from), Ok(to))) = range {
+                is_here = (from..to).contains(&start);
+            }
+            line.strip_prefix("VmFlags:").filter(|_| is_here)
+        });
+        let flags: Vec<_> = flags.expect("the area").split_whitespace().collect();
+        for flag in ["lo", "dd", "dc"] {
+            assert!(flags.contains(&flag), "no {flag} in {flags:?}");
+        }
     }
 
     #[test]

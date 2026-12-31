@@ -63,6 +63,9 @@ pub(crate) struct CloseSummary {
     pub(crate) viewers: usize,
     /// Work that must be resolved before the session can close.
     pub(crate) blockers: Vec<String>,
+    /// Nobody has connected the session to its server in this window, so that its
+    /// scratches cannot be saved there one by one.
+    pub(crate) waits: bool,
 }
 
 /// Why a close stopped before it was published.
@@ -229,6 +232,7 @@ impl Coordinator {
                 unloadable += usize::from(*recovery && !diagnostic.is_empty());
             }
         }
+        let waits = self.waits(&survey.session);
         let shared = self.shared.as_mut().ok_or(Error::Closed)?;
         shared.close_counter = shared.close_counter.wrapping_add(1).max(1);
         let plan = shared.close_counter;
@@ -243,6 +247,7 @@ impl Coordinator {
             kept: kept.len(),
             viewers: survey.viewers.len(),
             blockers,
+            waits,
         };
         if summary.blockers.is_empty() {
             shared.closing = Some(ClosePlan {
@@ -268,6 +273,11 @@ impl Coordinator {
         // out of reach.
         if let CloseChoice::MoveAll(destination, _) = choice {
             self.check_session_folder(destination)?;
+        }
+        let session = self.close_plan_mut(plan)?.survey.session.clone();
+        // They would not even load, and there is nowhere to save them to.
+        if choice == CloseChoice::SaveIndividually && self.waits(&session) {
+            return Err(io::Error::other("The Session is not connected.").into());
         }
         let current = self.close_plan_mut(plan)?;
         let scratches = current.total;

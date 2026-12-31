@@ -162,6 +162,12 @@ fn wait_until(what: &str, mut is_so: impl FnMut() -> bool) {
     }
 }
 
+/// As the user does before they answer. ede takes no key for an answer that comes
+/// sooner, or within half a second after a key for what was there before.
+fn read_the_question() {
+    thread::sleep(Duration::from_millis(600));
+}
+
 /// Leave Settings, and ede right after it.
 #[track_caller]
 fn quit(process: &mut PtyChild) {
@@ -278,6 +284,29 @@ fn ssh_ends_with_an_ede_that_is_killed_during_a_login() {
     desk.wait_for_ssh();
 }
 
+/// The same for the `ssh -G` that reads the settings before a login. A shared folder
+/// or a command in the config can hold it up.
+#[cfg(target_os = "linux")]
+#[test]
+fn ssh_ends_with_an_ede_that_is_killed_as_it_reads_the_config() {
+    let desk = Desk::new("", "");
+    let pid = desk.path("pid");
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = -V ]; then echo 'OpenSSH_9.6' >&2; exit; fi\n\
+         echo $$ >'{pid}.new'; mv '{pid}.new' '{pid}'\nexec sleep 1000\n",
+        pid = pid.display()
+    );
+    make_program(&desk.path("bin/ssh"), &script);
+    let mut process = desk.open();
+    process.click_label("[Test]", 1);
+    wait_until("ssh never came", || pid.exists());
+    let ssh = fs::read_to_string(&pid).unwrap();
+    let ssh = Pid::from_raw(ssh.trim().parse().unwrap());
+    assert_eq!(kill(ssh, None), Ok(()));
+    kill(process.editor_pid(), Signal::SIGKILL).unwrap();
+    wait_until("ssh is left", || kill(ssh, None) == Err(Errno::ESRCH));
+}
+
 /// Check C13: `ssh` has no terminal, on which it could ask or write by itself.
 #[test]
 fn ssh_has_no_terminal() {
@@ -354,6 +383,7 @@ fn ssh_password_is_in_memory_only() {
     let mut process = desk.open();
     process.click_label("[Test]", 1);
     process.expect("SSH: web1 · Password");
+    read_the_question();
     process.send(TYPED.as_bytes());
     process.expect(&"*".repeat(TYPED.len()));
     process.send(format!("\x1b[200~{PASTED}\x1b[201~").as_bytes());
@@ -551,7 +581,7 @@ fn ssh_server_folder_is_opened_from_the_menu_and_changed() {
     process.expect("Delete on web1");
     process.expect("Delete the file todo.txt?");
     process.click_label("[Delete]", 1);
-    process.expect("Deleted todo.txt on web1.");
+    process.expect_deleted("Deleted todo.txt on web1.");
     process.expect_absent("- todo.txt");
     assert!(!site.join("todo.txt").exists());
     assert!(site.join("NOTES.md").exists());
@@ -1007,6 +1037,7 @@ fn ssh_kept_edits_come_without_a_password() {
     let notes = notes.canonicalize().unwrap();
     let mut process = desk.start(&[&format!("ssh://web1{}", notes.display())]);
     process.expect("SSH: web1 · Password");
+    read_the_question();
     process.send(TYPED.as_bytes());
     process.expect(&"*".repeat(TYPED.len()));
     process.send(b"\r");

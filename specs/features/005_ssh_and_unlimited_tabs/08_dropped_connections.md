@@ -64,7 +64,8 @@ share its state.
   that ede or the user asked for is `Ended` with Cancelled and is no
   drop.
 - The oldest request in flight has no answer, and no part of one, for 60
-  seconds (stage 07).
+  seconds, or for as long as `ssh` itself waits when that is longer (stage
+  07).
 - A save that was given up at its last step has no answer after 5 seconds
   (stage 07): ede ends the Connection.
 - The Connection's socket is gone when ede is about to run a command

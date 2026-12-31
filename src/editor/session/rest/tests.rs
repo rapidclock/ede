@@ -989,6 +989,27 @@ fn a_file_that_changed_while_its_tab_slept_is_read_again() {
     }
 }
 
+/// A file that is gone did not change: the text says which of the two.
+#[test]
+fn a_save_to_a_file_that_is_gone_says_so() {
+    let root = tempfile::tempdir().unwrap();
+    let mut worker = with_awake(12);
+    let inbox = listen(&mut worker);
+    let tab = edited_and_asleep(&mut worker, root.path(), "file");
+    fs::remove_file(root.path().join("file")).unwrap();
+    worker.queue_save(tab, None).unwrap();
+    saved(&mut worker);
+    let message = told(&inbox).into_iter().find_map(|event| match event {
+        // Its dialog offers no saved version.
+        Event::Saved(id, SaveResult::Failed, message) if id == tab => Some(message),
+        _ => None,
+    });
+    let expected = "file — file is gone from the disk. Your edits are still in this Tab. Save As \
+                    writes them to a file.";
+    assert_eq!(message.as_deref(), Some(expected));
+    assert!(!root.path().join("file").exists());
+}
+
 /// C7: a sleeping tab keeps its edits when its file changes, and Save finds
 /// out: it compares the file with the one the tab was opened from.
 #[test]
@@ -1009,7 +1030,7 @@ fn a_save_from_a_sleeping_tab_finds_that_its_file_changed() {
     let (conflict, message) = conflict.expect("a conflict");
     assert_eq!(
         message,
-        "file — file changed on disk. Your edits are still in this tab."
+        "file — file changed on disk. Your edits are still in this Tab."
     );
     // What the dialog offers works on a tab that has fallen asleep meanwhile.
     assert_eq!(worker.put_to_sleep(&[tab]), 1);

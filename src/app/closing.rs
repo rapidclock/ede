@@ -100,6 +100,13 @@ impl Dialog {
                     text.push_str(&format!(" ({})", details.join(", ")));
                 }
                 text.push('.');
+                if summary.waits
+                    && summary.scratches > 0
+                    && let Some(server) = &self.server
+                {
+                    let them = if summary.scratches == 1 { "it" } else { "them" };
+                    text.push_str(&format!(" Reconnect to {server} to save {them} there."));
+                }
                 text
             }
         }
@@ -117,6 +124,11 @@ impl Dialog {
             Stage::Review if summary.scratches == 0 => {
                 &[Control::CloseConfirm, Control::CloseCancel]
             }
+            Stage::Review if summary.waits => &[
+                Control::CloseDiscardAll,
+                Control::CloseMoveAll,
+                Control::CloseCancel,
+            ],
             Stage::Review => &[
                 Control::CloseDiscardAll,
                 Control::CloseMoveAll,
@@ -454,6 +466,7 @@ mod tests {
             kept: 0,
             viewers,
             blockers: Vec::new(),
+            waits: false,
         })
     }
 
@@ -601,6 +614,36 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    /// The scratches of a session on a server that nobody has connected can not be
+    /// saved one by one, which is said instead of a button that does nothing.
+    #[test]
+    fn a_session_that_is_not_connected_offers_no_save_individually() {
+        let session = Id::fresh().unwrap();
+        for (waits, scratches) in [(false, 2), (true, 2), (true, 1), (true, 0)] {
+            let mut summary = Arc::unwrap_or_clone(summary(session, scratches, 0));
+            summary.waits = waits;
+            let mut app = AppState::new();
+            app.modal = Some(Modal::CloseSession(Box::new(Dialog {
+                session,
+                label: "Work @ web1".into(),
+                server: Some("web1".into()),
+                summary: Some(Arc::new(summary)),
+                stage: Stage::Review,
+                note: None,
+                committing: false,
+            })));
+            let layout = LayoutSnapshot::for_app(COMPACT, &app, 1);
+            let has = |control| layout.contains(control);
+            assert_eq!(has(Control::CloseSaveEach), !waits);
+            assert_eq!(has(Control::CloseMoveAll), scratches > 0);
+            assert!(has(Control::CloseCancel));
+            let them = if scratches == 1 { "it" } else { "them" };
+            let hint = format!("Reconnect to web1 to save {them} there.");
+            let says = rendered(&mut app).contains(&hint);
+            assert_eq!(says, waits && scratches > 0);
+        }
     }
 
     /// U3. Cancel sits at the left; the choices are right-aligned with Discard
@@ -798,6 +841,7 @@ mod tests {
                 kept: 0,
                 viewers: 2,
                 blockers: Vec::new(),
+                waits: false,
             })),
             stage: Stage::Review,
             note: None,

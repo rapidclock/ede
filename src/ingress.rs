@@ -4,12 +4,12 @@
 //! thread owns stdin, parses keys/mouse/protocol replies, and stages paste bytes
 //! directly to a private file. Bounded queues apply backpressure to the terminal.
 //! While a question of `ssh` is open, a paste goes into the locked memory for its
-//! answer and never into a file.
+//! answer and never into a file. A typed character waits there too.
 use crate::{
     document::Cancellation,
     input::{Input, QUICK_CLICK},
     spool::Spool,
-    ssh::secret::{self, Vault, wipe},
+    ssh::secret::{self, Held, Vault, wipe},
     working_folder::WorkingFolder,
 };
 use crossterm::event::{
@@ -32,10 +32,32 @@ use std::{
 
 /// Bounded reader owner. Stop is independent of event queue capacity.
 pub(crate) struct Ingress {
-    inbox: Receiver<io::Result<Input>>,
+    inbox: Receiver<io::Result<Report>>,
+    vault: Vault,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
+
+/// What the reader queues for ede.
+enum Report {
+    Input(Input),
+    /// A key whose character waits in the vault. Here it is a blank.
+    Hidden(KeyEvent),
+}
+
+impl Report {
+    /// The input itself. `None` for a character that was wiped, as ede ends.
+    fn open(self, vault: &Vault) -> Option<Input> {
+        match self {
+            Self::Input(input) => Some(input),
+            Self::Hidden(mut key) => {
+                key.code = KeyCode::Char(vault.take_key()?);
+                Some(Input::Key(key))
+            }
+        }
+    }
+}
+
 impl Ingress {
     /// Spawn after raw mode acquisition; no second terminal reader may run concurrently.
     ///
@@ -53,6 +75,7 @@ impl Ingress {
         let (sender, inbox) = mpsc::sync_channel(256);
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
+        let kept = vault.clone();
         let worker = thread::Builder::new()
             .name("ede-input".into())
             .spawn(move || {
@@ -70,6 +93,7 @@ impl Ingress {
             })?;
         Ok(Self {
             inbox,
+            vault: kept,
             stop,
             worker: Some(worker),
         })
@@ -87,7 +111,7 @@ impl Ingress {
     /// Wait only for the event loop's bounded polling interval.
     pub fn input(&self, timeout: Duration) -> io::Result<Option<Input>> {
         match self.inbox.recv_timeout(timeout) {
-            Ok(input) => input.map(Some),
+            Ok(report) => report.map(|report| report.open(&self.vault)),
             Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
             Err(_) => Err(io::Error::other("Terminal input closed")),
         }
@@ -101,8 +125,8 @@ impl Drop for Ingress {
 }
 /// A full queue blocks only this reader and checks shutdown every millisecond.
 fn send(
-    sender: &SyncSender<io::Result<Input>>,
-    mut input: io::Result<Input>,
+    sender: &SyncSender<io::Result<Report>>,
+    mut input: io::Result<Report>,
     stop: &AtomicBool,
 ) -> bool {
     loop {
@@ -119,6 +143,34 @@ fn send(
         }
     }
 }
+
+/// Send what the terminal reported. A character goes into the vault first when it
+/// can be one of a secret.
+fn send_input(
+    sender: &SyncSender<io::Result<Report>>,
+    input: Input,
+    vault: &Vault,
+    stop: &AtomicBool,
+) -> bool {
+    let mut report = Report::Input(input);
+    if let Report::Input(Input::Key(key)) = &mut report
+        && let KeyCode::Char(ch) = key.code
+    {
+        let held = loop {
+            match vault.hold_key(ch) {
+                Held::Full if stop.load(Ordering::Acquire) => return false,
+                Held::Full => thread::sleep(Duration::from_millis(1)),
+                held => break held,
+            }
+        };
+        if held == Held::Yes {
+            key.code = KeyCode::Char(' ');
+            report = Report::Hidden(*key);
+        }
+    }
+    send(sender, Ok(report), stop)
+}
+
 /// The number of bytes waiting in the terminal's input queue, or `None` when
 /// the descriptor cannot say.
 fn queued(input: &impl AsRawFd) -> Option<nix::libc::c_int> {
@@ -152,7 +204,7 @@ fn read_terminal(
     explicit_tty: bool,
     baseline: (u16, u16),
     mut parser: Parser,
-    sender: &SyncSender<io::Result<Input>>,
+    sender: &SyncSender<io::Result<Report>>,
     stop: &AtomicBool,
 ) -> io::Result<()> {
     let mut bytes = [0; 8192];
@@ -172,7 +224,8 @@ fn read_terminal(
         let next = geometry(&input)?;
         if next != size {
             size = next;
-            if !send(sender, Ok(Input::Resize(size.0, size.1)), stop) {
+            let resize = Input::Resize(size.0, size.1);
+            if !send_input(sender, resize, &parser.vault, stop) {
                 break;
             }
         }
@@ -212,7 +265,7 @@ fn read_terminal(
         let Some(count) = count else {
             if last.elapsed() >= Duration::from_millis(40) {
                 for event in parser.expire() {
-                    if !send(sender, Ok(event), stop) {
+                    if !send_input(sender, event, &parser.vault, stop) {
                         return Ok(());
                     }
                 }
@@ -228,7 +281,7 @@ fn read_terminal(
         last = Instant::now();
         for byte in &bytes[..count] {
             for event in parser.push(*byte) {
-                if !send(sender, Ok(event), stop) {
+                if !send_input(sender, event, &parser.vault, stop) {
                     return Ok(());
                 }
             }
@@ -628,6 +681,7 @@ impl Parser {
                 vec![]
             }
             Decoded::Input(input) => {
+                wipe(&mut self.pending);
                 self.pending.clear();
                 let press = match &input {
                     Input::Pointer(report) => self.clicks.missing_press(report, Instant::now()),
@@ -1067,13 +1121,49 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let parser = Parser::default();
+        let vault = parser.vault.clone();
         let reader =
             thread::spawn(move || read_terminal(tty, true, baseline, parser, &sender, &stopping));
         let report = inbox.recv_timeout(wait).ok();
+        let report = report.map(|report| report.map(|report| report.open(&vault).unwrap()));
         stop.store(true, Ordering::Release);
         reader.join().unwrap().unwrap();
         drop(pty.master);
         report
+    }
+
+    /// What is typed as an answer for `ssh` is never in the queue itself, which is
+    /// ordinary memory. ede gets it in its place all the same.
+    #[test]
+    fn a_typed_secret_is_not_in_the_queue() {
+        let vault = Vault::for_tests(true);
+        let _secret = vault.secret().unwrap();
+        let (sender, inbox) = mpsc::sync_channel(8);
+        let stop = AtomicBool::new(false);
+        let press = |code, modifiers| Input::Key(KeyEvent::new(code, modifiers));
+        let typed = [
+            (KeyCode::Char('a'), KeyModifiers::NONE),
+            (KeyCode::Backspace, KeyModifiers::NONE),
+            (KeyCode::Char('ß'), KeyModifiers::NONE),
+            (KeyCode::Char('Q'), KeyModifiers::SHIFT),
+        ];
+        for is_secret in [false, true] {
+            let _typing = is_secret.then(|| vault.typing());
+            for (code, modifiers) in typed {
+                assert!(send_input(&sender, press(code, modifiers), &vault, &stop));
+            }
+            for (code, modifiers) in typed {
+                let report = inbox.recv().unwrap().unwrap();
+                let hidden =
+                    matches!(&report, Report::Hidden(key) if key.code == KeyCode::Char(' '));
+                assert_eq!(hidden, is_secret && matches!(code, KeyCode::Char(_)));
+                let Some(Input::Key(key)) = report.open(&vault) else {
+                    panic!("no key");
+                };
+                assert_eq!((key.code, key.modifiers), (code, modifiers));
+            }
+            assert!(vault.is_wiped());
+        }
     }
 
     /// The reader reads only when the terminal holds bytes or has hung up.

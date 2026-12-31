@@ -2,7 +2,7 @@
 
 use super::{
     super::noted::{Noted, note},
-    entries::Gate,
+    entries::{Gate, rename},
     *,
 };
 use crate::editor::shared::{Confirmed, DeleteReply, ROOT_NOT_DELETED};
@@ -644,4 +644,59 @@ fn a_deletion_is_finished_before_the_end() {
     window.until("does not quit", |window| window.local.quit_ready);
     assert!(!logs.exists());
     window.close();
+}
+
+/// A Mac takes two names for one file. An edited tab that has the other one still
+/// makes Delete ask again, and Rename takes it along.
+#[test]
+fn a_tab_with_another_name_of_the_entry_is_its_tab() {
+    for (name, typed) in [
+        ("notes.txt", "Notes.TXT"),
+        ("caf\u{e9}.txt", "cafe\u{301}.txt"),
+    ] {
+        let Some(setup) = Setup::new() else { return };
+        let (site, mut window) = setup.site();
+        let (path, other) = (site.join(name), site.join(typed));
+        if name != "notes.txt" {
+            fs::write(&path, "one\n").unwrap();
+        }
+        let is_mac = other.exists();
+        // As on a server that takes both names for the same: the other one is
+        // found and not listed.
+        let appears = |is_there: bool| {
+            if is_mac {
+            } else if is_there {
+                fs::hard_link(&path, &other).unwrap();
+            } else {
+                fs::remove_file(&other).unwrap();
+            }
+        };
+        appears(true);
+        window.open(&[&other]);
+        window.insert("mine ");
+        appears(false);
+        let (from, to) = (path.clone(), other.clone());
+        window.files().at_each_step(move |step| {
+            match step {
+                Step::OtherName if !is_mac => fs::hard_link(&from, &to).unwrap(),
+                Step::Listed if !is_mac => fs::remove_file(&to).unwrap(),
+                _ => {}
+            }
+            Ok(())
+        });
+
+        let noted = window.noted(&path);
+        window.confirm(&path, &site, &noted, None);
+        let lost = unsaved(window.reply());
+        assert_eq!(lost, [(format!("{typed} in site"), other.clone())]);
+        assert!(path.exists());
+
+        let new = site.join("new.txt");
+        assert_eq!(window.entry(rename(&path, "new.txt")), Ok(new.clone()));
+        window.files().at_each_step(|_| Ok(()));
+        assert_eq!(window.tabs(), ["new.txt"]);
+        window.save(None);
+        assert_eq!(fs::read(&new).unwrap(), b"mine one\n");
+        window.close();
+    }
 }

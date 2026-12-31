@@ -219,7 +219,7 @@ pub(super) enum NewMembership {
 /// What the user is told when something that was done, and only had to be
 /// confirmed by the disk, is not in the catalog any more. It may be something
 /// that ede saves without a word, like where the carets are.
-const NOT_KEPT: &str = "The disk did not keep the last change to tabs or sessions";
+const NOT_KEPT: &str = "The disk did not keep the last change to Tabs or Sessions";
 
 /// The sessions that are on servers, and the generation of the catalog that says
 /// so.
@@ -327,6 +327,17 @@ impl Shared {
     /// The thread that reads and writes the catalog.
     pub(super) fn profile(&self) -> &Profile {
         &self.profile
+    }
+
+    /// The profile is left as after `kill -9`.
+    #[cfg(test)]
+    pub(super) fn kill(&mut self) {
+        self.profile.kill();
+    }
+
+    /// The page of sessions that the open Sessions pane shows.
+    pub(super) fn listed_page(&self) -> Option<Option<crate::recovery::catalog::registry::Cursor>> {
+        self.sessions_page
     }
 
     pub(super) fn new(options: Options) -> io::Result<Self> {
@@ -455,13 +466,13 @@ impl Coordinator {
 
     /// Whether this session is on a server and nobody has connected it in this
     /// window.
-    fn waits(&self, session: &Session) -> bool {
+    pub(super) fn waits(&self, session: &Session) -> bool {
         session.server.is_some() && !self.servers.has_joined(session.id)
     }
 
     /// List the sessions again if the pane with them is open.
     pub(super) fn list_sessions_again(&mut self) -> Result<(), Error> {
-        let page = self.shared.as_ref().and_then(|shared| shared.sessions_page);
+        let page = self.shared.as_ref().and_then(Shared::listed_page);
         page.map_or(Ok(()), |after| self.list_sessions(after))
     }
 

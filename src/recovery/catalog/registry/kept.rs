@@ -82,7 +82,7 @@ impl ObjectWriter {
 }
 
 fn gone() -> io::Error {
-    io::Error::new(io::ErrorKind::NotFound, "The tab has no such kept edits")
+    io::Error::new(io::ErrorKind::NotFound, "The Tab has no such kept edits")
 }
 
 impl Registry {

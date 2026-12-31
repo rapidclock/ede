@@ -27,6 +27,9 @@ const VERSION: u8 = 2;
 const PACKET: usize = 256 * 1024;
 /// How many requests wait for their answers at a time.
 pub(super) const AT_ONCE: usize = 64;
+/// How many times as long as for others the server may need to have a file on
+/// its disk.
+const SLOW: u32 = 10;
 /// How much ede reads with one request, when the server does not say what it
 /// allows.
 const READ: u32 = 32 * 1024;
@@ -237,6 +240,8 @@ struct Asked {
     expected: Expected,
     /// The place in the order of all requests.
     turn: u64,
+    /// A server can need long for this one.
+    is_slow: bool,
     tag: u64,
     to: Sender<(u64, Reply)>,
 }
@@ -374,6 +379,7 @@ impl Client {
                     self.number = self.number.wrapping_add(1);
                 }
                 let asked = Asked {
+                    is_slow: matches!(request, Request::Sync(_)),
                     expected: write_request(&mut self.packets, self.number, &request),
                     turn: self.turn,
                     tag,
@@ -392,16 +398,21 @@ impl Client {
         self.sent += count;
     }
 
-    /// The number of the request that waits the longest.
-    fn oldest(&self) -> Option<u32> {
+    /// The request that waits the longest, and its number.
+    fn oldest(&self) -> Option<(u32, &Asked)> {
         let oldest = self.asked.iter().min_by_key(|(_, asked)| asked.turn);
-        oldest.map(|(number, _)| *number)
+        oldest.map(|(number, asked)| (*number, asked))
     }
 
-    /// How long the server has had the oldest request before it without an
-    /// answer. Answers to others do not count, and neither does what is sent.
-    pub(super) fn silence(&self) -> Option<Duration> {
-        (!self.asked.is_empty()).then(|| self.since.elapsed())
+    /// How much longer the server may leave the oldest request before it
+    /// without an answer, when it has `limit` for each. Answers to others do not
+    /// count, and neither does what is sent. A slow or busy disk can need much
+    /// longer than that for a file that was written, and the server does nothing
+    /// else meanwhile. No request has less than `least`.
+    pub(super) fn left(&self, limit: Duration, least: Duration) -> Option<Duration> {
+        let (_, oldest) = self.oldest()?;
+        let limit = if oldest.is_slow { limit * SLOW } else { limit };
+        Some(limit.max(least).saturating_sub(self.since.elapsed()))
     }
 
     /// Take in what the server sent.
@@ -419,7 +430,7 @@ impl Client {
             };
             let (kind, mut content) = (packet[0], Reader(&packet[1..]));
             let number = content.number()?;
-            if self.oldest() == Some(number) {
+            if self.oldest().is_some_and(|(oldest, _)| oldest == number) {
                 self.since = Instant::now();
             }
             let asked = self.asked.remove(&number).ok_or(NotUnderstood)?;
@@ -444,7 +455,10 @@ impl Client {
         // and the type.
         let number = self.received.get(5..).and_then(|rest| rest.first_chunk());
         let number = number.map(|number| u32::from_be_bytes(*number));
-        if !bytes.is_empty() && number.is_some() && number == self.oldest() {
+        if !bytes.is_empty()
+            && number.is_some()
+            && number == self.oldest().map(|(oldest, _)| oldest)
+        {
             self.since = Instant::now();
         }
         Ok(())
@@ -925,7 +939,11 @@ mod tests {
                 times: Some((3, 4)),
             }
         );
-        assert!(client.silence().is_none());
+        assert!(
+            client
+                .left(Duration::from_secs(60), Duration::ZERO)
+                .is_none()
+        );
     }
 
     /// Every way in which an answer can fail to fit its request.
@@ -1021,7 +1039,11 @@ mod tests {
             .collect();
         let one = packet(&[&[17], &number(0), &text(b"/a")]).len();
         assert_eq!(send_all(&mut client).len(), AT_ONCE * one);
-        assert!(client.silence().is_some());
+        assert!(
+            client
+                .left(Duration::from_secs(60), Duration::ZERO)
+                .is_some()
+        );
         client.take(&status(5, 2)).unwrap();
         assert_eq!(send_all(&mut client).len(), one);
         assert!(matches!(replies[5].try_recv(), Ok((7, Some(Err(_))))));
@@ -1121,7 +1143,9 @@ mod tests {
     #[test]
     fn only_the_oldest_request_tells_that_a_server_is_silent() {
         let (mut client, _woken) = client();
-        let is_new = |client: &Client| client.silence().unwrap() < Duration::from_secs(50);
+        let limit = Duration::from_secs(60);
+        let is_new =
+            |client: &Client| client.left(limit, Duration::ZERO).unwrap() > Duration::from_secs(10);
         let age = |client: &mut Client| {
             client.since = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
         };
@@ -1154,7 +1178,18 @@ mod tests {
         assert!(is_new(&client));
         client.take(&status(1, 1)).unwrap();
         client.take(&status(4, 2)).unwrap();
-        assert!(client.silence().is_none());
+        assert!(client.left(limit, Duration::ZERO).is_none());
+        // What waits behind a slow disk is not left lying.
+        let _synced = ask(&mut client, Request::Sync(b"h".into()));
+        let _behind = ask(&mut client, Request::Stat(b"/a".into()));
+        send_all(&mut client);
+        age(&mut client);
+        let left = client.left(limit, Duration::ZERO).unwrap();
+        assert!(left > 8 * limit && left <= 9 * limit, "{left:?}");
+        client.take(&status(5, 0)).unwrap();
+        assert!(client.left(limit, Duration::ZERO).unwrap() <= limit);
+        age(&mut client);
+        assert_eq!(client.left(limit, Duration::ZERO), Some(Duration::ZERO));
     }
 
     #[test]

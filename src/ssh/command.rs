@@ -17,6 +17,7 @@ use super::{
 };
 use nix::poll::PollFlags;
 use std::{
+    cell::Cell,
     io,
     os::fd::AsFd,
     process::Stdio,
@@ -30,6 +31,8 @@ const AT_ONCE: usize = 4;
 const START: Duration = Duration::from_secs(10);
 /// How long a command gets that has little to do.
 pub(super) const SHORTLY: Duration = Duration::from_secs(30);
+/// How long a refused one waits at least before it is tried again.
+const AGAIN: Duration = Duration::from_millis(500);
 /// How long the script can take to go into the pipe.
 const SEND: Duration = Duration::from_secs(10);
 /// How often a waiting thread looks at whether to stop.
@@ -131,6 +134,9 @@ pub(crate) struct Listener<'a> {
     /// Whether a line of the error output counts as a complaint. Other lines
     /// there can be those of `ssh` or of the user's shell.
     pub(crate) is_complaint: &'a dyn Fn(&[u8]) -> bool,
+    /// How many bytes the command may still print, those of its error output
+    /// among them. It is ended when there is no more room.
+    pub(crate) room: &'a Cell<usize>,
 }
 
 /// Whether a login allows commands.
@@ -199,6 +205,7 @@ impl Commands {
                 true
             },
             is_complaint: &|_| false,
+            room: &Cell::new(usize::MAX),
         };
         Ok(match self.listen(command, &mut listener, stop)? {
             Heard::Done { status, .. } => Ran::Done { status, output },
@@ -247,13 +254,22 @@ impl Commands {
             // Asked before reading: what an ended process wrote is there.
             let status = process.status();
             let mut has_enough = false;
+            let has_room = |bytes: &[u8]| {
+                let room = listener.room.get().saturating_sub(bytes.len());
+                listener.room.set(room);
+                room > 0
+            };
             output_is_open = output_is_open
                 && pipe::read(&mut output, |bytes| {
-                    has_enough = has_enough || !heard.hand_over(bytes, listener.take);
+                    has_enough =
+                        has_enough || !has_room(bytes) || !heard.hand_over(bytes, listener.take);
                 })?;
             errors_are_open = errors_are_open
                 && pipe::read(&mut errors, |bytes| {
-                    complaints.read(bytes, listener.is_complaint);
+                    has_enough = has_enough || !has_room(bytes);
+                    if !has_enough {
+                        complaints.read(bytes, listener.is_complaint);
+                    }
                 })?;
             if has_enough {
                 break Heard::Enough;
@@ -297,18 +313,39 @@ impl Commands {
 
     /// The same for a command that ends soon. When it is not over after
     /// `limit`, it gave no answer.
+    ///
+    /// A server can allow fewer commands at a time than ede has, so one that it
+    /// refuses waits until another one, such as a search, has ended.
     pub(super) fn run_shortly(
         &self,
         command: impl AsRef<[u8]>,
         limit: Duration,
         stop: &dyn Fn() -> bool,
     ) -> io::Result<Ran> {
-        let late = Instant::now() + limit;
-        let is_late = || Instant::now() >= late;
-        Ok(match self.run(command, &|| stop() || is_late())? {
-            Ran::Stopped if is_late() && !stop() && !self.0.is_ending() => Ran::NoAnswer(None),
-            ran => ran,
-        })
+        let command = command.as_ref();
+        let running = || self.0.count_commands(|count| *count);
+        loop {
+            let late = Instant::now() + limit;
+            let is_late = || Instant::now() >= late;
+            let before = running();
+            let ran = self.run(command, &|| stop() || is_late())?;
+            let is_ended = || stop() || self.0.is_ending();
+            match ran {
+                Ran::Stopped if is_late() && !is_ended() => return Ok(Ran::NoAnswer(None)),
+                Ran::NoAnswer(Some(255)) if before.max(running()) > 0 => {
+                    let others = before.max(running());
+                    // Two that are refused do not make each other try all the time.
+                    let next = Instant::now() + AGAIN;
+                    while running() >= others || Instant::now() < next {
+                        if is_ended() {
+                            return Ok(Ran::Stopped);
+                        }
+                        self.0.wait_for_command(TICK);
+                    }
+                }
+                ran => return Ok(ran),
+            }
+        }
     }
 
     /// Wait until fewer than [`AT_ONCE`] commands run.
@@ -668,10 +705,12 @@ pub(super) mod tests {
             return;
         };
         let commands = on.connection.commands();
+        let room = Cell::new(20 << 20);
         let listen = |command: &str, take: &mut dyn FnMut(&[u8]) -> bool| {
             let mut listener = Listener {
                 take,
                 is_complaint: &|line| line.starts_with(b"find: ") && line != b"find: x",
+                room: &room,
             };
             commands.listen(command, &mut listener, &|| false).unwrap()
         };
@@ -726,6 +765,15 @@ pub(super) mod tests {
         });
         assert_eq!((heard, calls), (Heard::Enough, 1));
         wait_until(|| !runs(&endless));
+
+        // So does output of either kind that has no end.
+        for to in ["", " >&2"] {
+            room.set(10_000_000);
+            let endless = format!("cat /dev/zero /{}", seconds());
+            let heard = listen(&format!("( exec {endless}{to} )"), &mut |_| true);
+            assert_eq!((heard, room.get()), (Heard::Enough, 0), "{to}");
+            wait_until(|| !runs(&endless));
+        }
     }
 
     /// A command that is about to start a program when it is cancelled.
@@ -936,7 +984,6 @@ pub(super) mod tests {
         }
     }
 
-    /// Text that a start-up file prints is not taken for output.
     /// A command that ought to be over soon, on a server that has other ideas.
     #[test]
     fn a_short_command_without_an_end_gives_no_answer() {
@@ -955,6 +1002,50 @@ pub(super) mod tests {
         assert!(matches!(done, Ran::Done { status: 0, .. }));
     }
 
+    /// A server that allows one command at a time refuses the second one. That is
+    /// no answer to it, and it runs once the first one has ended.
+    #[test]
+    fn a_short_command_waits_for_its_turn() {
+        let Some(shell) = Shell::new("MaxSessions 1\n", "") else {
+            return;
+        };
+        let commands = shell.connection.commands();
+        let sleep = format!("sleep {}", seconds());
+        let minute = Duration::from_secs(60);
+        // Here the connection itself has the one channel. It allows no command
+        // however long anybody waits.
+        assert_eq!(
+            commands.run_shortly("true", minute, &|| false).unwrap(),
+            Ran::NoAnswer(Some(255))
+        );
+
+        let Some(shell) = Shell::new("MaxSessions 2\n", "") else {
+            return;
+        };
+        let commands = shell.connection.commands();
+        let is_over = AtomicBool::new(false);
+        let gave_up = AtomicBool::new(false);
+        let stop = || gave_up.load(Ordering::Relaxed);
+        thread::scope(|scope| {
+            let long = scope.spawn(|| commands.run(&sleep, &|| is_over.load(Ordering::Relaxed)));
+            wait_until(|| runs(&sleep));
+            assert_eq!(
+                commands.run("true", &|| false).unwrap(),
+                Ran::NoAnswer(Some(255))
+            );
+            let short = scope.spawn(|| commands.run_shortly("echo hi", minute, &|| false));
+            let other = scope.spawn(|| commands.run_shortly("echo hi", minute, &stop));
+            thread::sleep(Duration::from_millis(500));
+            assert!(!short.is_finished() && !other.is_finished());
+            gave_up.store(true, Ordering::Relaxed);
+            assert_eq!(other.join().unwrap().unwrap(), Ran::Stopped);
+            is_over.store(true, Ordering::Relaxed);
+            assert_eq!(short.join().unwrap().unwrap(), done(0, "hi\n"));
+            assert_eq!(long.join().unwrap().unwrap(), Ran::Stopped);
+        });
+    }
+
+    /// Text that a start-up file prints is not taken for output.
     #[test]
     fn output_starts_after_the_line_with_the_mark() {
         assert_eq!(after_mark(b"MARK\nx", b"MARK\n"), Some(5));

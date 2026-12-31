@@ -2380,6 +2380,22 @@ impl PtyChild {
             thread::sleep(Duration::from_millis(5));
         }
     }
+    /// Wait until ede says that an entry is deleted. When the Tab on screen shows a
+    /// file of it, that Tab soon says that its file is gone, in the place of `text`.
+    #[track_caller]
+    fn expect_deleted(&mut self, text: &str) {
+        let deadline = support::deadline();
+        loop {
+            self.drain();
+            let screen = self.parser.screen().contents();
+            if screen.contains(text) || screen.contains("File refresh unavailable") {
+                return;
+            }
+            assert!(Instant::now() < deadline, "missing {text:?}: {screen}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Larger fixture preparation and long-line seeks have separately measured deadlines.
     #[track_caller]
     fn expect_with_timeout(&mut self, text: &str, timeout: Duration) {
@@ -11613,7 +11629,7 @@ fn folder_delete_with_unsaved_edits_asks_again_and_keeps_the_tab() {
     process.send(b"\t");
     process.expect(">Delete Anyway<");
     process.send(b"\r");
-    process.expect("Deleted src.");
+    process.expect_deleted("Deleted src.");
     let deadline = support::deadline();
     while folder.join("src").exists() {
         assert!(Instant::now() < deadline, "src was not deleted");
@@ -12532,6 +12548,33 @@ fn instance_folders(profile: &std::path::Path) -> Vec<std::path::PathBuf> {
     entries(&profile.join("instances"))
 }
 
+/// An ede that has followed a file or read Stdin has left nothing of its own in
+/// `profile`. It gives its last work 250 ms, which a very slow disk can exceed, and
+/// ends without it then. Only after an end that took so long (`took`) may something be
+/// left, and the next start removes that.
+fn expect_no_instance_left(profile: &std::path::Path, took: Duration, what: &str) {
+    let left = instance_folders(profile);
+    if left.is_empty() {
+        return;
+    }
+    assert!(
+        took >= Duration::from_millis(250),
+        "{what}: ended after {took:?} and left {left:?}"
+    );
+    let mut next = PtyChild::editor_with_state(
+        Some("xterm-256color"),
+        std::iter::empty::<&str>(),
+        Some(profile),
+    );
+    next.expect_status("No open tabs");
+    wait_until(&mut next, "the next start left the folder", || {
+        left.iter().all(|folder| !folder.exists())
+    });
+    next.send(b"\x11");
+    assert!(next.wait().success(), "{what}");
+    assert_eq!(instance_folders(profile), Vec::<std::path::PathBuf>::new());
+}
+
 /// The document folders (`ede-` and random characters) of every Instance of
 /// `profile`.
 fn document_folders(profile: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -12811,11 +12854,13 @@ fn working_files_stay_in_the_profile() {
 
     process.send(b"\x11");
     process.expect("discard retained stream history");
+    let quit = Instant::now();
     process.send(b"\x1b[Z\r");
     assert!(process.wait().success());
+    let took = quit.elapsed();
     process.assert_restored();
     assert_eq!(entries(&temporary), Vec::<std::path::PathBuf>::new());
-    assert_eq!(instance_folders(&profile), Vec::<std::path::PathBuf>::new());
+    expect_no_instance_left(&profile, took, "a followed file and others");
     let mut left = names(&profile);
     // Saving a file makes this lock, as in earlier versions.
     left.retain(|name| name != "file-save.lock");
@@ -12846,11 +12891,13 @@ fn piped_input_is_kept_in_the_profile() {
     process.send(b"typed");
     process.expect_body("typed", support::timeout());
     working.check(&process);
+    let quit = Instant::now();
     process.send(b"\x11");
     assert!(process.wait().success());
+    let took = quit.elapsed();
     process.assert_restored();
     assert_eq!(entries(&temporary), Vec::<std::path::PathBuf>::new());
-    assert_eq!(instance_folders(&profile), Vec::<std::path::PathBuf>::new());
+    expect_no_instance_left(&profile, took, "Stdin");
 }
 
 /// Quitting with a followed file open, normally or by SIGTERM, removes the
@@ -12876,21 +12923,23 @@ fn quitting_while_following_leaves_no_working_directory() {
             !document_folders(&profile).is_empty(),
             "the follow capture should work in the profile"
         );
-        if terminate {
+        let quit = if terminate {
+            let quit = Instant::now();
             nix::sys::signal::kill(process.editor_pid(), Signal::SIGTERM).unwrap();
             assert_eq!(process.wait().code(), Some(143));
+            quit
         } else {
             process.send(b"\x11");
             process.expect("discard retained stream history");
+            let quit = Instant::now();
             process.send(b"\x1b[Z\r");
             assert!(process.wait().success());
-        }
+            quit
+        };
+        let took = quit.elapsed();
         process.assert_restored();
-        assert_eq!(
-            instance_folders(&profile),
-            Vec::<std::path::PathBuf>::new(),
-            "run {run} (SIGTERM: {terminate}) left working files"
-        );
+        let what = format!("run {run} (SIGTERM: {terminate})");
+        expect_no_instance_left(&profile, took, &what);
         assert_eq!(entries(&temporary), Vec::<std::path::PathBuf>::new());
     }
 }

@@ -204,6 +204,10 @@ impl Shared {
         self.wake();
     }
 
+    pub(super) fn is_silent(&self) -> bool {
+        self.silent.load(Ordering::Acquire)
+    }
+
     /// Lose the connection, as when the network is gone.
     #[cfg(test)]
     pub(super) fn lose(&self) {
@@ -251,6 +255,23 @@ impl Shared {
     pub(super) fn wait_for_command(&self, limit: Duration) {
         let commands = lock(&self.commands);
         drop(self.command_ended.wait_timeout(commands, limit));
+    }
+}
+
+/// How long `ssh` itself waits on a silent connection, by these values of
+/// `ServerAliveInterval` and `ServerAliveCountMax`. The user can want to survive a
+/// long gap, so ede does not give up before `ssh` does. That does so when the time
+/// for one more question has come. Without a count it never does, and ede's own limit
+/// holds.
+fn ssh_waits(alive: [&str; 2]) -> Duration {
+    /// By its end `ssh` has ended, and the drop counts as one of the network.
+    const MARGIN: u64 = 2;
+    match alive.map(|value| value.parse::<u64>().unwrap_or_default()) {
+        [0, _] | [_, 0] => Duration::ZERO,
+        [interval, count] => {
+            let waits = interval.saturating_mul(count.saturating_add(1));
+            Duration::from_secs(waits.saturating_add(MARGIN))
+        }
     }
 }
 
@@ -518,6 +539,8 @@ struct Attempt<'a> {
     patience: Duration,
     /// How long a server can leave a request for files without any answer.
     silence: Duration,
+    /// It is never left sooner than `ssh` leaves a silent connection.
+    least_silence: Duration,
     /// How long it can take for a sign of life after a sleep.
     revival: Duration,
     #[cfg(test)]
@@ -678,12 +701,14 @@ impl<'a> Attempt<'a> {
         // `ssh` takes this from the account record, like the place of its config.
         let account = sources.user.as_ref();
         let account = account.and_then(|config| config.ancestors().nth(2));
+        let alive = ["serveraliveinterval", "serveralivecountmax"].map(value);
         Ok(Self {
             shared,
             login,
             vault: ssh.vault(),
             patience: sources.patience,
             silence: sources.silence,
+            least_silence: ssh_waits(alive),
             revival: sources.revival,
             #[cfg(test)]
             reads_late: sources.reads_late,
@@ -834,14 +859,16 @@ impl<'a> Attempt<'a> {
             revival = revival.filter(Revival::is_open);
             client.ask_all(|| files.jobs());
             let waits_to_send = self.send(&mut client);
-            let silence = client
-                .silence()
-                .map(|silence| self.silence.saturating_sub(silence));
+            let silence = client.left(self.silence, self.least_silence);
+            if silence == Some(Duration::ZERO) {
+                // Whoever waits for an answer learns why there is none.
+                self.shared.silent.store(true, Ordering::Release);
+            }
             let revived = revival
                 .as_ref()
                 .map(|revival| self.revival.saturating_sub(revival.heard.elapsed()));
             let left = silence.into_iter().chain(revived).min();
-            if self.shared.silent.load(Ordering::Acquire) || left == Some(Duration::ZERO) {
+            if self.shared.is_silent() || left == Some(Duration::ZERO) {
                 return Event::Dropped(SILENT);
             }
             // `ssh` closes its output when it ends.
@@ -1747,6 +1774,61 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
         let connection = ssh.connect(web1()).unwrap();
         assert!(matches!(ended(&connection), Outcome::Refused(_)));
         assert!(!ssh.vault().remembers(&web1().owner), "it was refused");
+    }
+
+    /// One login gets one answer from memory. Another question in it may come
+    /// from a server that only wants to have them all.
+    #[test]
+    fn a_login_gets_one_remembered_answer() {
+        let fixture = stand_in(&format!(
+            "if [ -e \"$0.both\" ]; then ask \"{PASSWORD}\"; ask '(rt@h) Password: '; greet; serve; exit; fi\n\
+             if [ -e \"$0.other\" ]; then ask '(rt@h) Password: '; greet; serve; exit; fi\n\
+             ask \"{PASSWORD}\"; greet; serve"
+        ));
+        let ssh = fixture.ssh();
+        let file = |name: &str| fixture.root().join(name);
+        assert!(log_in_with(&ssh, web1(), "one"));
+        fs::write(file("ssh.other"), "").unwrap();
+        assert!(log_in_with(&ssh, web1(), "other"));
+        assert!(!log_in_with(&ssh, web1(), ""), "both are remembered");
+        fs::remove_file(file("ssh.other")).unwrap();
+        assert!(!log_in_with(&ssh, web1(), ""), "both are remembered");
+
+        fs::write(file("ssh.both"), "").unwrap();
+        let connection = ssh.connect(web1()).unwrap();
+        let question = asked(&connection);
+        assert_eq!(question.text, "(rt@h) Password: ");
+        type_in(question, "other", true);
+        assert!(!logged_in(&connection));
+    }
+
+    /// What is remembered is for a server that `ssh` recognizes. The options can
+    /// change after that.
+    #[test]
+    fn an_unchecked_server_gets_no_remembered_password() {
+        let fixture = stand_in(&format!(
+            "[ ! -e \"$0.line\" ] || own \"$(cat \"$0.line\")\"\nask \"{PASSWORD}\"; greet; serve"
+        ));
+        let ssh = fixture.ssh();
+        assert!(log_in_with(&ssh, web1(), "right"));
+        let script = fs::read_to_string(fixture.root().join("ssh")).unwrap();
+        let blind = script.replace("userknownhostsfile /k", "userknownhostsfile /dev/null");
+        let line = "debug1: Forcing accepting of host key for loopback/localhost.";
+        for has_no_file in [true, false] {
+            if has_no_file {
+                fixture.program("ssh", &blind);
+            } else {
+                fixture.program("ssh", &script);
+                fs::write(fixture.root().join("ssh.line"), line).unwrap();
+            }
+            let connection = ssh.connect(web1()).unwrap();
+            let question = asked(&connection);
+            assert_eq!(question.remember, Remember::UnknownServer);
+            type_in(question, "right", true);
+            assert!(!logged_in(&connection));
+        }
+        fs::remove_file(fixture.root().join("ssh.line")).unwrap();
+        assert!(!log_in_with(&ssh, web1(), ""), "it is still remembered");
     }
 
     /// A server whose key `ssh` did not know before gets no remembered

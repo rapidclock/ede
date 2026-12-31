@@ -264,7 +264,7 @@ still leads where it led, and ede has read the file in full:
 ┌ Save conflict — work retained ───────────────────────────────────────┐
 │app.conf changed on web1 while your edits were kept.                  │
 │On web1 now: 1,204 bytes, changed 2026-12-24 11:02.                   │
-│Your edits are still in this tab. Overwrite puts your text over the   │
+│Your edits are still in this Tab. Overwrite puts your text over the   │
 │file. The change made meanwhile is lost.                              │
 │ >Keep Editing<  [Open Saved Version]  [Save As]  [Overwrite]         │
 └──────────────────────────────────────────────────────────────────────┘
@@ -301,7 +301,7 @@ still leads where it led, and ede has read the file in full:
 
 When the server has nothing that Overwrite could replace, the dialog has
 the three buttons of 0.4.0 and no Overwrite. Its first line gives the
-reason, the second reads `Your edits are still in this tab. Save As
+reason, the second reads `Your edits are still in this Tab. Save As
 writes them to a file on web1.`
 
 | The server has | First line |
@@ -641,6 +641,19 @@ A second look at these fixes found more:
 - A Reconnect that the user ended with Disconnect could give the reason of an
   earlier failure. In a terminal of 40 by 8, long names of the file and of the
   server left no room for the question.
+
+### From the final checks
+
+[Stage 12](12_final_checks.md) corrected these:
+
+- **Close Session** of a Session that is not connected offers no **Save
+  Individually**, which could not go on there. The dialog says `Reconnect to web1 to
+  save them there.`
+- **Closing an untitled Tab** in such a Session shows the dialog for kept edits,
+  whose Save Copy to This Computer works without the server.
+- **Enter** reconnects also on the page of a Session without Tabs.
+- **`ede ssh://web1/folder`** with a Session that has that folder: an open Sessions
+  pane listed the Session that ede had made for the launch and then given up.
 
 ## Validation record
 

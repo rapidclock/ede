@@ -43,6 +43,9 @@ const REMOVAL: Duration = Duration::from_secs(5);
 /// How many names a folder can list that nothing in it can have. Two are usual,
 /// the folder itself and the one above it.
 const NO_NAMES: usize = 1000;
+/// The longest name that anything has. Linux allows 255 bytes, and a Mac 255
+/// characters, which are up to 765 bytes.
+const NAME_BYTES: usize = 1024;
 /// The permissions of a new file: only the user can read it.
 const PRIVATE: u32 = 0o600;
 /// How much is shown of a server's own words.
@@ -110,7 +113,7 @@ impl From<Refused> for Error {
         let text = String::from_utf8_lossy(&refused.text).replace('\n', " ");
         let text: String = outcome::clean(&text).chars().take(REASON).collect();
         Self::Refused(match (text.trim(), refused.code) {
-            ("", Refused::UNSUPPORTED) => "The server can not do that".into(),
+            ("", Refused::UNSUPPORTED) => "The server cannot do that".into(),
             ("", Refused::END) => "The file ended".into(),
             ("", code) => format!("Failure ({code})"),
             (text, _) => text.into(),
@@ -143,6 +146,12 @@ pub(crate) enum Step {
     Search(usize),
     /// Whether the file stayed the same meanwhile.
     LookAgain,
+    /// Whether the file of the tab on screen has changed.
+    Watch,
+    /// Rename and Delete: whether another name is one of the same entry, and
+    /// which of the two its folder lists.
+    OtherName,
+    Listed,
     /// Saving: whether a save that was cut off has put its text there.
     Arrived,
     /// Whether it is still the file that was opened.
@@ -419,6 +428,9 @@ fn own_tag(tag: u64) -> usize {
     usize::try_from(tag).expect("a tag of ede")
 }
 
+/// The most bytes of a path that is kept. No system that a server runs on takes more.
+const PATH_BYTES: usize = 4096;
+
 /// The path in the answer to [`Request::RealPath`].
 fn full_path(answer: Answer) -> Result<PathBuf, Error> {
     let Answer::Names(names) = answer else {
@@ -426,7 +438,7 @@ fn full_path(answer: Answer) -> Result<PathBuf, Error> {
     };
     let path = names.into_iter().next().ok_or_else(misfit)?.name;
     let bytes = path.as_bytes();
-    if bytes.first() != Some(&b'/') || bytes.contains(&0) {
+    if bytes.first() != Some(&b'/') || bytes.contains(&0) || bytes.len() >= PATH_BYTES {
         return Err(Error::Refused("The server gave no full path".into()));
     }
     Ok(path.into())
@@ -527,6 +539,12 @@ impl Files {
     pub(crate) fn is_being_removed(&self, real: &Path) -> bool {
         let removing = lock(&self.0.files.removing);
         removing.iter().any(|entry| real.starts_with(entry))
+    }
+
+    /// Whether the connection has ended because the server left a request
+    /// without an answer, and not because the network was gone.
+    pub(crate) fn fell_silent(&self) -> bool {
+        self.0.is_silent()
     }
 
     /// End the connection because its server does not answer any more.
@@ -1165,7 +1183,9 @@ impl New<'_> {
 
 /// Whether something in a folder can have this name.
 fn is_name(text: &[u8]) -> bool {
-    !matches!(text, b"" | b"." | b"..") && !text.iter().any(|byte| matches!(byte, 0 | b'/'))
+    !matches!(text, b"" | b"." | b"..")
+        && text.len() <= NAME_BYTES
+        && !text.iter().any(|byte| matches!(byte, 0 | b'/'))
 }
 
 /// A name for a file that is not finished. Nobody else has one like it.
@@ -1700,6 +1720,8 @@ pub(crate) mod tests {
         for name in ["a", "...", "..x", " ", "a\\b", "\n"] {
             assert!(is_name(name.as_bytes()), "{name:?}");
         }
+        // No system has longer ones, and a broken server can send them.
+        assert!(is_name(&[b'x'; NAME_BYTES]) && !is_name(&[b'x'; NAME_BYTES + 1]));
     }
 
     #[test]
@@ -1857,7 +1879,7 @@ pub(crate) mod tests {
         assert_eq!(refused(2, "Saved"), "No such file");
         assert_eq!(refused(3, "Saved"), "Permission denied");
         assert_eq!(refused(4, ""), "Failure (4)");
-        assert_eq!(refused(8, ""), "The server can not do that");
+        assert_eq!(refused(8, ""), "The server cannot do that");
         assert_eq!(refused(4, "a\x1b[2J\nb\u{202e}\r"), "a[2J b");
         assert_eq!(refused(4, &"x".repeat(999)).len(), REASON);
     }
@@ -1889,6 +1911,27 @@ pub(crate) mod tests {
                 Event::Ended(Outcome::NotUnderstood) => {}
                 other => panic!("{answer}: {other:?}"),
             }
+        }
+    }
+
+    /// A path takes room for as long as it is kept, and no system has longer ones.
+    #[test]
+    fn a_path_has_an_end() {
+        let path = |length: usize| {
+            let mut name = b"/".to_vec();
+            name.resize(length, b'x');
+            let name = std::ffi::OsString::from_vec(name);
+            let attributes = Attributes::default();
+            full_path(Answer::Names(vec![Name {
+                name,
+                line: Vec::new(),
+                attributes,
+            }]))
+        };
+        assert_eq!(path(4095).unwrap().as_os_str().len(), 4095);
+        for length in [4096, 200_000] {
+            let refused = path(length).unwrap_err();
+            assert_eq!(refused.to_string(), "The server gave no full path");
         }
     }
 
@@ -1956,6 +1999,22 @@ pub(crate) mod tests {
             other => panic!("{other:?}"),
         }
         assert!(Instant::now() < deadline());
+    }
+
+    /// The user wants to survive a longer gap, so `ssh` keeps the connection.
+    #[test]
+    fn a_silent_server_is_left_no_sooner_than_ssh_leaves_it() {
+        let mut fixture = stand_in("greet; serve");
+        let values = "serveraliveinterval 1\nserveralivecountmax 1\n";
+        fs::write(fixture.root().join("ssh.values"), values).unwrap();
+        fixture.silence = Duration::from_millis(100);
+        let web1 = login("web1", config([target("web1")]));
+        let connection = fixture.ssh().connect(web1).unwrap();
+        assert!(!logged_in(&connection));
+        let started = Instant::now();
+        let looked = connection.files().look(Path::new("/x"), ON);
+        assert!(matches!(looked, Err(Error::Gone)));
+        assert!(started.elapsed() >= Duration::from_secs(2));
     }
 
     #[test]

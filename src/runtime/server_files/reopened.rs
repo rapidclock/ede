@@ -343,3 +343,21 @@ fn a_waiting_session_can_be_renamed_and_closed() {
     assert_eq!(desk.remote.server.logins(), logins);
     assert!(ede.connections.changes() <= 1, "a login was tried");
 }
+
+/// Enter is the button of the page, also for a session without tabs.
+#[test]
+fn enter_connects_a_session_without_tabs() {
+    let Some(desk) = Desk::new() else { return };
+    desk.remote.write("notes.txt", b"one\n");
+    let mut ede = desk.start();
+    open(&mut ede, &desk, "notes.txt");
+    ede.command(Command::CloseTab);
+    ede.sees("No open tabs");
+    ede.quits();
+
+    let mut ede = desk.start();
+    ede.goes_to("Session 1 @ web1");
+    ede.press(KeyCode::Enter);
+    ede.sees("Reconnected Session 1 @ web1");
+    assert!(!ede.has_dialog(), "{}", ede.screen());
+}

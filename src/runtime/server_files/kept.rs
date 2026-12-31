@@ -196,7 +196,12 @@ fn edits_are_kept_at_quit() {
     ede.sees("not connected · 2 kept edits   [Reconnect]");
     assert!(ede.is_dim("not connected · 2 kept edits"));
     ede.click("[Reconnect]");
-    ede.sees("Reconnected Session 1 @ web1");
+    // The Tab on screen is loaded soon after, and says so in the place of the first.
+    ede.until("nothing says that it is connected", |screen| {
+        ["Reconnected Session 1 @ web1", "Restored your kept edits"]
+            .iter()
+            .any(|text| screen.contains(text))
+    });
     ede.press(KeyCode::Esc);
     ede.has_closed();
 
@@ -423,6 +428,50 @@ fn closing_a_tab_with_kept_edits_asks() {
     assert_eq!(desk.remote.server.logins(), logins);
 }
 
+/// A text without a file can not be saved on a server that is not connected, so
+/// the question at its close offers what works: a copy here, or its end.
+#[test]
+fn closing_an_untitled_tab_without_a_connection_offers_a_copy() {
+    let Some(desk) = Desk::new() else { return };
+    desk.remote.write("plain.txt", b"plain\n");
+    let mut ede = desk.start();
+    open(&mut ede, &desk, "plain.txt");
+    ede.command(Command::New);
+    ede.write("draft");
+    ede.quits();
+    desk.remote.server.go();
+    let logins = desk.remote.server.logins();
+
+    let mut ede = desk.start();
+    ede.goes_to(SESSION);
+    ede.sees("Not connected to web1.");
+    let asks = |ede: &mut Program| {
+        ede.command(Command::CloseTab);
+        ede.sees("web1 is not connected, so this text cannot be saved there. Discard it?");
+    };
+    asks(&mut ede);
+    let head = ("Unsaved changes".into(), "Close — Untitled 1".into());
+    assert_eq!(ede.head(), head);
+    let buttons = "[Save Copy to This Computer…] [Discard]   >Cancel<";
+    assert_eq!(ede.buttons(), [buttons]);
+    ede.press(KeyCode::Enter);
+    ede.has_closed();
+
+    asks(&mut ede);
+    ede.click("[Save Copy to This Computer…]");
+    ede.sees("On this computer. The Tab stays where it is.");
+    ede.write("draft.txt");
+    ede.press(KeyCode::Enter);
+    ede.sees_buttons(&[buttons]);
+    ede.sees("Saved a copy of Untitled 1 to ");
+    assert_eq!(fs::read(desk.here().join("draft.txt")).unwrap(), b"draft");
+    ede.click("[Discard]");
+    ede.has_closed();
+    ede.sees("1 Tab");
+    assert!(!ede.screen().contains("Untitled 1"), "{}", ede.screen());
+    assert_eq!(desk.remote.server.logins(), logins);
+}
+
 /// C9: the File menu has the way to the stored text while the session is not
 /// connected, and only for a tab whose text is stored.
 #[test]
@@ -528,7 +577,7 @@ fn the_warning_before_a_changed_file_is_replaced() {
         format!("On web1 now: {len} bytes, changed {time}.")
     };
     let rest = [
-        "Your edits are still in this tab. Overwrite puts your text over the",
+        "Your edits are still in this Tab. Overwrite puts your text over the",
         "file. The change made meanwhile is lost.",
     ];
     let first = "app.conf changed on web1 while your edits were kept.";
@@ -740,7 +789,7 @@ fn a_warning_without_overwrite() {
         assert!(text[0].starts_with(first), "{text:?}");
         assert_eq!(
             text[1..].join(" "),
-            "Your edits are still in this tab. Save As writes them to a file on web1."
+            "Your edits are still in this Tab. Save As writes them to a file on web1."
         );
         let three = ">Keep Editing< [Open Saved Version] [Save As]";
         assert_eq!(ede.buttons(), [three], "{first}");

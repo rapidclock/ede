@@ -626,6 +626,52 @@ impl Window {
     }
 }
 
+/// Close Session can not save the scratches of a session one by one before somebody has
+/// connected it. It says so, and does not wait for ever.
+#[test]
+fn scratches_of_a_session_that_is_not_connected_are_not_saved_one_by_one() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    let mut window = setup.window();
+    window.open(&[&notes]);
+    window.act(Action::New);
+    window.settled();
+    window.insert("a scratch");
+    let session = window.session();
+    window.until("not stored", |window| {
+        let tab = window.local.tab.screen.tab.unwrap();
+        window.local.is_stored(tab)
+    });
+    window.close();
+
+    let mut window = setup.next_window();
+    let choice = |plan| CloseCommand::Choose(plan, CloseChoice::SaveIndividually);
+    let ask = |window: &mut Window| {
+        let (plan, ..) = window.survey(session);
+        window.act(Action::CloseSession(choice(plan)));
+        let mut answer = None;
+        window.until("no answer", |window| {
+            answer = answer
+                .take()
+                .or(window.inbox.try_iter().find_map(|event| match event {
+                    Event::CloseSaveAs(..) => Some(true),
+                    Event::Closed(_, Err(failure)) => {
+                        assert_eq!(failure.message, "The Session is not connected.");
+                        Some(false)
+                    }
+                    _ => None,
+                }));
+            answer.is_some()
+        });
+        answer.unwrap()
+    };
+    assert!(!ask(&mut window));
+    window.connect();
+    assert!(ask(&mut window));
+    window.act(Action::CancelGuard);
+    window.close();
+}
+
 /// C9: nobody closes a session with kept edits that they were not told of: such as
 /// belong to another window, or were kept after the question.
 #[test]
@@ -1299,7 +1345,7 @@ fn an_overwrite_replaces_the_changed_file() {
     let (conflict, warning) = window.warned();
     assert!(!warning.again);
     let expected = "notes.txt changed on web1 while your edits were kept. Your edits are still in \
-                    this tab.";
+                    this Tab.";
     assert_eq!(window.message(), expected);
     // The user goes on typing first.
     window.insert("more ");
@@ -1349,7 +1395,7 @@ fn an_overwrite_asks_again_about_another_file() {
     assert!(warning.again);
     assert_eq!(
         window.message(),
-        "notes.txt changed again on web1. Your edits are still in this tab."
+        "notes.txt changed again on web1. Your edits are still in this Tab."
     );
     fs::write(&notes, "the third\n").unwrap();
     let result = window.result_of(Action::Overwrite(conflict));

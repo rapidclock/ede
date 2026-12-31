@@ -879,7 +879,7 @@ fn taken() -> io::Error {
 fn duplicate() -> io::Error {
     io::Error::new(
         io::ErrorKind::AlreadyExists,
-        "This path already has a tab in the session",
+        "This path already has a Tab in the Session",
     )
 }
 
@@ -924,7 +924,7 @@ pub(super) fn stale_tab() -> io::Error {
 fn stale_content() -> io::Error {
     io::Error::new(
         io::ErrorKind::AlreadyExists,
-        "Scratch changed in another window. Your edits are still in this tab.",
+        "Scratch changed in another window. Your edits are still in this Tab.",
     )
 }
 
@@ -1308,7 +1308,7 @@ mod tests {
         let refused: Vec<_> = opened.refused.iter().map(|(id, _)| *id).collect();
         assert_eq!(refused, [id(1), id(3), id(4), id(5)]);
         let reason = |n: usize| opened.refused[n].1.to_string();
-        assert_eq!(reason(0), "This path already has a tab in the session");
+        assert_eq!(reason(0), "This path already has a Tab in the Session");
         assert_eq!(reason(1), "Another window reserved this Save As path");
         assert_eq!(reason(2), reason(0));
 

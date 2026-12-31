@@ -25,7 +25,7 @@ const TICK: Duration = Duration::from_millis(5);
 /// that nothing goes on when ede itself was killed. `ssh` does not look at its
 /// input during a login, and would wait as long as the server lets it.
 #[cfg(target_os = "linux")]
-fn end_with(ede: Pid) -> io::Result<()> {
+pub(super) fn end_with(ede: Pid) -> io::Result<()> {
     nix::sys::prctl::set_pdeathsig(Signal::SIGKILL)?;
     if getppid() != ede {
         // It was killed before the line above.
@@ -37,7 +37,7 @@ fn end_with(ede: Pid) -> io::Result<()> {
 /// macOS has nothing like that. There the server ends such a login, which is
 /// two minutes later with the usual settings of `sshd`.
 #[cfg(not(target_os = "linux"))]
-fn end_with(_: Pid) -> io::Result<()> {
+pub(super) fn end_with(_: Pid) -> io::Result<()> {
     Ok(())
 }
 
@@ -45,7 +45,8 @@ fn end_with(_: Pid) -> io::Result<()> {
 ///
 /// Without ede's terminal it can neither draw on the screen nor read the
 /// keyboard, and Ctrl+C does not reach it. The programs it starts are in its
-/// process group and are ended with it.
+/// process group and are ended with it. Those that `ssh` leaves behind when it
+/// ends by itself stay, as they do when it was started in a terminal.
 #[derive(Debug)]
 pub(super) struct Process {
     pub child: Child,

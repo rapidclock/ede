@@ -97,7 +97,7 @@ impl OtherKept {
 
 impl fmt::Display for OtherKept {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("There are other unsaved edits to this file by now. Close the tab again.")
+        f.write_str("There are other unsaved edits to this file by now. Close the Tab again.")
     }
 }
 

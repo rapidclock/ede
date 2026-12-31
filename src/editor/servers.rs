@@ -738,6 +738,8 @@ impl Coordinator {
                         })?);
                         None
                     }
+                    // A dialog of its own has told about the key.
+                    State::Down(down) if down.is_changed_key() => Some(Err(Error::Cancelled)),
                     State::Down(down) => Some(Err(Error::Server(down.line(name)))),
                     State::New => Some(Err(Error::Server(format!("Not connected to {name}")))),
                 },
@@ -765,8 +767,20 @@ impl Coordinator {
         Ok(changed)
     }
 
-    /// The server has said what was named at launch.
+    /// The server has said what was named at launch. The Sessions pane that the
+    /// user has opened meanwhile stays, and shows what became of the session.
     fn open_found(
+        &mut self,
+        look: Look,
+        found: Result<Vec<Result<Found, Error>>, Error>,
+    ) -> Result<(), Error> {
+        let shared = self.shared.as_ref();
+        let pane = shared.and_then(super::shared::Shared::listed_page);
+        self.open_what_was_found(look, found)?;
+        pane.map_or(Ok(()), |after| self.list_sessions(after))
+    }
+
+    fn open_what_was_found(
         &mut self,
         look: Look,
         found: Result<Vec<Result<Found, Error>>, Error>,
@@ -782,7 +796,9 @@ impl Coordinator {
         let found = match found {
             Ok(found) => found,
             Err(error) => {
-                self.event(Event::OpenFailed(error.to_string()));
+                if !matches!(error, Error::Cancelled) {
+                    self.event(Event::OpenFailed(error.to_string()));
+                }
                 self.leave_made(Some(made))?;
                 self.release_servers();
                 return Ok(());

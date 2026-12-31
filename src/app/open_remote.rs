@@ -159,6 +159,17 @@ const NO_FOLDER: &str = "Only an ssh:// address can name a folder.";
 const NO_FOLLOWING: &str = "Follow needs an ssh:// address. For HTTP(S), open the address and use \
                             Poll Remote Tab.";
 
+/// The address in the Path of a server's files. A path there starts with `/`, or
+/// goes on from the folder, whose names seldom look like one.
+pub(super) fn address_in(dialog: &picker::Dialog) -> Option<String> {
+    let text = dialog.field.text.trim();
+    let is_address = is_http(text) || address::is_address(OsStr::new(text));
+    (is_address && !dialog.mode.destination())
+        .then(|| dialog.remote())
+        .flatten()
+        .map(|_| text.to_owned())
+}
+
 /// Whether a text is an address that ede fetches over HTTP(S).
 pub(crate) fn is_http(text: &str) -> bool {
     let starts = |scheme: &str| {
@@ -354,6 +365,18 @@ impl AppState {
         self.revoke_picker();
         self.pick_server(Some(name), mode);
         Some(Intent::CancelPicker)
+    }
+
+    /// An address in the Path of step 2 is one for step 1.
+    pub(super) fn open_address(&mut self, address: String, is_folder: bool) -> Option<Intent> {
+        let cancel = self.change_server();
+        let Some(Modal::OpenRemote(dialog)) = &mut self.modal else {
+            return cancel;
+        };
+        let _ = dialog.address.edit(Edit::Text(address));
+        dialog.is_typed = true;
+        self.focus = Some(Control::PathField);
+        self.submit_address(is_folder).or(cancel)
     }
 
     /// Log in to a server for step 2, or for what the address names.

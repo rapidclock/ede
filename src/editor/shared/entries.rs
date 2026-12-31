@@ -732,7 +732,7 @@ pub(in crate::editor::shared) mod tests {
         },
     };
 
-    use crate::test_support::ForgetfulDisk;
+    use crate::test_support::{FailsAt, ForgetfulDisk};
     use std::os::unix::fs::symlink;
 
     fn options(root: &Path) -> Options {
@@ -2066,7 +2066,8 @@ pub(in crate::editor::shared) mod tests {
         let file = root.path().join("a.txt");
         fs::write(&file, "a").unwrap();
         let target = root.path().join("new.txt");
-        let mut local = window(&options);
+        // Only a window that publishes under the file-save lock waits for it.
+        let mut local = window_with_faults(&options, std::sync::Arc::new(FailsAt::default()));
         local.open_and_switch(&file).unwrap();
         settle(&mut local, |local| !local.tab.screen.loading);
         let tab = local.tab.screen.tab.unwrap();

@@ -211,6 +211,13 @@ fn reason(result: &SaveResult, message: &str, server: Option<&str>) -> Option<St
         SaveResult::Cancelled | SaveResult::Failed | SaveResult::Uncertain => {
             let text = message.strip_prefix("Save failed: ").unwrap_or(message);
             let text = text.strip_suffix(" Use Save As (F4).").unwrap_or(text);
+            // What a dialog says besides, for one tab.
+            let text = text
+                .split_once(" Your edits are still in this Tab.")
+                .map_or(text, |(text, _)| text);
+            if text.ends_with(" is gone from the disk.") {
+                return Some("gone from disk".into());
+            }
             // That of the new file which was to take the place of this one.
             let text = text
                 .split_once(" at path \"")

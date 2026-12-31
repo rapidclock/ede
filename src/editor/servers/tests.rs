@@ -28,7 +28,14 @@ use crate::{
     },
     test_support::deadline,
 };
-use std::{fs, os::unix::fs::PermissionsExt, sync::mpsc::Receiver};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc::Receiver,
+    },
+};
 
 mod crashed;
 mod entries;
@@ -487,6 +494,11 @@ impl Window {
     /// them, each with the folder after it.
     fn rows(&mut self) -> Vec<String> {
         self.act(Action::ListSessions(None));
+        self.listed()
+    }
+
+    /// The same as of the last listing.
+    fn listed(&self) -> Vec<String> {
         let rows = self.inbox.try_iter().filter_map(|event| match event {
             Event::Sessions(rows, _) => Some(rows),
             _ => None,
@@ -613,6 +625,16 @@ fn a_folder_of_a_server_can_be_named_at_launch() {
         window.close();
     }
 
+    // The Sessions pane that was opened meanwhile lists the new one.
+    let mut window = setup.window();
+    window.launch(&[&site]);
+    window.act(Action::ListSessions(None));
+    window.settled();
+    assert_eq!(window.listed(), [format!("site @ web1 {}", site.display())]);
+    let session = window.session();
+    window.close_session(session);
+    window.close();
+
     // One that comes late does not disturb.
     let mut window = setup.window();
     window.launch(&[&site]);
@@ -644,9 +666,10 @@ fn a_login_that_fails_leaves_no_session() {
     setup.remote.server.replace_host_key();
     window.launch(&[&notes]);
     window.settled();
-    let told = window.told();
-    let expected = "so ssh refused to connect.";
-    assert!(told.len() == 1 && told[0].ends_with(expected), "{told:?}");
+    // The dialog about the key says it, and nothing says it again.
+    let mut news = std::iter::from_fn(|| window.connections.news());
+    assert!(news.any(|news| matches!(news, News::KeyChanged { .. })));
+    assert_eq!(window.told(), [""; 0]);
     assert_eq!(window.sessions(), 1);
     window.until("still used", |window| !window.local.servers.are_used());
     window.close();
@@ -929,7 +952,7 @@ fn a_file_that_changed_on_the_server_is_a_conflict() {
     fs::write(&notes, "theirs\n").unwrap();
     window.save(None);
     assert_eq!(fs::read(&notes).unwrap(), b"theirs\n");
-    let message = "notes.txt changed on web1. Your edits are still in this tab.";
+    let message = "notes.txt changed on web1. Your edits are still in this Tab.";
     assert_eq!(window.message(), message);
     let conflict = window.inbox.try_iter().find_map(|event| match event {
         Event::Saved(_, SaveResult::Conflict(conflict), _) => Some(conflict),
@@ -1083,6 +1106,49 @@ fn a_change_on_the_server_reaches_the_tab_on_screen() {
     let warning = "Changed on web1; local edits preserved";
     window.until("no warning", |window| window.message() == warning);
     assert_eq!(window.text(), "mine one changed\n");
+    window.close();
+}
+
+/// A server that does not answer holds up only the look at its own file.
+#[test]
+fn the_look_at_a_file_ends_when_another_tab_is_shown() {
+    let Some(setup) = Setup::new() else { return };
+    let [one, two] = ["one.txt", "two.txt"].map(|name| setup.remote.write(name, b"one\n"));
+    let mut window = setup.window();
+    window.open(&[&one]);
+    window.open(&[&two]);
+    let gate = entries::Gate::at(&window, Step::Watch);
+    gate.reached(&mut window);
+    let look = |window: &Window| window.local.server_monitor.as_ref().unwrap().cancel.clone();
+    let first = look(&window);
+    window.until("not looking", |window| {
+        window.local.tab.screen.tab.is_some()
+    });
+    assert!(!first.is_cancelled());
+    let tab = window.tab("one.txt");
+    window.act(Action::Switch(tab));
+    window.until("it goes on", |_| first.is_cancelled());
+    drop(gate);
+    let changed = |window: &mut Window, text: &str| {
+        let start = Instant::now();
+        window.until("not refreshed", |window| window.text() == text);
+        assert!(start.elapsed() < Duration::from_secs(7));
+    };
+    fs::write(&one, "changed\n").unwrap();
+    changed(&mut window, "changed\n");
+
+    // The same while the file is read again.
+    let gate = entries::Gate::at(&window, Step::Read);
+    fs::write(&one, "changed again\n").unwrap();
+    gate.reached(&mut window);
+    let monitor = |window: &Window| window.local.server_monitor.as_ref().unwrap().reads();
+    let first = monitor(&window).expect("it is read");
+    assert!(!first.is_cancelled());
+    window.act(Action::Switch(window.tab("two.txt")));
+    window.until("it is read on", |_| first.is_cancelled());
+    drop(gate);
+    fs::write(&two, "changed too\n").unwrap();
+    changed(&mut window, "changed too\n");
     window.close();
 }
 
@@ -1855,6 +1921,110 @@ fn a_save_that_is_cut_off_goes_on() {
         window.connections.pass(Duration::from_secs(60));
         window.local.poll_background();
     }
+    window.close();
+}
+
+/// The disk of a server can hang for one file. Then every try to save that file
+/// ends the connection. The other files are saved, and the tries have an end. A
+/// network that is gone again and again is no such reason.
+#[test]
+fn a_save_without_an_answer_is_not_tried_for_ever() {
+    let Some(setup) = Setup::new() else { return };
+    let [big, small] = ["big.txt", "small.txt"].map(|name| setup.remote.write(name, b"one\n"));
+    let mut window = setup.window();
+    window.open(&[&small, &big]);
+    let connections = window.connections.clone();
+    let hold = connections.hold(&web1());
+    // The save with this number, from 0, has no answer.
+    let hangs = |at: usize, is_network: bool| {
+        // The window has not looked yet, so no save has begun.
+        let until = deadline();
+        let files = loop {
+            if let Some(files) = hold.files() {
+                break files;
+            }
+            if let Some(Away::Reconnecting {
+                next: Some(next), ..
+            }) = connections.away(&web1())
+            {
+                connections.pass(next);
+            }
+            assert!(Instant::now() < until);
+            connections.poll();
+            thread::sleep(Duration::from_millis(1));
+        };
+        let (hung, saves) = (files.clone(), AtomicUsize::new(0));
+        files.at_each_step(move |step| {
+            if step == Step::Faithful && saves.fetch_add(1, Ordering::Relaxed) == at {
+                if is_network {
+                    hung.cut();
+                } else {
+                    hung.give_up();
+                }
+            }
+            Ok(())
+        });
+    };
+    let cut = |window: &mut Window| {
+        window.until("not cut", |window| {
+            window.away().is_some() && window.local.saving.is_none()
+        });
+    };
+    hangs(0, true);
+    window.insert("mine ");
+    window.ask_to_save();
+    window.act(Action::Switch(window.tab("small.txt")));
+    window.insert("mine ");
+    window.ask_to_save();
+    for _ in 0..3 {
+        cut(&mut window);
+        hangs(0, true);
+    }
+    cut(&mut window);
+    hangs(0, false);
+    cut(&mut window);
+    assert_eq!(window.results(), []);
+    assert_eq!(fs::read_to_string(&small).unwrap(), "one\n");
+    // Now the other one goes first.
+    hangs(1, false);
+    cut(&mut window);
+    assert_eq!(fs::read_to_string(&small).unwrap(), "mine one\n");
+    assert_eq!(fs::read_to_string(&big).unwrap(), "one\n");
+    let [small_id, big_id] = ["small.txt", "big.txt"].map(|name| window.tab(name));
+    assert_eq!(
+        window.results(),
+        [(small_id, SaveResult::Saved), (big_id, SaveResult::Failed)]
+    );
+    window.act(Action::Switch(big_id));
+    window.settled();
+    let failed = "big.txt — Save failed: web1 stopped answering twice. \
+                  Your edits are still in this Tab.";
+    assert_eq!(window.message(), failed);
+    assert!(window.local.tab.screen.modified);
+    window.come_back(&setup);
+    assert!(window.local.saving.is_none() && window.local.saves.is_empty());
+    window.save(None);
+    assert_eq!(fs::read_to_string(&big).unwrap(), "mine one\n");
+
+    // A Save As that waits behind such a save has its turn all the same.
+    window.results();
+    hangs(0, false);
+    window.insert("new ");
+    window.ask_to_save();
+    let copy = setup.remote.path("copy.txt");
+    window.act(Action::Save(Some(copy.clone())));
+    assert_eq!(window.local.saves.len(), 1);
+    cut(&mut window);
+    hangs(0, false);
+    cut(&mut window);
+    window.come_back(&setup);
+    window.saved();
+    assert_eq!(
+        window.results(),
+        [(big_id, SaveResult::Failed), (big_id, SaveResult::Saved)]
+    );
+    assert_eq!(fs::read_to_string(&big).unwrap(), "mine one\n");
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "mine new one\n");
     window.close();
 }
 

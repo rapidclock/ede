@@ -108,7 +108,7 @@ impl Coordinator {
     /// Whether the catalog has the text that this scratch has now. The claim can
     /// stay on for all that: a Save As that nobody has confirmed holds it, and so
     /// does an edit that waits for its caret.
-    fn is_stored(&self, id: TabId) -> bool {
+    pub(in crate::editor) fn is_stored(&self, id: TabId) -> bool {
         let stored = self
             .tabs
             .with_id(id)
@@ -331,7 +331,6 @@ impl Coordinator {
                         && self
                             .state_of(tab)
                             .is_some_and(|state| !state.screen.loading)
-                        && !self.saving_for(tab.id)
                         // A save can wait for its server for ever.
                         && (!self.queued_for(tab.id) || self.waits_for_server(tab.id))
                 })
@@ -585,11 +584,11 @@ impl Coordinator {
                 }
             }
         }
-        // That a save waits is told only once.
-        let waits = self.waits_for_server(tab);
+        // That a save waits is told only once, and one that runs says so.
+        let is_told = self.waits_for_server(tab) || self.saving_for(tab);
         if let Some(state) = self.state_mut(tab) {
             state.attention = false;
-            if !waits {
+            if !is_told {
                 state.screen.report_routine("Scratch checkpoint retained");
             }
         }
@@ -605,7 +604,7 @@ impl Coordinator {
     fn scratch_conflict(&mut self, id: TabId) {
         self.show_scratch_conflict(
             id,
-            "Scratch changed in another window. Your edits are still in this tab.",
+            "Scratch changed in another window. Your edits are still in this Tab.",
         );
     }
 
@@ -1477,7 +1476,7 @@ mod tests {
                 notices.collect::<Vec<_>>(),
                 [
                     &format!("{done}. Not confirmed on disk yet: injected disk failure"),
-                    "The disk did not keep the last change to tabs or sessions",
+                    "The disk did not keep the last change to Tabs or Sessions",
                 ]
             );
             local.action(Action::New).unwrap();

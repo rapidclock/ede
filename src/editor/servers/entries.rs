@@ -31,9 +31,13 @@ use crate::{
         catalog::registry::{Renamed, Resolved, Spellings},
         profile::settle_first,
     },
-    ssh::files::{Error as Failure, Step, Stop},
+    ssh::files::{Attributes, Error as Failure, Step, Stop},
 };
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    ffi::OsStr,
+};
+use unicode_segmentation::UnicodeSegmentation;
 
 /// How often the server is asked about paths that came up since it was asked.
 pub(super) const LOOKS: u8 = 3;
@@ -316,11 +320,100 @@ fn look(files: &Files, from: &Path, asked: HashSet<PathBuf>, stop: Stop) -> Resu
     };
     let result = files.resolve_all(&all, &mut found, stop);
     result.map_err(failed)?;
+    let real = from.parent().and_then(|folder| leads_to.get(folder));
+    let real = real.and_then(|folder| Some(folder.join(from.file_name()?)));
+    if let Some(real) = real {
+        let is_one = &mut |one: &Path, other: &Path| is_one_entry(files, one, other, stop);
+        use_listed_names(&real, &mut leads_to, is_one).map_err(failed)?;
+    }
     Ok(Places {
         is_link: entry.is_link(),
         asked,
         leads_to: Arc::new(leads_to),
     })
+}
+
+/// A server can take two names for the same, as a Mac does with other capitals and
+/// with a letter whose accent is a character of its own. It says that each leads to
+/// itself. Give what leads to the entry `real`, or into it, the names that `real`
+/// has. `is_one` tells whether two paths are of one entry.
+fn use_listed_names(
+    real: &Path,
+    leads_to: &mut HashMap<PathBuf, PathBuf>,
+    is_one: &mut dyn FnMut(&Path, &Path) -> Result<bool, Failure>,
+) -> Result<(), Failure> {
+    let mut known = HashMap::new();
+    for path in leads_to.values_mut() {
+        let names: Vec<_> = path.iter().map(OsStr::to_owned).collect();
+        let mut listed = PathBuf::new();
+        let mut at = 0;
+        for (name, other) in real.iter().zip(&names) {
+            if name != other {
+                if !can_be_same(name, other) {
+                    break;
+                }
+                let (one, other) = (listed.join(name), listed.join(other));
+                let is_same = match known.get(&other) {
+                    Some(is_same) => *is_same,
+                    None => {
+                        let is_same = is_one(&one, &other)?;
+                        known.insert(other, is_same);
+                        is_same
+                    }
+                };
+                if !is_same {
+                    break;
+                }
+            }
+            listed.push(name);
+            at += 1;
+        }
+        listed.extend(&names[at..]);
+        *path = listed;
+    }
+    Ok(())
+}
+
+/// Whether some server can take these two names for the same: letter by letter they
+/// differ in capitals, or one has an accent as a character of its own.
+fn can_be_same(one: &OsStr, other: &OsStr) -> bool {
+    let (Some(one), Some(other)) = (one.to_str(), other.to_str()) else {
+        return false;
+    };
+    let (mut one, mut other) = (one.graphemes(true), other.graphemes(true));
+    loop {
+        let (one, other) = match (one.next(), other.next()) {
+            (None, None) => return true,
+            (Some(one), Some(other)) => (one, other),
+            _ => return false,
+        };
+        let is_apart = |text: &str| text.chars().nth(1).is_some();
+        let is_accent = !one.is_ascii() && !other.is_ascii() && (is_apart(one) || is_apart(other));
+        if !is_accent && one.to_lowercase() != other.to_lowercase() {
+            return false;
+        }
+    }
+}
+
+/// Whether both paths are of one entry: the server says the same about both, and the
+/// folder lists only one of them. The user can have typed either.
+fn is_one_entry(files: &Files, one: &Path, other: &Path, stop: Stop) -> Result<bool, Failure> {
+    files.step(Step::OtherName)?;
+    let there = match files.look(other, stop) {
+        Err(Failure::NoSuchFile) => return Ok(false),
+        there => there?,
+    };
+    let here = files.look(one, stop)?;
+    let facts = |entry: &Attributes| {
+        let changed = entry.times.map(|(_, changed)| changed);
+        (entry.size, entry.owner, entry.mode, changed)
+    };
+    if facts(&here) != facts(&there) {
+        return Ok(false);
+    }
+    files.step(Step::Listed)?;
+    let (one, other) = listed(files, one, other, stop)?;
+    Ok(one != other)
 }
 
 /// Whether two names differ in nothing but capital letters.
@@ -899,5 +992,104 @@ fn add_spellings(spellings: &mut Spellings, affected: &[(TabId, (PathBuf, PathBu
         if !spellings.contains(spelling) {
             spellings.push(spelling.clone());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ssh::files::tests::Remote;
+    use std::fs;
+
+    /// Only such names are asked about, as each of them takes requests.
+    #[test]
+    fn names_that_a_server_can_take_for_the_same() {
+        for (one, other, expected) in [
+            ("README.md", "readme.MD", true),
+            ("\u{c9}t\u{e9}.txt", "\u{e9}t\u{e9}.txt", true),
+            ("caf\u{e9}", "cafe\u{301}", true),
+            ("CAFE\u{301}", "caf\u{e9}", true),
+            ("\u{ac00}", "\u{1100}\u{1161}", true),
+            ("caf\u{e9}", "cafe", false),
+            ("a", "ab", false),
+            ("a1.txt", "a2.txt", false),
+            ("\u{5831}\u{544a}", "\u{5831}\u{5831}", false),
+        ] {
+            let is_one = can_be_same(OsStr::new(one), OsStr::new(other));
+            assert_eq!(is_one, expected, "{one} {other}");
+            assert_eq!(can_be_same(OsStr::new(other), OsStr::new(one)), expected);
+        }
+    }
+
+    /// The user can have opened the folder by the name that is not listed.
+    #[test]
+    fn one_entry_has_two_names_and_is_listed_once() {
+        let Some(remote) = Remote::new() else { return };
+        let (one, other) = (remote.path("Site"), remote.path("site"));
+        fs::write(&one, "one").unwrap();
+        // This computer can take them for the same.
+        let is_mac = other.exists();
+        let files = remote.files();
+        for (listed, unlisted) in [(&one, &other), (&other, &one)] {
+            if !is_mac {
+                let _ = fs::remove_file(&one);
+                let _ = fs::remove_file(&other);
+                fs::write(listed, "one").unwrap();
+                fs::hard_link(listed, unlisted).unwrap();
+                let gone = unlisted.clone();
+                files.at_each_step(move |step| {
+                    if step == Step::Listed {
+                        fs::remove_file(&gone).unwrap();
+                    }
+                    Ok(())
+                });
+            }
+            assert!(is_one_entry(&files, &one, &other, &|| false).unwrap());
+        }
+        files.at_each_step(|_| Ok(()));
+        if !is_mac {
+            // Two links to one file are two entries, and one file is not two.
+            fs::hard_link(&other, &one).unwrap();
+            assert!(!is_one_entry(&files, &one, &other, &|| false).unwrap());
+            fs::remove_file(&one).unwrap();
+            assert!(!is_one_entry(&files, &other, &one, &|| false).unwrap());
+        }
+    }
+
+    /// The names above the entry count too, and each of them is asked about once.
+    #[test]
+    fn a_path_gets_the_names_that_the_folders_list() {
+        let path = PathBuf::from;
+        let mut leads_to = HashMap::new();
+        for (asked, expected) in [
+            ("/Srv/site/Docs/a", "/srv/Site/docs/a"),
+            ("/srv/Site/docs", "/srv/Site/docs"),
+            ("/srv/SITE", "/srv/Site"),
+            ("/srv/SITE/other", "/srv/Site/other"),
+            ("/", "/"),
+            // An entry of its own.
+            ("/srv/Site/DOCS/a", "/srv/Site/DOCS/a"),
+        ] {
+            leads_to.insert(path(expected), path(asked));
+        }
+        let mut asked = Vec::new();
+        let is_one = &mut |one: &Path, other: &Path| {
+            asked.push((one.to_owned(), other.to_owned()));
+            Ok(other != Path::new("/srv/Site/DOCS"))
+        };
+        use_listed_names(Path::new("/srv/Site/docs"), &mut leads_to, is_one).unwrap();
+        for (expected, now) in &leads_to {
+            assert_eq!(now, expected);
+        }
+        asked.sort();
+        let expected = [
+            ("/srv", "/Srv"),
+            ("/srv/Site", "/srv/SITE"),
+            ("/srv/Site", "/srv/site"),
+            ("/srv/Site/docs", "/srv/Site/DOCS"),
+            ("/srv/Site/docs", "/srv/Site/Docs"),
+        ];
+        let expected = expected.map(|(one, other)| (path(one), path(other)));
+        assert_eq!(asked, expected);
     }
 }

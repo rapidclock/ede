@@ -24,6 +24,9 @@ pub(crate) struct Dialog {
     pub(crate) closing: Option<Box<super::closing::Dialog>>,
     /// Move All was submitted and awaits the coordinator.
     pub(crate) close_busy: bool,
+    /// The highlighted session was the one on screen, and is gone. The one that is on
+    /// screen next takes its place.
+    pub(super) lost: bool,
     /// A row whose folder was missing was activated: the listing is being
     /// read again, and the activation goes ahead if the folder is back.
     pub(crate) recheck: Option<Id>,
@@ -132,6 +135,18 @@ impl AppState {
         }
     }
 
+    /// See [`Dialog::lost`].
+    pub(super) fn follow_shown_session(&mut self) {
+        let shown = self.screen.session.as_ref().map(|row| row.id);
+        if let Some(Modal::Sessions(dialog)) = &mut self.modal
+            && dialog.lost
+            && let Some(row) = dialog.rows.iter().position(|row| Some(row.id) == shown)
+        {
+            dialog.highlight = row;
+            dialog.lost = false;
+        }
+    }
+
     pub(super) fn move_reply(&mut self, gate: &Arc<RequestGate>, result: Result<(), String>) {
         let Some(Modal::Sessions(d)) = &mut self.modal else {
             return;
@@ -194,6 +209,7 @@ impl AppState {
         } else {
             rows
         };
+        let shown = self.screen.session.as_ref().map(|row| row.id);
         if dialog.loading || dialog.rows != rows || dialog.next != next {
             let selected = if dialog.loading {
                 dialog
@@ -213,7 +229,13 @@ impl AppState {
                 dialog.error = Some("Destination gone. Choose again.".into());
                 dialog.highlight = rows.len();
             } else {
-                dialog.highlight = position.unwrap_or_default();
+                let is_shown = |row: &SessionRow| Some(row.id) == shown;
+                dialog.lost = !dialog.loading
+                    && position.is_none()
+                    && selected.is_some()
+                    && selected == shown;
+                let shown = || rows.iter().position(is_shown);
+                dialog.highlight = position.or_else(shown).unwrap_or_default();
             }
             dialog.rows = rows;
             dialog.next = next;
@@ -482,6 +504,44 @@ mod tests {
             .draw(|frame| crate::ui::render(frame, app, &layout))
             .unwrap();
         (layout, terminal.backend().buffer().clone())
+    }
+
+    /// ede exchanges a session that was made for a folder for the one that already
+    /// has it. The list can say so before the screen does.
+    #[test]
+    fn the_highlight_stays_on_the_session_on_screen_when_it_is_exchanged() {
+        let [first, made, found] = [("default", true), ("site", false), ("web1", false)]
+            .map(|(name, is)| session_row(name, is));
+        let highlight = |app: &AppState| match &app.modal {
+            Some(Modal::Sessions(dialog)) => dialog.rows[dialog.highlight].label.clone(),
+            _ => panic!("no dialog"),
+        };
+        for is_screen_first in [false, true] {
+            let mut app = session("a", "a");
+            app.screen.session = Some(made.clone());
+            app.modal = Some(Modal::Sessions(Box::default()));
+            app.sessions_reply(vec![first.clone(), made.clone()].into(), None);
+            if let Some(Modal::Sessions(dialog)) = &mut app.modal {
+                dialog.highlight = 1;
+            }
+            let mut screen = app.screen.clone();
+            screen.session = Some(found.clone());
+            let listed = vec![first.clone(), found.clone()];
+            if is_screen_first {
+                app.update(screen, false);
+                app.sessions_reply(listed.into(), None);
+            } else {
+                app.sessions_reply(listed.into(), None);
+                app.update(screen, false);
+            }
+            assert_eq!(&*highlight(&app), "web1", "{is_screen_first}");
+            // It is over, and the user can go on.
+            if let Some(Modal::Sessions(dialog)) = &mut app.modal {
+                dialog.highlight = 0;
+            }
+            app.update(app.screen.clone(), false);
+            assert_eq!(&*highlight(&app), "default");
+        }
     }
 
     /// U2, U3. Back sits at the bottom left; the actions are right-aligned

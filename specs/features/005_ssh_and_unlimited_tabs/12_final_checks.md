@@ -285,6 +285,221 @@ specifications. Every link resolves.
   begins, and that the syntax helper still works. The X11 clipboard of
   the whole program needs a real desktop session, so L9 tries it.
 
+- **The version.** The draft set `0.5.0` after the user's approval. The user approves the
+  feature by merging `feat/ssh-and-unlimited-tabs` into `main`, and tests what will be
+  merged. So the version is set by the pull request of this stage, after its checks and
+  its review.
+- **The user's checks.** The user runs a test plan once, on the pull request into `main`,
+  with what no test and no container can show.
+
+### The findings of this stage
+
+Four separate reviewers read the whole change since `0.4.0` at `51a6b45` (data, editor
+and screen, servers, security), a Mac was tried as the server, and the scenarios below
+were run. 28 findings came of that. The same four then looked at the corrections and
+found about 15 more, one of them of medium weight. The first round found one way to lose
+text: what was typed into an untitled Tab during a slow Save As was not backed up until
+the save ended, so a crash could take it. The second round found none. A last look at the
+newest corrections, by two of the four, found one wrong sentence in the README. The
+corrections are in the stage files, each under "From the final checks":
+[06](06_logging_in.md#from-the-final-checks), [07](07_server_files.md#from-the-final-checks),
+[09](09_server_folders.md#from-the-final-checks),
+[10](10_server_search_and_follow.md#search),
+[11](11_quit_and_reopen.md#from-the-final-checks),
+[11a](11a_save_all.md#from-the-final-checks) and
+[11b](11b_unsaved_edits_after_a_crash.md#from-the-final-checks). No approved rule is
+changed. These are in no other file:
+
+- **Tab Details** of a server's file says `PATH on web1`.
+- **Wording.** "can not" is "cannot" in the texts of ede and the README.
+- **A save on this computer to a file that is gone** offers **Save As** only.
+
+**Known and left.** None of these loses text:
+
+- A change of the server's file within the same second and with the same size is not shown
+  by itself. A save compares the text and notices it.
+- A program that asks through ede's helper and that ede can not trace to its own `ssh`
+  gets no answer, and ede says nothing about it.
+- **Export Retained Copy** does nothing, without a word, while a file is still followed,
+  as in earlier versions.
+- Two spellings of one file on a Mac are two Tabs when neither is renamed. The second save
+  is a conflict.
+- A local file that can only be appended to is refused with the system's words.
+- `Straße` can not be renamed to `STRASSE` on a Mac server: `already exists`.
+
 ## Validation record
 
-Status: pending. Design draft; no check has been run.
+Status: checked on Linux, and with a Mac as the server, on 2026-12-30 and 31 (Pacific).
+What only the user's computers can show is in a test plan that the user runs on the pull
+request into `main`; it is listed under [Not run](#not-run). The checks ran at
+`0.5.0-dev.12`; after them only tests, texts and the version changed, to `0.5.0`.
+
+**Where.** *Linux:* the implementer, in a cloud container (4 cores, ext4), ede in tmux
+with `TERM=xterm-256color`, OpenSSH 9.6 on the same machine as three separate servers, with
+an account for each kind of login. The network was cut with firewall rules that drop or
+reset, and slowed down with a proxy. The release build. *Mac:* a session on the user's Mac
+(macOS 27.3.1, OpenSSH 10.6, a file system that ignores capitals), at `51a6b45`, the
+revision before the corrections of this stage. *Tests:* the automatic tests.
+
+### Live scenarios run
+
+| | Linux | Mac as the server |
+| --- | --- | --- |
+| L1 | Pass. First text after 0.09 s, 10 descriptors | Pass. 0.18 s, 12 descriptors |
+| L2 | Pass. After 40 edited Tabs the first one had the same screen, then its undo; no switch took over 0.04 s | |
+| L3 | Pass for typing a name and Enter. Typing after Multi Select is corrected, shown by a test | |
+| L4 | Pass. Replace All in 2,000 files 20 s | Pass. 35 s |
+| L5 | Pass, with `kill -9` and a second window | Pass |
+| L6 | Pass, in both directions | |
+| L6a | Pass. Save All of 1,999 files 50 s, the changed one named. At Quit for a local and a server's Session | Pass. 64 s |
+| L7 | Pass. Values in effect for several targets | |
+| L8 | Pass for a key, ssh-agent, a passphrase, a password, file transfer only, a start-up file that prints, and a jump host, also with **No** to the question about either new server | Pass for a key, file transfer only, a jump host as an ede target and as an ssh config host, and one that refuses the key |
+| L9 | Pass, with the X11 clipboard of a display without a screen and the program xclip. None of the 95 profiles of these runs holds the password | |
+| L10 | Pass, all five cases | Pass for the default |
+| L11 | Pass for files and folders on this computer and on two servers, by menu and at launch. HTTP(S) addresses by tests only | |
+| L12 | Pass. Refused: a hard link, set-group-ID, an ACL, another owner. Saved: a link, wide characters, an extended attribute | Pass but for file flags, which were lost. Corrected, and shown by a test that runs on a Mac |
+| L13 | Pass. See the table below | |
+| L14 | Pass. 5,001 entries at once | Pass but for a Tab under another spelling of its name. Corrected, and shown by tests |
+| L15 | Pass for copy and paste between a local and a server's Session. The rest by tests | |
+| L16 | Pass. 30,000 files in 0.4 s. After a cancel, Quit, `kill -9` and a closed window during a search of 5 GB no program was left on the server. A busy log for 10 minutes through a rotation: every line once | Pass. Same results as a local search |
+| L17 | Pass with dropped packets | Pass with a frozen server |
+| L18 | Pass with dropped packets for 15 minutes: tries after 1, 2, 4, 8, 16 s, then every 30 s, then every 10 minutes; the save that waited arrived with the first try that got through | |
+| L20 | Pass with a save of 60 MiB, cut in the middle by a reset and by silence. The server's file was whole at every moment | Pass, 8 cuts of a save of 100 MiB |
+| L21 | 10 s: noticed after 15 s. 120 s: noticed after 157 s, after a correction (it was 67 s) | |
+| L22 | Pass | |
+| L23 | Pass. No login until Reconnect | Pass |
+| L24 | Pass for Keep Edits, Keep All, a file that changed, and Overwrite | Pass, also with a change while the dialog is open and with a server that is gone for good |
+| L25 | Pass | |
+| L25a | Pass for `kill -9` and a closed terminal | Pass for the same |
+
+### Measured
+
+A release build. 0.4.0 had its temporary folder on the same disk.
+
+| Measure | 0.4.0 | 0.5.0 |
+| --- | --- | --- |
+| 2,000 Tabs: first text | refused | 0.09 s |
+| 2,000 Tabs: descriptors while idle | | 10 |
+| 2,000 Tabs: processor while idle | | 1.8 %, with 10 Tabs 1.6 % |
+| 2,000 Tabs: memory | | 27 MiB |
+| Adding a Tab at 150, 2,000 and 5 × 2,000 Tabs | | 0.13, 0.29 and 0.44 ms |
+| 200 MiB file here: all of it open | 0.33 to 0.44 s | 0.26 to 0.30 s |
+| The same: a typed letter | 0.02 s | 0.02 s |
+| The same: Save | 0.78 to 0.95 s | 0.75 to 0.81 s |
+| The same: paste of 64 MiB | 2.0 to 2.1 s | 2.1 to 2.2 s |
+| The same: first text | 0.03 s | 0.12 s, because a Tab waits up to 0.1 s for its whole file ([stage 03](03_sleeping_tabs.md)) |
+| Server file of 1 MiB: open with the login, save | | 0.4 s, 0.1 s |
+| Server file of 200 MiB: open with the login, save | | 0.9 to 1.0 s, 1.2 to 1.4 s |
+| Server file of 1 MiB over 5 MB/s: open with the login, save | | 0.6 s, 0.5 s |
+| Reconnect after a cut | | 1.2 s after the network is back |
+
+All bounds hold. The server was on the same machine, so the times of the server files are
+those of ede and `ssh` alone (a round trip of less than 0.1 ms).
+
+### Security claims
+
+Reviewed by a separate reviewer at `51a6b45` and again after the corrections. "Test" is a
+check of [stage 06](06_logging_in.md#acceptance-and-checks) unless a stage is named.
+
+| Claim | Shown by |
+| --- | --- |
+| No secret in a file, a command line, an environment or a message | C6, C16 of stage 11; L9: the profiles, the settings and the ssh folders were searched. What is typed is in locked memory from the terminal on (corrected here) |
+| ede writes neither the ssh config nor `known_hosts` | C8 of stage 05; on the Mac both files had the same bytes and times after all runs |
+| Nothing reaches a shell but through one quoting function, or `ssh` as an option | C6 of stage 10, C9 of stage 07, and the review |
+| No `ssh` and no socket outlives ede | C12; `ssh_ends_with_an_ede_that_is_killed_as_it_reads_the_config` (new); L16. The exceptions of the claim are in the README, with one more: the `ssh` of a jump host can stay after `kill -9` until its connection ends |
+| A command only uses the Connection | `a_killed_connection_logs_in_no_more` |
+| Working copies and kept edits are private | C9 of stage 05, C21 of stage 11b |
+| The helper answers only the login's own `ssh`, and a password goes only to the same target, once | C5, C10, and tests added here; tried live with `hidepid`, where it failed before |
+| A server can not choose the dialog or ede's result | C7, C8, C17; L10 |
+| A server can not make ede write elsewhere, loop, or use memory without a bound | C15 of stage 07; bounds for names, paths and messages are added here |
+| Delete removes only what was counted | C7 of stage 09 |
+| "Remember until ede closes" is described as it is | The README, compared with the code |
+
+### Tests
+
+- The whole suite at `83d9b1c` with the limit of 256 open files: 2,379 tests of the library,
+  88 of the other programs and 237 in a terminal passed. Two failed. One expected the old
+  text for a file that is gone. The other, `a_silent_server_holds_up_no_key`, measured
+  0.10 s for a key while other tests used the processor, and measures 0.02 s alone; its
+  bound is 0.3 s now. Both pass.
+- As an ordinary user: 1,232 tests of the editor, documents and SSH passed, and one failed,
+  `typing_beside_the_save_as_of_an_untitled_tab_is_backed_up`. The test itself was at
+  fault. Corrected, it passed 150 of 150 runs beside eleven others.
+- The tests that are left out by default and need a server for passwords, an X11 display or
+  tmux passed.
+- The library with its temporary folder behind a link, as on a Mac: 2,380 tests passed and
+  one failed, `a_replaced_text_is_kept_closed`. It counts the open files by their path
+  without the link, so there it finds none. ede is not at fault, and the test passes
+  everywhere else.
+- On GitHub's Mac hundreds of tests failed, because no thread could be started any more.
+  Each crash that a test plays left the threads of its window behind, up to 2,780 in one
+  run of the library, 2,746 of them before this stage. They end now, which leaves 557.
+  After that and two smaller corrections of tests (a path that was longer than a Mac
+  allows, and an answer sooner than ede takes one), all 2,347 tests of the library passed
+  there at `75b55b4`. That Mac was slow and reached the limit of 20 minutes during the
+  terminal tests. The limit is 30 minutes now.
+- `replace_all_opens_hundreds_of_files` gave up on a slow machine of GitHub during the look
+  at all files that follows a Replace All. It now waits as long as that goes on.
+- On a machine of GitHub with a very slow disk, `piped_input_is_kept_in_the_profile` and
+  `quitting_while_following_leaves_no_working_directory` found the folder of an ede that
+  had ended. ede gives its last work 250 ms when it has read Stdin or followed a file, and
+  its next start removes what is left ([01](01_working_files.md), "Removal"). With 130 ms more
+  for each sync of a file, both failed here in the same way. They now allow for an end that
+  took so long, and check that the next start removes the folder.
+- `file_transfer_is_enough_for_the_panel` looked for "Deleted notes.txt on web1." too late
+  on another machine of GitHub: the Tab that shows the deleted file says within a second
+  that it is gone, in the same place. To find more such tests, those of the whole program
+  with files on servers and those in a terminal ran once with 0.7 s before each look at the
+  screen. One more had the fault, `edits_are_kept_at_quit`. Three others need a quick
+  answer by their nature. Five long ones were stopped before their end, without a failure.
+- For each correction there is a test that fails without it.
+
+### Requirement trace
+
+"L" is a live scenario above, "C" a check of the stage.
+
+| Requirement | Stage | Shown by |
+| --- | --- | --- |
+| 1. No limit on Tabs | [04](04_no_tab_limit.md) | C1, C2, C5, L1, L4, L5 |
+| 2. Unused Tabs sleep, unnoticed | [03](03_sleeping_tabs.md) | C1 to C9, L1, L2, the performance table |
+| 3. Files and folders over SSH | [07](07_server_files.md), [09](09_server_folders.md) | C1 and C3 of 07, C1 of 09, L11, L12, L14 |
+| 4. Settings for SSH | [05](05_ssh_settings.md) | C5, C10 to C12, L7 |
+| 5. Targets of the ssh config | [05](05_ssh_settings.md), [07](07_server_files.md) | C1 of 05, C2 of 07, L7, L11 |
+| 6. A dialog for the password | [06](06_logging_in.md) | C4, C15, L8, L9 |
+| 7. No secrets stored | [06](06_logging_in.md), [11](11_quit_and_reopen.md) | C5, C6, C14 of 06, C16 of 11, L9, L22 |
+| 8. Targets of ede with any ssh option | [05](05_ssh_settings.md) | C5, C6, C10, L7 |
+| 9. Global options, overridden by a target | [05](05_ssh_settings.md) | C2, L7 |
+| 10. Interruptions are survived | [08](08_dropped_connections.md) | C1 to C10, C16, L17, L18, L20, L21, L22 |
+| 11. ede's features on server files | [07](07_server_files.md), [10](10_server_search_and_follow.md) | C16 of 07, C1 and C11 of 10, L15, L16 |
+| 12. One place in a Session | [07](07_server_files.md) | C2, C13, L11, L15 |
+| 13. Differences between file systems | [07](07_server_files.md), [09](09_server_folders.md) | C5, C7 to C9 of 07, C3, C6 and C11 of 09, L12, L14 |
+| 14. Reconnect each Session after reopening | [11](11_quit_and_reopen.md) | C1 to C3, L23 |
+| 15. Copy and paste between Sessions | [07](07_server_files.md) | C16, L9, L15 |
+| 16. Plain questions | all | the texts of the dialogs, reviewed in this stage |
+| 17. Save All | [11a](11a_save_all.md) | C1 to C3, C9, C11, L6a |
+
+| Approved rules | Stages | Shown by |
+| --- | --- | --- |
+| Unlimited Tabs | 01 to 04 | L1 to L6 |
+| SSH options | 05 | L7, L21 |
+| Passwords and questions | 06 | L8, L9 |
+| A changed server key | 06 | L10 |
+| Dropped connections | 08 | L17 to L22 |
+| Sessions on a server | 07, 09, 11 | L14, L15, L23 to L25 |
+| Commands and addresses | 07, 10 | L11, L16 |
+| Save All | 11a | L6a |
+| Unsaved edits after a crash | 11b | L5, L25a |
+| File systems and the server | 07, 09, 10 | L12, L14, L16 |
+
+### Not run
+
+These need the user's own computers, and are in the test plan for the pull request into
+`main` where the user can do them:
+
+- L17 to L20 with Wi-Fi, a change of network and a laptop that sleeps (L19).
+- L25a with a computer that is switched off.
+- L26 (security software of a company) and L27 (a day of ordinary use).
+- Terminal.app, iTerm2 and GNOME Terminal, and the clipboard of a desktop with a screen.
+- A server over a real network. The times above are without one.
+- A server and a client with OpenSSH 8.4 or 8.5. Stand-ins that name these versions are in
+  the tests of [stage 05](05_ssh_settings.md#acceptance-and-checks).

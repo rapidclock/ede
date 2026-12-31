@@ -129,8 +129,8 @@ files in docs`, `Save All in docs: 10 saved, 3 not saved: …`.
   what Save asks: the choices of a conflict, or the name of the file.
 - Each Tab that could not be saved has the mark `!` and its own message, as after
   a Save.
-- The reasons are those of Save, without its advice: `changed on disk`, `changed
-  on web1`, `gone from web1`, `Permission denied (os error 13)`.
+- The reasons are those of Save, without its advice: `changed on disk`, `gone from
+  disk`, `changed on web1`, `gone from web1`, `Permission denied (os error 13)`.
 - Kept edits that can not be read are listed with `its kept edits could not be
   read` by the Save All that finds it out. The next one finds nothing to save in
   that Tab.
@@ -363,6 +363,13 @@ They were there before, and the tests and the review of this stage found them.
 - **A server that comes back between two questions of a Quit.** When no file could be
   saved at first, the focus was on Keep Edits, and the later questions begin on
   Cancel. The keys that were Discard are Save then.
+
+### From the final checks
+
+[Stage 12](12_final_checks.md): a file on this computer that is gone is told as
+`gone from disk` and no longer as changed, and Save there offers no **Open Saved
+Version**, as there is none. After a click on **Multi Select** in the Tabs pane,
+typing goes to the filter.
 
 ## Validation record
 
