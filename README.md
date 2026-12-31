@@ -294,21 +294,22 @@ stays. ede does not replace a file that would lose something by it, and says why
 - a file with a set-user-ID, set-group-ID or sticky bit,
 - a file with an access control list, or in a folder that gives one to new files,
 - any file for which the server gives no clear answer about these,
-- any file on a server that cannot swap two files in one step.
-
+- any file on a server that cannot swap two files in one step,
 - a file on a Mac that has flags, such as the lock of the Finder.
 
-**Save As** works in all these cases. A new file can be read and written only by you
-on the server (mode 0600), as on this computer. The limits: extended attributes and
+**Save As** works in all these cases. A file that it makes can be read and written only
+by you on the server (mode 0600), as on this computer. The limits: extended attributes and
 security labels (SELinux) are not kept by a save on a server. And where the login
 allows only file transfer and no commands, ede cannot see access control lists and
 those flags, and does not notice that it drops them. The same goes for a server whose
 file transfer shows other folders than its commands, as some storage devices do.
 
-While a file is written, an answer of the server can take 60 seconds, and 10 minutes
-while its disk finishes the file. When the server stops answering twice during one
-save, ede does not begin a third time: `Save failed: web1 stopped answering twice
-during it.` Your changes stay in the tab.
+While a file is written, an answer of the server can take 60 seconds, or longer with a
+longer drop time, and 10 minutes while its disk finishes the file. When the server stops
+answering twice during one save, ede does not begin a third time:
+`Save failed: web1 stopped answering twice.` Your changes stay in the tab. Only a save
+that was cut off as it swapped the two files goes on until the server says which of them
+is there.
 
 A file named `.ede-save-` and 8 more characters on a server is a save that was not
 finished. ede removes its own ones at the next login. When no ede is saving in
@@ -689,7 +690,8 @@ to `default`. Cancel is selected initially. A session with scratches offers:
 - **Save Individually** opens Save As for each scratch in order, showing
   progress such as `2 of 4`. Each saved scratch becomes a named file. Canceling
   or a failed save keeps the session open with the remaining scratches; files
-  already saved stay on disk.
+  already saved stay on disk. A session on a server that is not connected does not
+  offer it.
 - **Move All** moves every scratch, including those in Recovery, to another
   session you choose. They arrive at its end, neither pinned nor in a group.
 
@@ -1209,7 +1211,7 @@ written to them until you save.
 - **Where they are.** In the tab and session where you made them. `ede app.conf` opens
   that session again, as long as the file has not changed. In other cases, and for other
   files that you name with it, the status row names the session:
-  `Unsaved edits to app.conf are in the Session docs`.
+  `Unsaved edits to app.conf are in the session docs`.
   When their tab is gone, or has other edits by then, they are in a new session,
   `Recovered edits`.
 - **With several windows.** When one of them crashes, another one that is open has the
@@ -1479,8 +1481,8 @@ question, ede shows it in a dialog:
   be touched. ede shows both.
 
 A question can come up while you type. It takes keys only after you have paused for
-half a second, so that what you were writing answers nothing. The mouse and Escape
-work at once.
+half a second, so that what you were writing answers nothing, and the status row says
+when a key was not taken. The mouse and Escape work at once.
 
 **Cancel** and Escape end the login. Only where the question is one of yes or no,
 Escape stands for **No**, and `ssh` goes on. An answer has at most 1,024 bytes. A
@@ -1630,8 +1632,8 @@ the **Sessions** pane, next to **[Reconnect]**:
 | `(needs you)` | ede cannot log in alone. |
 | `(disconnected)` | You have disconnected. |
 
-With `(not connected)` nothing happens until you press **[Reconnect]** or open a file of
-the server in that session. With `(needs you)` and `(disconnected)` it is **[Reconnect]**,
+With `(not connected)` nothing happens until you press **[Reconnect]**, or open or save a
+file of the server in that session. With `(needs you)` and `(disconnected)` it is **[Reconnect]**,
 or picking the server in **Open Remote**. With `(paused)` each of the causes above makes
 ede try again.
 In a window that is too narrow for the word, only the **Sessions** pane shows it. In a

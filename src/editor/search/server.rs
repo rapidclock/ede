@@ -592,7 +592,7 @@ impl Far {
     /// the search can use.
     fn cut(&mut self, waiting: Vec<Candidate>, stop: files::Stop) -> Result<(), files::Error> {
         if self.examine(waiting, stop)? {
-            self.search.complete(Some(Limit::Walked));
+            self.search.complete(Some(Limit::Names));
         }
         Ok(())
     }
@@ -1135,8 +1135,8 @@ mod tests {
         }
         let all = 200 * (101 + size_of::<Entry>());
         for (names, limited) in [
-            (all / 4, Some(Limit::Walked)),
-            (all * 3 / 4, Some(Limit::Walked)),
+            (all / 4, Some(Limit::Names)),
+            (all * 3 / 4, Some(Limit::Names)),
             (2 * all, None),
         ] {
             wanted.limits.names = names;
@@ -1152,7 +1152,7 @@ mod tests {
             fs::create_dir(&folder).unwrap();
         }
         let names = all + 5 + 12 * 200 + 14 * size_of::<Entry>();
-        for (more, limited) in [(0, Some(Limit::Walked)), (12 * 3000, None)] {
+        for (more, limited) in [(0, Some(Limit::Names)), (12 * 3000, None)] {
             wanted.limits.names = names + more;
             let there = wanted.on(&remote, &query("needle"));
             assert_eq!(there.limited, limited, "{more}");

@@ -335,9 +335,8 @@ fn look(files: &Files, from: &Path, asked: HashSet<PathBuf>, stop: Stop) -> Resu
 
 /// A server can take two names for the same, as a Mac does with other capitals and
 /// with a letter whose accent is a character of its own. It says that each leads to
-/// itself. Give what leads to the entry `real`, or into it, the name that its folder
-/// lists. `is_one` tells whether two paths are of one entry, of which the folder
-/// lists the first.
+/// itself. Give what leads to the entry `real`, or into it, the names that `real`
+/// has. `is_one` tells whether two paths are of one entry.
 fn use_listed_names(
     real: &Path,
     leads_to: &mut HashMap<PathBuf, PathBuf>,
@@ -396,7 +395,8 @@ fn can_be_same(one: &OsStr, other: &OsStr) -> bool {
     }
 }
 
-/// Whether both paths are of one entry, of which its folder lists the first.
+/// Whether both paths are of one entry: the server says the same about both, and the
+/// folder lists only one of them. The user can have typed either.
 fn is_one_entry(files: &Files, one: &Path, other: &Path, stop: Stop) -> Result<bool, Failure> {
     files.step(Step::OtherName)?;
     let there = match files.look(other, stop) {
@@ -412,7 +412,8 @@ fn is_one_entry(files: &Files, one: &Path, other: &Path, stop: Stop) -> Result<b
         return Ok(false);
     }
     files.step(Step::Listed)?;
-    Ok(listed(files, one, other, stop)? == (true, false))
+    let (one, other) = listed(files, one, other, stop)?;
+    Ok(one != other)
 }
 
 /// Whether two names differ in nothing but capital letters.
@@ -997,6 +998,8 @@ fn add_spellings(spellings: &mut Spellings, affected: &[(TabId, (PathBuf, PathBu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ssh::files::tests::Remote;
+    use std::fs;
 
     /// Only such names are asked about, as each of them takes requests.
     #[test]
@@ -1015,6 +1018,41 @@ mod tests {
             let is_one = can_be_same(OsStr::new(one), OsStr::new(other));
             assert_eq!(is_one, expected, "{one} {other}");
             assert_eq!(can_be_same(OsStr::new(other), OsStr::new(one)), expected);
+        }
+    }
+
+    /// The user can have opened the folder by the name that is not listed.
+    #[test]
+    fn one_entry_has_two_names_and_is_listed_once() {
+        let Some(remote) = Remote::new() else { return };
+        let (one, other) = (remote.path("Site"), remote.path("site"));
+        fs::write(&one, "one").unwrap();
+        // This computer can take them for the same.
+        let is_mac = other.exists();
+        let files = remote.files();
+        for (listed, unlisted) in [(&one, &other), (&other, &one)] {
+            if !is_mac {
+                let _ = fs::remove_file(&one);
+                let _ = fs::remove_file(&other);
+                fs::write(listed, "one").unwrap();
+                fs::hard_link(listed, unlisted).unwrap();
+                let gone = unlisted.clone();
+                files.at_each_step(move |step| {
+                    if step == Step::Listed {
+                        fs::remove_file(&gone).unwrap();
+                    }
+                    Ok(())
+                });
+            }
+            assert!(is_one_entry(&files, &one, &other, &|| false).unwrap());
+        }
+        files.at_each_step(|_| Ok(()));
+        if !is_mac {
+            // Two links to one file are two entries, and one file is not two.
+            fs::hard_link(&other, &one).unwrap();
+            assert!(!is_one_entry(&files, &one, &other, &|| false).unwrap());
+            fs::remove_file(&one).unwrap();
+            assert!(!is_one_entry(&files, &other, &one, &|| false).unwrap());
         }
     }
 

@@ -1000,7 +1000,8 @@ fn a_save_to_a_file_that_is_gone_says_so() {
     worker.queue_save(tab, None).unwrap();
     saved(&mut worker);
     let message = told(&inbox).into_iter().find_map(|event| match event {
-        Event::Saved(id, SaveResult::Conflict(_), message) if id == tab => Some(message),
+        // Its dialog offers no saved version.
+        Event::Saved(id, SaveResult::Failed, message) if id == tab => Some(message),
         _ => None,
     });
     let expected = "file — file is gone from the disk. Your edits are still in this Tab. Save As \

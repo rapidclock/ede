@@ -713,7 +713,7 @@ impl AppState {
             folder_attached: None,
             folder_saves: folder::PartingSaves::default(),
             folder_requests: 0,
-            questions: question::Questions::default(),
+            questions: question::Questions::new(),
         }
     }
     /// Keep relative picker paths independent of the process's later environment.
@@ -856,7 +856,14 @@ impl AppState {
                 .unwrap_or_else(|| self.tab_label(id))
                 .to_owned()
         };
-        if let Some(server) = self.tab_server(id) {
+        // A tab without a file, or with one from an address, is not on the server.
+        let has_file = if active {
+            self.screen.path.is_some()
+        } else {
+            self.tab_path_hint(id)
+                .is_some_and(|hint| hint.starts_with('/'))
+        };
+        if let Some(server) = self.tab_server(id).filter(|_| has_file) {
             label.push_str(&format!(" on {}", crate::text::safe(&server.name)));
         }
         if let Some(Modal::TabDetails {
@@ -1292,6 +1299,7 @@ impl AppState {
         self.follow_groups();
         self.follow_rename();
         self.follow_move();
+        self.follow_shown_session();
         self.settle_tab_strip(Some(acknowledged));
         self.sync_find_focus();
         self.pending = pending;
@@ -5225,6 +5233,31 @@ pub(crate) mod tests {
             );
             app.input(Input::Command(Command::Cancel), &layout);
         }
+    }
+
+    /// Only a file is on the server of its session. A scratch is not, and neither is
+    /// what came from a web address.
+    #[test]
+    fn tab_details_name_the_server_of_a_file() {
+        let mut app = groups::tests::session("a.txt b.txt", "a.txt");
+        let web1 = crate::ssh::address::Server::picked("web1", crate::ssh::address::Kind::Target);
+        app.screen.session.as_mut().unwrap().server = Some(web1);
+        let mut first = |tab: usize, path: Option<&str>| {
+            let mut tabs = app.screen.tabs.to_vec();
+            tabs[tab].path_hint = path.map(Arc::from);
+            let id = tabs[tab].id;
+            app.screen.tabs = tabs.into();
+            if app.screen.tab == Some(id) {
+                app.screen.path = path.map(PathBuf::from);
+            }
+            app.open_tab_details(Some(id), None);
+            app.tab_details().lines().next().unwrap().to_owned()
+        };
+        assert_eq!(first(0, Some("/srv/a.txt")), "/srv/a.txt on web1");
+        assert_eq!(first(0, None), "a.txt");
+        assert_eq!(first(1, Some("/srv/b.txt")), "/srv/b.txt on web1");
+        assert_eq!(first(1, None), "b.txt");
+        assert_eq!(first(1, Some("https://e.com/b")), "https://e.com/b");
     }
 
     /// Save and Save As on a remote tab open the file browser with an empty

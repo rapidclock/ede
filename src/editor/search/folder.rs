@@ -211,6 +211,8 @@ impl Skipped {
 pub(crate) enum Limit {
     /// The walk stopped at [`Limits::files`].
     Walked,
+    /// The walk stopped at [`Limits::names`].
+    Names,
     /// The server's `grep` named so many files that could have a match, and
     /// was not asked for more.
     Picked(u64),
@@ -223,6 +225,7 @@ impl Limit {
                 "Searched the first {} files",
                 grouped(Limits::default().files)
             ),
+            Self::Names => "Stopped: too many or too long names in the folder".into(),
             Self::Picked(files) => format!(
                 "Stopped after {} {} with a possible match",
                 grouped(files),

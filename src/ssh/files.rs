@@ -428,6 +428,9 @@ fn own_tag(tag: u64) -> usize {
     usize::try_from(tag).expect("a tag of ede")
 }
 
+/// The most bytes of a path that is kept. No system that a server runs on takes more.
+const PATH_BYTES: usize = 4096;
+
 /// The path in the answer to [`Request::RealPath`].
 fn full_path(answer: Answer) -> Result<PathBuf, Error> {
     let Answer::Names(names) = answer else {
@@ -435,7 +438,7 @@ fn full_path(answer: Answer) -> Result<PathBuf, Error> {
     };
     let path = names.into_iter().next().ok_or_else(misfit)?.name;
     let bytes = path.as_bytes();
-    if bytes.first() != Some(&b'/') || bytes.contains(&0) {
+    if bytes.first() != Some(&b'/') || bytes.contains(&0) || bytes.len() >= PATH_BYTES {
         return Err(Error::Refused("The server gave no full path".into()));
     }
     Ok(path.into())
@@ -1908,6 +1911,27 @@ pub(crate) mod tests {
                 Event::Ended(Outcome::NotUnderstood) => {}
                 other => panic!("{answer}: {other:?}"),
             }
+        }
+    }
+
+    /// A path takes room for as long as it is kept, and no system has longer ones.
+    #[test]
+    fn a_path_has_an_end() {
+        let path = |length: usize| {
+            let mut name = b"/".to_vec();
+            name.resize(length, b'x');
+            let name = std::ffi::OsString::from_vec(name);
+            let attributes = Attributes::default();
+            full_path(Answer::Names(vec![Name {
+                name,
+                line: Vec::new(),
+                attributes,
+            }]))
+        };
+        assert_eq!(path(4095).unwrap().as_os_str().len(), 4095);
+        for length in [4096, 200_000] {
+            let refused = path(length).unwrap_err();
+            assert_eq!(refused.to_string(), "The server gave no full path");
         }
     }
 

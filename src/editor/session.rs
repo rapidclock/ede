@@ -2506,7 +2506,8 @@ impl Coordinator {
     /// became of that.
     ///
     /// When it was not the network but the server that gave no answer, other
-    /// saves go first, and it is not tried for ever.
+    /// saves go first, and it is not tried for ever. Only what was cut off at the
+    /// last step is: nobody but the server can tell which text the file has.
     fn save_was_cut_off(
         &mut self,
         saving: RunningSave,
@@ -2569,12 +2570,18 @@ impl Coordinator {
             self.refresh_tab(id, completion.document)?;
         }
         if let Some(server) = server {
+            // A Save As that waits behind it still has its turn.
+            let is_last = self.saves.iter().all(|next| next.tab != id);
             let text = format!(
-                "Save failed: {} stopped answering twice during it. \
+                "Save failed: {} stopped answering twice. \
                  Your edits are still in this Tab.",
                 server.name
             );
-            self.refuse_save(id, text);
+            if is_last {
+                self.refuse_save(id, text);
+            } else {
+                self.report_save(id, SaveResult::Failed, text);
+            }
         }
         self.start_next_save()
     }
@@ -2657,19 +2664,26 @@ impl Coordinator {
                         let found = path.symlink_metadata();
                         found.is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
                     };
-                    let text = match server.as_deref() {
-                        Some(server) => {
-                            format!("{name} changed on {server}. Your edits are still in this Tab.")
-                        }
-                        None if path.is_some_and(is_gone) => format!(
-                            "{name} is gone from the disk. Your edits are still in this Tab. \
-                             Save As writes them to a file."
+                    match server.as_deref() {
+                        Some(server) => (
+                            SaveResult::Conflict(conflict(&report)),
+                            format!(
+                                "{name} changed on {server}. Your edits are still in this Tab."
+                            ),
                         ),
-                        None => {
-                            format!("{name} changed on disk. Your edits are still in this Tab.")
-                        }
-                    };
-                    (SaveResult::Conflict(conflict(&report)), text)
+                        // There is no saved version to open.
+                        None if path.is_some_and(is_gone) => (
+                            SaveResult::Failed,
+                            format!(
+                                "{name} is gone from the disk. Your edits are still in this Tab. \
+                                 Save As writes them to a file."
+                            ),
+                        ),
+                        None => (
+                            SaveResult::Conflict(conflict(&report)),
+                            format!("{name} changed on disk. Your edits are still in this Tab."),
+                        ),
+                    }
                 }
                 SaveOutcome::NotCommitted => (
                     SaveResult::Failed,

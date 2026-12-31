@@ -261,10 +261,18 @@ impl Shared {
 /// How long `ssh` itself waits on a silent connection, by these values of
 /// `ServerAliveInterval` and `ServerAliveCountMax`. The user can want to survive a
 /// long gap, so ede does not give up before `ssh` does. That does so when the time
-/// for one more question has come.
+/// for one more question has come. Without a count it never does, and ede's own limit
+/// holds.
 fn ssh_waits(alive: [&str; 2]) -> Duration {
-    let [interval, count] = alive.map(|value| value.parse::<u64>().unwrap_or_default());
-    Duration::from_secs(interval.saturating_mul(count.saturating_add(1)))
+    /// By its end `ssh` has ended, and the drop counts as one of the network.
+    const MARGIN: u64 = 2;
+    match alive.map(|value| value.parse::<u64>().unwrap_or_default()) {
+        [0, _] | [_, 0] => Duration::ZERO,
+        [interval, count] => {
+            let waits = interval.saturating_mul(count.saturating_add(1));
+            Duration::from_secs(waits.saturating_add(MARGIN))
+        }
+    }
 }
 
 /// The options that make `ssh` offer or use a shared connection.

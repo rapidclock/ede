@@ -584,11 +584,11 @@ impl Coordinator {
                 }
             }
         }
-        // That a save waits is told only once.
-        let waits = self.waits_for_server(tab);
+        // That a save waits is told only once, and one that runs says so.
+        let is_told = self.waits_for_server(tab) || self.saving_for(tab);
         if let Some(state) = self.state_mut(tab) {
             state.attention = false;
-            if !waits {
+            if !is_told {
                 state.screen.report_routine("Scratch checkpoint retained");
             }
         }

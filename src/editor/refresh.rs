@@ -184,6 +184,14 @@ impl Monitor {
         })
     }
 
+    /// Ends the reading of a file's new contents that goes on.
+    #[cfg(test)]
+    pub(super) fn reads(&self) -> Option<Cancellation> {
+        self.preparing
+            .as_ref()
+            .map(|preparing| preparing.cancel.clone())
+    }
+
     /// Join only on coordinator shutdown, after terminal restoration can proceed independently.
     pub(super) fn shutdown(mut self) {
         self.sender.take();
@@ -643,6 +651,11 @@ impl Coordinator {
             monitor.due = Instant::now();
             // The server of the last tab may not answer. This one need not wait.
             monitor.cancel.cancel();
+            if let Some(preparing) = &monitor.preparing
+                && Some(preparing.tab) != monitor.shown
+            {
+                preparing.cancel.cancel();
+            }
         }
         if !monitor.probing && Instant::now() >= monitor.due {
             let targets = if monitor.on_server {

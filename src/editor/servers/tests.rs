@@ -1129,10 +1129,26 @@ fn the_look_at_a_file_ends_when_another_tab_is_shown() {
     window.act(Action::Switch(tab));
     window.until("it goes on", |_| first.is_cancelled());
     drop(gate);
+    let changed = |window: &mut Window, text: &str| {
+        let start = Instant::now();
+        window.until("not refreshed", |window| window.text() == text);
+        assert!(start.elapsed() < Duration::from_secs(7));
+    };
     fs::write(&one, "changed\n").unwrap();
-    let start = Instant::now();
-    window.until("not refreshed", |window| window.text() == "changed\n");
-    assert!(start.elapsed() < Duration::from_secs(7));
+    changed(&mut window, "changed\n");
+
+    // The same while the file is read again.
+    let gate = entries::Gate::at(&window, Step::Read);
+    fs::write(&one, "changed again\n").unwrap();
+    gate.reached(&mut window);
+    let monitor = |window: &Window| window.local.server_monitor.as_ref().unwrap().reads();
+    let first = monitor(&window).expect("it is read");
+    assert!(!first.is_cancelled());
+    window.act(Action::Switch(window.tab("two.txt")));
+    window.until("it is read on", |_| first.is_cancelled());
+    drop(gate);
+    fs::write(&two, "changed too\n").unwrap();
+    changed(&mut window, "changed too\n");
     window.close();
 }
 
@@ -1981,7 +1997,7 @@ fn a_save_without_an_answer_is_not_tried_for_ever() {
     );
     window.act(Action::Switch(big_id));
     window.settled();
-    let failed = "big.txt — Save failed: web1 stopped answering twice during it. \
+    let failed = "big.txt — Save failed: web1 stopped answering twice. \
                   Your edits are still in this Tab.";
     assert_eq!(window.message(), failed);
     assert!(window.local.tab.screen.modified);
@@ -1989,6 +2005,26 @@ fn a_save_without_an_answer_is_not_tried_for_ever() {
     assert!(window.local.saving.is_none() && window.local.saves.is_empty());
     window.save(None);
     assert_eq!(fs::read_to_string(&big).unwrap(), "mine one\n");
+
+    // A Save As that waits behind such a save has its turn all the same.
+    window.results();
+    hangs(0, false);
+    window.insert("new ");
+    window.ask_to_save();
+    let copy = setup.remote.path("copy.txt");
+    window.act(Action::Save(Some(copy.clone())));
+    assert_eq!(window.local.saves.len(), 1);
+    cut(&mut window);
+    hangs(0, false);
+    cut(&mut window);
+    window.come_back(&setup);
+    window.saved();
+    assert_eq!(
+        window.results(),
+        [(big_id, SaveResult::Failed), (big_id, SaveResult::Saved)]
+    );
+    assert_eq!(fs::read_to_string(&big).unwrap(), "mine one\n");
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "mine new one\n");
     window.close();
 }
 

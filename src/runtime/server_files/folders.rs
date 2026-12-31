@@ -203,7 +203,7 @@ fn the_panel_shows_a_folder_of_a_server() {
         let name = if size == WIDE {
             "site @ web1  "
         } else {
-            "site (2) @…"
+            "site… @ we…"
         };
         assert!(
             panel[0].starts_with(name) && panel[0].ends_with(" [⚙]"),

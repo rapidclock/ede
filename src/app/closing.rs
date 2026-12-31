@@ -104,7 +104,8 @@ impl Dialog {
                     && summary.scratches > 0
                     && let Some(server) = &self.server
                 {
-                    text.push_str(&format!(" Reconnect to {server} to save them there."));
+                    let them = if summary.scratches == 1 { "it" } else { "them" };
+                    text.push_str(&format!(" Reconnect to {server} to save {them} there."));
                 }
                 text
             }
@@ -620,7 +621,7 @@ mod tests {
     #[test]
     fn a_session_that_is_not_connected_offers_no_save_individually() {
         let session = Id::fresh().unwrap();
-        for (waits, scratches) in [(false, 2), (true, 2), (true, 0)] {
+        for (waits, scratches) in [(false, 2), (true, 2), (true, 1), (true, 0)] {
             let mut summary = Arc::unwrap_or_clone(summary(session, scratches, 0));
             summary.waits = waits;
             let mut app = AppState::new();
@@ -638,7 +639,9 @@ mod tests {
             assert_eq!(has(Control::CloseSaveEach), !waits);
             assert_eq!(has(Control::CloseMoveAll), scratches > 0);
             assert!(has(Control::CloseCancel));
-            let says = rendered(&mut app).contains("Reconnect to web1 to save them there.");
+            let them = if scratches == 1 { "it" } else { "them" };
+            let hint = format!("Reconnect to web1 to save {them} there.");
+            let says = rendered(&mut app).contains(&hint);
             assert_eq!(says, waits && scratches > 0);
         }
     }

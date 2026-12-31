@@ -378,7 +378,11 @@ fn what_cannot_be_saved_is_listed() {
 
     let report = desk.save_all();
     assert_eq!(report.saved, 1);
-    let expected = ["changed", "gone", "folder"].map(|name| format!("{name}: changed on disk"));
+    let expected = [
+        "changed: changed on disk",
+        "gone: gone from disk",
+        "folder: changed on disk",
+    ];
     assert_eq!(labels(&report.left), expected);
     assert_eq!(
         labels(&report.unnamed),

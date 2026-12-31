@@ -22,6 +22,8 @@ const NAMES: usize = 50_000;
 /// How the command ends when nothing is at the path. `ls` itself ends with 1
 /// or 2.
 const NOTHING: i32 = 44;
+/// Has `ls` print English and whole bytes, whatever the start-up files there set.
+const PLAIN: &str = "LC_ALL=C LS_BLOCK_SIZE=1 BLOCK_SIZE=1";
 
 /// What `ls` says before the names of the owner and the group.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -104,12 +106,16 @@ fn of_command(output: &[u8], is_mac: bool, found: &Attributes) -> Option<Loss> {
     let (Some((user, group)), Some(size)) = (owner, size) else {
         return Some(Loss::Unknown);
     };
-    let is_same = found.size.is_none_or(|found| found == size)
-        && found
-            .owner
-            .is_none_or(|(of, by)| (u64::from(of), u64::from(by)) == (user, group));
-    if !is_same {
+    let is_of_owner = found
+        .owner
+        .is_none_or(|(of, by)| (u64::from(of), u64::from(by)) == (user, group));
+    if !is_of_owner {
         return None;
+    }
+    if found.size.is_some_and(|found| found != size) {
+        // Some set `ls` up to print other sizes. It is asked not to, and an access
+        // list is not overlooked for that in any case.
+        return (line.mark == Some(b'+')).then_some(Loss::AccessList);
     }
     if line.loss() != Loss::None {
         return Some(line.loss());
@@ -165,7 +171,7 @@ impl Files {
         let command = [
             b"[ -e ",
             &*word,
-            format!(" ] || exit {NOTHING}\nLC_ALL=C ls ").as_bytes(),
+            format!(" ] || exit {NOTHING}\n{PLAIN} ls ").as_bytes(),
             options.as_bytes(),
             b" -- ",
             &word,
@@ -320,7 +326,8 @@ mod tests {
             for (old, new) in [("5 Jan", "6 Jan"), ("501", "0"), ("20", "0")] {
                 assert_eq!(with(old, new), None);
                 let other = usual.replacen(old, new, 1).replacen("-  1", "-+ 2", 1);
-                assert_eq!(loss(&other, is_mac), None);
+                let listed = (old == "5 Jan").then_some(Loss::AccessList);
+                assert_eq!(loss(&other, is_mac), listed);
             }
             // A name with a line break. On a Mac there is none in the output.
             if !is_mac {
@@ -412,6 +419,19 @@ mod tests {
             }
             assert_eq!(files.loss(&path, ON).unwrap(), expected);
         }
+    }
+
+    /// A start-up file can have `ls` count in larger units.
+    #[test]
+    fn a_size_is_asked_for_in_bytes() {
+        let options = "Subsystem sftp internal-sftp\nSetEnv BLOCK_SIZE=1K LS_BLOCK_SIZE=1K\n";
+        let Some(remote) = Remote::with(|_| options.into()) else {
+            return;
+        };
+        let files = remote.connection.files();
+        let path = remote.write("file", b"text");
+        let by_command = files.loss_by_command(&path, ON).unwrap();
+        assert_eq!(by_command, Some(Loss::None));
     }
 
     /// The commands of a server with other folders than its file transfer.

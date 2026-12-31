@@ -829,7 +829,14 @@ fn an_address_can_be_typed_as_the_path() {
         ede.replace(text);
     };
     let home = desk.remote.home().to_owned();
-    path(&mut ede, &format!("ssh://web1{home}/other.txt"));
+    // Nothing is looked for under that name while it is typed.
+    path(&mut ede, "missing/other.txt");
+    ede.sees("No such file");
+    ede.replace(&format!("ssh://web1{home}/other.txt"));
+    let has_error = |ede: &Program| ede.screen().contains("No such file");
+    ede.until("still an error", |screen| !screen.contains("No such file"));
+    thread::sleep(Duration::from_millis(300));
+    assert!(!has_error(&ede), "{}", ede.screen());
     ede.press(KeyCode::Enter);
     ede.has_closed();
     ede.sees("Opened other.txt from web1");

@@ -511,10 +511,13 @@ impl AppState {
             }
             return None;
         }
-        if matches!(purpose, picker::Inspect::Submit)
-            && let Some(address) = open_remote::address_in(dialog)
-        {
-            return self.open_address(address, false);
+        if let Some(address) = open_remote::address_in(dialog) {
+            if matches!(purpose, picker::Inspect::Submit) {
+                return self.open_address(address, false);
+            }
+            // Nothing is looked for in the folder.
+            self.revoke_picker();
+            return Some(Intent::CancelPicker);
         }
         if dialog.field.text.is_empty() && matches!(purpose, picker::Inspect::Submit) {
             self.revoke_picker();
