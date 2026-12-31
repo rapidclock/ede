@@ -114,7 +114,7 @@ struct Preparing {
     path: PathBuf,
     revision: document::Revision,
     observation: document::FileObservation,
-    cancel: Cancellation,
+    pub(super) cancel: Cancellation,
     worker: Option<JoinHandle<Result<PreparedStage, Error>>>,
     ready: Option<document::PreparedRefresh>,
     progress: Arc<Mutex<Option<document::RefreshProgress>>>,
@@ -127,10 +127,10 @@ pub(super) struct Monitor {
     /// Whether it looks after the files of servers.
     on_server: bool,
     /// Ends the look that goes on.
-    cancel: Cancellation,
+    pub(super) cancel: Cancellation,
     /// The tab that was on screen at the last look.
     shown: Option<TabId>,
-    sender: Option<SyncSender<Vec<Target>>>,
+    sender: Option<SyncSender<(Vec<Target>, Cancellation)>>,
     inbox: Receiver<Vec<Observation>>,
     worker: Option<JoinHandle<()>>,
     probing: bool,
@@ -143,20 +143,18 @@ pub(super) struct Monitor {
 
 impl Monitor {
     pub(super) fn new(permit: document::Permit, on_server: bool) -> io::Result<Self> {
-        let cancel = Cancellation::default();
-        let running = cancel.clone();
-        let (sender, receiver) = mpsc::sync_channel::<Vec<Target>>(1);
+        let (sender, receiver) = mpsc::sync_channel::<(Vec<Target>, Cancellation)>(1);
         let (outbox, inbox) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("ede-file-monitor".into())
             .spawn(move || {
-                for targets in receiver {
+                for (targets, cancel) in receiver {
                     let observations = targets
                         .into_iter()
                         .filter_map(|target| {
                             let result = match &target.files {
                                 None => document::observe(&target.path),
-                                Some(files) => document::observe_on(files, &target.path, &running),
+                                Some(files) => document::observe_on(files, &target.path, &cancel),
                             };
                             // That says nothing about the file.
                             if let Err(Error::Disconnected | Error::Cancelled) = result {
@@ -173,7 +171,7 @@ impl Monitor {
             })?;
         Ok(Self {
             on_server,
-            cancel,
+            cancel: Cancellation::default(),
             shown: None,
             sender: Some(sender),
             inbox,
@@ -643,6 +641,8 @@ impl Coordinator {
         if monitor.on_server && monitor.shown != self.tab.screen.tab {
             monitor.shown = self.tab.screen.tab;
             monitor.due = Instant::now();
+            // The server of the last tab may not answer. This one need not wait.
+            monitor.cancel.cancel();
         }
         if !monitor.probing && Instant::now() >= monitor.due {
             let targets = if monitor.on_server {
@@ -651,11 +651,12 @@ impl Coordinator {
                 self.watched_files()
             };
             if !targets.is_empty() {
+                monitor.cancel = Cancellation::default();
                 monitor
                     .sender
                     .as_ref()
                     .ok_or(Error::Closed)?
-                    .try_send(targets)
+                    .try_send((targets, monitor.cancel.clone()))
                     .map_err(|_| Error::Busy)?;
                 monitor.probing = true;
             }

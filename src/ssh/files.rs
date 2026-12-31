@@ -146,6 +146,8 @@ pub(crate) enum Step {
     Search(usize),
     /// Whether the file stayed the same meanwhile.
     LookAgain,
+    /// Whether the file of the tab on screen has changed.
+    Watch,
     /// Rename and Delete: whether another name is one of the same entry, and
     /// which of the two its folder lists.
     OtherName,

@@ -845,8 +845,9 @@ Two other rules are built as approved:
 - **One lock file for all servers of a profile.** The first text said
   so, but not what follows. A server that stops answering at step 8
   holds up the last steps of saves to other servers, in other Instances
-  with the same profile, for at most 60 seconds. It never holds up a
-  save on this computer. Known and left as it is. Why: a lock for each
+  with the same profile, for at most 60 seconds, or for the 10 minutes
+  of steps 7 to 9 while the server's disk finishes a write (stage 12). It
+  never holds up a save on this computer. Known and left as it is. Why: a lock for each
   server would need to know when two names lead to the same computer.
 - **Save As of an HTTP(S) Tab** in a server's Session says `Saved
   saved.txt to web1`. The first text gave no words, and the words of
@@ -1035,7 +1036,7 @@ none. The server of a test is this computer.
 | C18 | dialogs: `open_remote_lists_the_servers` (100, 60 and 40 columns), `open_remote_without_servers_asks_for_an_address`, `open_remote_takes_an_address`, `open_remote_with_http_turned_off`, `a_path_on_a_server`, `change_goes_back_to_the_servers`, `a_login_for_the_dialog`, `a_list_that_is_slow` (`Reading…`), `a_folder_that_is_not_there_any_more`, `a_folder_with_very_many_files`, `save_as_on_a_server`, `a_copy_on_this_computer`, `open_in_a_session_on_a_server`, `the_files_of_a_server_in_a_small_window`, `a_folder_of_a_server_in_pages`, `save_copy_in_the_menu`. Open's padding and the background of an error: `picker_layout_has_message_row_rule_and_right_aligned_buttons`, `picker_messages_style_errors_and_notes` ([`src/ui.rs`](../../../src/ui.rs)). **Without a test:** that the background of an error of several rows ends with its text. |
 | C19 | terminal: `ssh_server_file_is_opened_from_the_menu_and_saved`, `ssh_addresses_open_at_launch`. |
 | Until a later stage | editor: `a_session_that_comes_back_waits_for_the_user`, `a_save_connects_again`. dialogs: `a_tab_that_is_not_connected`, `a_server_whose_key_changed`. |
-| The lock | document: `two_instances_do_not_save_over_each_other`, `a_server_that_waits_holds_up_nothing_else`. editor: `a_save_here_does_not_wait_for_a_server`. **Without a test:** two servers in one profile, where a server that stops answering at step 8 holds up the last steps of a save to the other for at most 60 seconds (known and left, see the notes). In the test each server has a profile, and so a lock file, of its own. |
+| The lock | document: `two_instances_do_not_save_over_each_other`, `a_server_that_waits_holds_up_nothing_else`. editor: `a_save_here_does_not_wait_for_a_server`. **Without a test:** two servers in one profile, where a server that stops answering at step 8 holds up the last steps of a save to the other for at most 60 seconds, or 10 minutes with a slow disk (known and left, see the notes). In the test each server has a profile, and so a lock file, of its own. |
 | Speed | document: `how_long_files_take`, ignored in ordinary runs. |
 | Regression | The tests of Open Remote File of 0.4.0 run under the new name in [`tests/terminal.rs`](../../../tests/terminal.rs) and `src/app.rs`. |
 

@@ -151,6 +151,7 @@ pub(super) fn observe(
     path: &Path,
     stop: files::Stop,
 ) -> Result<(PathBuf, Version), Error> {
+    files.step(Step::Watch)?;
     let resolved = files.resolve(path, stop)?;
     let version = regular(files.look(&resolved, stop)?)?;
     Ok((resolved, version))

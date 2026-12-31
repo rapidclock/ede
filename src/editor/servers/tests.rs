@@ -1093,6 +1093,33 @@ fn a_change_on_the_server_reaches_the_tab_on_screen() {
     window.close();
 }
 
+/// A server that does not answer holds up only the look at its own file.
+#[test]
+fn the_look_at_a_file_ends_when_another_tab_is_shown() {
+    let Some(setup) = Setup::new() else { return };
+    let [one, two] = ["one.txt", "two.txt"].map(|name| setup.remote.write(name, b"one\n"));
+    let mut window = setup.window();
+    window.open(&[&one]);
+    window.open(&[&two]);
+    let gate = entries::Gate::at(&window, Step::Watch);
+    gate.reached(&mut window);
+    let look = |window: &Window| window.local.server_monitor.as_ref().unwrap().cancel.clone();
+    let first = look(&window);
+    window.until("not looking", |window| {
+        window.local.tab.screen.tab.is_some()
+    });
+    assert!(!first.is_cancelled());
+    let tab = window.tab("one.txt");
+    window.act(Action::Switch(tab));
+    window.until("it goes on", |_| first.is_cancelled());
+    drop(gate);
+    fs::write(&one, "changed\n").unwrap();
+    let start = Instant::now();
+    window.until("not refreshed", |window| window.text() == "changed\n");
+    assert!(start.elapsed() < Duration::from_secs(7));
+    window.close();
+}
+
 /// C16: Replace All changes the files of a server like any others, also one
 /// that is not loaded.
 #[test]
