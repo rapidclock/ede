@@ -491,7 +491,13 @@ fn changes_a_folder(desk: &Desk, size: (u16, u16)) {
     assert_eq!(line, "Unsaved edits will be lost in 1 file:");
     assert_eq!(ede.dialog()[2], "notes.txt in site");
     ede.click("[Delete Anyway]");
-    ede.sees("Deleted notes.txt on web1.");
+    // Its Tab is on screen and soon says that the file is gone, which replaces the
+    // first text.
+    ede.until("nothing says that it is deleted", |screen| {
+        ["Deleted notes.txt on web1.", "File refresh unavailable"]
+            .iter()
+            .any(|text| screen.contains(text))
+    });
     ede.sees("1 mine");
     assert_eq!(fs::read_dir(&site).unwrap().count(), 3);
 }

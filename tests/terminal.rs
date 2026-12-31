@@ -2380,6 +2380,22 @@ impl PtyChild {
             thread::sleep(Duration::from_millis(5));
         }
     }
+    /// Wait until ede says that an entry is deleted. When the Tab on screen shows a
+    /// file of it, that Tab soon says that its file is gone, in the place of `text`.
+    #[track_caller]
+    fn expect_deleted(&mut self, text: &str) {
+        let deadline = support::deadline();
+        loop {
+            self.drain();
+            let screen = self.parser.screen().contents();
+            if screen.contains(text) || screen.contains("File refresh unavailable") {
+                return;
+            }
+            assert!(Instant::now() < deadline, "missing {text:?}: {screen}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Larger fixture preparation and long-line seeks have separately measured deadlines.
     #[track_caller]
     fn expect_with_timeout(&mut self, text: &str, timeout: Duration) {
@@ -11613,7 +11629,7 @@ fn folder_delete_with_unsaved_edits_asks_again_and_keeps_the_tab() {
     process.send(b"\t");
     process.expect(">Delete Anyway<");
     process.send(b"\r");
-    process.expect("Deleted src.");
+    process.expect_deleted("Deleted src.");
     let deadline = support::deadline();
     while folder.join("src").exists() {
         assert!(Instant::now() < deadline, "src was not deleted");

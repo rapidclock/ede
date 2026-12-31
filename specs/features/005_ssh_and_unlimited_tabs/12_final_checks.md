@@ -446,6 +446,12 @@ check of [stage 06](06_logging_in.md#acceptance-and-checks) unless a stage is na
   its next start removes what is left ([01](01_working_files.md), "Removal"). With 130 ms more
   for each sync of a file, both failed here in the same way. They now allow for an end that
   took so long, and check that the next start removes the folder.
+- `file_transfer_is_enough_for_the_panel` looked for "Deleted notes.txt on web1." too late
+  on another machine of GitHub: the Tab that shows the deleted file says within a second
+  that it is gone, in the same place. To find more such tests, those of the whole program
+  with files on servers and those in a terminal ran once with 0.7 s before each look at the
+  screen. One more had the fault, `edits_are_kept_at_quit`. Four others need a quick answer
+  by their nature. Four long ones were stopped after 8 minutes without a failure.
 - For each correction there is a test that fails without it.
 
 ### Requirement trace

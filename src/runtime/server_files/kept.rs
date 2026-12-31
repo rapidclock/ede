@@ -196,7 +196,12 @@ fn edits_are_kept_at_quit() {
     ede.sees("not connected · 2 kept edits   [Reconnect]");
     assert!(ede.is_dim("not connected · 2 kept edits"));
     ede.click("[Reconnect]");
-    ede.sees("Reconnected Session 1 @ web1");
+    // The Tab on screen is loaded soon after, and says so in the place of the first.
+    ede.until("nothing says that it is connected", |screen| {
+        ["Reconnected Session 1 @ web1", "Restored your kept edits"]
+            .iter()
+            .any(|text| screen.contains(text))
+    });
     ede.press(KeyCode::Esc);
     ede.has_closed();
 

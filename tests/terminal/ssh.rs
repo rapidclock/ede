@@ -581,7 +581,7 @@ fn ssh_server_folder_is_opened_from_the_menu_and_changed() {
     process.expect("Delete on web1");
     process.expect("Delete the file todo.txt?");
     process.click_label("[Delete]", 1);
-    process.expect("Deleted todo.txt on web1.");
+    process.expect_deleted("Deleted todo.txt on web1.");
     process.expect_absent("- todo.txt");
     assert!(!site.join("todo.txt").exists());
     assert!(site.join("NOTES.md").exists());
