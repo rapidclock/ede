@@ -352,9 +352,10 @@ snapshot is held can not sleep (stage 03). From this stage:
   become Tabs without a count of free Tabs, all together in one change of
   the Tab list; the step `Opening N files for Replace All` is gone. A Tab
   that cannot be woken or loaded when its turn comes is skipped with the
-  reason. A resting Tab that the search had left out because its text
-  could not be read, and that has a match now, is skipped with `Skipped:
-  changed since the search`. The confirmation, the per-file outcomes and
+  reason. A Tab that the search had left out because its text could not be
+  read, and that has a match now, is skipped with `Skipped: changed since
+  the search`, whether it rests, has to be loaded for that or is awake by
+  then. The confirmation, the per-file outcomes and
   the Summary are otherwise unchanged.
 - Nothing shows that the file of a Tab at rest has changed. So Replace All
   compares. When a Find ends, the M matches that it found are kept for
@@ -524,7 +525,12 @@ searched. No other approved rule is touched.
 - **Unopened files become Tabs in one change** of the Tab list. The step
   `Opening N files for Replace All` is gone with the count of free Tabs.
 - **The refusal's N** counts only Tabs and files that have no unsaved
-  changes yet. The first text said "the Tabs it would change".
+  changes yet. The first text said "the Tabs it would change". And it counts
+  only those whose text the replacement changes: a match that has the text of
+  the replacement already stays, is counted as processed, and its Tab takes no
+  place among those with unsaved changes. In the first build such files that
+  were not open counted, and such a Tab took a place
+  ([stage 12](12_final_checks.md#from-the-review-of-the-pull-request-into-main)).
 - **Skipped Tabs.** A sleeping Tab whose text cannot be read is skipped
   with the reason. In a Replace All, a Tab that cannot be woken or loaded
   at its turn is skipped with the reason, and a resting Tab that the

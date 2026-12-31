@@ -314,7 +314,38 @@ changed. These are in no other file:
 - **Wording.** "can not" is "cannot" in the texts of ede and the README.
 - **A save on this computer to a file that is gone** offers **Save As** only.
 
-**Known and left.** None of these loses text:
+### From the review of the pull request into `main`
+
+The whole change was reviewed once more on its pull request into `main`, at `79923c2`.
+That review had 14 findings. All of them are real, and each is corrected with a test that
+fails without the correction. No approved rule is changed. Four could lose text or take
+one file for another, each in a rare case: a server whose answers come in another order,
+a link that somebody changes during a save, an Undo during a save that a crash follows,
+and a folder that ede said could be deleted. Two could put a part of a password into the
+text.
+
+| Finding | Corrected in | Tests |
+| --- | --- | --- |
+| Names after the end of a listing were dropped | [07](07_server_files.md#from-the-final-checks) | `names_after_the_end_of_a_listing_count` |
+| A link that moved made a cut save look done | [07](07_server_files.md#from-the-final-checks) | `a_link_that_moved_does_not_end_a_save_that_was_cut_off`, `a_link_does_not_end_an_overwrite_that_was_cut_off`, `a_save_that_was_cut_off_is_found_after_a_rename` |
+| Save As did not check its folder again | [07](07_server_files.md#from-the-final-checks) | `a_new_file_is_where_the_user_said` |
+| A hard link or an access list that came during the save | [07](07_server_files.md#from-the-final-checks) | `another_name_that_is_made_during_the_save_refuses_it` |
+| A cut save that had not arrived was tried without an end | [07](07_server_files.md#from-the-final-checks) | `a_save_that_did_not_arrive_is_not_tried_for_ever` |
+| Keys and pastes for a question that had closed (2) | [06](06_logging_in.md#from-the-final-checks) | `what_is_typed_for_a_question_is_for_nothing_else` |
+| An Undo during a save was not backed up | [11b](11b_unsaved_edits_after_a_crash.md#from-the-final-checks) | `an_undo_during_a_save_is_backed_up` |
+| The advice to delete a folder that is still needed | [11b](11b_unsaved_edits_after_a_crash.md#from-the-final-checks) | `a_folder_with_restored_edits_is_not_to_be_deleted`, `a_folder_that_no_tab_needs_can_go` |
+| Too many open files were taken for damage | [11b](11b_unsaved_edits_after_a_crash.md#from-the-final-checks) | `a_process_with_too_many_files_damages_no_edits` |
+| The backup of a copied text ended late | [11b](11b_unsaved_edits_after_a_crash.md#from-the-final-checks) | `edits_saved_as_a_copy_end_with_the_reload` |
+| Replace All changed Tabs that its count had left out | [04](04_no_tab_limit.md#find-and-replace-across-a-session) | `replace_all_leaves_what_was_not_counted` |
+| Replace All counted what it does not change | [04](04_no_tab_limit.md#find-and-replace) | `replace_all_needs_room_only_for_what_changes` |
+| Two spellings of one path, `file` and `./file`, in one start | below | `a_start_tells_spellings_of_a_path_apart` |
+
+`ede file ./file` opens two Tabs, as before. The list of the open files took them for one,
+and showed the second.
+
+### Known and left
+
+None of these loses text:
 
 - A change of the server's file within the same second and with the same size is not shown
   by itself. A save compares the text and notices it.
@@ -453,6 +484,13 @@ check of [stage 06](06_logging_in.md#acceptance-and-checks) unless a stage is na
   screen. One more had the fault, `edits_are_kept_at_quit`. Three others need a quick
   answer by their nature. Five long ones were stopped before their end, without a failure.
 - For each correction there is a test that fails without it.
+- After the corrections of [the review of the pull request into
+  `main`](#from-the-review-of-the-pull-request-into-main): 2,396 tests of the library
+  passed and one failed, `a_sleep_after_every_step_changes_nothing`. It had found a fault
+  of a correction: a stored scratch had its `*` for good after a Replace All that changed
+  nothing in it. Corrected, it passes, and so do all tests of the search. The 335 tests of
+  the other programs and in a terminal passed. The old behaviour was planted again for
+  each finding, and the tests of the table noticed it.
 
 ### Requirement trace
 

@@ -353,8 +353,9 @@ got.
 **A damaged list.** A record whose bytes are wrong is left out, and the others are
 taken over. In step 3 the list gets another name and is not removed. The cleaning
 spares an Instance with such a file, and nobody takes it over again. ede says once
-which folder it is, and that the user can delete it. It does not count as edits that
-wait, so ede 0.4.x can open the profile. A list with a newer version number stays as
+which folder it is, and that the user can delete it. When unsaved edits that could be
+read are in the working files of that folder, it says that the folder has to stay. It does
+not count as edits that wait, so ede 0.4.x can open the profile. A list with a newer version number stays as
 it is.
 
 ## What the user sees
@@ -730,6 +731,21 @@ From the tests on a Mac:
 [Stage 12](12_final_checks.md): what is typed into an untitled Tab while its Save As
 runs is backed up at once when the save ends, and the status row does not say that the
 scratch is retained while that save is still running.
+
+From the review of the pull request into `main`:
+
+- **An Undo while a save runs is backed up.** It can lead back to the text that the file
+  had, so the Tab has no unsaved changes for the moment. The save then puts the other
+  text into the file, and a crash took the Undo. While nobody knows what a save did, the
+  Tab has something to back up.
+- **A damaged list can be in a folder that is still needed.** The message named the
+  folder and said that the user can delete it, also when the other edits of the same list
+  had been restored from it. Whoever did that lost them.
+- **Too many open files are no damage.** When the system refuses to open one more file,
+  ede said that the edits cannot be read. Now it tries again later.
+- **A copy after a conflict ends the backup at once,** when the Tab has the file's text
+  again. It ended with the next comparison, up to five seconds later. A crash before
+  that brought the edits back.
 
 ## Validation record
 

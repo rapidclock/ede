@@ -1008,7 +1008,8 @@ Known, and left:
   web1 stopped answering twice. Your edits are still in this Tab.` The saves of
   other Tabs go first after the first time. A drop of the network does not count.
   A save that was cut off at the swap is not given up, because only the server
-  can say which text the file has.
+  can say which text the file has. Once ede has seen that the text did not
+  arrive, the save is one like any other, and has the same end.
 - **A server whose commands see other folders than its file transfer,** as some
   storage devices have it. Every save over a file was refused there.
 - **File flags of a Mac server** were lost without a word.
@@ -1020,6 +1021,19 @@ Known, and left:
 - **When another Tab is shown,** the look at the server's file and the reading of
   its new text end, so that a server that does not answer does not hold up those
   of others.
+- **Names that come after the end of a listing count.** ede asks for several parts of a
+  list at once, and a server may answer them in another order. A part that came after
+  the answer "no more" was dropped. In a folder with two spellings of a name (`a` and
+  `A`), ede could then take one file for the other.
+- **A text that is found at another place has not arrived.** After a cut at the swap ede
+  looks whether the file has the new text. The path can be a link that somebody has set
+  to another file with the same text meanwhile. The save was then taken for done, though
+  the file that it was for had the old text. Now the path has to lead to the same file.
+- **Save As checks its place once more** just before the new file gets its name, and
+  after that. Its folder can be a link that somebody changes while the text is on its
+  way. Then the save is a conflict, and the Tab keeps its unsaved changes.
+- **A second name or an access list that the old file gets during the save** is noticed:
+  step 7 asks for them once more. This costs one more command for each save.
 
 ## Validation record
 

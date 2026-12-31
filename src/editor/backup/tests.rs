@@ -2371,7 +2371,8 @@ fn the_end_of_the_terminal_takes_nothing_from_many_tabs() {
             is_done || operation == Operation::First && screen.search.current.is_some()
         });
     }
-    let (worker, is_backed_up) = editor.leave().wait(Duration::from_secs(20));
+    let wait = crate::test_support::timeout();
+    let (worker, is_backed_up) = editor.leave().wait(wait);
     assert!(is_backed_up);
     worker.unwrap().join().unwrap();
 

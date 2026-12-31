@@ -1483,7 +1483,9 @@ question, ede shows it in a dialog:
 
 A question can come up while you type. It takes keys only after you have paused for
 half a second, so that what you were writing answers nothing, and the status row says
-when a key was not taken. The mouse and Escape work at once.
+when a key was not taken. The mouse and Escape work at once. When a question closes by
+itself while you type the answer, the rest of it goes nowhere: not into your text, and
+not into the next question.
 
 **Cancel** and Escape end the login. Only where the question is one of yes or no,
 Escape stands for **No**, and `ssh` goes on. An answer has at most 1,024 bytes. A

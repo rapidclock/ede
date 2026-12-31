@@ -1495,6 +1495,12 @@ last fixes at `c559fb5`.
   background, or a shared connection for a jump host, is left as `ssh` leaves it.
 - **A changed key is told once at a launch.** The dialog came a second time as the
   text of the failed open.
+- **What is typed for a question is for that question alone.** A question can close by
+  itself, because `ssh` ended or the next question takes its place. A key or a paste that
+  was on its way to it then could reach the text or the next question, and with it a part
+  of a password. Now each of them names its question. When that has closed, they are
+  dropped, and the status row says `The question is closed; typing dropped`. So is what
+  follows until the user has paused for half a second.
 
 ## Validation record
 
