@@ -2323,23 +2323,24 @@ impl State {
                             return Ok(true);
                         }
                     };
-                    if let Some(target) = owner.state_mut(tab) {
+                    // A scratch whose text stays has not changed since it was stored.
+                    if report.changed
+                        && let Some(target) = owner.state_mut(tab)
+                    {
                         let before = target.selections();
                         target.apply_info(report.info.clone());
-                        if report.changed {
-                            target.single();
-                            target.screen.position = mapping.position;
-                            target.parked_cursor = mapping.cursor;
-                            target.top = mapping.top;
-                            target.left = mapping.left;
-                            target.preferred = mapping.before.preferred;
-                            target.undo_views.record(
-                                before,
-                                mapping.position.into(),
-                                report.history_pruned,
-                            );
-                            target.screen.view = None;
-                        }
+                        target.single();
+                        target.screen.position = mapping.position;
+                        target.parked_cursor = mapping.cursor;
+                        target.top = mapping.top;
+                        target.left = mapping.left;
+                        target.preferred = mapping.before.preferred;
+                        target.undo_views.record(
+                            before,
+                            mapping.position.into(),
+                            report.history_pruned,
+                        );
+                        target.screen.view = None;
                     }
                     if report.info.compaction_pending {
                         self.queue_maintenance(tab);
