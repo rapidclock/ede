@@ -86,11 +86,12 @@ impl FaultInjector for Disk {
     fn check(&self, point: IoPoint) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
         state.done.push(point);
+        // Others who come by another point meanwhile do not change that.
         while state.holds == Some(point) && !state.is_dead {
             state.is_held = true;
             state = self.changed.wait(state).unwrap();
+            state.is_held = false;
         }
-        state.is_held = false;
         state.is_dead |= state.dies == Some(point);
         let is_over = state.passes == 0;
         if state.fails == Some(point) && !is_over {
