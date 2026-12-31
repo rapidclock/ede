@@ -240,6 +240,11 @@ impl AppState {
             self.capture = None;
             self.dirty = true;
         }
+        // The listing can be older than the screen.
+        self.follow_session_name();
+        let Some(Modal::Sessions(dialog)) = &mut self.modal else {
+            return None;
+        };
         let row = dialog.rows.iter().find(|row| Some(row.id) == recheck)?;
         if let Some(error) = &row.folder_error {
             let next_step = if dialog.choosing() {
@@ -521,12 +526,18 @@ mod tests {
         named.label = "docs @ web1".into();
         screen.session = Some(named);
         app.update(screen, false);
-        let Some(Modal::Sessions(dialog)) = &app.modal else {
-            panic!("the pane is closed");
+        let check = |app: &AppState| {
+            let Some(Modal::Sessions(dialog)) = &app.modal else {
+                panic!("the pane is closed");
+            };
+            let labels: Vec<_> = dialog.rows.iter().map(|row| &*row.label).collect();
+            assert_eq!(labels, [&*rows[0].label, "docs @ web1"]);
+            assert_eq!(dialog.highlight, 1);
         };
-        let labels: Vec<_> = dialog.rows.iter().map(|row| &*row.label).collect();
-        assert_eq!(labels, [&*rows[0].label, "docs @ web1"]);
-        assert_eq!(dialog.highlight, 1);
+        check(&app);
+        // A listing that was made before the screen comes after it.
+        app.sessions_reply(rows.clone().into(), None);
+        check(&app);
     }
 
     /// U2, U3. Back sits at the bottom left; the actions are right-aligned
