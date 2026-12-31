@@ -204,6 +204,10 @@ impl Shared {
         self.wake();
     }
 
+    pub(super) fn is_silent(&self) -> bool {
+        self.silent.load(Ordering::Acquire)
+    }
+
     /// Lose the connection, as when the network is gone.
     #[cfg(test)]
     pub(super) fn lose(&self) {
@@ -834,14 +838,16 @@ impl<'a> Attempt<'a> {
             revival = revival.filter(Revival::is_open);
             client.ask_all(|| files.jobs());
             let waits_to_send = self.send(&mut client);
-            let silence = client
-                .silence()
-                .map(|silence| self.silence.saturating_sub(silence));
+            let silence = client.left(self.silence);
+            if silence == Some(Duration::ZERO) {
+                // Whoever waits for an answer learns why there is none.
+                self.shared.silent.store(true, Ordering::Release);
+            }
             let revived = revival
                 .as_ref()
                 .map(|revival| self.revival.saturating_sub(revival.heard.elapsed()));
             let left = silence.into_iter().chain(revived).min();
-            if self.shared.silent.load(Ordering::Acquire) || left == Some(Duration::ZERO) {
+            if self.shared.is_silent() || left == Some(Duration::ZERO) {
                 return Event::Dropped(SILENT);
             }
             // `ssh` closes its output when it ends.

@@ -307,6 +307,11 @@ pub(super) struct OpenJob {
     abandoned: bool,
 }
 
+/// How often a server may stop answering during one save. Something on it can
+/// hang whenever this file is touched, and every try ends the connection for all
+/// others.
+const UNANSWERED: u32 = 2;
+
 /// How often a save waiting for the profile's file-save lock tries again.
 const SAVE_RETRY: Duration = Duration::from_millis(20);
 
@@ -330,6 +335,8 @@ pub(super) struct SaveIntent {
     /// An earlier try had no answer to its last step, so that the server can
     /// have the text already.
     was_cut: bool,
+    /// How often its server stopped answering while it ran.
+    unanswered: u32,
     /// What the tab said last about this save waiting for its server.
     told: String,
     /// The user wants the text over the file that the warning with this number
@@ -340,6 +347,8 @@ pub(super) struct SaveIntent {
 pub(super) struct RunningSave {
     pub job: Job,
     request: u64,
+    /// The files of the server that it writes to.
+    files: Option<crate::ssh::files::Files>,
     pub(super) intent: SaveIntent,
     reservation: Option<SaveReservation>,
     /// The tab's authority while peers see this save in place.
@@ -1825,6 +1834,7 @@ impl Coordinator {
             loads,
             kept: None,
             was_cut: false,
+            unanswered: 0,
             told: String::new(),
             overwrites: None,
         });
@@ -2068,6 +2078,7 @@ impl Coordinator {
             loads: false,
             kept: None,
             was_cut: false,
+            unanswered: 0,
             told: String::new(),
             overwrites: Some(conflict.warning),
         };
@@ -2287,7 +2298,7 @@ impl Coordinator {
                             self.counter,
                             snapshot,
                             path.to_path_buf(),
-                            files,
+                            files.clone(),
                             intent.was_cut,
                         );
                     }
@@ -2295,7 +2306,7 @@ impl Coordinator {
                         self.counter,
                         snapshot,
                         target,
-                        files,
+                        files.clone(),
                         intent.was_cut,
                         backup,
                     )
@@ -2326,6 +2337,7 @@ impl Coordinator {
                     self.saving.0.push(RunningSave {
                         job,
                         intent,
+                        files,
                         request: self.counter,
                         reservation,
                         in_place,
@@ -2492,6 +2504,9 @@ impl Coordinator {
     /// The connection ended before this save had its answer. It goes first when
     /// the server is back. If it was at its last step, it then finds out what
     /// became of that.
+    ///
+    /// When it was not the network but the server that gave no answer, other
+    /// saves go first, and it is not tried for ever.
     fn save_was_cut_off(
         &mut self,
         saving: RunningSave,
@@ -2502,9 +2517,11 @@ impl Coordinator {
             mut intent,
             reservation,
             in_place,
+            files,
             ..
         } = saving;
         let id = intent.tab;
+        let is_silent = files.is_some_and(|files| files.fell_silent());
         let is_unknown = outcome == SaveOutcome::CommittedDurabilityUncertain;
         // Whoever renames the file meanwhile does not wait for this. The save
         // looks at everything again.
@@ -2538,11 +2555,25 @@ impl Coordinator {
         let is_replaced = intent.is_replaceable()
             && intent.destination.is_none()
             && self.saves.iter().any(is_newer);
-        if !is_replaced {
-            self.saves.push_front(intent);
+        intent.unanswered += u32::from(is_silent);
+        let is_over = intent.unanswered >= UNANSWERED && !intent.was_cut;
+        let server = intent.server.clone().filter(|_| is_over && !is_replaced);
+        if !is_replaced && !is_over {
+            // Never behind a later save of the same tab.
+            let next = self.saves.iter().position(|next| next.tab == id);
+            let behind = next.unwrap_or(self.saves.len());
+            self.saves.insert(if is_silent { behind } else { 0 }, intent);
         }
         if self.state(id).is_some() {
             self.refresh_tab(id, completion.document)?;
+        }
+        if let Some(server) = server {
+            let text = format!(
+                "Save failed: {} stopped answering twice during it. \
+                 Your edits are still in this tab.",
+                server.name
+            );
+            self.refuse_save(id, text);
         }
         self.start_next_save()
     }

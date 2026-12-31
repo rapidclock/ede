@@ -532,6 +532,12 @@ impl Files {
         removing.iter().any(|entry| real.starts_with(entry))
     }
 
+    /// Whether the connection has ended because the server left a request
+    /// without an answer, and not because the network was gone.
+    pub(crate) fn fell_silent(&self) -> bool {
+        self.0.is_silent()
+    }
+
     /// End the connection because its server does not answer any more.
     pub(crate) fn give_up(&self) {
         self.0.set_silent();

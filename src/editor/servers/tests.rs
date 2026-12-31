@@ -28,7 +28,14 @@ use crate::{
     },
     test_support::deadline,
 };
-use std::{fs, os::unix::fs::PermissionsExt, sync::mpsc::Receiver};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc::Receiver,
+    },
+};
 
 mod crashed;
 mod entries;
@@ -1855,6 +1862,90 @@ fn a_save_that_is_cut_off_goes_on() {
         window.connections.pass(Duration::from_secs(60));
         window.local.poll_background();
     }
+    window.close();
+}
+
+/// The disk of a server can hang for one file. Then every try to save that file
+/// ends the connection. The other files are saved, and the tries have an end. A
+/// network that is gone again and again is no such reason.
+#[test]
+fn a_save_without_an_answer_is_not_tried_for_ever() {
+    let Some(setup) = Setup::new() else { return };
+    let [big, small] = ["big.txt", "small.txt"].map(|name| setup.remote.write(name, b"one\n"));
+    let mut window = setup.window();
+    window.open(&[&small, &big]);
+    let connections = window.connections.clone();
+    let hold = connections.hold(&web1());
+    // The save with this number, from 0, has no answer.
+    let hangs = |at: usize, is_network: bool| {
+        // The window has not looked yet, so no save has begun.
+        let until = deadline();
+        let files = loop {
+            if let Some(files) = hold.files() {
+                break files;
+            }
+            if let Some(Away::Reconnecting {
+                next: Some(next), ..
+            }) = connections.away(&web1())
+            {
+                connections.pass(next);
+            }
+            assert!(Instant::now() < until);
+            connections.poll();
+            thread::sleep(Duration::from_millis(1));
+        };
+        let (hung, saves) = (files.clone(), AtomicUsize::new(0));
+        files.at_each_step(move |step| {
+            if step == Step::Faithful && saves.fetch_add(1, Ordering::Relaxed) == at {
+                if is_network {
+                    hung.cut();
+                } else {
+                    hung.give_up();
+                }
+            }
+            Ok(())
+        });
+    };
+    let cut = |window: &mut Window| {
+        window.until("not cut", |window| {
+            window.away().is_some() && window.local.saving.is_none()
+        });
+    };
+    hangs(0, true);
+    window.insert("mine ");
+    window.ask_to_save();
+    window.act(Action::Switch(window.tab("small.txt")));
+    window.insert("mine ");
+    window.ask_to_save();
+    for _ in 0..3 {
+        cut(&mut window);
+        hangs(0, true);
+    }
+    cut(&mut window);
+    hangs(0, false);
+    cut(&mut window);
+    assert_eq!(window.results(), []);
+    assert_eq!(fs::read_to_string(&small).unwrap(), "one\n");
+    // Now the other one goes first.
+    hangs(1, false);
+    cut(&mut window);
+    assert_eq!(fs::read_to_string(&small).unwrap(), "mine one\n");
+    assert_eq!(fs::read_to_string(&big).unwrap(), "one\n");
+    let [small_id, big_id] = ["small.txt", "big.txt"].map(|name| window.tab(name));
+    assert_eq!(
+        window.results(),
+        [(small_id, SaveResult::Saved), (big_id, SaveResult::Failed)]
+    );
+    window.act(Action::Switch(big_id));
+    window.settled();
+    let failed = "big.txt — Save failed: web1 stopped answering twice during it. \
+                  Your edits are still in this tab.";
+    assert_eq!(window.message(), failed);
+    assert!(window.local.tab.screen.modified);
+    window.come_back(&setup);
+    assert!(window.local.saving.is_none() && window.local.saves.is_empty());
+    window.save(None);
+    assert_eq!(fs::read_to_string(&big).unwrap(), "mine one\n");
     window.close();
 }
 
