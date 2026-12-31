@@ -434,6 +434,10 @@ check of [stage 06](06_logging_in.md#acceptance-and-checks) unless a stage is na
 - On GitHub's Mac hundreds of tests failed, because no thread could be started any more.
   Each crash that a test plays left the threads of its window behind, up to 2,780 in one
   run of the library, 2,746 of them before this stage. They end now, which leaves 557.
+  After that and two smaller corrections of tests (a path that was longer than a Mac
+  allows, and an answer sooner than ede takes one), all 2,347 tests of the library passed
+  there at `75b55b4`. That Mac was slow and reached the limit of 20 minutes during the
+  terminal tests. The limit is 30 minutes now.
 - `replace_all_opens_hundreds_of_files` gave up on a slow machine of GitHub during the look
   at all files that follows a Replace All. It now waits as long as that goes on.
 - For each correction there is a test that fails without it.
