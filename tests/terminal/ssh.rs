@@ -162,10 +162,10 @@ fn wait_until(what: &str, mut is_so: impl FnMut() -> bool) {
     }
 }
 
-/// As the user does before they answer. ede takes no key that comes sooner for an
-/// answer.
+/// As the user does before they answer. ede takes no key for an answer that comes
+/// sooner, or within half a second after a key for what was there before.
 fn read_the_question() {
-    thread::sleep(Duration::from_millis(400));
+    thread::sleep(Duration::from_millis(600));
 }
 
 /// Leave Settings, and ede right after it.
