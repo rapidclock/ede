@@ -408,11 +408,11 @@ impl Client {
     /// without an answer, when it has `limit` for each. Answers to others do not
     /// count, and neither does what is sent. A slow or busy disk can need much
     /// longer than that for a file that was written, and the server does nothing
-    /// else meanwhile.
-    pub(super) fn left(&self, limit: Duration) -> Option<Duration> {
+    /// else meanwhile. No request has less than `least`.
+    pub(super) fn left(&self, limit: Duration, least: Duration) -> Option<Duration> {
         let (_, oldest) = self.oldest()?;
         let limit = if oldest.is_slow { limit * SLOW } else { limit };
-        Some(limit.saturating_sub(self.since.elapsed()))
+        Some(limit.max(least).saturating_sub(self.since.elapsed()))
     }
 
     /// Take in what the server sent.
@@ -939,7 +939,11 @@ mod tests {
                 times: Some((3, 4)),
             }
         );
-        assert!(client.left(Duration::from_secs(60)).is_none());
+        assert!(
+            client
+                .left(Duration::from_secs(60), Duration::ZERO)
+                .is_none()
+        );
     }
 
     /// Every way in which an answer can fail to fit its request.
@@ -1035,7 +1039,11 @@ mod tests {
             .collect();
         let one = packet(&[&[17], &number(0), &text(b"/a")]).len();
         assert_eq!(send_all(&mut client).len(), AT_ONCE * one);
-        assert!(client.left(Duration::from_secs(60)).is_some());
+        assert!(
+            client
+                .left(Duration::from_secs(60), Duration::ZERO)
+                .is_some()
+        );
         client.take(&status(5, 2)).unwrap();
         assert_eq!(send_all(&mut client).len(), one);
         assert!(matches!(replies[5].try_recv(), Ok((7, Some(Err(_))))));
@@ -1136,7 +1144,8 @@ mod tests {
     fn only_the_oldest_request_tells_that_a_server_is_silent() {
         let (mut client, _woken) = client();
         let limit = Duration::from_secs(60);
-        let is_new = |client: &Client| client.left(limit).unwrap() > Duration::from_secs(10);
+        let is_new =
+            |client: &Client| client.left(limit, Duration::ZERO).unwrap() > Duration::from_secs(10);
         let age = |client: &mut Client| {
             client.since = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
         };
@@ -1169,18 +1178,18 @@ mod tests {
         assert!(is_new(&client));
         client.take(&status(1, 1)).unwrap();
         client.take(&status(4, 2)).unwrap();
-        assert!(client.left(limit).is_none());
+        assert!(client.left(limit, Duration::ZERO).is_none());
         // What waits behind a slow disk is not left lying.
         let _synced = ask(&mut client, Request::Sync(b"h".into()));
         let _behind = ask(&mut client, Request::Stat(b"/a".into()));
         send_all(&mut client);
         age(&mut client);
-        let left = client.left(limit).unwrap();
+        let left = client.left(limit, Duration::ZERO).unwrap();
         assert!(left > 8 * limit && left <= 9 * limit, "{left:?}");
         client.take(&status(5, 0)).unwrap();
-        assert!(client.left(limit).unwrap() <= limit);
+        assert!(client.left(limit, Duration::ZERO).unwrap() <= limit);
         age(&mut client);
-        assert_eq!(client.left(limit), Some(Duration::ZERO));
+        assert_eq!(client.left(limit, Duration::ZERO), Some(Duration::ZERO));
     }
 
     #[test]

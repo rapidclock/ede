@@ -608,7 +608,10 @@ The check runs before every save over an existing file.
 - At most 64 requests in flight. Every answer must carry the number of a
   request in flight and a type that fits it.
 - When the oldest request in flight has no answer, and no part of one, for
-  60 seconds, the Connection is ended and counts as dropped (stage 08).
+  60 seconds, the Connection is ended and counts as dropped (stage 08). With
+  a drop time above 60 seconds the limit is the time after which `ssh` itself
+  ends a silent connection, `ServerAliveInterval` times one more than
+  `ServerAliveCountMax`.
   Answers to other requests do not count: a server must not be able to hold
   up a save by answering something else. A file transfer program that hangs
   while the connection itself still answers is not noticed by `ssh`.

@@ -258,6 +258,15 @@ impl Shared {
     }
 }
 
+/// How long `ssh` itself waits on a silent connection, by these values of
+/// `ServerAliveInterval` and `ServerAliveCountMax`. The user can want to survive a
+/// long gap, so ede does not give up before `ssh` does. That does so when the time
+/// for one more question has come.
+fn ssh_waits(alive: [&str; 2]) -> Duration {
+    let [interval, count] = alive.map(|value| value.parse::<u64>().unwrap_or_default());
+    Duration::from_secs(interval.saturating_mul(count.saturating_add(1)))
+}
+
 /// The options that make `ssh` offer or use a shared connection.
 fn control(master: &str, socket: &std::path::Path) -> [OsString; 6] {
     let mut path = OsString::from("ControlPath=");
@@ -522,6 +531,8 @@ struct Attempt<'a> {
     patience: Duration,
     /// How long a server can leave a request for files without any answer.
     silence: Duration,
+    /// It is never left sooner than `ssh` leaves a silent connection.
+    least_silence: Duration,
     /// How long it can take for a sign of life after a sleep.
     revival: Duration,
     #[cfg(test)]
@@ -682,12 +693,14 @@ impl<'a> Attempt<'a> {
         // `ssh` takes this from the account record, like the place of its config.
         let account = sources.user.as_ref();
         let account = account.and_then(|config| config.ancestors().nth(2));
+        let alive = ["serveraliveinterval", "serveralivecountmax"].map(value);
         Ok(Self {
             shared,
             login,
             vault: ssh.vault(),
             patience: sources.patience,
             silence: sources.silence,
+            least_silence: ssh_waits(alive),
             revival: sources.revival,
             #[cfg(test)]
             reads_late: sources.reads_late,
@@ -838,7 +851,7 @@ impl<'a> Attempt<'a> {
             revival = revival.filter(Revival::is_open);
             client.ask_all(|| files.jobs());
             let waits_to_send = self.send(&mut client);
-            let silence = client.left(self.silence);
+            let silence = client.left(self.silence, self.least_silence);
             if silence == Some(Duration::ZERO) {
                 // Whoever waits for an answer learns why there is none.
                 self.shared.silent.store(true, Ordering::Release);

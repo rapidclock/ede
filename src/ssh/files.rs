@@ -1977,6 +1977,22 @@ pub(crate) mod tests {
         assert!(Instant::now() < deadline());
     }
 
+    /// The user wants to survive a longer gap, so `ssh` keeps the connection.
+    #[test]
+    fn a_silent_server_is_left_no_sooner_than_ssh_leaves_it() {
+        let mut fixture = stand_in("greet; serve");
+        let values = "serveraliveinterval 1\nserveralivecountmax 1\n";
+        fs::write(fixture.root().join("ssh.values"), values).unwrap();
+        fixture.silence = Duration::from_millis(100);
+        let web1 = login("web1", config([target("web1")]));
+        let connection = fixture.ssh().connect(web1).unwrap();
+        assert!(!logged_in(&connection));
+        let started = Instant::now();
+        let looked = connection.files().look(Path::new("/x"), ON);
+        assert!(matches!(looked, Err(Error::Gone)));
+        assert!(started.elapsed() >= Duration::from_secs(2));
+    }
+
     #[test]
     fn a_server_that_can_do_less_says_so() {
         let options = "Subsystem sftp internal-sftp -P posix-rename,fsync,statvfs,limits\n";

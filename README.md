@@ -1391,8 +1391,10 @@ their values add up over all four places.
 
 **Drop a silent connection after** takes 5–3,600 seconds and is 45 by default.
 ede has `ssh` ask the server for a sign of life three times in that period, so
-45 becomes `ServerAliveInterval 15` and `ServerAliveCountMax 3`. A target can
-have its own time. It wins over your ssh config, and the general one does not.
+45 becomes `ServerAliveInterval 15` and `ServerAliveCountMax 3`. `ssh` gives up
+when the time for one more question has come, so a dead network can be noticed up
+to a third later: with 45, after 45 to 60 seconds. A target can have its own time.
+It wins over your ssh config, and the general one does not.
 
 ede sets some options itself, because its connections carry data and are no
 terminal: `RemoteCommand`, `RequestTTY`, `EscapeChar`, `ClearAllForwardings`,
