@@ -450,8 +450,8 @@ check of [stage 06](06_logging_in.md#acceptance-and-checks) unless a stage is na
   on another machine of GitHub: the Tab that shows the deleted file says within a second
   that it is gone, in the same place. To find more such tests, those of the whole program
   with files on servers and those in a terminal ran once with 0.7 s before each look at the
-  screen. One more had the fault, `edits_are_kept_at_quit`. Four others need a quick answer
-  by their nature. Four long ones were stopped after 8 minutes without a failure.
+  screen. One more had the fault, `edits_are_kept_at_quit`. Three others need a quick
+  answer by their nature. Five long ones were stopped before their end, without a failure.
 - For each correction there is a test that fails without it.
 
 ### Requirement trace
