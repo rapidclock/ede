@@ -259,9 +259,8 @@ impl Commands {
             };
             output_is_open = output_is_open
                 && pipe::read(&mut output, |bytes| {
-                    has_enough = has_enough
-                        || !has_room(bytes)
-                        || !heard.hand_over(bytes, listener.take);
+                    has_enough =
+                        has_enough || !has_room(bytes) || !heard.hand_over(bytes, listener.take);
                 })?;
             errors_are_open = errors_are_open
                 && pipe::read(&mut errors, |bytes| {

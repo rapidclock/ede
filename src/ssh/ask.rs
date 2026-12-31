@@ -61,6 +61,9 @@ const GENERATIONS: usize = 32;
 
 const ANSWER: u8 = 0;
 const REFUSAL: u8 = 1;
+/// What ede sends once it knows who asks. After that the helper hides, which
+/// ede could not look through where users do not see the programs of others.
+const KNOWN: u8 = b'k';
 
 /// What `ssh` said about the kind of its question.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -145,8 +148,8 @@ impl Asked {
     }
 
     /// Give this answer. This never waits, because the caller holds the vault,
-    /// which the interface needs too. Nothing was sent to the helper before,
-    /// and its socket has room for the longest answer.
+    /// which the interface needs too. Only [`KNOWN`] was sent to the helper
+    /// before, and its socket has room for the longest answer.
     pub(crate) fn answer(self, text: &str) -> io::Result<()> {
         let length = u32::try_from(text.len() + 1).unwrap_or(u32::MAX);
         let mut head = [0; 5];
@@ -292,6 +295,9 @@ impl Desk {
         let Some(from) = asker(&helper, login.ssh) else {
             return;
         };
+        if pipe::send(&helper, &[KNOWN], Duration::ZERO).is_err() {
+            return;
+        }
         let asked = Asked {
             prompt,
             text: String::from_utf8_lossy(question).into_owned(),
@@ -495,7 +501,6 @@ pub(super) fn random() -> io::Result<String> {
 pub fn helper(arguments: &[OsString]) -> Option<u8> {
     let (socket, token) = (env::var_os(SOCKET), env::var_os(TOKEN));
     if let (Some(socket), Some(token), [question]) = (&socket, &token, arguments) {
-        secret::hide();
         return Some(match ask(Path::new(socket), token, question) {
             Ok(()) => 0,
             Err(_) => 1,
@@ -526,6 +531,9 @@ fn ask(socket: &Path, token: &OsStr, question: &OsStr) -> io::Result<()> {
     frame[..4].copy_from_slice(&length.to_be_bytes());
     let mut ede = UnixStream::connect(socket)?;
     pipe::send(&ede, &frame, LIMIT)?;
+    // Before the answer is in this process, and after ede has looked at it.
+    ede.read_exact(&mut [0])?;
+    secret::hide();
 
     let mut head = [0; 5];
     ede.read_exact(&mut head)?;
@@ -665,6 +673,47 @@ mod tests {
         assert!(asking.read("1") == expected);
         assert_eq!(asking.read("2"), "1\n");
         assert_eq!(asking.read("3"), "1\n");
+    }
+
+    /// Where users do not see the programs of others, a hidden helper is one
+    /// that ede can not look at, and a helper that is not hidden must not have
+    /// the answer.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_helper_hides_between_the_look_at_it_and_the_answer() {
+        use std::os::unix::fs::MetadataExt;
+        let me = getuid();
+        if me.is_root() {
+            // Everything belongs to `root`, hidden or not.
+            return;
+        }
+        let fixture = Fixture::with("ssh");
+        let (socket, listener) = fixture.ssh().0.folder.socket().unwrap();
+        let mut helper = Command::new(fixture.helper())
+            .arg("q")
+            .env(SOCKET, socket.path())
+            .env(TOKEN, "t")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (ede, _) = listener.accept().unwrap();
+        let (_, process) = peer(&ede).unwrap();
+        let owner = || fs::metadata(format!("/proc/{process}/stat")).unwrap().uid();
+        ede.set_read_timeout(Some(timeout())).unwrap();
+        (&ede).read_exact(&mut [0; 4 + 1 + 1 + 1]).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(owner(), me.as_raw());
+        pipe::send(&ede, &[KNOWN], LIMIT).unwrap();
+        let until = deadline();
+        while owner() == me.as_raw() {
+            assert!(Instant::now() < until, "it does not hide");
+            thread::sleep(Duration::from_millis(1));
+        }
+        pipe::send(&ede, &[0, 0, 0, 3, ANSWER, b'h', b'i'], LIMIT).unwrap();
+        assert_eq!(helper.wait().unwrap().code(), Some(0));
+        let mut answer = String::new();
+        helper.stdout.unwrap().read_to_string(&mut answer).unwrap();
+        assert_eq!(answer, "hi\n");
     }
 
     #[test]
