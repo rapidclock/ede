@@ -198,6 +198,12 @@ impl Down {
         }
     }
 
+    /// Whether `ssh` refused the server for its key. A dialog explains that to
+    /// whoever wanted to log in.
+    pub(crate) fn is_changed_key(&self) -> bool {
+        matches!(self, Self::Failed(Outcome::ChangedKey(_)))
+    }
+
     /// The same in one line.
     pub(crate) fn line(&self, name: &str) -> String {
         let lines = self.lines(name);

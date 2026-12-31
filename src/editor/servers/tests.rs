@@ -651,9 +651,10 @@ fn a_login_that_fails_leaves_no_session() {
     setup.remote.server.replace_host_key();
     window.launch(&[&notes]);
     window.settled();
-    let told = window.told();
-    let expected = "so ssh refused to connect.";
-    assert!(told.len() == 1 && told[0].ends_with(expected), "{told:?}");
+    // The dialog about the key says it, and nothing says it again.
+    let mut news = std::iter::from_fn(|| window.connections.news());
+    assert!(news.any(|news| matches!(news, News::KeyChanged { .. })));
+    assert_eq!(window.told(), [""; 0]);
     assert_eq!(window.sessions(), 1);
     window.until("still used", |window| !window.local.servers.are_used());
     window.close();

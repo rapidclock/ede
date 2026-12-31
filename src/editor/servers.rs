@@ -738,6 +738,8 @@ impl Coordinator {
                         })?);
                         None
                     }
+                    // A dialog of its own has told about the key.
+                    State::Down(down) if down.is_changed_key() => Some(Err(Error::Cancelled)),
                     State::Down(down) => Some(Err(Error::Server(down.line(name)))),
                     State::New => Some(Err(Error::Server(format!("Not connected to {name}")))),
                 },
@@ -782,7 +784,9 @@ impl Coordinator {
         let found = match found {
             Ok(found) => found,
             Err(error) => {
-                self.event(Event::OpenFailed(error.to_string()));
+                if !matches!(error, Error::Cancelled) {
+                    self.event(Event::OpenFailed(error.to_string()));
+                }
                 self.leave_made(Some(made))?;
                 self.release_servers();
                 return Ok(());
