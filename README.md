@@ -1633,8 +1633,8 @@ the **Sessions** pane, next to **[Reconnect]**:
 | `(needs you)` | ede cannot log in alone. |
 | `(disconnected)` | You have disconnected. |
 
-With `(not connected)` nothing happens until you press **[Reconnect]**, or open or save a
-file of the server in that session. With `(needs you)` and `(disconnected)` it is **[Reconnect]**,
+With `(not connected)` nothing happens until you press **[Reconnect]**, or open or follow
+a file of the server in that session. With `(needs you)` and `(disconnected)` it is **[Reconnect]**,
 or picking the server in **Open Remote**. With `(paused)` each of the causes above makes
 ede try again.
 In a window that is too narrow for the word, only the **Sessions** pane shows it. In a
