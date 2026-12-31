@@ -224,6 +224,8 @@ impl Coordinator {
         if let Some(shared) = &mut self.shared {
             shared.close_guard = guard;
         }
+        // What was typed meanwhile is no longer stored as a tab without a file.
+        self.backups.hurry();
         Ok(unconfirmed)
     }
 }

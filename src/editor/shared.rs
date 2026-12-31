@@ -455,7 +455,7 @@ impl Coordinator {
 
     /// Whether this session is on a server and nobody has connected it in this
     /// window.
-    fn waits(&self, session: &Session) -> bool {
+    pub(super) fn waits(&self, session: &Session) -> bool {
         session.server.is_some() && !self.servers.has_joined(session.id)
     }
 

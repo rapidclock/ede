@@ -108,7 +108,7 @@ impl Coordinator {
     /// Whether the catalog has the text that this scratch has now. The claim can
     /// stay on for all that: a Save As that nobody has confirmed holds it, and so
     /// does an edit that waits for its caret.
-    fn is_stored(&self, id: TabId) -> bool {
+    pub(in crate::editor) fn is_stored(&self, id: TabId) -> bool {
         let stored = self
             .tabs
             .with_id(id)
@@ -331,7 +331,6 @@ impl Coordinator {
                         && self
                             .state_of(tab)
                             .is_some_and(|state| !state.screen.loading)
-                        && !self.saving_for(tab.id)
                         // A save can wait for its server for ever.
                         && (!self.queued_for(tab.id) || self.waits_for_server(tab.id))
                 })
