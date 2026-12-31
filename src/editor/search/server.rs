@@ -1147,12 +1147,13 @@ mod tests {
 
         // The names of these would fit, but not their paths.
         let mut folder = root.join("deep");
-        for _ in 0..12 {
-            folder.push("x".repeat(200));
+        // A path on a Mac has fewer than 1,024 bytes.
+        for _ in 0..7 {
+            folder.push("x".repeat(100));
             fs::create_dir(&folder).unwrap();
         }
-        let names = all + 5 + 12 * 200 + 14 * size_of::<Entry>();
-        for (more, limited) in [(0, Some(Limit::Names)), (12 * 3000, None)] {
+        let names = all + 5 + 7 * 100 + 9 * size_of::<Entry>();
+        for (more, limited) in [(0, Some(Limit::Names)), (9 * 1024, None)] {
             wanted.limits.names = names + more;
             let there = wanted.on(&remote, &query("needle"));
             assert_eq!(there.limited, limited, "{more}");
