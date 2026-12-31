@@ -455,7 +455,10 @@ impl Client {
         // and the type.
         let number = self.received.get(5..).and_then(|rest| rest.first_chunk());
         let number = number.map(|number| u32::from_be_bytes(*number));
-        if !bytes.is_empty() && number.is_some() && number == self.oldest().map(|(oldest, _)| oldest) {
+        if !bytes.is_empty()
+            && number.is_some()
+            && number == self.oldest().map(|(oldest, _)| oldest)
+        {
             self.since = Instant::now();
         }
         Ok(())

@@ -2562,7 +2562,8 @@ impl Coordinator {
             // Never behind a later save of the same tab.
             let next = self.saves.iter().position(|next| next.tab == id);
             let behind = next.unwrap_or(self.saves.len());
-            self.saves.insert(if is_silent { behind } else { 0 }, intent);
+            self.saves
+                .insert(if is_silent { behind } else { 0 }, intent);
         }
         if self.state(id).is_some() {
             self.refresh_tab(id, completion.document)?;
