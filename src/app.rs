@@ -2275,7 +2275,7 @@ impl AppState {
             self.pointer_cell = (mouse.column, mouse.row);
         }
         let focused = self.editor_focused();
-        if self.is_typed_before(&input) {
+        if self.is_typed_before(&input) || self.is_typed_below(&input) {
             return None;
         }
         if notice::is_deliberate(&input) {

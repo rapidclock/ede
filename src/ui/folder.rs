@@ -342,7 +342,7 @@ pub(super) fn render(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnaps
 fn heading(app: &AppState, panel: &Panel, cells: u16) -> String {
     let session = app.screen.session.as_ref();
     match session.filter(|_| panel.is_on_server()) {
-        Some(session) => super::session_name(app, session, cells, cells),
+        Some(session) => super::session_standing(app, session, cells, cells),
         None => fit_cells(&safe(&panel.name), cells),
     }
 }

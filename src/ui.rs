@@ -57,6 +57,8 @@ const PICKER_PREVIOUS_LINK: &str = "‹ Prev ";
 const PICKER_NEXT_LINK: &str = " Next ›";
 /// The session button shows at most this many cells of the session name.
 const SESSION_LABEL_MAX: u16 = 20;
+/// What stays of a session's own name before the name of its server is cut.
+const SESSION_NAME_START: u16 = 5;
 /// What stays of a name in the Sessions pane before the state of its server
 /// is cut.
 const SESSION_ROW_NAME: u16 = 10;
@@ -2685,25 +2687,40 @@ fn session_label(
     session: &crate::editor::shared::SessionRow,
     cells: u16,
 ) -> String {
-    session_name(app, session, cells, SESSION_LABEL_MAX)
+    session_standing(app, session, cells, SESSION_LABEL_MAX)
 }
 
 /// The name of the session on screen in `cells` cells, with how its connection
 /// stands. The name has at most `most` cells, and gives way to that.
-fn session_name(
+fn session_standing(
     app: &AppState,
     session: &crate::editor::shared::SessionRow,
     cells: u16,
     most: u16,
 ) -> String {
-    let name = safe(&session.label);
     let word = app.session_absence();
     let word = word.map_or_else(String::new, |absence| format!(" ({})", absence.word()));
     let room = cells.saturating_sub(word.width() as u16);
-    if word.is_empty() || room < 4 {
-        return fit_cells(&(name + &word), cells.min(most));
+    if !word.is_empty() && room < 4 {
+        return fit_cells(&(safe(&session.label) + &word), cells.min(most));
     }
-    fit_cells(&name, room.min(most)) + &word
+    session_name(session, room.min(most)) + &word
+}
+
+/// The name of a session in `cells` cells. When it is on a server, the start of
+/// the name gives way first, because the user has to see on which.
+fn session_name(session: &crate::editor::shared::SessionRow, cells: u16) -> String {
+    let label = safe(&session.label);
+    let server = session.server.as_ref().and_then(|_| {
+        let at = label.rfind(crate::recovery::catalog::registry::SERVER_FOLLOWS)?;
+        (cells >= 2 * SESSION_NAME_START).then(|| label.split_at(at))
+    });
+    let Some((name, server)) = server else {
+        return fit_cells(&label, cells);
+    };
+    let start = (name.width() as u16).min(SESSION_NAME_START);
+    let end = (server.width() as u16).min(cells - start);
+    fit_cells(name, cells - end) + &fit_cells(server, end)
 }
 
 /// A row of the Sessions pane in `cells` cells: `name`, and then `state`, which
@@ -6188,6 +6205,32 @@ mod tests {
                 x = area.right() + 1;
             }
             assert_eq!(x - 1, area.width, "right-aligned: {header}");
+        }
+    }
+
+    /// The header says on which server the session is, also when its own name is long.
+    #[test]
+    fn session_button_keeps_the_name_of_the_server() {
+        use crate::ssh::address::{Kind, Server};
+        let label = |name: &str, server: &str, cells: u16| {
+            let mut app = workspace(name, &[]);
+            let session = app.screen.session.as_mut().unwrap();
+            session.server = Some(Server::picked(server, Kind::Target));
+            session.label = format!("{name} @ {server}");
+            session_name(app.screen.session.as_ref().unwrap(), cells)
+        };
+        for (name, server, cells, expected) in [
+            ("Session 3", "web1", 20, "Session 3 @ web1"),
+            ("api-gateway-service", "web1", 20, "api-gateway-… @ web1"),
+            ("notes", "production-eu-1", 20, "notes @ production-…"),
+            ("api-gateway", "production-eu-1", 20, "api-… @ production-…"),
+            ("a @ b and more", "web1", 16, "a @ b an… @ web1"),
+            ("api-gateway", "web1", 9, "api-gate…"),
+            ("界界界界界界", "web1", 16, "界界界界… @ web1"),
+        ] {
+            let fitted = label(name, server, cells);
+            assert_eq!(fitted, expected);
+            assert!(fitted.width() <= usize::from(cells));
         }
     }
 

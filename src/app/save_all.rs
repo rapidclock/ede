@@ -74,13 +74,7 @@ impl Dialog {
 
     /// Whether `input` is part of what the user was typing as this came up.
     fn ignores(&mut self, input: &Input, now: Instant) -> bool {
-        let is_typed = match input {
-            Input::Key(key) => key.kind != KeyEventKind::Release && key.code != KeyCode::Esc,
-            Input::Command(command) => *command != Command::Cancel,
-            Input::Text(_) => true,
-            _ => false,
-        };
-        let ignores = is_typed && self.quiet.is_some_and(|until| now < until);
+        let ignores = can_be_typed(input) && self.quiet.is_some_and(|until| now < until);
         if ignores {
             self.quiet = Some(now + QUIET);
         }
@@ -182,6 +176,16 @@ impl Screen {
             ),
             None => format!("Save All: {} of {} saved", progress.saved, progress.total),
         })
+    }
+}
+
+/// Whether somebody who types a text can cause this. Escape is no part of a text.
+pub(super) fn can_be_typed(input: &Input) -> bool {
+    match input {
+        Input::Key(key) => key.kind != KeyEventKind::Release && key.code != KeyCode::Esc,
+        Input::Command(command) => *command != Command::Cancel,
+        Input::Text(_) => true,
+        _ => false,
     }
 }
 

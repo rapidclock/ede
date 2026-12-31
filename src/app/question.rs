@@ -10,7 +10,10 @@
 //! [`Vault`](crate::ssh::secret::Vault), character by character, and from there
 //! to the helper that `ssh` waits for. It is never in a string of ede's own.
 
-use super::{AppState, Command, PasteTarget};
+use super::{
+    AppState, Command, PasteTarget,
+    save_all::{QUIET, can_be_typed},
+};
 use crate::{
     command::Movement,
     input::{Input, text},
@@ -26,7 +29,7 @@ use crate::{
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use std::collections::VecDeque;
+use std::{collections::VecDeque, time::Instant};
 
 /// Lines of the text that the wheel moves.
 const WHEEL_LINES: isize = 3;
@@ -190,6 +193,9 @@ pub(crate) struct Questions {
     count: u64,
     /// What had the focus under the dialog.
     below: Option<Control>,
+    /// When the user last typed a letter that was not for a dialog, or that was
+    /// ignored because it belongs to such letters.
+    typed: Option<Instant>,
 }
 
 impl AppState {
@@ -261,6 +267,34 @@ impl AppState {
             press: None,
             _typing: self.ssh.as_ref().map(|ssh| ssh.vault().typing()),
         });
+    }
+
+    /// Whether `input` belongs to what the user was typing for something else as
+    /// the dialog came up. It would become a part of a password, or press a
+    /// button. The dialog takes keys once the user has paused.
+    pub(super) fn is_typed_below(&mut self, input: &Input) -> bool {
+        self.is_typed_below_at(input, Instant::now())
+    }
+
+    fn is_typed_below_at(&mut self, input: &Input, now: Instant) -> bool {
+        let questions = &mut self.questions;
+        if questions.open.is_none() {
+            let is_letter = match input {
+                Input::Key(key) => text(*key).is_some(),
+                Input::Text(_) => true,
+                _ => false,
+            };
+            if is_letter {
+                questions.typed = Some(now);
+            }
+            return false;
+        }
+        let is_quick = |typed: Instant| now < typed + QUIET;
+        let ignores = can_be_typed(input) && questions.typed.is_some_and(is_quick);
+        if ignores {
+            questions.typed = Some(now);
+        }
+        ignores
     }
 
     /// Keep the text of the dialog within its lines after a change of size.
@@ -674,6 +708,50 @@ mod tests {
                 other => format!("{other:?}"),
             })
         }
+    }
+
+    /// A question that comes up while the user types into the document takes nothing of
+    /// that: a letter would be a part of the password, and a Space press [Cancel].
+    #[test]
+    fn a_question_takes_keys_after_a_pause() {
+        let letter = |ch| Input::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        let enter = || Input::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let shown = Instant::now();
+        let at = |after: u64| shown + Duration::from_millis(after);
+        let mut window = Window::new(USUAL);
+        let ignores = |window: &mut Window, input: Input, after: u64| {
+            window.app.is_typed_below_at(&input, at(after))
+        };
+        // Nothing was typed before.
+        window.ask(Class::Password, PASSWORD, |_| {});
+        assert!(!ignores(&mut window, letter('a'), 0));
+        window.click(Spot::Button(Answer::Cancel));
+        // Enter in a dialog is no text that goes on.
+        assert!(!ignores(&mut window, enter(), 100));
+        window.ask(Class::Password, PASSWORD, |_| {});
+        assert!(!ignores(&mut window, letter('a'), 200));
+        window.click(Spot::Button(Answer::Cancel));
+        assert!(!ignores(&mut window, letter('a'), 300));
+        window.ask(Class::Password, PASSWORD, |_| {});
+        assert!(ignores(&mut window, letter('b'), 700));
+        assert!(ignores(&mut window, enter(), 1_100));
+        let escape = Input::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!ignores(&mut window, escape, 1_200));
+        assert!(ignores(&mut window, Input::Text("x".into()), 1_500));
+        assert!(!ignores(&mut window, letter('c'), 2_000));
+        assert!(!ignores(&mut window, letter('d'), 2_010));
+
+        // The same in the program, whose clock goes on.
+        let mut window = Window::new(USUAL);
+        window.input(letter('t'));
+        window.ask(Class::Password, PASSWORD, |_| {});
+        window.text("ext ");
+        window.press(KeyCode::Enter);
+        assert_eq!((window.typed(), window.answer()), (String::new(), None));
+        std::thread::sleep(QUIET);
+        window.text("secret");
+        window.press(KeyCode::Enter);
+        assert_eq!(window.answer().as_deref(), Some("secret true"));
     }
 
     /// Save All can end while the user types a password. The list that comes up below
@@ -1285,6 +1363,7 @@ mod tests {
         assert_eq!(focus, Some(Control::PathField));
         window.ask(Class::Password, PASSWORD, |_| {});
         assert_eq!(window.app.key_context(), Context::Dialog);
+        std::thread::sleep(QUIET);
         window.text("bcd");
         assert_eq!(window.typed(), "bcd");
         window.press(KeyCode::Up);
