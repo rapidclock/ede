@@ -47,6 +47,10 @@ impl Profile {
                 for job in jobs {
                     job(&mut registry);
                 }
+                #[cfg(test)]
+                if registry.seems_dead {
+                    registry.kill();
+                }
             })?;
         Ok(Self {
             inbox: Some(inbox),
@@ -87,6 +91,18 @@ impl Profile {
         work: impl FnOnce(&mut Registry) -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
         self.submit(work)?.recv().map_err(|_| closed())?
+    }
+
+    /// End as after `kill -9`: nothing is removed, and the others see that nobody
+    /// has this Instance any more. The thread ends as well.
+    #[cfg(test)]
+    pub(crate) fn kill(&mut self) {
+        let end = |registry: &mut Registry| {
+            registry.seem_dead();
+            Ok(())
+        };
+        self.call(end).unwrap();
+        self.inbox = None;
     }
 
     /// Close the profile and wait until the Instance's folder is removed.

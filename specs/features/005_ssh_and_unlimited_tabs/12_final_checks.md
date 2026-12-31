@@ -431,6 +431,11 @@ check of [stage 06](06_logging_in.md#acceptance-and-checks) unless a stage is na
   one failed, `a_replaced_text_is_kept_closed`. It counts the open files by their path
   without the link, so there it finds none. ede is not at fault, and the test passes
   everywhere else.
+- On GitHub's Mac hundreds of tests failed, because no thread could be started any more.
+  Each crash that a test plays left the threads of its window behind, up to 2,780 in one
+  run of the library, 2,746 of them before this stage. They end now, which leaves 557.
+- `replace_all_opens_hundreds_of_files` gave up on a slow machine of GitHub during the look
+  at all files that follows a Replace All. It now waits as long as that goes on.
 - For each correction there is a test that fails without it.
 
 ### Requirement trace

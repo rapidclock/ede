@@ -329,6 +329,12 @@ impl Shared {
         &self.profile
     }
 
+    /// The profile is left as after `kill -9`.
+    #[cfg(test)]
+    pub(super) fn kill(&mut self) {
+        self.profile.kill();
+    }
+
     /// The page of sessions that the open Sessions pane shows.
     pub(super) fn listed_page(&self) -> Option<Option<crate::recovery::catalog::registry::Cursor>> {
         self.sessions_page

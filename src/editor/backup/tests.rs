@@ -209,6 +209,21 @@ impl Place {
     }
 }
 
+impl Coordinator {
+    /// End as with `kill -9`: all files stay as they are. `cut` ends what its threads
+    /// still do. They end as well: a process on a Mac can have a few thousand, and the
+    /// tests kill hundreds of windows.
+    pub(in crate::editor) fn kill(mut self, cut: impl FnOnce()) {
+        let shared = self.shared.as_mut().unwrap();
+        shared.kill();
+        cut();
+        shared.backup.rounds = None;
+        self.service.abandon();
+        drop((self.monitor.take(), self.server_monitor.take()));
+        std::mem::forget(self);
+    }
+}
+
 impl Window {
     fn act(&mut self, action: Action) {
         let subject = action.subject();
@@ -354,17 +369,12 @@ impl Window {
 
     /// End as with `kill -9`.
     fn kill(self) {
-        let shared = self.local.shared.as_ref().unwrap();
-        let end = |registry: &mut Registry| {
-            registry.seem_dead();
-            Ok(())
-        };
-        shared.profile().call(end).unwrap();
-        // What its threads still do comes to nothing.
-        self.profile.set(|state| state.is_dead = true);
-        self.files.set(|state| state.is_dead = true);
-        self.local.service.abandon();
-        std::mem::forget(self);
+        self.local.kill(|| {
+            // What its threads still do comes to nothing.
+            self.profile.set(|state| state.is_dead = true);
+            self.files.set(|state| state.is_dead = true);
+        });
+        std::mem::forget(self.inbox);
     }
 
     /// Have the editor do this as the interface asks for it, and wait for what it says

@@ -143,6 +143,9 @@ pub(crate) struct Registry {
     backup: Arc<backup::List>,
     /// What became of those of Instances that have ended.
     news: takeover::News,
+    /// Tests only: for the others it has been killed.
+    #[cfg(test)]
+    pub(crate) seems_dead: bool,
 }
 
 /// A session-list cursor is stable across metadata updates and ordinal reuse.
@@ -306,6 +309,8 @@ impl Registry {
             state: work::State::default(),
             backup,
             news,
+            #[cfg(test)]
+            seems_dead: false,
         })
     }
 
@@ -560,15 +565,16 @@ impl Registry {
     /// End as after `kill -9`: nothing is removed.
     #[cfg(test)]
     pub(crate) fn kill(self) {
-        let ended = std::mem::ManuallyDrop::new(self);
+        let mut ended = std::mem::ManuallyDrop::new(self);
         ended.seem_dead();
     }
 
     /// For the others it is as if this Instance had been killed. It has to be
-    /// forgotten then.
+    /// forgotten then, and the thread of a profile does so when it ends.
     #[cfg(test)]
-    pub(crate) fn seem_dead(&self) {
+    pub(crate) fn seem_dead(&mut self) {
         unlock(&self.lease);
+        self.seems_dead = true;
     }
 }
 

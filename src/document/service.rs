@@ -1127,11 +1127,12 @@ impl StorageService {
             closed.store(true, Ordering::Release);
         }
     }
-    /// Leave all files as they are after `kill -9`. The rest of this has to be
-    /// forgotten then.
+    /// Leave all files as they are after `kill -9`, and end the threads. The rest of
+    /// this has to be forgotten then.
     #[cfg(test)]
-    pub(crate) fn abandon(&self) {
+    pub(crate) fn abandon(&mut self) {
         self.resources.abandoned.store(true, Ordering::Release);
+        self.reads = mpsc::sync_channel(0).0;
     }
     /// Cancel queued/pre-commit work and return join handles for an off-UI wait.
     pub fn shutdown(mut self) -> Shutdown {
