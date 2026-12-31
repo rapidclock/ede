@@ -299,7 +299,9 @@ and screen, servers, security), a Mac was tried as the server, and the scenarios
 were run. 28 findings came of that. The same four then looked at the corrections and
 found about 15 more, one of them of medium weight. The first round found one way to lose
 text: what was typed into an untitled Tab during a slow Save As was not backed up until
-the save ended, so a crash could take it. The second round found none. The corrections are in the stage files, each under "From the final checks":
+the save ended, so a crash could take it. The second round found none. A last look at the
+newest corrections, by two of the four, found one wrong sentence in the README. The
+corrections are in the stage files, each under "From the final checks":
 [06](06_logging_in.md#from-the-final-checks), [07](07_server_files.md#from-the-final-checks),
 [09](09_server_folders.md#from-the-final-checks),
 [10](10_server_search_and_follow.md#search),
@@ -329,7 +331,8 @@ changed. These are in no other file:
 
 Status: checked on Linux, and with a Mac as the server, on 2026-12-30 and 31 (Pacific).
 What only the user's computers can show is in a test plan that the user runs on the pull
-request into `main`; it is listed under [Not run](#not-run). Version `0.5.0-dev.12`.
+request into `main`; it is listed under [Not run](#not-run). The checks ran at
+`0.5.0-dev.12`; after them only tests, texts and the version changed, to `0.5.0`.
 
 **Where.** *Linux:* the implementer, in a cloud container (4 cores, ext4), ede in tmux
 with `TERM=xterm-256color`, OpenSSH 9.6 on the same machine as three separate servers, with
@@ -424,7 +427,10 @@ check of [stage 06](06_logging_in.md#acceptance-and-checks) unless a stage is na
   fault. Corrected, it passed 150 of 150 runs beside eleven others.
 - The tests that are left out by default and need a server for passwords, an X11 display or
   tmux passed.
-- LINKTEXT
+- The library with its temporary folder behind a link, as on a Mac: 2,380 tests passed and
+  one failed, `a_replaced_text_is_kept_closed`. It counts the open files by their path
+  without the link, so there it finds none. ede is not at fault, and the test passes
+  everywhere else.
 - For each correction there is a test that fails without it.
 
 ### Requirement trace
