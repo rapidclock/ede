@@ -174,7 +174,7 @@ impl Coordinator {
             self.service.close(document);
             if let Some(state) = self.state_mut(id) {
                 state.screen.message = format!(
-                    "Saved copy to {}. Later local work is still in this tab.",
+                    "Saved copy to {}. Later local work is still in this Tab.",
                     crate::text::safe(&path.to_string_lossy())
                 );
             }
@@ -304,7 +304,7 @@ mod tests {
         assert_eq!(
             local.tab.screen.message,
             format!(
-                "Saved copy to {}. Later local work is still in this tab.",
+                "Saved copy to {}. Later local work is still in this Tab.",
                 copy.display()
             )
         );
@@ -370,7 +370,7 @@ mod tests {
         let message = &local.tab.screen.message;
         assert!(
             *message == saved
-                || *message == format!("{saved}. Later local work is still in this tab."),
+                || *message == format!("{saved}. Later local work is still in this Tab."),
             "{message}"
         );
         assert_eq!(fs::read(&copy).unwrap(), b"local base");

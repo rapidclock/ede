@@ -264,7 +264,7 @@ still leads where it led, and ede has read the file in full:
 ┌ Save conflict — work retained ───────────────────────────────────────┐
 │app.conf changed on web1 while your edits were kept.                  │
 │On web1 now: 1,204 bytes, changed 2026-12-24 11:02.                   │
-│Your edits are still in this tab. Overwrite puts your text over the   │
+│Your edits are still in this Tab. Overwrite puts your text over the   │
 │file. The change made meanwhile is lost.                              │
 │ >Keep Editing<  [Open Saved Version]  [Save As]  [Overwrite]         │
 └──────────────────────────────────────────────────────────────────────┘
@@ -301,7 +301,7 @@ still leads where it led, and ede has read the file in full:
 
 When the server has nothing that Overwrite could replace, the dialog has
 the three buttons of 0.4.0 and no Overwrite. Its first line gives the
-reason, the second reads `Your edits are still in this tab. Save As
+reason, the second reads `Your edits are still in this Tab. Save As
 writes them to a file on web1.`
 
 | The server has | First line |

@@ -77,7 +77,7 @@ fn a_session_shows_its_server_after_its_name() {
     let error = rename(&mut registry, session.id, "Logs @ web2").unwrap_err();
     assert_eq!(
         error.to_string(),
-        "The server follows the name by itself; type the name only"
+        "A Session's name cannot contain \" @ \". ede adds the server's name itself."
     );
     rename(&mut registry, session.id, "").unwrap();
     assert_eq!(read(&registry, session.id).label(), "Session 6 @ web1");

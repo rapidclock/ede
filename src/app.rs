@@ -856,6 +856,9 @@ impl AppState {
                 .unwrap_or_else(|| self.tab_label(id))
                 .to_owned()
         };
+        if let Some(server) = self.tab_server(id) {
+            label.push_str(&format!(" on {}", crate::text::safe(&server.name)));
+        }
         if let Some(Modal::TabDetails {
             resolved: Some(resolved),
             ..
@@ -1229,8 +1232,12 @@ impl AppState {
             );
         let chip_used =
             matches!(self.focus, Some(Control::TabGroup(id)) if self.chip_used == Some(id));
-        if self.screen.tab.is_none()
-            && screen.tab.is_some()
+        // So does the page of a session that is not connected and has no tab:
+        // Enter is its button.
+        let session = |screen: &Screen| screen.session.as_ref().map(|session| session.id);
+        let has_page = screen.unconnected.is_some() && session(&self.screen) != session(&screen);
+        let has_first_tab = self.screen.tab.is_none() && screen.tab.is_some();
+        if (has_first_tab || (has_page && screen.tab.is_none()))
             && self.modal.is_none()
             && !self.help
             && !searching
@@ -1487,6 +1494,10 @@ impl AppState {
                 self.stream_confirmation = None;
                 self.quit_remaining = Some(tabs.into());
                 return self.next_quit_tab();
+            }
+            Event::Guard(_, after, true) if self.is_kept_untitled(after) => {
+                self.unsaved = self.unsaved_next.take();
+                self.ask_about_kept(after);
             }
             Event::Guard(_, after, true) | Event::StreamGuard(_, after, _) => {
                 self.stream_confirmation = match event {

@@ -604,7 +604,7 @@ impl Coordinator {
     fn scratch_conflict(&mut self, id: TabId) {
         self.show_scratch_conflict(
             id,
-            "Scratch changed in another window. Your edits are still in this tab.",
+            "Scratch changed in another window. Your edits are still in this Tab.",
         );
     }
 
@@ -1476,7 +1476,7 @@ mod tests {
                 notices.collect::<Vec<_>>(),
                 [
                     &format!("{done}. Not confirmed on disk yet: injected disk failure"),
-                    "The disk did not keep the last change to tabs or sessions",
+                    "The disk did not keep the last change to Tabs or Sessions",
                 ]
             );
             local.action(Action::New).unwrap();

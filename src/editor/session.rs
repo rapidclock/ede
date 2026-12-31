@@ -2571,7 +2571,7 @@ impl Coordinator {
         if let Some(server) = server {
             let text = format!(
                 "Save failed: {} stopped answering twice during it. \
-                 Your edits are still in this tab.",
+                 Your edits are still in this Tab.",
                 server.name
             );
             self.refuse_save(id, text);
@@ -2641,7 +2641,7 @@ impl Coordinator {
                 {
                     let server = server.as_deref().unwrap_or("the server");
                     let lines = kept::warning_lines(warning, &name, server);
-                    let text = format!("{} Your edits are still in this tab.", lines[0]);
+                    let text = format!("{} Your edits are still in this Tab.", lines[0]);
                     (
                         SaveResult::ChangedMeanwhile(conflict(&report), Arc::new(*warning.clone())),
                         text,
@@ -2654,7 +2654,7 @@ impl Coordinator {
                     (
                         SaveResult::Conflict(conflict(&report)),
                         format!(
-                            "{name} changed on {}. Your edits are still in this tab.",
+                            "{name} changed on {}. Your edits are still in this Tab.",
                             server.as_deref().unwrap_or("disk")
                         ),
                     )

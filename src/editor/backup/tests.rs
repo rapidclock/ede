@@ -1469,7 +1469,7 @@ fn a_tab_with_changes_keeps_its_own() {
     let mut second = first.beside(&place, "a.txt");
     second.edit("a.txt", "her ");
     first.kill();
-    let told = "Other unsaved edits to a.txt are kept with its tab. Closing it asks about them";
+    let told = "Other unsaved edits to a.txt are kept with its Tab. Closing it asks about them";
     second.until("not told", |window| window.notices == [told]);
     assert_eq!(second.text("a.txt"), "her file\n");
     second.back_up();

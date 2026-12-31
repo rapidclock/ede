@@ -235,7 +235,7 @@ impl Coordinator {
         let mut texts = Vec::new();
         if is_kept {
             texts.push(format!(
-                "Other unsaved edits {} are kept with its tab. Closing it asks about them",
+                "Other unsaved edits {} are kept with its Tab. Closing it asks about them",
                 files(&untold.edits[..1])
             ));
         }

@@ -1035,7 +1035,7 @@ Mac clipboard text into ede.
 Save As creates a new destination; it does not overwrite an existing path. Normal
 Save checks the previously acknowledged destination for external changes. If the
 file changed on disk, Save stops with `NAME changed on disk. Your edits are
-still in this tab.` **Keep Editing** returns to the tab. **Open Saved Version**
+still in this Tab.` **Keep Editing** returns to the tab. **Open Saved Version**
 opens the disk version in a separate read-only tab for comparison. **Save As**
 writes your edits to a new file. Editing can continue during saving; a save of
 older content leaves newer edits unsaved.
@@ -1175,7 +1175,7 @@ written to them until you save.
 - **Where they are.** In the tab and session where you made them. `ede app.conf` opens
   that session again, as long as the file has not changed. In other cases, and for other
   files that you name with it, the status row names the session:
-  `Unsaved edits to app.conf are in the session docs`.
+  `Unsaved edits to app.conf are in the Session docs`.
   When their tab is gone, or has other edits by then, they are in a new session,
   `Recovered edits`.
 - **With several windows.** When one of them crashes, another one that is open has the
@@ -1665,7 +1665,7 @@ server:
 ```text
 app.conf changed on web1 while your edits were kept.
 On web1 now: 1,204 bytes, changed 2026-12-24 11:02.
-Your edits are still in this tab. Overwrite puts your text over the
+Your edits are still in this Tab. Overwrite puts your text over the
 file. The change made meanwhile is lost.
  >Keep Editing<  [Open Saved Version]  [Save As]  [Overwrite]
 ```

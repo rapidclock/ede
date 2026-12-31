@@ -3363,6 +3363,9 @@ fn render_workspace(frame: &mut Frame<'_>, app: &AppState, layout: &LayoutSnapsh
                 " Discard stream history "
             }
             Some(Modal::Confirm(..)) => " Unsaved changes ",
+            Some(Modal::DiscardKept(dialog)) if app.is_untitled(Some(dialog.tab)) => {
+                " Unsaved changes "
+            }
             Some(Modal::DiscardKept(_)) => " Kept edits ",
             Some(Modal::NotSaved(_)) => " Not saved ",
             Some(Modal::Details(..)) => " Details ",

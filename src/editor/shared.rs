@@ -219,7 +219,7 @@ pub(super) enum NewMembership {
 /// What the user is told when something that was done, and only had to be
 /// confirmed by the disk, is not in the catalog any more. It may be something
 /// that ede saves without a word, like where the carets are.
-const NOT_KEPT: &str = "The disk did not keep the last change to tabs or sessions";
+const NOT_KEPT: &str = "The disk did not keep the last change to Tabs or Sessions";
 
 /// The sessions that are on servers, and the generation of the catalog that says
 /// so.

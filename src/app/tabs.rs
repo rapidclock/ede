@@ -543,10 +543,20 @@ impl AppState {
         self.focus == Some(Control::TabsFilter) && matches!(self.modal, Some(Modal::Tabs(_)))
     }
 
-    /// Move the focus from the list to the filter, for text that is typed or
-    /// pasted there. Returns whether the filter has the focus.
+    /// Move the focus to the filter, for text that is typed or pasted while the
+    /// list has it, or a button that only changes what the list has checked: a
+    /// click leaves the focus there. Returns whether the filter has the focus.
     pub(super) fn focus_tabs_filter(&mut self) -> bool {
-        if self.focus == Some(Control::TabList) && matches!(self.modal, Some(Modal::Tabs(_))) {
+        let is_for_list = matches!(
+            self.focus,
+            Some(
+                Control::TabList
+                    | Control::TabsButton(
+                        Button::MultiSelect | Button::SelectAll | Button::ClearSelection
+                    )
+            )
+        );
+        if is_for_list && matches!(self.modal, Some(Modal::Tabs(_))) {
             self.focus = Some(Control::TabsFilter);
             self.dirty = true;
         }
@@ -1392,6 +1402,28 @@ pub(crate) mod tests {
         for on in [true, false, true] {
             assert!(click_in(&mut app, AREA, place.x + 1, place.y).is_none());
             assert_eq!(pane(&app).checked.is_some(), on);
+        }
+    }
+
+    /// A click leaves the focus on the button, which takes no text.
+    #[test]
+    fn typing_after_a_click_on_a_button_is_for_the_filter() {
+        let mut app = session("aa bb", "aa");
+        app.open_tabs();
+        for button in [Button::MultiSelect, Button::SelectAll] {
+            let place = layout(&mut app, AREA)
+                .target_area(Control::TabsButton(button))
+                .unwrap();
+            assert!(click_in(&mut app, AREA, place.x + 1, place.y).is_none());
+            assert_eq!(app.focus, Some(Control::TabsButton(button)));
+            for ch in ["b", " ", "x"] {
+                let shown = layout(&mut app, AREA);
+                assert!(app.input(Input::Text(ch.into()), &shown).is_none());
+            }
+            assert_eq!(pane(&app).filter.text, "b x");
+            assert_eq!(app.focus, Some(Control::TabsFilter));
+            app.edit_field(FieldEdit::Picker(Edit::SelectAll));
+            app.edit_field(FieldEdit::Picker(Edit::Text(String::new())));
         }
     }
 

@@ -795,7 +795,7 @@ fn prepare_session(rows: &Records, generation: u64, change: Change) -> io::Resul
         && name.contains(SERVER_FOLLOWS)
     {
         return Err(invalid(
-            "The server follows the name by itself; type the name only",
+            "A Session's name cannot contain \" @ \". ede adds the server's name itself.",
         ));
     }
     let mut highest = 0u64;

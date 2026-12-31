@@ -511,6 +511,11 @@ impl AppState {
             }
             return None;
         }
+        if matches!(purpose, picker::Inspect::Submit)
+            && let Some(address) = open_remote::address_in(dialog)
+        {
+            return self.open_address(address, false);
+        }
         if dialog.field.text.is_empty() && matches!(purpose, picker::Inspect::Submit) {
             self.revoke_picker();
             self.field_message("Enter a file or directory path");
@@ -679,6 +684,11 @@ impl AppState {
                         return self.inspect_picker(picker::Inspect::Submit);
                     }
                     Control::PickerOpenFolder => {
+                        if dialog.field_target
+                            && let Some(address) = open_remote::address_in(dialog)
+                        {
+                            return self.open_address(address, true);
+                        }
                         let operation = picker::Operation::Folder(dialog.folder_target());
                         self.revoke_picker_paste();
                         return self.request_picker(operation);

@@ -185,11 +185,11 @@ pub(crate) fn warning_lines(warning: &Warning, name: &str, server: &str) -> Vec<
     };
     let Found::File { len, modified } = warning.found else {
         let rest =
-            format!("Your edits are still in this tab. Save As writes them to a file on {server}.");
+            format!("Your edits are still in this Tab. Save As writes them to a file on {server}.");
         return vec![first, rest];
     };
     let now = format!("On {server} now: {}", now(len, modified));
-    let rest = "Your edits are still in this tab. Overwrite puts your text over the file. The \
+    let rest = "Your edits are still in this Tab. Overwrite puts your text over the file. The \
                 change made meanwhile is lost.";
     vec![first, now, rest.into()]
 }

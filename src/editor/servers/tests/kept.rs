@@ -1345,7 +1345,7 @@ fn an_overwrite_replaces_the_changed_file() {
     let (conflict, warning) = window.warned();
     assert!(!warning.again);
     let expected = "notes.txt changed on web1 while your edits were kept. Your edits are still in \
-                    this tab.";
+                    this Tab.";
     assert_eq!(window.message(), expected);
     // The user goes on typing first.
     window.insert("more ");
@@ -1395,7 +1395,7 @@ fn an_overwrite_asks_again_about_another_file() {
     assert!(warning.again);
     assert_eq!(
         window.message(),
-        "notes.txt changed again on web1. Your edits are still in this tab."
+        "notes.txt changed again on web1. Your edits are still in this Tab."
     );
     fs::write(&notes, "the third\n").unwrap();
     let result = window.result_of(Action::Overwrite(conflict));

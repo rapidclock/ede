@@ -936,7 +936,7 @@ fn a_file_that_changed_on_the_server_is_a_conflict() {
     fs::write(&notes, "theirs\n").unwrap();
     window.save(None);
     assert_eq!(fs::read(&notes).unwrap(), b"theirs\n");
-    let message = "notes.txt changed on web1. Your edits are still in this tab.";
+    let message = "notes.txt changed on web1. Your edits are still in this Tab.";
     assert_eq!(window.message(), message);
     let conflict = window.inbox.try_iter().find_map(|event| match event {
         Event::Saved(_, SaveResult::Conflict(conflict), _) => Some(conflict),
@@ -1939,7 +1939,7 @@ fn a_save_without_an_answer_is_not_tried_for_ever() {
     window.act(Action::Switch(big_id));
     window.settled();
     let failed = "big.txt — Save failed: web1 stopped answering twice during it. \
-                  Your edits are still in this tab.";
+                  Your edits are still in this Tab.";
     assert_eq!(window.message(), failed);
     assert!(window.local.tab.screen.modified);
     window.come_back(&setup);

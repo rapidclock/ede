@@ -61,6 +61,14 @@ impl AppState {
         self.dirty = true;
     }
 
+    /// Whether the text that a close asks about is one without a file in a session
+    /// that nobody has connected. It can not be saved on the server then, but it is
+    /// on this computer, as kept edits are.
+    pub(super) fn is_kept_untitled(&self, after: After) -> bool {
+        let tab = after.target().or(self.screen.tab);
+        matches!(after, After::Close(_)) && self.waits() && self.is_untitled(tab)
+    }
+
     /// Ask before kept edits go with their tab.
     pub(super) fn ask_about_kept(&mut self, after: After) {
         let Some(tab) = after.target().or(self.screen.tab) else {
@@ -163,7 +171,11 @@ impl AppState {
                         self.guard_busy = true;
                         self.discarding = true;
                         self.dirty = true;
-                        Some(Intent::Editor(Action::DiscardKept(after)))
+                        Some(Intent::Editor(if self.is_untitled(Some(tab)) {
+                            Action::Discard(after, None)
+                        } else {
+                            Action::DiscardKept(after)
+                        }))
                     }
                     _ => self.command(Command::Cancel, layout),
                 }
@@ -179,9 +191,14 @@ impl AppState {
 
     /// What the question about kept edits says.
     pub(crate) fn kept_question_text(&self, dialog: &Dialog) -> Vec<String> {
-        let place = match self.tab_server(Some(dialog.tab)) {
-            Some(server) => format!("on {}", server.name),
-            None => "saved".into(),
+        let server = self.tab_server(Some(dialog.tab));
+        let what = match server {
+            Some(server) if self.is_untitled(Some(dialog.tab)) => {
+                let server = &server.name;
+                format!("{server} is not connected, so this text cannot be saved there.")
+            }
+            Some(server) => format!("This Tab has kept edits that are not on {}.", server.name),
+            None => "This Tab has kept edits that are not saved.".into(),
         };
         let name = self.tab_label(Some(dialog.tab));
         let mut lines = vec![
@@ -191,7 +208,14 @@ impl AppState {
                 }
                 _ => format!("Close — {name}"),
             },
-            format!("This Tab has kept edits that are not {place}. Discard them?"),
+            format!(
+                "{what} Discard {}?",
+                if self.is_untitled(Some(dialog.tab)) {
+                    "it"
+                } else {
+                    "them"
+                }
+            ),
         ];
         if dialog.copying {
             lines.push("Saving the copy…".into());

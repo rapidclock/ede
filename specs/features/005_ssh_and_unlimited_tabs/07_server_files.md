@@ -66,7 +66,7 @@ Computer is for Sessions on a server. Use Save As here.`
   ` @ rt@web1` or ` @ web1:2222`. Rename changes only the part before
   ` @ `; the tail is not stored in the name. A name that holds ` @ ` is
   refused for a server's Session, when it is made and when it is renamed:
-  `The server follows the name by itself; type the name only`. Every
+  `A Session's name cannot contain " @ ". ede adds the server's name itself.`. Every
   place that shows a Session's name shows the tail.
 - ede connects from this computer, never through the server of the Session
   the user is in. Only a jump host in the user's options adds a step.
@@ -446,7 +446,7 @@ NAME: PATH already exists`.
 
 The dialog of 0.4.0, `Save conflict — work retained`, with `[Keep
 Editing] [Open Saved Version] [Save As]`. The status line reads `NAME
-changed on web1. Your edits are still in this tab.` Open Saved Version
+changed on web1. Your edits are still in this Tab.` Open Saved Version
 opens the
 server's file as it is now in a comparison Tab; Save As is the server's
 Save As. One case has a fourth button, Overwrite: a Tab whose kept edits

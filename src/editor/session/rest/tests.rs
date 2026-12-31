@@ -1009,7 +1009,7 @@ fn a_save_from_a_sleeping_tab_finds_that_its_file_changed() {
     let (conflict, message) = conflict.expect("a conflict");
     assert_eq!(
         message,
-        "file — file changed on disk. Your edits are still in this tab."
+        "file — file changed on disk. Your edits are still in this Tab."
     );
     // What the dialog offers works on a tab that has fallen asleep meanwhile.
     assert_eq!(worker.put_to_sleep(&[tab]), 1);
