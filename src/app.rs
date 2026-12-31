@@ -1292,6 +1292,7 @@ impl AppState {
         self.follow_groups();
         self.follow_rename();
         self.follow_move();
+        self.follow_session_name();
         self.settle_tab_strip(Some(acknowledged));
         self.sync_find_focus();
         self.pending = pending;

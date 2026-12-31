@@ -132,6 +132,23 @@ impl AppState {
         }
     }
 
+    /// The session on screen can get its name after the pane was opened, as one
+    /// does whose folder is on a server.
+    pub(super) fn follow_session_name(&mut self) {
+        let shown = self.screen.session.as_ref();
+        if let Some(Modal::Sessions(dialog)) = &mut self.modal
+            && let Some(shown) = shown
+            && let Some(at) = dialog.rows.iter().position(|row| row.id == shown.id)
+            && dialog.rows[at].label != shown.label
+        {
+            let row = &mut Arc::make_mut(&mut dialog.rows)[at];
+            row.label.clone_from(&shown.label);
+            row.name.clone_from(&shown.name);
+            row.folder.clone_from(&shown.folder);
+            dialog.revision = dialog.revision.wrapping_add(1);
+        }
+    }
+
     pub(super) fn move_reply(&mut self, gate: &Arc<RequestGate>, result: Result<(), String>) {
         let Some(Modal::Sessions(d)) = &mut self.modal else {
             return;
@@ -482,6 +499,34 @@ mod tests {
             .draw(|frame| crate::ui::render(frame, app, &layout))
             .unwrap();
         (layout, terminal.backend().buffer().clone())
+    }
+
+    /// The session of a server's folder has another name until the folder is there.
+    #[test]
+    fn the_open_pane_follows_the_name_of_the_session_on_screen() {
+        let rows = [
+            session_row("default", true),
+            session_row("Session 1", false),
+        ];
+        let mut app = AppState::new();
+        app.screen.session = Some(rows[1].clone());
+        let loading = Dialog {
+            loading: true,
+            ..Default::default()
+        };
+        app.modal = Some(Modal::Sessions(Box::new(loading)));
+        app.sessions_reply(rows.clone().into(), None);
+        let mut screen = app.screen.clone();
+        let mut named = rows[1].clone();
+        named.label = "docs @ web1".into();
+        screen.session = Some(named);
+        app.update(screen, false);
+        let Some(Modal::Sessions(dialog)) = &app.modal else {
+            panic!("the pane is closed");
+        };
+        let labels: Vec<_> = dialog.rows.iter().map(|row| &*row.label).collect();
+        assert_eq!(labels, [&*rows[0].label, "docs @ web1"]);
+        assert_eq!(dialog.highlight, 1);
     }
 
     /// U2, U3. Back sits at the bottom left; the actions are right-aligned
