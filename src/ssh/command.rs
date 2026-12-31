@@ -17,6 +17,7 @@ use super::{
 };
 use nix::poll::PollFlags;
 use std::{
+    cell::Cell,
     io,
     os::fd::AsFd,
     process::Stdio,
@@ -131,6 +132,9 @@ pub(crate) struct Listener<'a> {
     /// Whether a line of the error output counts as a complaint. Other lines
     /// there can be those of `ssh` or of the user's shell.
     pub(crate) is_complaint: &'a dyn Fn(&[u8]) -> bool,
+    /// How many bytes the command may still print, those of its error output
+    /// among them. It is ended when there is no more room.
+    pub(crate) room: &'a Cell<usize>,
 }
 
 /// Whether a login allows commands.
@@ -199,6 +203,7 @@ impl Commands {
                 true
             },
             is_complaint: &|_| false,
+            room: &Cell::new(usize::MAX),
         };
         Ok(match self.listen(command, &mut listener, stop)? {
             Heard::Done { status, .. } => Ran::Done { status, output },
@@ -247,13 +252,23 @@ impl Commands {
             // Asked before reading: what an ended process wrote is there.
             let status = process.status();
             let mut has_enough = false;
+            let has_room = |bytes: &[u8]| {
+                let room = listener.room.get().saturating_sub(bytes.len());
+                listener.room.set(room);
+                room > 0
+            };
             output_is_open = output_is_open
                 && pipe::read(&mut output, |bytes| {
-                    has_enough = has_enough || !heard.hand_over(bytes, listener.take);
+                    has_enough = has_enough
+                        || !has_room(bytes)
+                        || !heard.hand_over(bytes, listener.take);
                 })?;
             errors_are_open = errors_are_open
                 && pipe::read(&mut errors, |bytes| {
-                    complaints.read(bytes, listener.is_complaint);
+                    has_enough = has_enough || !has_room(bytes);
+                    if !has_enough {
+                        complaints.read(bytes, listener.is_complaint);
+                    }
                 })?;
             if has_enough {
                 break Heard::Enough;
@@ -668,10 +683,12 @@ pub(super) mod tests {
             return;
         };
         let commands = on.connection.commands();
+        let room = Cell::new(20 << 20);
         let listen = |command: &str, take: &mut dyn FnMut(&[u8]) -> bool| {
             let mut listener = Listener {
                 take,
                 is_complaint: &|line| line.starts_with(b"find: ") && line != b"find: x",
+                room: &room,
             };
             commands.listen(command, &mut listener, &|| false).unwrap()
         };
@@ -726,6 +743,15 @@ pub(super) mod tests {
         });
         assert_eq!((heard, calls), (Heard::Enough, 1));
         wait_until(|| !runs(&endless));
+
+        // So does output of either kind that has no end.
+        for to in ["", " >&2"] {
+            room.set(10_000_000);
+            let endless = format!("cat /dev/zero /{}", seconds());
+            let heard = listen(&format!("( exec {endless}{to} )"), &mut |_| true);
+            assert_eq!((heard, room.get()), (Heard::Enough, 0), "{to}");
+            wait_until(|| !runs(&endless));
+        }
     }
 
     /// A command that is about to start a program when it is cancelled.

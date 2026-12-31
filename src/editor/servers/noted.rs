@@ -38,6 +38,11 @@ const BLOCK: usize = 64 << 10;
 const MEMORY: usize = 1 << 20;
 /// The most bytes of the list. A server can go on for ever.
 const LIST: u64 = 1 << 30;
+/// The most bytes that the paths of the folders have which are still to be
+/// listed, and are kept in memory: those of about a million folders.
+const WAITING: usize = 64 << 20;
+/// No server lists a folder whose path is as long as this.
+const PATH_BYTES: usize = 4096;
 
 /// How much there is in a folder, as far as it was looked at.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -92,6 +97,29 @@ pub(crate) enum Open {
     Itself,
 }
 
+/// The folders that are listed after those of the level above them.
+struct Next {
+    folders: Vec<PathBuf>,
+    /// How many bytes these can still have.
+    room: usize,
+    /// How many bytes the path of one can have.
+    longest: usize,
+}
+
+impl Next {
+    /// False when it is too deep in folders for a server to list it.
+    fn push(&mut self, folder: PathBuf) -> io::Result<bool> {
+        let bytes = folder.as_os_str().len();
+        if bytes > self.longest {
+            return Ok(false);
+        }
+        let bytes = bytes + size_of::<PathBuf>();
+        self.room = self.room.checked_sub(bytes).ok_or_else(too_many)?;
+        self.folders.push(folder);
+        Ok(true)
+    }
+}
+
 /// All that is in a folder, in blocks. Each has one folder and some of the
 /// entries in it. A folder comes after the one that it is in, so that the list
 /// is read from its end.
@@ -104,6 +132,8 @@ struct List {
     memory: Vec<u8>,
     /// The most bytes in all.
     most: u64,
+    /// How many bytes the folders of one level can have together.
+    waiting: usize,
 }
 
 impl Default for List {
@@ -113,6 +143,7 @@ impl Default for List {
             unsynced: Unsynced::default(),
             memory: Vec::new(),
             most: LIST,
+            waiting: WAITING,
         }
     }
 }
@@ -138,6 +169,10 @@ fn take<'a>(bytes: &mut &'a [u8]) -> io::Result<&'a [u8]> {
     Ok(name)
 }
 
+fn too_many() -> io::Error {
+    io::Error::other("too many entries to delete at once")
+}
+
 impl List {
     /// Add a block, whose `entries` each have a byte for the kind before the
     /// name.
@@ -150,7 +185,7 @@ impl List {
         self.memory.extend_from_slice(&size.to_le_bytes());
         let in_file = self.file.as_ref().map_or(0, |(_, size)| *size);
         if in_file + self.memory.len() as u64 > self.most {
-            return Err(io::Error::other("too many entries to delete at once"));
+            return Err(too_many());
         }
         if let Some(work) = work
             && self.memory.len() >= MEMORY
@@ -293,22 +328,26 @@ impl Noted {
     ) -> Result<(), Error> {
         let mut level = vec![PathBuf::new()];
         while !level.is_empty() {
-            let mut next = Vec::new();
+            let mut next = Next {
+                folders: Vec::new(),
+                room: self.list.waiting,
+                longest: PATH_BYTES.saturating_sub(self.real.as_os_str().len() + 1),
+            };
             for part in level.chunks(FOLDERS) {
                 self.list_some(files, part, &mut next, work, update, stop)?;
             }
-            level = next;
+            level = next.folders;
         }
         Ok(())
     }
 
     /// Put what is in these folders on the list. The folders in them come to
-    /// `inside`.
+    /// `next`.
     fn list_some(
         &mut self,
         files: &Files,
         folders: &[PathBuf],
-        inside: &mut Vec<PathBuf>,
+        next: &mut Next,
         work: Option<&Path>,
         update: &mut dyn FnMut(&Attributes, &Amount),
         stop: Stop,
@@ -320,7 +359,7 @@ impl Noted {
         // What was found in each and is not on the list yet.
         let mut found: Vec<Vec<u8>> = vec![Vec::new(); folders.len()];
         let mut failed = None;
-        let mut unreadable = false;
+        let (mut unreadable, mut is_deep) = (false, false);
         let mut each = |at: usize, entry: Name| {
             let entries = &mut found[at];
             let is_folder = entry.attributes.is_folder();
@@ -328,7 +367,10 @@ impl Noted {
             put(entries, entry.name.as_bytes());
             if is_folder {
                 self.amount.folders += 1;
-                inside.push(folders[at].join(&entry.name));
+                match next.push(folders[at].join(&entry.name)) {
+                    Ok(taken) => is_deep |= !taken,
+                    Err(error) => failed = Some(error),
+                }
             } else {
                 self.amount.files += 1;
             }
@@ -347,7 +389,7 @@ impl Noted {
         if let Some(error) = failed {
             return Err(error.into());
         }
-        self.amount.unreadable |= unreadable;
+        self.amount.unreadable |= unreadable || is_deep;
         for (folder, entries) in folders.iter().zip(found) {
             if !entries.is_empty() {
                 self.list.push(folder, &entries, work)?;
@@ -997,6 +1039,44 @@ mod tests {
             let again = note_it(&remote.files(), &top);
             assert_eq!(remove_it(&remote.files(), &again), Ok(27 - 6));
         }
+    }
+
+    /// A server that has more and more folders in folders does not fill the
+    /// memory with them.
+    #[test]
+    fn folders_that_wait_have_an_end() {
+        let Some(remote) = Remote::new() else {
+            return;
+        };
+        let top = remote.path("top");
+        for at in 10..50 {
+            fs::create_dir_all(top.join(format!("{at}/inside"))).unwrap();
+        }
+        let files = remote.files();
+        let list = |waiting: usize| {
+            let mut noted = note_it(&files, &remote.path(""));
+            noted.amount = Amount::default();
+            noted.list = List {
+                waiting,
+                ..List::default()
+            };
+            let listed = noted.list_all(&files, None, &mut |_, _| {}, ON);
+            listed.map(|()| noted.amount.folders)
+        };
+        let most = 40 * ("top/10/inside".len() + size_of::<PathBuf>());
+        assert_eq!(list(most).unwrap(), 81);
+        let error = list(most - 1).unwrap_err().to_string();
+        assert!(error.contains("too many entries"), "{error}");
+
+        // One that is too deep to be listed does not wait.
+        let mut next = Next {
+            folders: Vec::new(),
+            room: 1000,
+            longest: 10,
+        };
+        assert!(next.push("1234567/90".into()).unwrap());
+        assert!(!next.push("1234567/901".into()).unwrap());
+        assert_eq!(next.folders, [PathBuf::from("1234567/90")]);
     }
 
     /// The list of a server that never comes to an end does.

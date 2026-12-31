@@ -33,7 +33,7 @@ use crate::{
 };
 use places::{Places, Reached};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     io,
@@ -235,6 +235,19 @@ fn leaves_out(name: &OsStr, show_hidden: bool) -> bool {
 /// Whether an answer is about one path only, so that the search goes on.
 fn is_about_one(error: &files::Error) -> bool {
     !matches!(error, files::Error::Gone | files::Error::Stopped)
+}
+
+/// How many bytes of names and paths a walk may still take. A server can name
+/// more and more without end.
+struct Room(Cell<usize>);
+
+impl Room {
+    /// Nothing fits any more after something that did not.
+    fn takes(&self, bytes: usize) -> bool {
+        let left = self.0.get().checked_sub(bytes);
+        self.0.set(left.unwrap_or(0));
+        left.is_some()
+    }
 }
 
 impl Far {
@@ -575,10 +588,20 @@ impl Far {
         Outcome::Searched(found.of_file(&path, &candidate.relative, identity))
     }
 
+    /// Search what the walk has come to, and end it, because there is more than
+    /// the search can use.
+    fn cut(&mut self, waiting: Vec<Candidate>, stop: files::Stop) -> Result<(), files::Error> {
+        if self.examine(waiting, stop)? {
+            self.search.complete(Some(Limit::Walked));
+        }
+        Ok(())
+    }
+
     /// Walk the folder in tree order and search every file.
     fn walk(&mut self, stop: files::Stop) -> Result<(), files::Error> {
+        let room = Room(Cell::new(self.search.limits.names));
         let root = (PathBuf::new(), self.root.clone());
-        let mut listed = self.list(std::slice::from_ref(&root.1), stop)?;
+        let mut listed = self.list(std::slice::from_ref(&root.1), &room, stop)?;
         let listed = listed.remove(0)?;
         let mut walked = HashSet::from([root.1.clone()]);
         let mut stack = vec![Level::new(root, listed)];
@@ -601,10 +624,7 @@ impl Far {
             }
             let Some(entry) = level.entries.next() else {
                 if level.is_cut {
-                    if self.examine(waiting, stop)? {
-                        self.search.complete(Some(Limit::Walked));
-                    }
-                    return Ok(());
+                    return self.cut(waiting, stop);
                 }
                 stack.pop();
                 continue;
@@ -615,6 +635,10 @@ impl Far {
                 waiting.push(Candidate { relative, what });
                 continue;
             };
+            // The paths of the files and of the folders are kept.
+            if !room.takes(real.as_os_str().len()) {
+                return self.cut(waiting, stop);
+            }
             match entry.kind {
                 Kind::Folder => {
                     if is_in_git(&real, Some(&self.root)) || walked.contains(&real) {
@@ -636,7 +660,7 @@ impl Far {
                                 && !is_in_git(real, Some(&self.root))
                         });
                         wanted.extend(later.take(FOLDERS - 1));
-                        let listed = self.list(&wanted, stop)?;
+                        let listed = self.list(&wanted, &room, stop)?;
                         ahead.extend(wanted.into_iter().zip(listed));
                     }
                     match ahead.remove(&real) {
@@ -664,6 +688,7 @@ impl Far {
     fn list(
         &self,
         folders: &[PathBuf],
+        room: &Room,
         stop: files::Stop,
     ) -> Result<Vec<Result<Listed, files::Error>>, files::Error> {
         let all = folders.iter().map(|_| Ok(Listed::default()));
@@ -671,14 +696,15 @@ impl Far {
         // The entries that the listing does not tell enough of, and the links.
         let (unknown, links) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
         let mut each = |at: usize, name: files::Name| {
-            if leaves_out(&name.name, self.scope.show_hidden) {
+            let has_room = room.takes(name.name.len() + size_of::<Entry>());
+            if has_room && leaves_out(&name.name, self.scope.show_hidden) {
                 return true;
             }
             let mut all = all.borrow_mut();
             let Ok(listed) = &mut all[at] else {
                 return false;
             };
-            listed.is_cut = listed.entries.len() as u64 > self.search.limits.files;
+            listed.is_cut = !has_room || listed.entries.len() as u64 > self.search.limits.files;
             if listed.is_cut {
                 return false;
             }
@@ -743,6 +769,8 @@ impl Far {
             if let (Some(entry), Ok(real)) = (entry(&mut all, links[at]), real)
                 // Nothing is there, or nothing to read.
                 && entry.kind != Kind::Special
+                && real.as_os_str().len() < PATH_BYTES
+                && room.takes(real.as_os_str().len())
             {
                 entry.target = Some(Ok(real));
             }
@@ -1085,6 +1113,51 @@ mod tests {
             let there = wanted.on(remote, &query("needle"));
             assert_eq!(labels(&there), ["a/one"], "{way:?}");
             assert_eq!(there.examined, 1);
+        }
+    }
+
+    /// A server that names more and more, also what is left out, does not keep
+    /// the walk for ever, nor fill the memory.
+    #[test]
+    fn a_walk_takes_no_more_names_than_it_has_room_for() {
+        let Some(remote) = Remote::with(|_| NO_COMMANDS.into()) else {
+            return;
+        };
+        let root = remote.path("");
+        let mut wanted = Wanted::all_in(&root);
+        wanted.show_hidden = false;
+        remote.write("a", b"needle");
+        // Left out by their names, in the opened folder and in one below.
+        fs::create_dir(root.join("deep")).unwrap();
+        for name in 0..100 {
+            remote.write(format!(".{name:0100}"), b"needle");
+            remote.write(format!("deep/.{name:0100}"), b"needle");
+        }
+        let all = 200 * (101 + size_of::<Entry>());
+        for (names, limited) in [
+            (all / 4, Some(Limit::Walked)),
+            (all * 3 / 4, Some(Limit::Walked)),
+            (2 * all, None),
+        ] {
+            wanted.limits.names = names;
+            let there = wanted.on(&remote, &query("needle"));
+            assert_eq!(there.limited, limited, "{names}");
+            assert!(there.complete && there.error.is_none());
+        }
+
+        // The names of these would fit, but not their paths.
+        let mut folder = root.join("deep");
+        for _ in 0..12 {
+            folder.push("x".repeat(200));
+            fs::create_dir(&folder).unwrap();
+        }
+        let names = all + 5 + 12 * 200 + 14 * size_of::<Entry>();
+        for (more, limited) in [(0, Some(Limit::Walked)), (12 * 3000, None)] {
+            wanted.limits.names = names + more;
+            let there = wanted.on(&remote, &query("needle"));
+            assert_eq!(there.limited, limited, "{more}");
+            // It comes after the folder.
+            assert_eq!(labels(&there), if more == 0 { vec![] } else { vec!["a"] });
         }
     }
 

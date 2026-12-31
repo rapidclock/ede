@@ -79,6 +79,9 @@ pub(crate) struct Limits {
     /// Matches kept with previews for the results list across all files
     /// (10,000). Counts stay exact beyond it.
     pub(crate) rows: usize,
+    /// Bytes of names and paths that the walk of a folder on a server takes
+    /// (128 MiB), because a server can go on for ever.
+    pub(crate) names: usize,
     /// Tests only: the walk takes one message before each file, so a test
     /// can hold the scan at a known point.
     #[cfg(test)]
@@ -91,6 +94,7 @@ impl Default for Limits {
             files: 100_000,
             size: 16 << 20,
             rows: 10_000,
+            names: 128 << 20,
             #[cfg(test)]
             step: None,
         }

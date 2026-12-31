@@ -43,6 +43,9 @@ const REMOVAL: Duration = Duration::from_secs(5);
 /// How many names a folder can list that nothing in it can have. Two are usual,
 /// the folder itself and the one above it.
 const NO_NAMES: usize = 1000;
+/// The longest name that anything has. Linux allows 255 bytes, and a Mac 255
+/// characters, which are up to 765 bytes.
+const NAME_BYTES: usize = 1024;
 /// The permissions of a new file: only the user can read it.
 const PRIVATE: u32 = 0o600;
 /// How much is shown of a server's own words.
@@ -1165,7 +1168,9 @@ impl New<'_> {
 
 /// Whether something in a folder can have this name.
 fn is_name(text: &[u8]) -> bool {
-    !matches!(text, b"" | b"." | b"..") && !text.iter().any(|byte| matches!(byte, 0 | b'/'))
+    !matches!(text, b"" | b"." | b"..")
+        && text.len() <= NAME_BYTES
+        && !text.iter().any(|byte| matches!(byte, 0 | b'/'))
 }
 
 /// A name for a file that is not finished. Nobody else has one like it.
@@ -1700,6 +1705,8 @@ pub(crate) mod tests {
         for name in ["a", "...", "..x", " ", "a\\b", "\n"] {
             assert!(is_name(name.as_bytes()), "{name:?}");
         }
+        // No system has longer ones, and a broken server can send them.
+        assert!(is_name(&[b'x'; NAME_BYTES]) && !is_name(&[b'x'; NAME_BYTES + 1]));
     }
 
     #[test]

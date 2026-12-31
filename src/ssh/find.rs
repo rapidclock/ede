@@ -456,7 +456,7 @@ find -L "$@" -prune {size} -exec sh -c 'eval "$ede_grep"' l {{}} +
             programs: programs.concat(),
             end,
             unread: HashSet::new(),
-            room: OUTPUT,
+            room: Cell::new(OUTPUT),
         })
     }
 }
@@ -474,8 +474,9 @@ pub(crate) struct Picker {
     /// What the programs said that they could not read, as hashes. A folder can
     /// be walked twice, when a link leads to one above it.
     unread: HashSet<u64>,
-    /// How many bytes the programs may still print.
-    room: usize,
+    /// How many bytes the programs may still print, about what they can not
+    /// read among it.
+    room: Cell<usize>,
 }
 
 impl Picker {
@@ -504,12 +505,8 @@ impl Picker {
         let mut reader = Reader::new(roots);
         let (has_failed, is_crowded) = (Cell::new(false), Cell::new(false));
         let unread = RefCell::new(&mut self.unread);
-        let room = &mut self.room;
         let mut listener = Listener {
-            take: &mut |bytes| {
-                *room = room.saturating_sub(bytes.len());
-                *room > 0 && reader.read(bytes, take)
-            },
+            take: &mut |bytes| reader.read(bytes, take),
             is_complaint: &|line| {
                 match said(line) {
                     Said::Nothing => {}
@@ -519,6 +516,7 @@ impl Picker {
                 }
                 false
             },
+            room: &self.room,
         };
         let heard = self.commands.listen(command, &mut listener, stop)?;
         self.unread.extend(&reader.closed);
@@ -878,7 +876,7 @@ mod tests {
         let roots = [tree.folder.clone()];
         let enough = picker.walk(&roots, &mut |_| false, &|| false);
         assert_eq!(enough.unwrap(), Picked::Enough);
-        picker.room = 100;
+        picker.room.set(100);
         let much = picker.walk(&roots, &mut |_| true, &|| false);
         assert_eq!(much.unwrap(), Picked::Enough);
         fs::remove_dir_all(&tree.folder).unwrap();
