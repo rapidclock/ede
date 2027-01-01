@@ -434,10 +434,6 @@ pub(super) struct State {
     /// (a stream reached its end and became editable), its matches were
     /// never counted and the request is refused.
     uncounted: Vec<TabId>,
-    /// Files that were not open when a Replace All counted them: the tab that
-    /// it opened, or that came meanwhile, label and matches found by the scan,
-    /// compared with what was replaced.
-    expect: Vec<(Option<TabId>, Arc<str>, u64)>,
     /// The matches that the last Find found in each tab that was asleep or not
     /// loaded, until they are replaced. Nothing shows that the file of such a
     /// tab changes, so what a Replace All replaced is compared with this. After
@@ -449,9 +445,9 @@ pub(super) struct State {
     /// Tabs whose files the last search found that ede cannot open. They are
     /// not loaded, so nothing else tells.
     unopenable: HashSet<TabId>,
-    /// Tabs whose texts the last search could not read, for whatever reason. The
-    /// user was not told of matches in them, so no Replace All of that search
-    /// changes them.
+    /// Tabs whose texts a search could not read, for whatever reason. The user was
+    /// not told of matches in them, so no Replace All of that search changes them
+    /// until the same search has read them.
     left_out: HashSet<TabId>,
     /// Tabs in which every match that the last search found is this text already.
     same: (String, HashSet<TabId>),
@@ -491,17 +487,20 @@ struct FolderSearch {
 /// Files that are open in tabs.
 #[derive(Default)]
 struct OpenFiles {
-    paths: HashSet<PathBuf>,
-    identities: HashSet<Identity>,
+    paths: HashMap<PathBuf, TabId>,
+    identities: HashMap<Identity, TabId>,
 }
 
 impl OpenFiles {
-    /// Whether `file` is one of them, by its path or, through another path such
-    /// as a link, by its identity.
+    /// The tab that has `file` open, by its path or, through another path such as
+    /// a link, by its identity.
+    fn tab_of(&self, file: &FileMatches) -> Option<TabId> {
+        let by_identity = || self.identities.get(file.identity.as_ref()?);
+        self.paths.get(&file.path).or_else(by_identity).copied()
+    }
+
     fn has(&self, file: &FileMatches) -> bool {
-        let identity = file.identity.as_ref();
-        self.paths.contains(&file.path)
-            || identity.is_some_and(|identity| self.identities.contains(identity))
+        self.tab_of(file).is_some()
     }
 }
 
@@ -553,6 +552,16 @@ struct Run {
     keep: Keep,
     /// A Replace All that has not changed anything yet.
     plan: Option<Plan>,
+    /// What this Replace All is to find, and is compared with what it replaced.
+    expect: Vec<Expected>,
+}
+
+/// A file that was not open when the matches for a Replace All were counted.
+struct Expected {
+    /// The tab that it is in now: Replace All opened it, or it came meanwhile.
+    tab: Option<TabId>,
+    label: Arc<str>,
+    count: u64,
 }
 
 /// The first pass of a Replace All: which tabs it is going to change.
@@ -994,7 +1003,9 @@ impl State {
             self.tab_message = None;
             self.count = None;
             self.uncounted.clear();
-            self.expect.clear();
+            if let Some(run) = &mut self.run {
+                run.expect.clear();
+            }
             self.found.clear();
             self.notices.clear();
             self.status.counted = None;
@@ -1066,13 +1077,15 @@ impl State {
             return Err(Error::Busy);
         }
         let mut request = request;
-        if request.operation == Operation::ReplaceAll
-            && request.all
-            && request.folder.is_some()
-            && let Err(refusal) = self.open_for_replace(owner, &mut request)?
-        {
-            self.refuse(refusal);
-            return Ok(());
+        let mut expect = Vec::new();
+        if request.operation == Operation::ReplaceAll && request.all && request.folder.is_some() {
+            match self.open_for_replace(owner, &mut request)? {
+                Ok(expected) => expect = expected,
+                Err(refusal) => {
+                    self.refuse(refusal);
+                    return Ok(());
+                }
+            }
         }
         let current = self
             .status
@@ -1199,6 +1212,7 @@ impl State {
             load: None,
             keep: Keep::Nothing,
             plan: None,
+            expect,
         };
         if self.run.is_some() || self.maintaining.is_some() {
             self.cancel(false);
@@ -1272,9 +1286,11 @@ impl State {
                 self.results.live.clear();
                 self.unread.clear();
                 self.unopenable.clear();
-                self.left_out.clear();
                 self.same = (run.request.replacement.clone(), HashSet::new());
                 self.found.clear();
+            }
+            if !same_search {
+                self.left_out.clear();
             }
             if same_search && replacing {
                 // Others may have gone to sleep since the Find.
@@ -1458,9 +1474,14 @@ impl State {
         }
         if !replaced && !decorating {
             self.remember_found(owner);
-            let skipped = self.status.outcomes.iter();
-            let skipped = skipped.filter(|outcome| outcome.message.starts_with(SKIPPED));
-            self.left_out = skipped.map(|outcome| outcome.tab).collect();
+            // One that the same search did not come to this time stays as it is.
+            for outcome in &self.status.outcomes {
+                if outcome.message.starts_with(SKIPPED) {
+                    self.left_out.insert(outcome.tab);
+                } else if outcome.message == COMPLETE {
+                    self.left_out.remove(&outcome.tab);
+                }
+            }
         }
         if run.request.operation == Operation::ReplaceAll {
             for outcome in &self.status.outcomes {
@@ -1484,14 +1505,16 @@ impl State {
             }
         }
         if run.request.operation == Operation::ReplaceAll {
-            let expect = std::mem::take(&mut self.expect);
+            let expect = std::mem::take(&mut run.expect);
             let outcomes = self.status.outcomes.iter().filter(|_| !expect.is_empty());
             let reached: HashMap<TabId, (u64, &str)> = outcomes
                 .map(|outcome| (outcome.tab, (outcome.count, &*outcome.message)))
                 .collect();
-            for (tab, label, expected) in expect {
+            for file in expect {
+                let (label, expected) = (file.label, file.count);
                 // A tab whose file cannot be opened was never searched.
-                let replaced = tab
+                let replaced = file
+                    .tab
                     .filter(|tab| {
                         owner.state(*tab).is_some_and(|state| !state.open_failed)
                             && !self.unopenable.contains(tab)
@@ -1822,8 +1845,6 @@ impl Coordinator {
             state.cancel(false);
             // The folder scan goes on; a cancelled run is still to be reaped.
             state.refresh_busy();
-            // No Replace All is left to report on the files it opened.
-            state.expect.clear();
             state.status.replacing = false;
             self.give_back_tab();
             self.view_cancel
@@ -2696,9 +2717,6 @@ impl State {
 
     /// Say why nothing was done, and leave everything as it is.
     fn refuse(&mut self, message: String) {
-        // What an earlier Replace All expected of the files that it opened
-        // must not be reported by a later one.
-        self.expect.clear();
         self.refresh_busy();
         self.status.replacing = false;
         self.status.rows.error = Some(message.clone());
@@ -3489,7 +3507,7 @@ impl State {
         &mut self,
         owner: &mut Coordinator,
         request: &mut SearchRequest,
-    ) -> Result<Result<(), String>, Error> {
+    ) -> Result<Result<Vec<Expected>, String>, Error> {
         // Without them only the tabs would be replaced: the counted results
         // were invalidated after the confirmation was shown.
         let Some(search) = self.folder.as_ref().filter(|search| {
@@ -3508,11 +3526,13 @@ impl State {
         };
         // A file open in a tab, under any path, is replaced there.
         let opened = owner.opened_since(&search.known);
-        self.results.files.retain(|file| !opened.has(file));
-        if self.results.files.is_empty() && came.is_empty() {
-            return Ok(Ok(()));
-        }
-        if let Some(room) = owner.room_for_unsaved()? {
+        let files = self.results.files.iter().cloned();
+        let (mut open, closed): (Vec<_>, Vec<_>) = files.partition(|file| opened.has(file));
+        // Without files to open, the replacement itself finds out what there is
+        // room for before it changes anything.
+        if !closed.is_empty()
+            && let Some(room) = owner.room_for_unsaved()?
+        {
             let (same, stay) = &self.same;
             let stays = |tab: &TabId| *same == request.replacement && stay.contains(tab);
             let counted = self.status.outcomes.iter().filter(|outcome| {
@@ -3521,9 +3541,11 @@ impl State {
                     && !owner.may_have_unsaved(outcome.tab)
                     && !stays(&outcome.tab)
             });
-            let files = self.results.files.iter();
-            let files = files.filter(|file| file.changes(&request.replacement));
-            let new = files.count() + counted.count();
+            let changes = |file: &FileMatches| file.changes(&request.replacement);
+            let came = came.iter();
+            let came = came.filter(|(tab, file)| changes(file) && !owner.may_have_unsaved(*tab));
+            let closed = closed.iter().filter(|file| changes(file));
+            let new = counted.count() + came.count() + closed.count();
             if new > room {
                 return Ok(Err(too_many(new, room)));
             }
@@ -3531,24 +3553,32 @@ impl State {
         // They are searched as tabs now. A file that has no tab after this was
         // refused, which the open itself reports, and so does the Summary once
         // the replacement finishes.
-        let files = std::mem::take(&mut self.results.files);
-        owner.add_files(files.iter().map(|file| file.path.clone()).collect());
+        self.results.files.clear();
+        if !closed.is_empty() {
+            owner.add_files(closed.iter().map(|file| file.path.clone()).collect());
+        }
         let tabs = owner.session_files();
-        let opened = files.into_iter();
-        let opened = opened.map(|file| (tabs.get(file.path.as_os_str()).copied(), file));
+        let closed = closed.into_iter();
+        let closed = closed.map(|file| (tabs.get(file.path.as_os_str()).copied(), file));
+        // The rest of those that are open is in tabs that cannot be changed, which
+        // the user is told.
+        open.retain(|file| !came.iter().any(|(_, came)| Arc::ptr_eq(came, file)));
+        let open = open.into_iter().map(|file| (opened.tab_of(&file), file));
         let came = came.into_iter().map(|(tab, file)| (Some(tab), file));
-        let expected = came.chain(opened);
-        self.expect = expected
-            .map(|(tab, file)| (tab, file.label.clone(), file.count))
-            .collect();
+        let expect = came.chain(open).chain(closed).map(|(tab, file)| Expected {
+            tab,
+            label: file.label.clone(),
+            count: file.count,
+        });
+        let expect: Vec<_> = expect.collect();
         // A request bound to the tabs that existed at dispatch covers these too.
         if let Some(scope) = &mut request.replacement_scope {
             let bound: HashSet<TabId> = scope.tabs.iter().map(|(tab, _)| *tab).collect();
-            let added = self.expect.iter().filter_map(|(tab, ..)| *tab);
+            let added = expect.iter().filter_map(|file| file.tab);
             let added = added.filter(|tab| !bound.contains(tab));
             scope.tabs.extend(added.map(|tab| (tab, false)));
         }
-        Ok(Ok(()))
+        Ok(Ok(expect))
     }
 
     /// The tabs that Replace All can change and that came after the count, each with
@@ -3773,12 +3803,15 @@ impl Coordinator {
         let mut opened = OpenFiles::default();
         let scope = self.session_scope();
         let tabs = self.tabs.iter().filter(|tab| tab.scope == scope);
-        for state in tabs.filter_map(|tab| self.state_of(tab)) {
+        for (tab, state) in tabs.filter_map(|tab| Some((tab.id, self.state_of(tab)?))) {
             let path = state.screen.path.as_ref();
-            if let Some(path) = path.filter(|path| !known.contains(*path)) {
-                opened.identities.extend(self.identity_of(state));
-                opened.paths.insert(path.clone());
+            let Some(path) = path.filter(|path| !known.contains(*path)) else {
+                continue;
+            };
+            if let Some(identity) = self.identity_of(state) {
+                opened.identities.insert(identity, tab);
             }
+            opened.paths.insert(path.clone(), tab);
         }
         opened
     }
