@@ -1198,14 +1198,18 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 
-    /// C15: nothing of the list can be read, so no tab needs what its Instance left.
+    /// C15: nothing of the list can be read, so no tab needs what its Instance left. What
+    /// another one left is in a folder of its own.
     #[test]
     fn a_folder_that_no_tab_needs_can_go() {
         let mut work = Work::new();
         let ended = work.open();
         back_up(&ended, work.edits(1));
         let directory = ended.directory();
+        let other = work.open();
         ended.kill();
+        back_up(&other, work.edits(2));
+        other.kill();
         let path = directory.join("backup");
         let mut bytes = fs::read(&path).unwrap();
         *bytes.last_mut().unwrap() ^= 1;
@@ -1214,7 +1218,7 @@ mod tests {
         fs::write(&path, &bytes).unwrap();
         work.here().take_over().unwrap();
         let news = work.here().recovered().unwrap();
-        assert_eq!((work.kept(), news.edits.len()), (None, 0));
+        assert_eq!((work.kept(), news.edits.len()), (Some(file(2)), 1));
         let damaged = Damaged {
             folder: directory,
             is_needed: false,
