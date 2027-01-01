@@ -167,6 +167,8 @@ pub(crate) enum Step {
     Sync,
     /// Whether it is still the same file, just before the swap.
     SameAgain,
+    /// The same, for its text. That can take long.
+    Compare,
     Swap,
     Confirm,
     /// In a folder: something gets another name, or is made.

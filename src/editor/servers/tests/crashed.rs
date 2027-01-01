@@ -17,7 +17,7 @@ impl Window {
         std::mem::forget((self.inbox, self.connections));
     }
 
-    fn saved_as(&mut self) -> SaveResult {
+    pub(super) fn saved_as(&mut self) -> SaveResult {
         self.results();
         self.act(Action::Save(None));
         self.until("not saved", |window| {

@@ -41,6 +41,7 @@ mod crashed;
 mod entries;
 mod kept;
 mod removals;
+mod review;
 mod save_all;
 
 /// A window of its own on a profile, and a server that it can use.
