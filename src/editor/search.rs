@@ -97,6 +97,9 @@ const UNCHANGED: &str = "Completed without text changes";
 /// What a Replace All says of a tab that nobody can edit.
 const READ_ONLY: &str = "Skipped: read-only retained history";
 
+/// What a Replace All says of a tab with a match that the user was not told of.
+const NOT_READ: &str = "Skipped: the search could not read it; press Find again";
+
 /// What a search says of a tab whose text is not the one that was searched.
 const STALE: &str = "Stale; search again";
 
@@ -431,19 +434,25 @@ pub(super) struct State {
     /// (a stream reached its end and became editable), its matches were
     /// never counted and the request is refused.
     uncounted: Vec<TabId>,
-    /// Unopened files a Replace All opened: tab, label and matches found by
-    /// the scan, compared with what was replaced.
+    /// Files that were not open when a Replace All counted them: the tab that
+    /// it opened, or that came meanwhile, label and matches found by the scan,
+    /// compared with what was replaced.
     expect: Vec<(Option<TabId>, Arc<str>, u64)>,
     /// The matches that the last Find found in each tab that was asleep or not
     /// loaded, until they are replaced. Nothing shows that the file of such a
-    /// tab changes, so what a Replace All replaced is compared with this.
-    found_at_rest: HashMap<TabId, u64>,
+    /// tab changes, so what a Replace All replaced is compared with this. After
+    /// a count that the user confirms, the matches of every tab are here.
+    found: HashMap<TabId, u64>,
     /// Tabs that were not loaded when they were searched, with the text that
     /// was. Once such a tab is loaded, its results are of its document.
     unread: HashMap<TabId, Arc<Unread>>,
     /// Tabs whose files the last search found that ede cannot open. They are
     /// not loaded, so nothing else tells.
     unopenable: HashSet<TabId>,
+    /// Tabs whose texts the last search could not read, for whatever reason. The
+    /// user was not told of matches in them, so no Replace All of that search
+    /// changes them.
+    left_out: HashSet<TabId>,
     /// Tabs in which every match that the last search found is this text already.
     same: (String, HashSet<TabId>),
     /// When all results were compared with their tabs, and what the tabs that
@@ -480,6 +489,7 @@ struct FolderSearch {
 }
 
 /// Files that are open in tabs.
+#[derive(Default)]
 struct OpenFiles {
     paths: HashSet<PathBuf>,
     identities: HashSet<Identity>,
@@ -977,6 +987,7 @@ impl State {
             self.results.changes.clear();
             self.unread.clear();
             self.unopenable.clear();
+            self.left_out.clear();
             self.same.1.clear();
             self.clear_folder();
             self.reveal = None;
@@ -984,7 +995,7 @@ impl State {
             self.count = None;
             self.uncounted.clear();
             self.expect.clear();
-            self.found_at_rest.clear();
+            self.found.clear();
             self.notices.clear();
             self.status.counted = None;
             self.status.notices.clear();
@@ -1261,8 +1272,9 @@ impl State {
                 self.results.live.clear();
                 self.unread.clear();
                 self.unopenable.clear();
+                self.left_out.clear();
                 self.same = (run.request.replacement.clone(), HashSet::new());
-                self.found_at_rest.clear();
+                self.found.clear();
             }
             if same_search && replacing {
                 // Others may have gone to sleep since the Find.
@@ -1446,13 +1458,16 @@ impl State {
         }
         if !replaced && !decorating {
             self.remember_found(owner);
+            let skipped = self.status.outcomes.iter();
+            let skipped = skipped.filter(|outcome| outcome.message.starts_with(SKIPPED));
+            self.left_out = skipped.map(|outcome| outcome.tab).collect();
         }
         if run.request.operation == Operation::ReplaceAll {
             for outcome in &self.status.outcomes {
                 // The others were not reached, or say themselves why they
                 // were left as they are.
                 let reached = outcome.count != 0 || outcome.message == UNCHANGED;
-                if let Some(expected) = self.found_at_rest.get(&outcome.tab)
+                if let Some(expected) = self.found.get(&outcome.tab)
                     && reached
                     && *expected != outcome.count
                 {
@@ -1465,7 +1480,7 @@ impl State {
         if replaced {
             // These have another text now.
             for outcome in self.status.outcomes.iter().filter(|done| done.count != 0) {
-                self.found_at_rest.remove(&outcome.tab);
+                self.found.remove(&outcome.tab);
             }
         }
         if run.request.operation == Operation::ReplaceAll {
@@ -1922,14 +1937,14 @@ impl State {
     }
 
     /// Keep how many matches were found in the tabs that are asleep or not
-    /// loaded now, for [`Self::found_at_rest`].
+    /// loaded now, for [`Self::found`].
     fn remember_found(&mut self, owner: &Coordinator) {
         let found = self.status.outcomes.iter().filter(|outcome| {
             let state = owner.state(outcome.tab);
             outcome.message == COMPLETE
                 && state.is_some_and(|state| state.rest != super::session::Rest::Awake)
         });
-        self.found_at_rest
+        self.found
             .extend(found.map(|found| (found.tab, found.count)));
     }
 
@@ -2708,7 +2723,7 @@ impl State {
             let text = match state.rest {
                 super::session::Rest::Awake => {
                     let counts = run.plan.as_ref().is_some_and(|plan| plan.count)
-                        || self.unopenable.contains(&tab);
+                        || self.left_out.contains(&tab);
                     let (Some(document), true) = (document, counts && open < AWAKE_AT_ONCE) else {
                         break;
                     };
@@ -2788,7 +2803,7 @@ impl State {
             };
             let state = owner.state(tab);
             let editable = state.is_some_and(|state| run.is_editable(tab, state));
-            let is_left_out = self.unopenable.contains(&tab);
+            let is_left_out = self.left_out.contains(&tab);
             let Some(plan) = &mut run.plan else {
                 return Err(Error::CorruptStorage);
             };
@@ -2897,7 +2912,7 @@ impl State {
         if let Some(plan) = &mut run.plan
             && seen.tally.count != 0
         {
-            if self.unopenable.contains(&tab) {
+            if self.left_out.contains(&tab) {
                 self.pass_left_out(tab);
                 return;
             }
@@ -3013,15 +3028,14 @@ impl State {
         });
     }
 
-    /// Pass by a tab that [`Self::leave_out`] left out of the search. It has a text
-    /// by now, but nobody was told of the matches in that.
+    /// Pass by a tab that the search left out ([`Self::left_out`]). It has a text by
+    /// now, but nobody was told of the matches in that.
     fn pass_left_out(&mut self, tab: TabId) {
-        self.unopenable.remove(&tab);
         self.status.outcomes.push(Outcome {
             tab,
             count: 0,
             revision: None,
-            message: "Skipped: changed since the search".into(),
+            message: NOT_READ.into(),
         });
     }
 
@@ -3405,10 +3419,14 @@ impl State {
         true
     }
 
-    /// Publish a finished Replace All count for the confirmation, and
-    /// remember the tabs it left out as unchangeable.
+    /// Publish a finished Replace All count for the confirmation, and remember
+    /// it for each tab, and the tabs it left out as unchangeable.
     fn publish_count(&mut self, owner: &Coordinator, token: u64, complete: bool) {
         self.status.counted = Some((token, self.counts(owner, complete)));
+        let counted = self.status.outcomes.iter();
+        let counted = counted.filter(|outcome| outcome.message == COMPLETE);
+        self.found
+            .extend(counted.map(|outcome| (outcome.tab, outcome.count)));
         self.uncounted = self
             .status
             .outcomes
@@ -3464,8 +3482,9 @@ impl State {
     /// The request must match the folder search whose count was confirmed:
     /// when that search is gone (invalidated since) or is for another query
     /// or folder, the request is refused rather than run on the open tabs
-    /// alone. It is also refused when a tab the count left out as
-    /// unchangeable can be changed now, since its matches were not counted.
+    /// alone. It is also refused when a tab can be changed now whose matches were
+    /// not counted: the count left it out as unchangeable, or it came after the
+    /// count ([`Self::came_since`]).
     fn open_for_replace(
         &mut self,
         owner: &mut Coordinator,
@@ -3484,10 +3503,13 @@ impl State {
         if self.uncounted.iter().any(|tab| owner.replaceable(*tab)) {
             return Ok(Err(CHANGED.into()));
         }
+        let Some(came) = self.came_since(owner) else {
+            return Ok(Err(CHANGED.into()));
+        };
         // A file open in a tab, under any path, is replaced there.
         let opened = owner.opened_since(&search.known);
         self.results.files.retain(|file| !opened.has(file));
-        if self.results.files.is_empty() {
+        if self.results.files.is_empty() && came.is_empty() {
             return Ok(Ok(()));
         }
         if let Some(room) = owner.room_for_unsaved()? {
@@ -3512,11 +3534,13 @@ impl State {
         let files = std::mem::take(&mut self.results.files);
         owner.add_files(files.iter().map(|file| file.path.clone()).collect());
         let tabs = owner.session_files();
-        let expected = files.iter().map(|file| {
-            let tab = tabs.get(file.path.as_os_str()).copied();
-            (tab, file.label.clone(), file.count)
-        });
-        self.expect = expected.collect();
+        let opened = files.into_iter();
+        let opened = opened.map(|file| (tabs.get(file.path.as_os_str()).copied(), file));
+        let came = came.into_iter().map(|(tab, file)| (Some(tab), file));
+        let expected = came.chain(opened);
+        self.expect = expected
+            .map(|(tab, file)| (tab, file.label.clone(), file.count))
+            .collect();
         // A request bound to the tabs that existed at dispatch covers these too.
         if let Some(scope) = &mut request.replacement_scope {
             let bound: HashSet<TabId> = scope.tabs.iter().map(|(tab, _)| *tab).collect();
@@ -3525,6 +3549,34 @@ impl State {
             scope.tabs.extend(added.map(|tab| (tab, false)));
         }
         Ok(Ok(()))
+    }
+
+    /// The tabs that Replace All can change and that came after the count, each with
+    /// its file, which was counted as one that is not open. There is no answer when
+    /// the file of one was not counted, such as that of a tab that another window
+    /// moved here.
+    fn came_since(&self, owner: &Coordinator) -> Option<Vec<(TabId, Arc<FileMatches>)>> {
+        let counted = self.status.outcomes.iter().map(|outcome| outcome.tab);
+        let counted: HashSet<TabId> = counted.collect();
+        let scope = owner.session_scope();
+        let tabs = owner.tabs.iter().filter(|tab| tab.scope == scope);
+        let came = tabs.filter(|tab| !counted.contains(&tab.id) && owner.replaceable(tab.id));
+        let came: Vec<TabId> = came.map(|tab| tab.id).collect();
+        let files = self.results.files.iter().filter(|_| !came.is_empty());
+        let paths = files.clone().map(|file| (file.path.as_path(), file));
+        let paths: HashMap<&Path, &Arc<FileMatches>> = paths.collect();
+        let identities = files.filter_map(|file| Some((file.identity.as_ref()?, file)));
+        let identities: HashMap<&Identity, &Arc<FileMatches>> = identities.collect();
+        let file_of = |tab: TabId| {
+            let state = owner.state(tab)?;
+            let path = state.screen.path.as_deref()?;
+            let file = match paths.get(path) {
+                Some(file) => file,
+                None => identities.get(&owner.identity_of(state)?)?,
+            };
+            Some((tab, Arc::clone(file)))
+        };
+        came.into_iter().map(file_of).collect()
     }
 
     /// Open the file of an unopened file's result in this session and
@@ -3718,25 +3770,28 @@ impl Coordinator {
     /// The files of this session's tabs, except those whose paths are `known`:
     /// opened since a folder scan that left the known ones out.
     fn opened_since(&self, known: &HashSet<PathBuf>) -> OpenFiles {
-        let mut paths: HashSet<PathBuf> = self.session_paths().into_iter().collect();
-        paths.retain(|path| !known.contains(path));
-        let identities = if self.session_server().is_some() {
+        let mut opened = OpenFiles::default();
+        let scope = self.session_scope();
+        let tabs = self.tabs.iter().filter(|tab| tab.scope == scope);
+        for state in tabs.filter_map(|tab| self.state_of(tab)) {
+            let path = state.screen.path.as_ref();
+            if let Some(path) = path.filter(|path| !known.contains(*path)) {
+                opened.identities.extend(self.identity_of(state));
+                opened.paths.insert(path.clone());
+            }
+        }
+        opened
+    }
+
+    /// What tells the file of a tab of this session from others.
+    fn identity_of(&self, state: &TabState) -> Option<Identity> {
+        if self.session_server().is_some() {
             // The server said it when it sent the file.
-            let scope = self.session_scope();
-            let tabs = self.tabs.iter().filter(|tab| tab.scope == scope);
-            let states = tabs.filter_map(|tab| self.state_of(tab));
-            let opened = states.filter(|state| {
-                let path = state.screen.path.as_ref();
-                path.is_some_and(|path| paths.contains(path))
-            });
-            let seen = opened.filter_map(|state| state.info.as_ref()?.file_observation.as_ref());
-            seen.map(|seen| Identity::There(seen.leads_to().to_owned()))
-                .collect()
-        } else {
-            let found = paths.iter().filter_map(|path| std::fs::metadata(path).ok());
-            found.map(|metadata| folder::identity(&metadata)).collect()
-        };
-        OpenFiles { paths, identities }
+            let seen = state.info.as_ref()?.file_observation.as_ref()?;
+            return Some(Identity::There(seen.leads_to().to_owned()));
+        }
+        let metadata = std::fs::metadata(state.screen.path.as_ref()?).ok()?;
+        Some(folder::identity(&metadata))
     }
 
     /// Paths of this session's tabs, which the folder scan leaves to the tab search.

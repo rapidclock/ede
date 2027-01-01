@@ -4,10 +4,13 @@ use super::{
     results::{PAGE_SIZE, Row},
     *,
 };
-use crate::editor::{
-    session::Rest,
-    shared::Shared,
-    tests::{contents, coordinator},
+use crate::{
+    editor::{
+        session::Rest,
+        shared::{MoveRequest, Shared},
+        tests::{contents, coordinator},
+    },
+    recovery::Id,
 };
 use std::{
     fs,
@@ -625,7 +628,7 @@ fn replace_all_names_the_tabs_whose_files_changed() {
 }
 
 /// What a Replace All says about a tab that the search could not read.
-const LEFT_OUT: (u64, &str) = (0, "Skipped: changed since the search");
+const LEFT_OUT: (u64, &str) = (0, super::NOT_READ);
 
 /// The user confirms a number of matches. Those of a file that could not be
 /// opened for the search are not among them, so they stay, whether the file is
@@ -824,4 +827,317 @@ fn replace_all_goes_through_many_scratches() {
     assert_eq!(many.worker.search.status.changed, count);
     assert!(awake <= 16, "{awake} tabs were awake");
     assert!((0..count).all(|n| many.contents(n) == format!("thread {n}\n")));
+}
+
+impl Many {
+    fn file(&self, n: usize) -> PathBuf {
+        self.root.path().join(format!("files/{n:04}.txt"))
+    }
+
+    /// Show tab `n`, and run the editor until its text is there, or why not.
+    fn show(&mut self, n: usize) {
+        let tab = self.tabs[n];
+        // One that cannot be opened says so.
+        let _ = self.worker.switch_tab(tab);
+        self.until("it was not loaded", |worker| !worker.loads_file(tab));
+    }
+
+    /// Have what is in tab `n` saved.
+    fn save(&mut self, n: usize) {
+        self.show(n);
+        self.worker.action(Action::Save(None)).unwrap();
+        let tab = self.tabs[n];
+        self.until("it was not saved", |worker| {
+            let info = worker.state(tab).unwrap().info.as_ref();
+            !info.unwrap().dirty && worker.saves.is_empty()
+        });
+    }
+}
+
+/// A match that the user was not told of stays until they have searched again,
+/// however often they press Replace All before that, and whatever became of it.
+#[test]
+fn replace_all_leaves_out_what_was_not_read_until_the_next_find() {
+    for case in ["nothing to replace", "no room", "canceled"] {
+        let mut many = folder(40, 0);
+        fs::write(many.file(1), format!("{TEXT}\0")).unwrap();
+        for n in 0..40 {
+            let has_match = match case {
+                "nothing to replace" => false,
+                "no room" => n < 5,
+                _ => true,
+            };
+            if n != 1 && !has_match {
+                fs::write(many.file(n), "nothing\n").unwrap();
+            }
+        }
+        if case == "no room" {
+            many.show(39);
+            let insert = Action::Insert("more ".into());
+            many.worker.action(insert).unwrap();
+            many.fill_claims(3);
+        }
+        many.search(Operation::First);
+        assert!(many.outcomes()[1].1.starts_with("Skipped: "), "{case}");
+        fs::write(many.file(1), format!("{TEXT} at last\n")).unwrap();
+
+        if case == "canceled" {
+            many.start(Operation::ReplaceAll);
+            many.until("nothing was replaced", |worker| {
+                worker.search.status.changed >= 1
+            });
+            many.worker.action(Action::CancelSearch).unwrap();
+            many.settle();
+            assert!(many.worker.search.status.message.starts_with("Cancelled"));
+        } else {
+            many.search(Operation::ReplaceAll);
+            assert_eq!(many.worker.search.status.changed, 0, "{case}");
+        }
+        assert!(!many.modified(1), "{case}");
+        if case == "no room" {
+            assert_eq!(many.worker.search.status.message, too_many(4, 3));
+            many.save(39);
+        }
+        many.search(Operation::ReplaceAll);
+        // The list, and with it what is said of each tab, is a new one only when
+        // something was replaced.
+        let said = many.replaced(1).unwrap_or_else(|| many.outcomes()[1]);
+        assert_eq!(said, LEFT_OUT, "{case}");
+        assert_eq!(many.worker.search.status.rows.error, None, "{case}");
+        assert!(!many.modified(1), "{case}: nobody was told of this match");
+        let others = [0, 2, 3, 4].map(|n| many.modified(n));
+        assert_eq!(others, [case != "nothing to replace"; 4], "{case}");
+
+        if case == "no room" {
+            many.save(0);
+        }
+        many.search(Operation::First);
+        assert_eq!(many.outcomes()[1], (1, "Complete"), "{case}");
+        many.search(Operation::ReplaceAll);
+        assert!(many.modified(1), "{case}");
+        assert_eq!(many.contents(1), "thread at last\n");
+    }
+}
+
+/// The same for a tab that was open already, and whose file could not be read
+/// then. Where the matches are counted before, it is not replaced either: the
+/// numbers that the user confirmed are of the other tabs.
+#[test]
+fn replace_all_leaves_a_tab_that_opens_after_the_search() {
+    for is_counted in [false, true] {
+        let mut many = folder(2, 1);
+        fs::write(many.file(1), format!("{TEXT}\0")).unwrap();
+        let tab = many.tabs[1];
+        many.show(1);
+        assert!(many.worker.state(tab).unwrap().open_failed);
+        many.show(0);
+        if is_counted {
+            many.search_folder(Operation::List, Some(1), "thread");
+        } else {
+            many.search(Operation::First);
+        }
+        fs::write(many.file(1), format!("{TEXT} at last\n")).unwrap();
+        // What the tab's Retry does.
+        many.worker.action(Action::RetryRefresh(tab)).unwrap();
+        many.show(1);
+        assert!(!many.worker.state(tab).unwrap().open_failed);
+
+        if is_counted {
+            many.search_folder(Operation::ReplaceAll, None, "thread");
+            assert_eq!(many.worker.search.status.message, super::CHANGED);
+            assert!(!many.modified(0));
+        } else {
+            many.search(Operation::ReplaceAll);
+            assert_eq!(many.replaced(1), Some(LEFT_OUT));
+            assert!(many.modified(0));
+        }
+        assert!(!many.modified(1), "counted: {is_counted}");
+    }
+}
+
+/// A tab that the search could not read is looked at where it is, also when it
+/// is awake by then. Without a match there is nothing to skip. One that is being
+/// edited cannot be looked at, so it stays as it is.
+#[test]
+fn replace_all_looks_at_a_tab_that_was_not_read() {
+    for is_edited in [false, true] {
+        let mut many = folder(2, 0);
+        fs::write(many.file(1), format!("{TEXT}\0")).unwrap();
+        many.search(Operation::First);
+        fs::write(many.file(1), "nothing\n").unwrap();
+        many.show(1);
+        // Actions for the tab that is shown would settle the edit.
+        many.show(0);
+        let state = many.worker.state_mut(many.tabs[1]).unwrap();
+        assert!(state.is_searchable());
+        state.pending_edit = is_edited.then(|| CommittedEdit {
+            known: false,
+            before: Position::default().into(),
+            endpoints: vec![0],
+            primary: 0,
+            history_pruned: 0,
+        });
+        many.search(Operation::ReplaceAll);
+        let said = if is_edited {
+            LEFT_OUT
+        } else {
+            (0, super::UNCHANGED)
+        };
+        assert_eq!(many.replaced(1), Some(said));
+        assert!(many.modified(0) && !many.modified(1));
+    }
+}
+
+/// A session of a folder, and another window with a session of its own that shows
+/// a file, which it can move over.
+struct Two {
+    many: Many,
+    peer: Coordinator,
+    _events: Receiver<Event>,
+    home: Id,
+    away: Id,
+}
+
+impl Two {
+    fn new(many: Many, shown: &str) -> Self {
+        let (mut peer, events) = window(many.root.path(), 12);
+        peer.action(Action::NewSession("Other".into())).unwrap();
+        let path = many.root.path().join(shown);
+        peer.open_and_switch(&path).unwrap();
+        let home = many.worker.session_scope().unwrap();
+        let away = peer.session_scope().unwrap();
+        assert_ne!(away, home);
+        Self {
+            many,
+            peer,
+            _events: events,
+            home,
+            away,
+        }
+    }
+
+    /// The other window moves its tab here.
+    fn moves_over(&mut self) {
+        let profile = self.peer.shared.as_ref().unwrap().profile();
+        let sessions = profile.call(|registry| registry.page(None)).unwrap();
+        let of = |id| {
+            let session = sessions.iter().find(|session| session.id == id).unwrap();
+            (session.id, session.membership)
+        };
+        let request = MoveRequest {
+            source: of(self.away),
+            destination: of(self.home),
+            tabs: vec![self.peer.tab.screen.tab.unwrap()],
+            group: None,
+            gate: Arc::default(),
+        };
+        self.peer.action(Action::MoveTabs(request)).unwrap();
+    }
+}
+
+/// The user confirms a number of matches, and those in a tab that comes after
+/// the count are not among them, whether this window opened it or another moved
+/// it here. Then nothing is replaced, and the next count has them.
+#[test]
+fn a_tab_that_comes_after_the_count_is_not_replaced() {
+    for is_moved in [false, true] {
+        let many = folder(2, 1);
+        let other = many.root.path().join("outside.txt");
+        fs::write(&other, format!("{TEXT} {TEXT}\n")).unwrap();
+        let mut two = Two::new(many, "outside.txt");
+        two.many.search_folder(Operation::List, Some(1), "thread");
+        let (_, counts) = two.many.worker.search.status.counted.unwrap();
+        assert!(counts.complete);
+        assert_eq!((counts.tab_matches, counts.file_matches), (2, 1));
+        let tabs = two.many.worker.tabs.len();
+        if is_moved {
+            two.moves_over();
+        } else {
+            two.many.worker.add_files(vec![other.clone()]);
+        }
+        let mut many = two.many;
+        many.until("it did not come", |worker| {
+            worker.session_files().contains_key(other.as_os_str())
+        });
+        many.tabs
+            .push(many.worker.session_files()[other.as_os_str()]);
+
+        many.search_folder(Operation::ReplaceAll, None, "thread");
+        let status = &many.worker.search.status;
+        assert_eq!(status.message, super::CHANGED, "moved: {is_moved}");
+        assert_eq!(status.rows.error.as_deref(), Some(super::CHANGED));
+        assert_eq!(many.worker.tabs.len(), tabs + 1, "no file was opened");
+        assert!((0..3).all(|n| !many.modified(n)), "moved: {is_moved}");
+
+        many.replace_folder_with("thread", |many| {
+            let (_, counts) = many.worker.search.status.counted.unwrap();
+            assert_eq!((counts.tab_matches, counts.file_matches), (4, 1));
+        });
+        assert_eq!(many.worker.search.status.processed, 5);
+        assert_eq!(many.contents(2), "thread thread\n");
+    }
+}
+
+/// A file that was counted as one that is not open can be in a tab by then. Its
+/// matches are replaced there, and the user is told when they are not as many.
+#[test]
+fn a_counted_file_that_comes_in_a_tab_is_replaced_there() {
+    for (is_changed, closed) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
+        let mut two = Two::new(folder(1, closed), "files/0001.txt");
+        two.many.search_folder(Operation::List, Some(1), "thread");
+        let (_, counts) = two.many.worker.search.status.counted.unwrap();
+        assert_eq!((counts.tabs, counts.files), (1, closed as u64));
+        two.moves_over();
+        let mut many = two.many;
+        let file = many.file(1);
+        if is_changed {
+            fs::write(&file, format!("{TEXT} {TEXT} 1\n")).unwrap();
+        }
+        many.until("it did not come", |worker| {
+            worker.session_files().contains_key(file.as_os_str())
+        });
+        many.tabs
+            .push(many.worker.session_files()[file.as_os_str()]);
+
+        many.search_folder(Operation::ReplaceAll, None, "thread");
+        let status = &many.worker.search.status;
+        assert_eq!(status.rows.error, None);
+        let replaced = 1 + u64::from(is_changed);
+        assert_eq!(status.processed, closed as u64 + replaced);
+        let said = "0001.txt changed since the search: replaced 2 of 1 match";
+        assert_eq!(status.notices, vec![said; usize::from(is_changed)]);
+        let text = format!("{}1\n", "thread ".repeat(replaced as usize));
+        assert_eq!(many.contents(1), text);
+    }
+}
+
+/// A tab whose file is read again after the count, because another program has
+/// changed it, is replaced, and the user is told that the number was another one.
+#[test]
+fn an_open_tab_that_changed_after_the_count_is_named() {
+    for (text, replaced) in [(format!("{TEXT} {TEXT} {TEXT}\n"), 3), ("gone\n".into(), 0)] {
+        let mut many = folder(3, 1);
+        let permit = many.worker.service.reserve_interaction(256 << 10);
+        let monitor = crate::editor::refresh::Monitor::new(permit.unwrap(), false);
+        many.worker.monitor = Some(monitor.unwrap());
+        for n in 0..3 {
+            many.show(n);
+        }
+        let (file, tab) = (many.file(1), many.tabs[1]);
+        many.replace_folder_with("thread", |many| {
+            let revision = |worker: &Coordinator| {
+                let info = worker.state(tab).unwrap().info.as_ref();
+                info.unwrap().revision
+            };
+            let before = revision(&many.worker);
+            fs::write(&file, &text).unwrap();
+            many.until("it was not read again", |worker| revision(worker) != before);
+        });
+        let status = &many.worker.search.status;
+        assert_eq!(status.rows.error, None);
+        assert_eq!(status.processed, 3 + replaced);
+        let said = format!("0001.txt changed since the search: replaced {replaced} of 1 match");
+        assert_eq!(status.notices, [said]);
+        assert_eq!(many.modified(1), replaced != 0);
+    }
 }
