@@ -172,6 +172,10 @@ pub(super) struct TabState {
     pub info: Option<DocumentInfo>,
     line_ending: Option<(DocumentId, document::Revision, LineEndingStatus)>,
     pub uncertain: Option<JobId>,
+    /// The text of a save to the tab's own file on a server that is no longer in the
+    /// queue, although nobody knows whether the server has it, and the document with that
+    /// text. The next save looks for it first.
+    given_up: Option<(DocumentId, document::Revision)>,
     /// The selection sets before and after each retained edit.
     pub(super) undo_views: UndoViews,
     pub pending_edit: Option<CommittedEdit>,
@@ -392,6 +396,24 @@ impl Saving {
 }
 
 impl SaveIntent {
+    /// A plain Save of `tab`, whose file is on `server` or on this computer.
+    fn new(tab: TabId, server: Option<Arc<Server>>) -> Self {
+        Self {
+            tab,
+            server,
+            destination: None,
+            copy: None,
+            close_membership: None,
+            captured: None,
+            loads: false,
+            kept: None,
+            was_cut: false,
+            unanswered: 0,
+            told: String::new(),
+            overwrites: None,
+        }
+    }
+
     /// Whether a newer text can take the place of the one that it saves.
     fn is_replaceable(&self) -> bool {
         self.copy.is_none() && !self.was_cut
@@ -405,6 +427,11 @@ impl SaveIntent {
     /// Whether it gives the tab a new name.
     fn is_save_as(&self) -> bool {
         self.destination.is_some() && self.copy.is_none()
+    }
+
+    /// Whether it is a plain Save of the tab's own file.
+    fn is_plain(&self) -> bool {
+        self.destination.is_none() && self.copy.is_none() && self.overwrites.is_none()
     }
 
     /// What the last try can have left.
@@ -1710,7 +1737,7 @@ impl Coordinator {
     /// becomes of its text.
     pub(super) fn drop_waiting_saves(&mut self, id: TabId) -> Result<(), Error> {
         let was_cut = self.saves.iter().any(|save| save.tab == id && save.was_cut);
-        self.saves.retain(|save| save.tab != id);
+        self.drop_saves(id);
         if was_cut {
             if let Some(state) = self.state_mut(id) {
                 state.uncertain = None;
@@ -1729,6 +1756,55 @@ impl Coordinator {
             .partition(|save| save.tab == id && !save.was_cut);
         self.saves = others.into();
         waiting
+    }
+
+    /// Take the saves of tab `id` out of the queue. The server can have the text of one
+    /// that was cut off.
+    fn drop_saves(&mut self, id: TabId) {
+        let document = self.state(id).and_then(|state| state.screen.document);
+        let mut cut = self
+            .saves
+            .iter()
+            .filter(|save| save.tab == id && save.was_cut);
+        let text = cut.find(|save| save.is_plain()).and_then(|save| save.kept);
+        if let Some(text) = document.zip(text)
+            && let Some(state) = self.state_mut(id)
+        {
+            state.given_up = Some(text);
+        }
+        self.saves.retain(|save| save.tab != id);
+    }
+
+    /// The text of a save of tab `id` that was given up, as long as the server can have
+    /// it.
+    fn given_up_text(&self, id: TabId) -> Option<document::Revision> {
+        let state = self.state(id)?;
+        let (document, text) = state.given_up?;
+        (state.screen.document == Some(document)).then_some(text)
+    }
+
+    /// Before the next save of tab `id`, look whether the server has the text of the one
+    /// that was given up. That save would otherwise take ede's own text for a change by
+    /// somebody else.
+    fn look_for_given_up(&mut self, id: TabId) {
+        let next = self.saves.iter().position(|save| save.tab == id);
+        let Some(place) = next.filter(|place| self.saves[*place].is_plain()) else {
+            return;
+        };
+        let Some(text) = self.given_up_text(id) else {
+            return;
+        };
+        let look = SaveIntent {
+            kept: Some(text),
+            was_cut: true,
+            // It only looks.
+            unanswered: document::UNANSWERED,
+            ..SaveIntent::new(id, self.saves[place].server.clone())
+        };
+        self.saves.insert(place, look);
+        if let Some(state) = self.state_mut(id) {
+            state.given_up = None;
+        }
     }
 
     fn queue_save_intent(
@@ -1828,18 +1904,11 @@ impl Coordinator {
             return Err(Error::being_deleted());
         }
         self.saves.push_back(SaveIntent {
-            tab: id,
-            server: server.clone(),
             destination,
             copy,
             close_membership,
-            captured: None,
             loads,
-            kept: None,
-            was_cut: false,
-            unanswered: 0,
-            told: String::new(),
-            overwrites: None,
+            ..SaveIntent::new(id, server.clone())
         });
         match &server {
             Some(server) => self.go_on_with(id, server),
@@ -1862,6 +1931,7 @@ impl Coordinator {
             while let Some(place) = self.saves.iter().position(is_new) {
                 self.saves[place].kept = Some(self.keep_text(id, document)?);
             }
+            self.look_for_given_up(id);
             Ok(())
         });
         if let Err(error) = result {
@@ -1876,7 +1946,8 @@ impl Coordinator {
     fn keep_text(&mut self, id: TabId, document: DocumentId) -> Result<document::Revision, Error> {
         let running = self.saving.iter().map(|save| &save.intent);
         let saves = running.chain(&self.saves).filter(|save| save.tab == id);
-        let beside = saves.filter_map(|save| save.kept).collect();
+        let beside = saves.filter_map(|save| save.kept);
+        let beside = beside.chain(self.given_up_text(id)).collect();
         self.need_document(document)?;
         match self.call(Request::KeepText { document, beside })? {
             Response::TextKept(revision) => Ok(revision),
@@ -2052,13 +2123,13 @@ impl Coordinator {
     }
 
     /// The text of a save of tab `id` to its own file that was cut off, so that
-    /// the server can have it.
+    /// the server can have it, also when that save was given up.
     pub(super) fn cut_off_text(&self, id: TabId) -> Option<document::Revision> {
         let mut saves = self.saves.iter();
         let cut = saves.find(|save| {
             save.tab == id && save.was_cut && save.destination.is_none() && save.copy.is_none()
         });
-        cut?.kept
+        cut.map_or_else(|| self.given_up_text(id), |save| save.kept)
     }
 
     /// Put the text of a tab with kept edits over the file that the user was just
@@ -2071,22 +2142,12 @@ impl Coordinator {
         if self.deleting(Some(&server), &path) {
             return Err(Error::being_deleted());
         }
-        let mut intent = SaveIntent {
-            tab: id,
-            server: Some(server),
-            destination: None,
-            copy: None,
-            close_membership: None,
-            captured: None,
-            loads: false,
-            kept: None,
-            was_cut: false,
-            unanswered: 0,
-            told: String::new(),
+        let kept = self.keep_text(id, conflict.document)?;
+        self.saves.push_back(SaveIntent {
+            kept: Some(kept),
             overwrites: Some(conflict.warning),
-        };
-        intent.kept = Some(self.keep_text(id, conflict.document)?);
-        self.saves.push_back(intent);
+            ..SaveIntent::new(id, Some(server))
+        });
         self.start_next_save()
     }
 
@@ -2630,6 +2691,7 @@ impl Coordinator {
         let is_settled = saving.intent.was_cut
             && matches!(&completion.result, Ok(Response::Saved(report))
                 if report.outcome == SaveOutcome::NotCommitted);
+        let text = saving.intent.kept.filter(|_| saving.intent.is_plain());
         let server = saving.intent.server.as_deref().map(|on| on.name.clone());
         let name = self.name_of(&saving.intent);
         // Published or not, the file no longer needs peers to wait.
@@ -2769,9 +2831,14 @@ impl Coordinator {
                     // file before, or of another path, is over.
                     if saving.intent.copy.is_none() {
                         state.watch = Watch::default();
+                        state.given_up = None;
                     }
                 }
-                SaveResult::Uncertain => state.uncertain = Some(completion.job),
+                SaveResult::Uncertain => {
+                    state.uncertain = Some(completion.job);
+                    let text = text.map(|text| (completion.document, text));
+                    state.given_up = text.or(state.given_up);
+                }
                 // The server's file has been looked at: the text is not there.
                 _ if is_settled => state.uncertain = None,
                 _ => {}
@@ -3077,7 +3144,7 @@ impl Coordinator {
                 let text = format!("Save of {name} was given up");
                 state.screen.report_news(text);
             }
-            self.saves.retain(|save| save.tab != id);
+            self.drop_saves(id);
         }
         if let Some(save) = self.saving.for_tab(id) {
             save.job.cancel();

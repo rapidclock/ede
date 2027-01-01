@@ -155,6 +155,70 @@ fn a_crash_after_a_save_that_was_cut_off_is_no_change_by_others() {
     }
 }
 
+/// The user gives up a save that was cut off at one of its steps, while it waits for the
+/// server or while it runs, and then stays. Nobody else has changed the file, whatever
+/// became of that save.
+#[test]
+fn a_save_that_is_given_up_is_no_change_by_others() {
+    for (at, runs) in [
+        (Step::Swap, false),
+        (Step::Confirm, false),
+        (Step::Confirm, true),
+    ] {
+        for typed in [false, true] {
+            let what = format!("{at:?}, runs: {runs}, typed: {typed}");
+            let Some(setup) = Setup::new() else { return };
+            let notes = setup.remote.write("notes.txt", b"one\n");
+            let mut window = setup.window();
+            window.open(&[&notes]);
+            window.insert("mine ");
+            let is_discarded = Arc::new(AtomicBool::new(!runs));
+            if runs {
+                let files = window.connections.hold(&web1()).files().unwrap();
+                let (cut, goes_on) = (files.clone(), is_discarded.clone());
+                files.at_each_step(move |step| {
+                    if step == at {
+                        while !goes_on.load(Ordering::Acquire) {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        cut.cut();
+                    }
+                    Ok(())
+                });
+                window.ask_to_save();
+                window.until("not there", |_| fs::read(&notes).unwrap() == b"mine one\n");
+            } else {
+                cut_off_at(&mut window, &setup, at, Action::Save(None));
+            }
+            give_up(&mut window, "notes.txt", || {
+                is_discarded.store(true, Ordering::Release);
+            });
+            window.until("not away", |window| window.away().is_some());
+            setup.remote.server.go();
+            window.come_back(&setup);
+            window.saved();
+            let there: &[u8] = match at {
+                Step::Swap => b"one\n",
+                _ => b"mine one\n",
+            };
+            assert_eq!(fs::read(&notes).unwrap(), there, "{what}");
+            if typed {
+                window.insert("more ");
+            }
+            assert_eq!(window.saved_as(), SaveResult::Saved, "{what}");
+            let text = if typed {
+                "mine more one\n"
+            } else {
+                "mine one\n"
+            };
+            assert_eq!(fs::read_to_string(&notes).unwrap(), text, "{what}");
+            assert!(!window.local.tab.screen.modified, "{what}");
+            window.close();
+            assert!(setup.is_clean(), "{what}");
+        }
+    }
+}
+
 /// C6: a crash during a Save As, with a profile that is slower than the server. The new
 /// file has no name as long as the profile does not have its text.
 #[test]

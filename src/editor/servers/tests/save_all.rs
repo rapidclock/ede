@@ -89,12 +89,16 @@ impl Window {
 
     /// The connection is lost as this save, counted from now, replaces its file.
     fn cut_at(&mut self, save: usize) {
+        self.cut_at_step(save, Step::Swap);
+    }
+
+    fn cut_at_step(&mut self, save: usize, at: Step) {
         use std::sync::atomic::AtomicUsize;
         let files = self.connections.hold(&web1()).files().unwrap();
         let cut = files.clone();
         let saves = AtomicUsize::new(0);
         files.at_each_step(move |step| {
-            if step == Step::Swap && saves.fetch_add(1, Ordering::Relaxed) + 1 == save {
+            if step == at && saves.fetch_add(1, Ordering::Relaxed) + 1 == save {
                 cut.cut();
             }
             Ok(())

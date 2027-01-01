@@ -2945,6 +2945,38 @@ fn cut_off_at(window: &mut Window, setup: &Setup, at: Step, action: Action) {
     setup.remote.server.go();
 }
 
+/// Answer Quit with Discard for this file, which is when `discarded` is called, once more
+/// if nobody knows what became of its save, and then stay.
+#[track_caller]
+fn give_up(window: &mut Window, name: &str, discarded: impl Fn()) {
+    let after = After::QuitTab(window.tab(name));
+    window.act(Action::Guard(after));
+    let mut acknowledged = None;
+    for _ in 0..2 {
+        window.inbox.try_iter().for_each(drop);
+        window.act(Action::Discard(after, acknowledged));
+        discarded();
+        let mut goes_on = false;
+        window.until("no answer", |window| {
+            window.inbox.try_iter().any(|event| match event {
+                Event::Uncertain(_, _, job) => {
+                    acknowledged = Some(job);
+                    true
+                }
+                Event::Proceed(..) => {
+                    goes_on = true;
+                    true
+                }
+                _ => false,
+            })
+        });
+        if goes_on {
+            break;
+        }
+    }
+    window.act(Action::CancelGuard);
+}
+
 /// Close, answered with Save, leaves the tab open while the server is away. Then
 /// that save is one like any other, also when one before it changes what the tab
 /// is.

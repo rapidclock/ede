@@ -868,8 +868,8 @@ fn long_names_leave_room_for_the_question() {
     ede.write(&format!("ssh://{server}{}", conf.display()));
     ede.press(KeyCode::Enter);
     ede.has_closed();
-    ede.has_loaded();
     ede.sees("1 port");
+    ede.has_loaded();
     ede.write("# mine ");
     desk.remote.server.go();
     ede.sees("reconnecting");
