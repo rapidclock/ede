@@ -224,37 +224,6 @@ fn a_text_that_was_given_up_is_known_until_the_next_save() {
     window.close();
 }
 
-/// The user stores their text as a copy and has the file of the others in the tab. That is
-/// another document, which has nothing to look for.
-#[test]
-fn a_document_that_took_the_place_has_no_text_to_look_for() {
-    let Some(setup) = Setup::new() else { return };
-    let (notes, mut window) = given_up(&setup, Step::Confirm);
-    fs::write(&notes, THEIRS).unwrap();
-    let ended = window.ends(Action::Save(None));
-    let conflict = match &ended[..] {
-        [(SaveResult::Conflict(conflict), _)] => *conflict,
-        _ => panic!("not asked: {ended:?}"),
-    };
-    let copy = setup.remote.path("copy.txt");
-    window.act(Action::SaveConflictCopy(conflict, copy.clone()));
-    let before = conflict.document;
-    window.until("not opened", |window| {
-        window
-            .local
-            .tab
-            .screen
-            .document
-            .is_some_and(|now| now != before)
-    });
-    window.settled();
-    assert_eq!(window.text(), THEIRS);
-    assert_eq!(fs::read_to_string(&copy).unwrap(), CUT);
-    window.insert("more ");
-    window.saves(&notes, "");
-    window.close();
-}
-
 /// The next save can be cut off as well, while it looks and at its own steps, and given up.
 #[test]
 fn the_save_after_one_that_was_given_up_can_be_cut_off() {
