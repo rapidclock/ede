@@ -253,6 +253,42 @@ impl Snapshot {
             },
         }
     }
+
+    /// The same on a server. `connect` waits for the files of a connection to it. When
+    /// that ends meanwhile, this begins again with the next one, with the end of a save
+    /// for a server that stops answering.
+    pub(crate) fn export_to_server(
+        &self,
+        path: &Path,
+        sources: [Option<&Path>; 2],
+        mut connect: impl FnMut() -> Result<Files, Error>,
+        cancel: &Cancellation,
+    ) -> SaveReport {
+        let (mut was_cut, mut unanswered) = (false, 0);
+        loop {
+            let files = connect();
+            let there = files.as_ref().ok().cloned();
+            let mut report = self.export_retained(
+                path.to_owned(),
+                sources,
+                files.map(Some),
+                Earlier::of(was_cut, unanswered),
+                cancel,
+            );
+            let is_cut = matches!(report.error, Some(Error::Disconnected));
+            let has_only_looked = matches!(report.error, Some(Error::DidNotArrive));
+            let Some(there) = there.filter(|_| is_cut || has_only_looked) else {
+                return report;
+            };
+            was_cut = report.outcome == SaveOutcome::CommittedDurabilityUncertain;
+            unanswered += u32::from(is_cut && there.fell_silent());
+            if !was_cut && unanswered >= UNANSWERED {
+                let text = format!("{} stopped answering twice", there.server());
+                report.error = Some(Error::Server(text));
+                return report;
+            }
+        }
+    }
 }
 /// Independent immutable save input; its caller must retain the snapshot lease until reconciliation.
 pub(super) struct SaveTask {

@@ -2281,6 +2281,80 @@ pub(super) mod tests {
         }
     }
 
+    /// An export begins again when the network is gone, however often. When the server
+    /// does not answer, it has the end of a save.
+    #[test]
+    fn an_export_is_not_tried_for_ever() {
+        let Some(mut there) = There::new() else {
+            return;
+        };
+        there.remote.write("file", b"text");
+        let document = there.open("file");
+        let snapshot = document.snapshot().unwrap();
+        let path = there.remote.path("new");
+        // Where each connection ends, and whether that is the network or the server.
+        let (network, server) = (true, false);
+        let twice = Some("web1 stopped answering twice");
+        type End = (Step, bool);
+        let cases: [(&[End], usize, Option<&str>); 6] = [
+            (&[(Step::Write, network); 3], 4, None),
+            (&[(Step::Write, server)], 2, None),
+            (&[(Step::Write, server), (Step::Room, server)], 2, twice),
+            // It is not there, and nobody tries once more to put it there.
+            (&[(Step::Swap, server); 2], 3, twice),
+            (&[(Step::Swap, server), (Step::Arrived, server)], 3, twice),
+            // It is there, and that is looked for as long as it takes.
+            (
+                &[
+                    (Step::Confirm, server),
+                    (Step::Arrived, server),
+                    (Step::Arrived, server),
+                ],
+                4,
+                None,
+            ),
+        ];
+        for (ends, expected, error) in cases {
+            let mut connections = 0;
+            let connect = || {
+                there.remote.connect_again();
+                let files = there.remote.files();
+                if let Some((at, is_network)) = ends.get(connections).copied() {
+                    let end = files.clone();
+                    files.at_each_step(move |step| {
+                        if step == at && is_network {
+                            end.cut();
+                        } else if step == at {
+                            end.give_up();
+                            while !end.are_gone() {
+                                thread::sleep(Duration::from_millis(1));
+                            }
+                        }
+                        Ok(())
+                    });
+                }
+                connections += 1;
+                Ok(files)
+            };
+            let cancel = Cancellation::default();
+            let report = snapshot.export_to_server(&path, [None, None], connect, &cancel);
+            assert_eq!(connections, expected, "{ends:?}");
+            assert_eq!(
+                report.error.map(|error| error.to_string()).as_deref(),
+                error
+            );
+            there.remote.connect_again();
+            if error.is_none() {
+                assert_eq!(report.outcome, SaveOutcome::Saved, "{ends:?}");
+                assert_eq!(there.read("new"), b"text");
+                fs::remove_file(&path).unwrap();
+            } else {
+                assert_eq!(report.outcome, SaveOutcome::NotCommitted, "{ends:?}");
+            }
+            assert_eq!(there.remote.names(), ["file"], "{ends:?}");
+        }
+    }
+
     /// Save As through a folder that is a link: the text has to be where the user
     /// said, whenever the link changes.
     #[test]

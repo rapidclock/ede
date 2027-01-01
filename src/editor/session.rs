@@ -2592,13 +2592,10 @@ impl Coordinator {
     /// The server has stopped answering too often during a save of tab `id`, which is no
     /// longer in the queue. A Save As that waits behind it still has its turn.
     fn give_up_save(&mut self, id: TabId, server: Option<&Server>, is_save_as: bool) {
-        // Until the next Save As, later saves were for the name that this one was to
-        // give the tab, and not for the file that it has.
-        let mut has_that_name = is_save_as;
-        self.saves.retain(|next| {
-            has_that_name &= next.tab != id || !next.is_save_as();
-            next.tab != id || !has_that_name
-        });
+        // What the user saved after a Save As was for its name, and not for the file that
+        // the tab has still.
+        self.saves
+            .retain(|next| next.tab != id || !is_save_as || next.is_save_as());
         let is_last = self.saves.iter().all(|next| next.tab != id);
         let text = format!(
             "Save failed: {} stopped answering twice. Your edits are still in this Tab.",

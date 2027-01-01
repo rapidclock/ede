@@ -41,7 +41,6 @@ mod crashed;
 mod entries;
 mod kept;
 mod removals;
-mod review;
 mod save_all;
 
 /// A window of its own on a profile, and a server that it can use.
@@ -2035,6 +2034,69 @@ fn a_save_without_an_answer_is_not_tried_for_ever() {
     window.close();
 }
 
+/// The connections of a window to web1, and where each of them ends.
+struct Ends {
+    connections: Connections,
+    hold: Hold,
+}
+
+/// Why a connection ends at a step.
+#[derive(Clone, Copy, Debug)]
+enum End {
+    Network,
+    /// The server does not answer any more.
+    Server,
+}
+
+impl Ends {
+    fn of(window: &Window) -> Self {
+        Self {
+            connections: window.connections.clone(),
+            hold: window.connections.hold(&web1()),
+        }
+    }
+
+    /// The next connection ends at this step.
+    #[track_caller]
+    fn at(&self, at: Step, end: End) {
+        let files = files_again(&self.connections, &self.hold);
+        let ending = files.clone();
+        files.at_each_step(move |step| {
+            if step == at {
+                match end {
+                    End::Network => ending.cut(),
+                    End::Server => {
+                        ending.give_up();
+                        while !ending.are_gone() {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+
+    /// Nothing is wrong with the next connection.
+    #[track_caller]
+    fn nowhere(&self) {
+        files_again(&self.connections, &self.hold).at_each_step(|_| Ok(()));
+    }
+}
+
+impl Window {
+    /// Wait until the connection has ended, and with it the save on it.
+    #[track_caller]
+    fn is_cut(&mut self) {
+        self.until("not cut", |window| {
+            window.away().is_some() && window.local.saving.is_none()
+        });
+    }
+}
+
+const GIVEN_UP: &str =
+    "Save failed: web1 stopped answering twice. Your edits are still in this Tab.";
+
 /// A save that was cut off at its last step is tried until ede knows what became of
 /// it. When it is known that the text is not there, the tries have an end again.
 #[test]
@@ -2046,54 +2108,34 @@ fn a_save_that_did_not_arrive_is_not_tried_for_ever() {
     window.open(&[&notes]);
     window.insert("mine ");
     let id = window.tab("notes.txt");
-    let hold = window.connections.hold(&web1());
-    let connections = window.connections.clone();
-    // The connection ends at this step, or the server does not answer there.
-    let ends = |at: Step, is_network: bool| {
-        let files = files_again(&connections, &hold);
-        let end = files.clone();
-        files.at_each_step(move |step| {
-            match step == at {
-                true if is_network => end.cut(),
-                true => end.give_up(),
-                false => {}
-            }
-            Ok(())
-        });
-    };
-    let cut = |window: &mut Window| {
-        window.until("not cut", |window| {
-            window.away().is_some() && window.local.saving.is_none()
-        });
-    };
+    let ends = Ends::of(&window);
     for (to, waits_at) in [(None, Step::Faithful), (Some(&copy), Step::Room)] {
         let name = to.map_or("notes.txt", |_| "copy.txt");
-        ends(Step::Swap, true);
+        ends.at(Step::Swap, End::Network);
         window.act(Action::Save(to.cloned()));
-        cut(&mut window);
+        window.is_cut();
         assert!(window.local.tab.uncertain.is_some());
         // Nobody could look yet, and that has no end.
         for _ in 0..3 {
-            ends(Step::Arrived, false);
-            cut(&mut window);
+            ends.at(Step::Arrived, End::Network);
+            window.is_cut();
             assert!(window.local.tab.uncertain.is_some());
         }
         // It is not there, and what holds it up now is the network.
         for _ in 0..3 {
-            ends(waits_at, true);
-            cut(&mut window);
+            ends.at(waits_at, End::Network);
+            window.is_cut();
             assert!(window.local.tab.uncertain.is_none());
             window.local.poll_background();
             assert_eq!(window.message(), format!("Save of {name} waits for web1"));
         }
+        ends.at(waits_at, End::Server);
+        window.is_cut();
         assert_eq!(window.results(), []);
-        ends(waits_at, false);
-        cut(&mut window);
+        ends.at(waits_at, End::Server);
+        window.is_cut();
         assert_eq!(window.results(), [(id, SaveResult::Failed)]);
-        assert_eq!(
-            window.message(),
-            "Save failed: web1 stopped answering twice. Your edits are still in this Tab."
-        );
+        assert_eq!(window.message(), GIVEN_UP);
         window.come_back(&setup);
         assert!(window.local.saves.is_empty());
         assert!(window.local.tab.screen.modified);
@@ -2105,6 +2147,186 @@ fn a_save_that_did_not_arrive_is_not_tried_for_ever() {
     window.save(None);
     assert_eq!(fs::read_to_string(&notes).unwrap(), "mine one\n");
     window.close();
+}
+
+/// The server does not answer to the last step of a save, each time. After the second
+/// time ede only looks, as often as it takes, and does not send the text once more.
+#[test]
+fn a_save_without_an_answer_to_its_last_step_has_an_end() {
+    for (is_new, has_arrived) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("Save As: {is_new}, arrived: {has_arrived}");
+        let Some(setup) = Setup::new() else { return };
+        let notes = setup.remote.write("notes.txt", b"one\n");
+        let to = is_new.then(|| setup.remote.path("copy.txt"));
+        let mut window = setup.window();
+        window.open(&[&notes]);
+        window.insert("mine ");
+        let id = window.tab("notes.txt");
+        let ends = Ends::of(&window);
+        ends.at(Step::Swap, End::Server);
+        window.act(Action::Save(to.clone()));
+        window.is_cut();
+        let last = [Step::Swap, Step::Confirm][usize::from(has_arrived)];
+        for at in [last, Step::Arrived, Step::Arrived] {
+            assert!(window.local.tab.uncertain.is_some(), "{what}");
+            assert_eq!(window.results(), [], "{what}");
+            ends.at(at, End::Server);
+            window.is_cut();
+        }
+        // No new text is sent.
+        ends.at(Step::Room, End::Network);
+        window.saved();
+        assert!(window.away().is_none(), "{what}");
+        assert!(window.local.tab.uncertain.is_none(), "{what}");
+        assert_eq!(window.local.tab.screen.modified, !has_arrived, "{what}");
+        let path = to.as_ref().unwrap_or(&notes);
+        if has_arrived {
+            assert_eq!(window.results(), [(id, SaveResult::Saved)], "{what}");
+            assert_eq!(window.local.tab.screen.path.as_ref(), Some(path));
+            assert_eq!(fs::read_to_string(path).unwrap(), "mine one\n");
+        } else {
+            assert_eq!(window.results(), [(id, SaveResult::Failed)], "{what}");
+            assert_eq!(window.message(), GIVEN_UP);
+            assert_eq!(fs::read_to_string(&notes).unwrap(), "one\n");
+            assert_eq!(setup.remote.names(), ["notes.txt"]);
+        }
+        window.close();
+    }
+}
+
+/// What the user saves behind a Save As is meant for its new name. It does not go into
+/// the file that the tab has still when ede gives the Save As up.
+#[test]
+fn a_save_behind_a_save_as_that_is_given_up_ends_with_it() {
+    // Where the connection ends the first time, and whether the user saves before the
+    // second try or during it.
+    for (at, is_during) in [(Step::Swap, false), (Step::Room, false), (Step::Room, true)] {
+        let what = format!("{at:?}, during: {is_during}");
+        let Some(setup) = Setup::new() else { return };
+        let notes = setup.remote.write("notes.txt", b"one\n");
+        let copy = setup.remote.path("copy.txt");
+        let mut window = setup.window();
+        window.open(&[&notes]);
+        window.insert("mine ");
+        let id = window.tab("notes.txt");
+        let ends = Ends::of(&window);
+        ends.at(at, End::Server);
+        window.act(Action::Save(Some(copy.clone())));
+        window.is_cut();
+        let save = |window: &mut Window| {
+            window.insert("more ");
+            window.ask_to_save();
+            window.results();
+        };
+        if is_during {
+            // The second try waits for the user.
+            let files = files_again(&ends.connections, &ends.hold);
+            let [is_there, may_go] = [(); 2].map(|()| Arc::new(AtomicUsize::new(0)));
+            let (ending, there, goes) = (files.clone(), is_there.clone(), may_go.clone());
+            files.at_each_step(move |step| {
+                if step == Step::Room {
+                    there.store(1, Ordering::Release);
+                    while goes.load(Ordering::Acquire) == 0 {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    ending.give_up();
+                    while !ending.are_gone() {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                Ok(())
+            });
+            window.until("no second try", |_| is_there.load(Ordering::Acquire) == 1);
+            save(&mut window);
+            may_go.store(1, Ordering::Release);
+        } else {
+            save(&mut window);
+            ends.at(Step::Room, End::Server);
+        }
+        window.is_cut();
+        assert_eq!(window.results(), [(id, SaveResult::Failed)], "{what}");
+        assert_eq!(window.message(), GIVEN_UP, "{what}");
+        assert_eq!(window.local.saves.len(), 0, "{what}");
+        ends.nowhere();
+        window.come_back(&setup);
+        assert_eq!(fs::read_to_string(&notes).unwrap(), "one\n", "{what}");
+        assert_eq!(setup.remote.names(), ["notes.txt"], "{what}");
+        assert!(window.local.tab.screen.modified, "{what}");
+        // From now on the user means the file again.
+        window.save(None);
+        assert_eq!(fs::read_to_string(&notes).unwrap(), "mine more one\n");
+        window.close();
+    }
+}
+
+/// The user chooses another name while the last try of a Save As is still to come.
+#[test]
+fn a_save_as_behind_one_that_is_given_up_has_its_turn() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    let [copy, other] = ["copy.txt", "other.txt"].map(|name| setup.remote.path(name));
+    let mut window = setup.window();
+    window.open(&[&notes]);
+    window.insert("1 ");
+    let id = window.tab("notes.txt");
+    let ends = Ends::of(&window);
+    ends.at(Step::Swap, End::Server);
+    window.act(Action::Save(Some(copy)));
+    window.is_cut();
+    for (text, to) in [("2 ", None), ("3 ", Some(&other)), ("4 ", None)] {
+        window.insert(text);
+        window.act(Action::Save(to.cloned()));
+    }
+    ends.at(Step::Room, End::Server);
+    window.is_cut();
+    assert_eq!(window.results(), [(id, SaveResult::Failed)]);
+    ends.nowhere();
+    window.saved();
+    assert_eq!(window.results(), [(id, SaveResult::Saved)]);
+    assert_eq!(fs::read_to_string(&notes).unwrap(), "one\n");
+    assert_eq!(fs::read_to_string(&other).unwrap(), "1 2 3 4 one\n");
+    assert_eq!(setup.remote.names(), ["notes.txt", "other.txt"]);
+    assert!(!window.local.tab.screen.modified);
+    window.close();
+}
+
+/// A save that is given up leaves the tab as it was, also when nobody knew for a while
+/// what became of its text.
+#[test]
+fn a_tab_is_as_it_was_after_a_save_that_is_given_up() {
+    for (at, is_new) in [
+        (Step::Room, false),
+        (Step::Swap, false),
+        (Step::Room, true),
+        (Step::Swap, true),
+    ] {
+        let what = format!("{at:?}, Save As: {is_new}");
+        let Some(setup) = Setup::new() else { return };
+        let notes = setup.remote.write("notes.txt", b"one\n");
+        let to = is_new.then(|| setup.remote.path("copy.txt"));
+        let mut window = setup.window();
+        window.open(&[&notes]);
+        // Save As of a tab without edits.
+        if !is_new {
+            window.insert("mine ");
+        }
+        let ends = Ends::of(&window);
+        ends.at(at, End::Server);
+        window.act(Action::Save(to));
+        window.is_cut();
+        ends.at(Step::Room, End::Server);
+        window.is_cut();
+        assert_eq!(window.message(), GIVEN_UP, "{what}");
+        if !is_new {
+            assert!(window.local.tab.screen.modified, "{what}");
+            window.act(Action::Command(Command::Undo));
+        }
+        ends.nowhere();
+        window.until("not back", |window| window.away().is_none());
+        assert_eq!(window.text(), "one\n", "{what}");
+        assert!(!window.local.tab.screen.modified, "{what}");
+        window.close();
+    }
 }
 
 /// C9 (stage 8): the file is neither the old one nor the new one after a save

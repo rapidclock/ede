@@ -36,7 +36,7 @@ struct Place {
 
 /// The disk of one window: it can refuse something, or keep somebody waiting.
 #[derive(Debug, Default)]
-struct Disk {
+pub(in crate::editor) struct Disk {
     state: Mutex<DiskState>,
     changed: Condvar,
 }
@@ -69,7 +69,7 @@ impl Disk {
     }
 
     /// Who comes to this point waits there from now on.
-    fn hold(&self, point: IoPoint) {
+    pub(in crate::editor) fn hold(&self, point: IoPoint) {
         self.set(|state| state.holds = Some(point));
     }
 
@@ -77,8 +77,13 @@ impl Disk {
         self.set(|state| state.holds = None);
     }
 
-    fn is_held(&self) -> bool {
+    pub(in crate::editor) fn is_held(&self) -> bool {
         self.state.lock().unwrap().is_held
+    }
+
+    /// What the threads of a killed window still do comes to nothing.
+    pub(in crate::editor) fn die(&self) {
+        self.set(|state| state.is_dead = true);
     }
 }
 
@@ -370,9 +375,8 @@ impl Window {
     /// End as with `kill -9`.
     fn kill(self) {
         self.local.kill(|| {
-            // What its threads still do comes to nothing.
-            self.profile.set(|state| state.is_dead = true);
-            self.files.set(|state| state.is_dead = true);
+            self.profile.die();
+            self.files.die();
         });
         std::mem::forget(self.inbox);
     }
