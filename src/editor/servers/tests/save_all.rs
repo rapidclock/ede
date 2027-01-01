@@ -93,7 +93,6 @@ impl Window {
     }
 
     fn cut_at_step(&mut self, save: usize, at: Step) {
-        use std::sync::atomic::AtomicUsize;
         let files = self.connections.hold(&web1()).files().unwrap();
         let cut = files.clone();
         let saves = AtomicUsize::new(0);
@@ -250,6 +249,70 @@ fn save_all_waits_for_a_server_that_goes_away_after_a_look() {
             assert_eq!(window.report().saved, 1);
         }
         assert_eq!(fs::read_to_string(&path).unwrap(), "mine more a.txt");
+        window.close();
+    }
+}
+
+/// A tab can be saved once more while Save All saves it, or can wait with a save that was cut
+/// off. When the server goes away between the two saves, Save All waits for the second one,
+/// says so, and does not hold up a close.
+#[test]
+fn save_all_waits_for_each_save_of_a_tab() {
+    for was_cut in [false, true] {
+        let what = format!("cut off before: {was_cut}");
+        let Some(setup) = Setup::new() else { return };
+        let mut window = setup.window();
+        let path = setup.edited(&mut window, &["a.txt"]).remove(0);
+        if was_cut {
+            cut_off_at(&mut window, &setup, Step::Confirm, Action::Save(None));
+            window.insert("more ");
+            let ends = Ends::of(&window);
+            window.inbox.try_iter().for_each(drop);
+            window.act(Action::SaveAll);
+            setup.remote.server.come_back();
+            // ede knows what became of the first one when the second compares the file.
+            ends.at(Step::Same, End::Network);
+        } else {
+            let files = window.files();
+            let (cut, swaps) = (files.clone(), AtomicUsize::new(0));
+            let is_asked = Arc::new(AtomicBool::new(false));
+            let goes_on = is_asked.clone();
+            files.at_each_step(move |step| {
+                if step == Step::Swap {
+                    while !goes_on.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    if swaps.fetch_add(1, Ordering::Relaxed) == 1 {
+                        cut.cut();
+                    }
+                }
+                Ok(())
+            });
+            window.inbox.try_iter().for_each(drop);
+            window.act(Action::SaveAll);
+            window.until("not saving", |window| window.local.saving.is_some());
+            window.insert("more ");
+            window.ask_to_save();
+            is_asked.store(true, Ordering::Release);
+        }
+        window.is_cut();
+        setup.remote.server.go();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "mine a.txt", "{what}");
+        window.until("it does not wait", |window| window.waits_for().is_some());
+        assert_eq!(window.survey(window.session()).blockers, [""; 0], "{what}");
+        window.act(Action::CancelGuard);
+        window.come_back(&setup);
+        let report = window.report();
+        assert_eq!(
+            (report.saved, report.left.len()),
+            (1, 0),
+            "{what}: {report:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "mine more a.txt",
+            "{what}"
+        );
         window.close();
     }
 }

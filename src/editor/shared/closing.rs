@@ -191,18 +191,21 @@ impl Coordinator {
             };
             let label = &tab.label;
             let before = files;
-            // It can wait for ever. The user decides, as for unsaved changes.
-            if self.waits_for_server(tab.id) {
-                files += usize::from(state.screen.path.is_some());
-            } else if self.saving_for(tab.id)
+            let has_file = state.screen.path.is_some();
+            let is_saving = self.saving_for(tab.id)
                 || self.queued_for(tab.id)
-                || state.uncertain.is_some()
-                || state.pending_shared_save.is_some()
-            {
+                || state.pending_shared_save.is_some();
+            // Only the next save finds out whether the server has the text of this one.
+            let is_given_up =
+                tab.server.is_some() && has_file && state.uncertain.is_some() && !is_saving;
+            // It can wait for ever. The user decides, as for unsaved changes.
+            if self.waits_for_server(tab.id) || is_given_up {
+                files += usize::from(has_file);
+            } else if is_saving || state.uncertain.is_some() {
                 blockers.push(format!("Finish saving {label} in this window first."));
             } else if tab.shared.as_ref().is_some_and(|shared| shared.conflicted) {
                 blockers.push(format!("Resolve the conflict in {label} first."));
-            } else if state.screen.path.is_some() && state.screen.modified {
+            } else if has_file && state.screen.modified {
                 files += 1;
             }
             // Those of this window are in the text that it asks about. Nobody was

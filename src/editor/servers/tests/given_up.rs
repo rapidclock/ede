@@ -207,6 +207,54 @@ fn a_change_after_a_save_that_was_given_up_is_seen() {
     }
 }
 
+/// Once the next save has arrived, nobody looks for the text any more. Then it is a change by
+/// somebody else, even if they have written the same.
+#[test]
+fn a_text_that_was_given_up_is_known_until_the_next_save() {
+    let Some(setup) = Setup::new() else { return };
+    let (notes, mut window) = given_up(&setup, Step::Swap);
+    window.insert("more ");
+    window.saves(&notes, "");
+    fs::write(&notes, CUT).unwrap();
+    window.insert("again ");
+    let ended = window.ends(Action::Save(None));
+    let is_asked = matches!(ended[..], [(SaveResult::Conflict(_), _)]);
+    assert!(is_asked, "{ended:?}");
+    assert_eq!(fs::read_to_string(&notes).unwrap(), CUT);
+    window.close();
+}
+
+/// The user stores their text as a copy and has the file of the others in the tab. That is
+/// another document, which has nothing to look for.
+#[test]
+fn a_document_that_took_the_place_has_no_text_to_look_for() {
+    let Some(setup) = Setup::new() else { return };
+    let (notes, mut window) = given_up(&setup, Step::Confirm);
+    fs::write(&notes, THEIRS).unwrap();
+    let ended = window.ends(Action::Save(None));
+    let conflict = match &ended[..] {
+        [(SaveResult::Conflict(conflict), _)] => *conflict,
+        _ => panic!("not asked: {ended:?}"),
+    };
+    let copy = setup.remote.path("copy.txt");
+    window.act(Action::SaveConflictCopy(conflict, copy.clone()));
+    let before = conflict.document;
+    window.until("not opened", |window| {
+        window
+            .local
+            .tab
+            .screen
+            .document
+            .is_some_and(|now| now != before)
+    });
+    window.settled();
+    assert_eq!(window.text(), THEIRS);
+    assert_eq!(fs::read_to_string(&copy).unwrap(), CUT);
+    window.insert("more ");
+    window.saves(&notes, "");
+    window.close();
+}
+
 /// The next save can be cut off as well, while it looks and at its own steps, and given up.
 #[test]
 fn the_save_after_one_that_was_given_up_can_be_cut_off() {
@@ -295,6 +343,52 @@ fn a_tab_whose_save_was_given_up_stays_awake() {
         window.local.put_to_sleep(&[tab]) == 1
     });
     window.close();
+}
+
+/// Nothing of a save that was given up runs or waits. So Close Session asks about its tab, as
+/// about any other with unsaved changes, and goes on after each answer.
+#[test]
+fn a_session_with_a_save_that_was_given_up_can_be_closed() {
+    for (at, is_away, is_undone, saves) in [
+        (Step::Swap, false, false, true),
+        (Step::Confirm, false, false, true),
+        (Step::Confirm, false, true, true),
+        (Step::Confirm, false, true, false),
+        (Step::Confirm, true, false, false),
+    ] {
+        let what = format!("{at:?}, away: {is_away}, undone: {is_undone}, saves: {saves}");
+        let Some(setup) = Setup::new() else { return };
+        let (notes, mut window) = given_up(&setup, at);
+        if is_undone {
+            window.act(Action::Command(Command::Undo));
+            assert_eq!(window.text(), BEFORE, "{what}");
+        }
+        if is_away {
+            window.lose(&setup);
+        }
+        let text = window.text();
+        let survey = window.survey(window.session());
+        assert_eq!(survey.blockers, [""; 0], "{what}");
+        assert_eq!(survey.files, 1, "{what}");
+        let choice = CloseCommand::Choose(survey.plan, CloseChoice::Close);
+        let asked = window.hear(Action::CloseSession(choice));
+        assert!(matches!(asked, Heard::Question(_)), "{what}: {asked:?}");
+        let tab = window.tab("notes.txt");
+        let after = After::CloseSession(tab);
+        let uncertain = window.local.state(tab).unwrap().uncertain;
+        let answer = if saves {
+            Action::SaveGuard(after, None)
+        } else {
+            Action::Discard(after, uncertain)
+        };
+        assert_eq!(window.hear(answer), Heard::GoesOn, "{what}");
+        window.act(Action::CloseSession(CloseCommand::Step(survey.plan)));
+        window.has_closed();
+        // What was discarded is not written.
+        let there = if saves { text.as_str() } else { CUT };
+        assert_eq!(fs::read_to_string(&notes).unwrap(), there, "{what}");
+        window.close();
+    }
 }
 
 /// The next save waits for the server, and the user keeps the edits instead, or gives them
@@ -443,6 +537,27 @@ fn a_save_that_is_given_up_while_it_looks_forgets_nothing() {
     }
 }
 
+/// The look has found the text, and the user gives the next save up before the window has
+/// heard of that. Then nothing of it is written.
+#[test]
+fn a_save_that_is_given_up_right_after_the_look_is_not_written() {
+    let Some(setup) = Setup::new() else { return };
+    let (notes, mut window) = given_up(&setup, Step::Confirm);
+    window.insert("more ");
+    let gate = Gate::at(&window, Step::Arrived);
+    window.ask_to_save();
+    gate.reached(&mut window);
+    drop(gate);
+    // The look ends, and nobody asks for it.
+    thread::sleep(Duration::from_millis(100));
+    give_up(&mut window, "notes.txt", || {});
+    window.saved();
+    assert_eq!(fs::read_to_string(&notes).unwrap(), CUT);
+    window.saves(&notes, "");
+    assert_eq!(window.text(), NEXT);
+    window.close();
+}
+
 /// ede is killed before the next save.
 #[test]
 fn a_save_that_was_given_up_is_known_after_a_crash() {
@@ -487,6 +602,8 @@ fn an_overwrite_that_was_given_up_is_asked_about_again() {
     give_up(&mut window, "notes.txt", || {});
     window.come_back(&setup);
     window.saved();
+    let survey = window.survey(window.session());
+    assert_eq!((&survey.blockers[..], survey.files), (&[][..], 1));
     window.insert("more ");
     let overwrite = Action::Overwrite(asks(&mut window));
     assert_eq!(fs::read_to_string(&notes).unwrap(), CUT);

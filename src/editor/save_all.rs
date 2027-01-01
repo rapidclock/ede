@@ -80,18 +80,6 @@ struct Turn {
     is_given_up: bool,
 }
 
-impl Turn {
-    /// Whether the next tab only has to be picked.
-    fn is_over(&self) -> bool {
-        self.is_given_up
-            || match &self.ended {
-                Some(None) => self.is_queued,
-                Some(Some(_)) => true,
-                None => false,
-            }
-    }
-}
-
 /// A tab that still has unsaved changes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct NotSaved {
@@ -258,11 +246,6 @@ impl SaveAll {
             crowded: None,
             tells_that_it_waits: false,
         }
-    }
-
-    /// Whether the next tab only has to be picked, if there is one.
-    fn is_between_turns(&self) -> bool {
-        self.now.as_ref().is_none_or(Turn::is_over)
     }
 }
 
@@ -490,7 +473,7 @@ impl Coordinator {
         // The one whose save is in the queue already has been told of.
         let is_next = |run: &SaveAll| {
             let turn = run.now.as_ref().filter(|turn| turn.tab == id);
-            turn.is_some_and(|turn| !turn.is_queued && !turn.is_over())
+            turn.is_some_and(|turn| !turn.is_queued && !self.turn_is_over(turn))
         };
         let mut runs = self.save_all.iter();
         let is_awaited =
@@ -551,7 +534,7 @@ impl Coordinator {
                 && !run.is_stopping
                 && self.awaited_by(run).is_none()
                 // One that is about to end has nothing more to settle for the user.
-                && !(run.is_between_turns() && self.unsaved_of(run).next().is_none())
+                && !(self.is_between_turns(run) && self.unsaved_of(run).next().is_none())
         };
         let Some(place) = self.save_all.iter().position(covers) else {
             return false;
@@ -560,9 +543,25 @@ impl Coordinator {
         true
     }
 
+    /// Whether nothing of `turn` is left to do. A save that waited for its tab before, or
+    /// that the user has asked for since, can still be in the queue.
+    fn turn_is_over(&self, turn: &Turn) -> bool {
+        let has_ended = match &turn.ended {
+            Some(None) => turn.is_queued,
+            Some(Some(_)) => true,
+            None => false,
+        };
+        (turn.is_given_up || has_ended) && !(turn.is_queued && self.queued_for(turn.tab))
+    }
+
+    /// Whether the next tab of `run` only has to be picked, if there is one.
+    fn is_between_turns(&self, run: &SaveAll) -> bool {
+        run.now.as_ref().is_none_or(|turn| self.turn_is_over(turn))
+    }
+
     /// The server that `run` waits for, which can take for ever.
     fn awaited_by(&self, run: &SaveAll) -> Option<Arc<Server>> {
-        let Some(turn) = run.now.as_ref().filter(|turn| !turn.is_over()) else {
+        let Some(turn) = run.now.as_ref().filter(|turn| !self.turn_is_over(turn)) else {
             // The next tab will wait for it.
             let next = self.unsaved_of(run).next()?;
             let is_away = |server: &Arc<Server>| self.is_away(server);
@@ -629,7 +628,7 @@ impl Coordinator {
     /// Whether some Save All has something to do now.
     pub(super) fn is_saving_all(&self) -> bool {
         let mut runs = self.save_all.iter();
-        runs.any(|run| run.is_between_turns() || self.awaited_by(run).is_none())
+        runs.any(|run| self.is_between_turns(run) || self.awaited_by(run).is_none())
     }
 
     /// Go on with every Save All. Returns whether anything changed.

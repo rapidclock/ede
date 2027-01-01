@@ -517,15 +517,10 @@ fn a_session_goes_with_its_kept_edits() {
         if is_back {
             window.connect();
         }
-        window.inbox.try_iter().count();
-        let survey = CloseCommand::Survey(session);
-        window.act(Action::CloseSession(survey));
-        let counts = window.inbox.try_iter().find_map(|event| match event {
-            Event::CloseSurvey(summary) => Some((summary.kept, summary.files)),
-            _ => None,
-        });
+        let survey = window.survey(session);
         // Its unsaved changes are what the user is asked about then.
-        assert_eq!(counts, Some(if is_back { (0, 1) } else { (1, 0) }));
+        let expected = if is_back { (0, 1) } else { (1, 0) };
+        assert_eq!((survey.kept, survey.files), expected);
         if !is_back {
             window.close();
             continue;
@@ -610,28 +605,6 @@ fn kept_text_can_be_copied_without_the_server() {
     window.close();
 }
 
-impl Window {
-    /// Begin to close this session: which plan, how many tabs have kept edits, and
-    /// how many have unsaved changes.
-    #[track_caller]
-    fn survey(&mut self, session: Id) -> (u64, usize, usize) {
-        self.inbox.try_iter().count();
-        self.act(Action::CloseSession(CloseCommand::Survey(session)));
-        let mut answer = None;
-        self.until("no answer", |window| {
-            let mut events = window.inbox.try_iter();
-            answer = answer.or_else(|| {
-                events.find_map(|event| match event {
-                    Event::CloseSurvey(it) => Some((it.plan, it.kept, it.files)),
-                    _ => None,
-                })
-            });
-            answer.is_some()
-        });
-        answer.unwrap()
-    }
-}
-
 /// Close Session can not save the scratches of a session one by one before somebody has
 /// connected it. It says so, and does not wait for ever.
 #[test]
@@ -653,7 +626,7 @@ fn scratches_of_a_session_that_is_not_connected_are_not_saved_one_by_one() {
     let mut window = setup.next_window();
     let choice = |plan| CloseCommand::Choose(plan, CloseChoice::SaveIndividually);
     let ask = |window: &mut Window| {
-        let (plan, ..) = window.survey(session);
+        let plan = window.survey(session).plan;
         window.act(Action::CloseSession(choice(plan)));
         let mut answer = None;
         window.until("no answer", |window| {
@@ -690,14 +663,14 @@ fn a_session_says_which_edits_go_with_it() {
     let mut two = setup.window();
     two.act(Action::SelectSession(session));
     two.connect();
-    let (plan, kept, files) = two.survey(session);
-    assert_eq!((kept, files), (0, 0));
+    let survey = two.survey(session);
+    assert_eq!((survey.kept, survey.files), (0, 0));
     one.lose(&setup);
     one.insert("mine ");
     assert_eq!(one.keep(), Ok(()));
     one.close();
     two.until("not heard", |window| window.has_kept());
-    let choose = CloseCommand::Choose(plan, CloseChoice::Close);
+    let choose = CloseCommand::Choose(survey.plan, CloseChoice::Close);
     two.act(Action::CloseSession(choose));
     let mut result = None;
     two.until("not refused", |window| {
@@ -716,8 +689,8 @@ fn a_session_says_which_edits_go_with_it() {
 
     // The unsaved changes here are other ones.
     two.insert("other ");
-    let (_, kept, files) = two.survey(session);
-    assert_eq!((kept, files), (1, 1));
+    let survey = two.survey(session);
+    assert_eq!((survey.kept, survey.files), (1, 1));
     two.close();
 }
 
@@ -739,8 +712,8 @@ fn a_session_says_which_edits_were_just_kept() {
     assert_eq!(one.keep(), Ok(()));
     one.close();
     assert!(!two.has_kept());
-    let (_, kept, files) = two.survey(session);
-    assert_eq!((kept, files), (1, 1));
+    let survey = two.survey(session);
+    assert_eq!((survey.kept, survey.files), (1, 1));
     two.close();
 }
 

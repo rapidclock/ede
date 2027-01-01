@@ -431,8 +431,8 @@ None of these loses text:
 - `Straße` can not be renamed to `STRASSE` on a Mac server: `already exists`.
 - An **Overwrite** that was cut off at its last step and then given up can have arrived. The
   next Save does not know that, and asks again.
-- After a save that was cut off and given up in a Quit, the Explorer refuses to rename that
-  file until the next Save, with `Wait for notes.txt to finish saving.`
+- After a save that was cut off and given up in a Quit, the Explorer refuses to rename or
+  delete that file until the next Save, with `Wait for notes.txt to finish saving.`
 
 ## Validation record
 

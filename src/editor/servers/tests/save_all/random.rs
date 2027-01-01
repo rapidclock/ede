@@ -303,7 +303,14 @@ impl Play {
             self.setup.remote.server.go();
         } else {
             // Before the server has the text, or after that.
-            let at = [Step::Swap, Step::Confirm][self.random(2)];
+            let at = [
+                Step::Swap,
+                Step::Confirm,
+                Step::Confirm,
+                Step::Arrived,
+                Step::LookAgain,
+                Step::Same,
+            ][self.random(6)];
             self.log
                 .push(format!("the connection is cut in the next save: {at:?}"));
             let save = self.random(3) + 1;
@@ -366,7 +373,11 @@ impl Play {
                 (None, _) => {}
             }
             match self.random(300) {
-                0 => return self.cancel(),
+                0 => {
+                    // What is decided already counts.
+                    self.look(after.target());
+                    return self.cancel();
+                }
                 1 if !self.is_away => {
                     self.is_away = true;
                     self.log.push("the server goes".into());
@@ -413,7 +424,7 @@ impl Play {
                 self.wants(name);
                 self.window.act(Action::SaveGuard(after, None));
             }
-            7 | 8 if quits => {
+            7 | 8 => {
                 self.log.push("answer Discard".into());
                 self.discards = true;
                 self.window.act(Action::Discard(after, None));
@@ -485,6 +496,8 @@ impl Play {
                 let after = After::CloseSession(self.window.tab(name));
                 self.ask(after, name);
                 self.window.act(Action::CancelGuard);
+                self.given_up.clear();
+                self.kept.clear();
             }
             _ => self.poll(60),
         }

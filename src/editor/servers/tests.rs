@@ -5,8 +5,8 @@ use crate::{
     editor::{
         search::{Operation, SearchRequest},
         shared::{
-            CloseChoice, CloseCommand, Confirmed, DeleteRequest, EntryKind, EntryRequest,
-            MoveRequest, PlacementRequest, Shared, identify,
+            CloseChoice, CloseCommand, CloseSummary, Confirmed, DeleteRequest, EntryKind,
+            EntryRequest, MoveRequest, PlacementRequest, Shared, identify,
         },
         tests::{contents, coordinator_with_profile},
     },
@@ -1460,23 +1460,38 @@ impl Window {
         self.local.tab.screen.groups[0].id
     }
 
+    /// What Close Session has to say about a session.
+    #[track_caller]
+    fn survey(&mut self, session: Id) -> Arc<CloseSummary> {
+        self.inbox.try_iter().for_each(drop);
+        self.act(Action::CloseSession(CloseCommand::Survey(session)));
+        let mut answer = None;
+        self.until("no answer", |window| {
+            let mut events = window.inbox.try_iter();
+            answer = answer.take().or_else(|| {
+                events.find_map(|event| match event {
+                    Event::CloseSurvey(summary) => Some(summary),
+                    _ => None,
+                })
+            });
+            answer.is_some()
+        });
+        answer.unwrap()
+    }
+
     #[track_caller]
     fn close_session(&mut self, session: Id) {
-        let close = |command| Action::CloseSession(command);
-        self.act(close(CloseCommand::Survey(session)));
-        let mut plan = None;
-        self.until("no answer", |window| {
-            let events = window.inbox.try_iter();
-            plan = plan.or(events.fold(None, |found, event| match event {
-                Event::CloseSurvey(summary) => Some(summary.plan),
-                _ => found,
-            }));
-            plan.is_some()
-        });
-        self.act(close(CloseCommand::Choose(
-            plan.unwrap(),
+        let plan = self.survey(session).plan;
+        self.act(Action::CloseSession(CloseCommand::Choose(
+            plan,
             CloseChoice::Close,
         )));
+        self.has_closed();
+    }
+
+    /// The close of a session has nothing more to ask.
+    #[track_caller]
+    fn has_closed(&mut self) {
         let mut result = None;
         self.until("not closed", |window| {
             let events = window.inbox.try_iter();
@@ -1488,7 +1503,7 @@ impl Window {
                 }));
             result.is_some()
         });
-        assert!(result.unwrap().is_ok());
+        assert_eq!(result.unwrap().err(), None);
     }
 }
 

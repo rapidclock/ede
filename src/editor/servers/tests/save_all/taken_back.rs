@@ -87,14 +87,7 @@ impl Window {
 
     /// Close the session on screen. Returns the plan and what is heard first.
     fn begin_close(&mut self) -> (u64, Heard) {
-        let session = self.session();
-        self.inbox.try_iter().for_each(drop);
-        self.act(Action::CloseSession(CloseCommand::Survey(session)));
-        let plan = self.inbox.try_iter().find_map(|event| match event {
-            Event::CloseSurvey(summary) => Some(summary.plan),
-            _ => None,
-        });
-        let plan = plan.unwrap();
+        let plan = self.survey(self.session()).plan;
         let choice = CloseCommand::Choose(plan, CloseChoice::Close);
         (plan, self.hear(Action::CloseSession(choice)))
     }
@@ -518,14 +511,7 @@ fn a_canceled_close_leaves_the_report() {
     let Some(setup) = Setup::new() else { return };
     let mut window = setup.window();
     window.wait_with(&setup, &THREE);
-    window.inbox.try_iter().for_each(drop);
-    let session = window.session();
-    window.act(Action::CloseSession(CloseCommand::Survey(session)));
-    let plan = window.inbox.try_iter().find_map(|event| match event {
-        Event::CloseSurvey(summary) => Some(summary.plan),
-        _ => None,
-    });
-    let plan = plan.unwrap();
+    let plan = window.survey(window.session()).plan;
     // Nothing polls the coordinator while the login goes on.
     setup.remote.server.come_back();
     window.until("not back", |window| {
