@@ -173,17 +173,19 @@ fn what_is_saved_after_a_save_that_was_given_up_arrives() {
     }
 }
 
-/// A change by somebody else stays one, and it stays on the server.
+/// A change by somebody else stays one, and it stays on the server. A file that was moved
+/// away and comes back is the one it was.
 #[test]
 fn a_change_after_a_save_that_was_given_up_is_seen() {
     for at in [Step::Swap, Step::Confirm] {
-        for is_removed in [false, true] {
-            let what = format!("{at:?}, removed: {is_removed}");
+        for is_away in [false, true] {
+            let what = format!("{at:?}, moved away: {is_away}");
             let Some(setup) = Setup::new() else { return };
             let (notes, mut window) = given_up(&setup, at);
             window.insert("more ");
-            if is_removed {
-                fs::remove_file(&notes).unwrap();
+            let away = setup.remote.path("away.txt");
+            if is_away {
+                fs::rename(&notes, &away).unwrap();
             } else {
                 fs::write(&notes, THEIRS).unwrap();
             }
@@ -192,9 +194,13 @@ fn a_change_after_a_save_that_was_given_up_is_seen() {
                 let is_asked = matches!(ended[..], [(SaveResult::Conflict(_), _)]);
                 assert!(is_asked, "{what}: {ended:?}");
             }
-            let there = fs::read_to_string(&notes).ok();
-            assert_eq!(there.is_none(), is_removed, "{what}");
-            assert!(there.is_none_or(|text| text == THEIRS), "{what}");
+            if is_away {
+                assert!(!notes.exists(), "{what}");
+                fs::rename(&away, &notes).unwrap();
+                window.saves(&notes, &what);
+            } else {
+                assert_eq!(fs::read_to_string(&notes).unwrap(), THEIRS, "{what}");
+            }
             assert_eq!(window.text(), NEXT, "{what}");
             window.close();
         }

@@ -2880,10 +2880,7 @@ impl Coordinator {
                     state.given_up = text.or(state.given_up);
                 }
                 // The server's file has been looked at: the text is not there.
-                _ if is_settled => {
-                    state.uncertain = None;
-                    state.given_up.take_if(|_| saving.looks);
-                }
+                _ if is_settled => state.uncertain = None,
                 _ => {}
             }
         }

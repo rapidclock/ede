@@ -394,7 +394,7 @@ GitHub follow.
 | C9 | `quit_saves_all_but_what_was_discarded`, `quit_offers_save_all_for_each_session`, `no_button_takes_the_place_of_another`, `the_same_keys_do_not_discard_the_next_file`, `the_same_keys_do_not_save_what_is_to_be_discarded` |
 | C10 | `quit_stops_when_something_is_left`, `canceling_the_quit_stops_its_save_all`, `quit_waits_for_save_all`, `quit_offers_save_all_for_each_session` |
 | C11 | `a_close_saves_all_but_what_was_discarded`, `a_session_is_not_closed_during_save_all`, `a_close_offers_save_all` |
-| C12 | `save_all_goes_on_after_a_drop`, `a_close_does_not_wait_for_save_all_without_a_server`, `quit_asks_again_when_the_server_goes_away`, `save_all_says_what_it_waits_for`, `a_close_goes_on_between_two_turns`, `a_file_that_was_left_is_asked_about` |
+| C12 | `save_all_goes_on_after_a_drop`, `a_close_does_not_wait_for_save_all_without_a_server`, `quit_asks_again_when_the_server_goes_away`, `save_all_waits_for_a_server_that_goes_away_after_a_look`, `save_all_says_what_it_waits_for`, `a_close_goes_on_between_two_turns`, `a_file_that_was_left_is_asked_about` |
 | C13 | `keep_all_keeps_the_edits_of_a_session`, `keep_all_ends_with_a_failure_or_a_connection`, `keep_all_is_for_one_session`, `keep_all_takes_the_place_of_save_all` |
 | C14 | `keep_all_keeps_the_edits_of_a_session`, `damaged_kept_edits_are_listed_until_something_is_saved`, `a_kept_file_is_left_out_of_save_all` |
 | C15 | `keep_all_takes_the_place_of_save_all`, `what_is_not_saved_can_be_shown`, `a_list_keeps_the_chosen_row_on_screen`, `a_last_question_is_whole_in_the_smallest_window` |

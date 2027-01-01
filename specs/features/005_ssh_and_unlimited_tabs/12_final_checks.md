@@ -386,6 +386,31 @@ Four sentences in these files said more than was so, and some rules had no test.
 one now, but for one: a save that cannot even begin leaves the Tab of a server's file as it
 is. For that the storage thread would have to refuse a save while everything else works.
 
+Then three tests failed on GitHub now and then. Two of them waited for the wrong thing. The
+third, `save_all_in_random_orders_with_drops`, had found a fault, which is older than
+the review: after a save that was cut off at its last step and given up, the next one took
+ede's own text on the server for a change by somebody else
+([07](07_server_files.md#from-the-final-checks)).
+
+A third look at everything found four rare faults, and a fourth one seven beside the
+correction of that save:
+
+- **A password went to the next server.** Its question had closed while the user was in
+  another window, the question of another server was open by then, and what the user typed
+  on the return was for that one. ede's own **Paste** went into the text in such a case,
+  and the second after the return could be shorter than a second
+  ([06](06_logging_in.md#from-the-final-checks)).
+- **Replace All changed a Tab twice** when another program had moved one counted file over
+  another, and a Tab of that path came after the count
+  ([04](04_no_tab_limit.md#find-and-replace-across-a-session)).
+- **After a save that was given up** the next Save could still take ede's own text for a
+  change, when the Tab had slept meanwhile or a save could not begin. Keep Edits and Save
+  As told of a failure that was none. Save All did not notice that it waited for a server,
+  so Quit did not ask again. A server that never answered held the save up for good. No
+  text was lost in these cases. The look for the text was a save of its own; now it is the
+  first part of the next Save, which ends all of them but for an **Overwrite**
+  ([below](#known-and-left)).
+
 ### Known and left
 
 None of these loses text:
@@ -404,6 +429,10 @@ None of these loses text:
   end: `unable to check hard links and ACLs on web1`. The file and the text stay as they
   are, and the next Save works.
 - `Straße` can not be renamed to `STRASSE` on a Mac server: `already exists`.
+- An **Overwrite** that was cut off at its last step and then given up can have arrived. The
+  next Save does not know that, and asks again.
+- After a save that was cut off and given up in a Quit, the Explorer refuses to rename that
+  file until the next Save, with `Wait for notes.txt to finish saving.`
 
 ## Validation record
 

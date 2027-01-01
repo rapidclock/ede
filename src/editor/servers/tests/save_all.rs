@@ -208,42 +208,36 @@ fn quit_asks_again_when_the_server_goes_away() {
 }
 
 /// A save that was given up is looked for before the next one. When the server goes away
-/// between the two, Save All waits for it as at any other time: Quit asks again.
+/// between the two, Save All waits for it as at any other time, and Quit asks again.
 #[test]
 fn save_all_waits_for_a_server_that_goes_away_after_a_look() {
     for at_quit in [false, true] {
         let Some(setup) = Setup::new() else { return };
         let mut window = setup.window();
-        let paths = setup.edited(&mut window, &["a.txt", "b.txt"]);
+        let path = setup.edited(&mut window, &["a.txt"]).remove(0);
         cut_off_at(&mut window, &setup, Step::Confirm, Action::Save(None));
-        give_up(&mut window, "b.txt", || {});
+        give_up(&mut window, "a.txt", || {});
         window.come_back(&setup);
         window.saved();
         window.insert("more ");
-        let files = window.files();
-        let (cut, has_looked) = (files.clone(), AtomicBool::new(false));
-        files.at_each_step(move |step| {
-            match step {
-                Step::Arrived => has_looked.store(true, Ordering::Relaxed),
-                Step::Same if has_looked.load(Ordering::Relaxed) => cut.cut(),
-                _ => {}
-            }
-            Ok(())
-        });
-        let after = After::QuitTab(window.tab("b.txt"));
+        // The look is over when the save compares the file.
+        window.cut_at_step(1, Step::Same);
+        let after = After::QuitTab(window.tab("a.txt"));
         if at_quit {
             window.hear(Action::Guard(After::Quit));
-            assert_eq!(window.hear(Action::Guard(after)), Heard::Question(Some(2)));
-            window.inbox.try_iter().for_each(drop);
+            let asked = window.hear(Action::Guard(after));
+            assert!(matches!(asked, Heard::Question(_)), "{asked:?}");
             window.act(Action::SaveAllGuard(after));
         } else {
+            window.inbox.try_iter().for_each(drop);
             window.act(Action::SaveAll);
         }
         window.until("not cut", |window| window.away().is_some());
         setup.remote.server.go();
-        assert_eq!(fs::read_to_string(&paths[1]).unwrap(), "mine b.txt");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "mine a.txt");
         if at_quit {
-            assert!(matches!(window.heard(), Heard::Question(_)));
+            let asked = window.heard();
+            assert!(matches!(asked, Heard::Question(_)), "{asked:?}");
             window.act(Action::CancelGuard);
         } else {
             window.until("it does not wait", |window| window.waits_for().is_some());
@@ -253,9 +247,9 @@ fn save_all_waits_for_a_server_that_goes_away_after_a_look() {
             // That question has ended Save All, and not the save that waits.
             window.saved();
         } else {
-            assert_eq!(window.report().saved, 2);
+            assert_eq!(window.report().saved, 1);
         }
-        assert_eq!(fs::read_to_string(&paths[1]).unwrap(), "mine more b.txt");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "mine more a.txt");
         window.close();
     }
 }
