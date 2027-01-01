@@ -4,16 +4,18 @@ use super::*;
 
 /// Why a newly prepared named document should replace an existing view.
 #[derive(Clone)]
-pub(super) enum Reopen {
+pub(in crate::editor) enum Reopen {
     Comparison,
     ResolvedConflict(NamedConflict, Arc<Path>),
 }
 
 impl Coordinator {
-    fn conflict_path(&self, conflict: NamedConflict) -> Result<PathBuf, Error> {
+    pub(super) fn conflict_path(&self, conflict: NamedConflict) -> Result<PathBuf, Error> {
         let state = self.state(conflict.tab).ok_or(Error::StaleRevision)?;
         if state.screen.document != Some(conflict.document)
-            || !state.screen.modified
+            // Without its kept edits such a tab still has to ask.
+            || !(state.screen.modified
+                || state.info.as_ref().is_some_and(|info| info.changed_meanwhile))
             || state.info.as_ref().map(|info| info.revision) != Some(conflict.revision)
         {
             return Err(Error::StaleRevision);
@@ -30,8 +32,7 @@ impl Coordinator {
         let path = self.conflict_path(conflict)?;
         let scope = self
             .tabs
-            .iter()
-            .find(|tab| tab.id == conflict.tab)
+            .with_id(conflict.tab)
             .ok_or(Error::StaleRevision)?
             .scope;
         // Reuse a comparison only for the same file in the same session: Save
@@ -43,7 +44,7 @@ impl Coordinator {
             .filter(|tab| {
                 tab.scope != scope
                     || self
-                        .state(tab.id)
+                        .state_of(tab)
                         .and_then(|state| state.screen.path.as_deref())
                         != Some(path.as_path())
             })
@@ -69,12 +70,15 @@ impl Coordinator {
             let tab = self.tabs.last_mut().expect("new comparison tab");
             tab.comparison_of = Some(conflict.tab);
             tab.label = format!("Saved version — {}", path_label(&path)).into();
-            let state = tab.state.as_mut().expect("new comparison tab state");
+            let state = tab.state.as_deref_mut().expect("new comparison tab state");
             state.capability = crate::search::Capability::ReadOnly;
             state.input.read_only.store(true, Ordering::Release);
             id
         };
         self.search.cancel(true);
+        if let Some(server) = self.file_server(id) {
+            self.log_in(&server)?;
+        }
         self.switch_tab(id)
     }
 
@@ -108,15 +112,27 @@ impl Coordinator {
         {
             state.reopen = Some(Reopen::ResolvedConflict(conflict, Arc::from(path)));
         }
-        let scope = self
-            .tabs
-            .iter()
-            .find(|tab| tab.id == conflict.tab)
-            .and_then(|tab| tab.scope);
-        if let Err(error) = self.add_named_in_scope(path, false, scope) {
+        let tab = self.tabs.with_id(conflict.tab);
+        let (scope, server) = tab.map_or((None, None), |tab| (tab.scope, tab.server.clone()));
+        if let Err(error) = self.add_named_in_scope(path, false, scope, server) {
             message.push_str(&format!(". Could not open copy: {error}"));
         }
         message
+    }
+
+    /// The saved text of tab `id` did not come.
+    pub(in crate::editor) fn reopen_failed(&mut self, id: TabId, reopen: &Reopen, error: &Error) {
+        if let Some(state) = self.state_mut(id) {
+            state.screen.loading = false;
+        }
+        let message = match reopen {
+            Reopen::Comparison => format!("Could not refresh saved version: {error}"),
+            Reopen::ResolvedConflict(_, path) => format!(
+                "Saved copy to {}. Could not reload original: {error}",
+                crate::text::safe(&path.to_string_lossy())
+            ),
+        };
+        self.event(Event::OpenFailed(message));
     }
 
     pub(super) fn finish_reopen(
@@ -144,16 +160,7 @@ impl Coordinator {
             Ok(info) => info,
             Err(error) => {
                 self.service.close(document);
-                let message = match reopen {
-                    Reopen::Comparison => format!("Could not refresh saved version: {error}"),
-                    Reopen::ResolvedConflict(_, path) => {
-                        format!(
-                            "Saved copy to {}. Could not reload original: {error}",
-                            crate::text::safe(&path.to_string_lossy())
-                        )
-                    }
-                };
-                self.event(Event::OpenFailed(message));
+                self.reopen_failed(id, &reopen, &error);
                 return Ok(());
             }
         };
@@ -167,7 +174,7 @@ impl Coordinator {
             self.service.close(document);
             if let Some(state) = self.state_mut(id) {
                 state.screen.message = format!(
-                    "Saved copy to {}. Later local work is still in this tab.",
+                    "Saved copy to {}. Later local work is still in this Tab.",
                     crate::text::safe(&path.to_string_lossy())
                 );
             }
@@ -193,11 +200,16 @@ impl Coordinator {
         state.attention = false;
         state.watch = Watch::default();
         state.apply_info(info);
+        let is_resolved = matches!(reopen, Reopen::ResolvedConflict(..));
         state.screen.message = match reopen {
             Reopen::Comparison => "Saved version (read-only)",
             Reopen::ResolvedConflict(..) => "Copy saved; original reloaded",
         }
         .into();
+        if is_resolved {
+            // The edits are in the copy, and no longer in this tab.
+            self.note_saved(id);
+        }
         self.search.invalidate_documents();
         if self.tab.screen.tab == Some(id) {
             self.cache = Checkpoints::default();
@@ -297,7 +309,7 @@ mod tests {
         assert_eq!(
             local.tab.screen.message,
             format!(
-                "Saved copy to {}. Later local work is still in this tab.",
+                "Saved copy to {}. Later local work is still in this Tab.",
                 copy.display()
             )
         );
@@ -363,7 +375,7 @@ mod tests {
         let message = &local.tab.screen.message;
         assert!(
             *message == saved
-                || *message == format!("{saved}. Later local work is still in this tab."),
+                || *message == format!("{saved}. Later local work is still in this Tab."),
             "{message}"
         );
         assert_eq!(fs::read(&copy).unwrap(), b"local base");

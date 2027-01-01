@@ -2,8 +2,15 @@
 
 mod decoder;
 mod follow;
+mod server;
 
-use crate::document::{Cancellation, Capture, CaptureAdoption, CaptureFactory, Error, Snapshot};
+use crate::{
+    document::{Cancellation, Capture, CaptureAdoption, CaptureFactory, Error, Snapshot},
+    ssh::{
+        address::Address,
+        connections::{Connections, Hold},
+    },
+};
 use decoder::{BLOCK, Decoder, PREFIX, within};
 use nix::{
     errno::Errno,
@@ -29,6 +36,8 @@ use std::{
 pub(crate) enum Source {
     Stdin(File),
     Follow(PathBuf),
+    /// A file on a server that is followed.
+    FollowOnServer(Hold, PathBuf),
     /// A one-shot HTTP(S) download; the policy was checked when the open started
     /// and is checked again for every redirect hop.
     Remote(Box<crate::remote::Request>),
@@ -43,21 +52,45 @@ pub(crate) enum Source {
     Cached(PathBuf),
 }
 
+/// `ssh://` arguments: files of one server, in the order in which they came, or
+/// one folder.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct OnServer {
+    pub address: Address,
+    /// An address without a path has [`HOME`] here.
+    pub paths: Vec<PathBuf>,
+    /// Why a path can not be a folder, which only the server knows about.
+    pub no_folder: Option<&'static str>,
+    /// Whether the only path is a file to follow.
+    pub follows: bool,
+}
+
+/// The folder that a login starts in, as a path that a server takes. The path
+/// of an address is never this one, as it starts at the top.
+pub(crate) const HOME: &str = ".";
+
 #[derive(Default)]
 pub(crate) struct Startup {
     pub paths: Vec<PathBuf>,
     /// `http(s)://` arguments; the App opens them once settings have loaded.
     pub urls: Vec<String>,
+    /// It excludes paths, as one session holds the files of one computer.
+    pub on_server: Option<OnServer>,
     pub source: Option<Source>,
     /// `ede DIR`: open this folder as a new folder session. It excludes paths,
     /// URLs and a source, which the command line rejects alongside it.
     pub folder: Option<PathBuf>,
+    /// The connections to servers that the window shares. Without them it can
+    /// not use servers.
+    pub connections: Option<Connections>,
 }
 
 /// An observation that can supersede earlier progress without losing terminal status.
 pub(crate) enum Phase {
     Reading(Option<String>),
     Waiting(Option<String>),
+    /// The server of a followed file is not connected. The text says so.
+    Away(String),
     Finishing,
     /// A remote body ended normally; the tab stays read-only and keeps its text.
     Downloaded,
@@ -114,12 +147,12 @@ impl Drop for Slot {
 
 /// The capture threads of one editor that are still running.
 ///
-/// A capture thread owns working files (a `TMPDIR` directory per capture)
-/// and hands them to the storage reclaimer only as it ends, which can be
-/// shortly after its [`Reader`] is dropped. If the storage shuts down, or the
-/// process exits, first, the files are left behind. The editor therefore
-/// waits, with a bound, for its capture threads after it cancels its sources
-/// and before it shuts its storage down.
+/// A capture thread owns working files (a directory per capture in the
+/// Instance's `work` folder) and hands them to the storage reclaimer only as
+/// it ends, which can be shortly after its [`Reader`] is dropped. If the
+/// storage shuts down, or the process exits, first, the files are left behind.
+/// The editor therefore waits, with a bound, for its capture threads after it
+/// cancels its sources and before it shuts its storage down.
 #[derive(Default)]
 pub(crate) struct Threads {
     live: Mutex<usize>,
@@ -361,7 +394,45 @@ fn ready_read(file: &mut File, buffer: &mut [u8], cancel: &Cancellation) -> io::
 enum Input {
     Pipe(Pipe),
     Follower(Box<follow::Follower>),
+    ServerFollower(Box<server::Follower>),
     Remote(crate::remote::Body),
+}
+
+impl Input {
+    /// The followed file, which no export may write over.
+    fn followed(&self) -> Option<PathBuf> {
+        match self {
+            Self::Follower(follower) => Some(follower.resolved().to_owned()),
+            Self::ServerFollower(follower) => follower.resolved().map(PathBuf::from),
+            Self::Pipe(_) | Self::Remote(_) => None,
+        }
+    }
+}
+
+/// What a follower said of itself last.
+#[derive(Eq, PartialEq)]
+enum Told {
+    Reading(Option<String>),
+    Waiting(Option<String>),
+    Away(String),
+}
+
+impl Told {
+    /// Tell it when it is news. The followed file can have been opened since.
+    fn tell(self, told: &mut Self, source: &Input, latest: &Mutex<Update>) {
+        if self != *told {
+            let phase = match &self {
+                Self::Reading(warning) => Phase::Reading(warning.clone()),
+                Self::Waiting(warning) => Phase::Waiting(warning.clone()),
+                Self::Away(text) => Phase::Away(text.clone()),
+            };
+            update(latest, |out| {
+                out.phase = Some(phase);
+                out.protected_path = source.followed().or(out.protected_path.take());
+            });
+            *told = self;
+        }
+    }
 }
 
 fn capture(
@@ -377,6 +448,9 @@ fn capture(
         Source::Cached(path) => Input::Remote(Box::new(File::open(path)?)),
         Source::Stdin(stdin) => Input::Pipe(Pipe::start(stdin, cancel)?),
         Source::Follow(path) => Input::Follower(Box::new(follow::Follower::open(path)?)),
+        Source::FollowOnServer(hold, path) => {
+            Input::ServerFollower(Box::new(server::Follower::open(hold, path, cancel)?))
+        }
         Source::Remote(request) | Source::Check(request) => {
             let response = crate::remote::open(&request, &|| cancel.is_cancelled())
                 .map_err(|reason| Error::Io(io::Error::other(reason)))?;
@@ -401,9 +475,7 @@ fn capture(
     if !whole {
         update(latest, |out| {
             out.phase = Some(Phase::Reading(None));
-            if let Input::Follower(follower) = &source {
-                out.protected_path = Some(follower.resolved().to_owned());
-            }
+            out.protected_path = source.followed();
         });
         let initial = data.snapshot()?;
         update(latest, |out| out.snapshot = Some(initial));
@@ -414,8 +486,7 @@ fn capture(
     let mut generations = 1;
     let mut seam = false;
     let mut last = None;
-    let mut reading = true;
-    let mut warning = None;
+    let mut told = Told::Reading(None);
     let result = (|| {
         loop {
             cancel.check()?;
@@ -434,27 +505,29 @@ fn capture(
                     remote_read(body, &mut block[PREFIX..PREFIX + capacity])?,
                     None,
                 ),
-                Input::Follower(follower) => {
-                    match follower.read(&mut block[PREFIX..PREFIX + capacity])? {
-                        follow::Read::Idle(next) => {
-                            if reading || warning != next {
-                                warning = next.clone();
-                                update(latest, |out| out.phase = Some(Phase::Waiting(next)));
-                            }
-                            reading = false;
-                            thread::sleep(Duration::from_millis(20));
-                            continue;
+                Input::Follower(_) | Input::ServerFollower(_) => {
+                    let block = &mut block[PREFIX..PREFIX + capacity];
+                    let read = match &mut source {
+                        Input::Follower(follower) => follower.read(block)?,
+                        Input::ServerFollower(follower) => follower.read(block, cancel)?,
+                        Input::Pipe(_) | Input::Remote(_) => unreachable!("not a follower"),
+                    };
+                    let (now, taken) = match read {
+                        follow::Read::Seam(reason) => (None, (0, Some(reason))),
+                        follow::Read::Bytes(count, warning) => {
+                            (Some(Told::Reading(warning)), (count, None))
                         }
-                        follow::Read::Seam(reason) => (0, Some(reason)),
-                        follow::Read::Bytes(count, next) => {
-                            if !reading || warning != next {
-                                warning = next.clone();
-                                update(latest, |out| out.phase = Some(Phase::Reading(next)));
-                            }
-                            reading = true;
-                            (count, None)
-                        }
+                        follow::Read::Idle(warning) => (Some(Told::Waiting(warning)), (0, None)),
+                        follow::Read::Away(text) => (Some(Told::Away(text)), (0, None)),
+                    };
+                    if let Some(now) = now {
+                        now.tell(&mut told, &source, latest);
                     }
+                    if taken == (0, None) {
+                        thread::sleep(Duration::from_millis(20));
+                        continue;
+                    }
+                    taken
                 }
             };
             let eof = count == 0;
@@ -528,9 +601,7 @@ fn capture(
                 decoder = Decoder::default();
                 update(latest, |out| {
                     out.boundary = Some((generations, reason));
-                    if let Input::Follower(follower) = &source {
-                        out.protected_path = Some(follower.resolved().to_owned());
-                    }
+                    out.protected_path = source.followed();
                 });
             } else if eof {
                 return Ok(());
@@ -626,7 +697,7 @@ fn update(latest: &Mutex<Update>, change: impl FnOnce(&mut Update)) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::document::{OpenOptions, StorageService};
+    use crate::document::{Earlier, OpenOptions, StorageService};
     use std::io::Write;
     use std::time::Instant;
 
@@ -660,13 +731,25 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let destination = directory.path().join("retained.txt");
         let cancel = Cancellation::default();
-        let report = snapshot.export_retained(destination.clone(), [None, None], &cancel);
+        let report = snapshot.export_retained(
+            destination.clone(),
+            [None, None],
+            Ok(None),
+            Earlier::Nothing,
+            &cancel,
+        );
         assert_eq!(report.outcome, SaveOutcome::Saved);
         assert_eq!(
             std::fs::read(&destination).unwrap(),
             b"\xef\xbb\xbflead\r\n"
         );
-        let report = snapshot.export_retained(destination.clone(), [None, None], &cancel);
+        let report = snapshot.export_retained(
+            destination.clone(),
+            [None, None],
+            Ok(None),
+            Earlier::Nothing,
+            &cancel,
+        );
         assert_eq!(report.outcome, SaveOutcome::NotCommitted);
         assert_eq!(std::fs::read(destination).unwrap(), b"\xef\xbb\xbflead\r\n");
     }

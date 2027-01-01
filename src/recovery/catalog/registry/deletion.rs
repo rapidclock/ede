@@ -7,40 +7,49 @@
 //! is being saved, or has reserved a Save As path under the target (the
 //! delete must wait).
 
-use super::{Reader, Record, Registry, lock_file};
-use crate::{document::Cancellation, editor::shared::DeleteTarget, recovery::catalog::TabKind};
+use super::Registry;
+use crate::{editor::shared::DeleteTarget, recovery::catalog::TabKind};
 use std::{collections::HashMap, io, path::PathBuf};
 
 /// Other windows' work at or under a delete target.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct DeleteSurvey {
-    /// Paths of tabs with unsaved edits in another window.
+    /// Paths of tabs with unsaved edits in another window, or with kept edits.
     pub(crate) dirty: Vec<PathBuf>,
     /// A path another window is saving to, if any.
     pub(crate) saving: Option<PathBuf>,
 }
 
 impl Registry {
-    /// Survey other live windows' claims on tabs at or under `target`.
+    /// Survey other live windows' claims on tabs at or under `target`, and the kept
+    /// edits to files there.
     pub(crate) fn delete_survey(&self, target: &DeleteTarget) -> io::Result<DeleteSurvey> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let path = self.path();
-        self.verify(&path)?;
+        let catalog = self.catalog.verify()?;
         let mut rows = HashMap::new();
-        for row in Reader::open(&path)? {
-            let Record::Tab(tab) = row? else {
-                continue;
-            };
-            if let TabKind::Named { path: file, .. } = &tab.kind
+        let records = catalog.records();
+        // A path of a server is not one of this computer.
+        let is_there =
+            |session| super::retarget::is_same_computer(records.server(session), target.server());
+        let mut survey = DeleteSurvey::default();
+        for tab in records.tabs() {
+            if let TabKind::Named {
+                path: file, kept, ..
+            } = &tab.kind
+                && is_there(tab.session)
                 && target.contains(file)
             {
                 rows.insert(tab.id, file.clone());
+                if kept.is_some() {
+                    survey.dirty.push(file.clone());
+                }
             }
         }
-        let mut survey = DeleteSurvey::default();
         self.scan_peers(
             |_| Ok(()),
             |_, claim| {
+                if !is_there(claim.at.session) {
+                    return Ok(());
+                }
                 if let Some(file) = rows.get(&claim.at.id) {
                     if claim.transition.is_some() {
                         survey.saving.get_or_insert_with(|| file.clone());

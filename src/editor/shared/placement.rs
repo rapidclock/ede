@@ -15,7 +15,6 @@ use crate::{
         registry::{PlaceBatch, PlaceTab, PlaceTo, PlacementError, Section},
     },
 };
-use std::collections::{HashMap, HashSet};
 
 /// How long after a change the collapsed groups are saved.
 const SAVE_DELAY: Duration = Duration::from_secs(1);
@@ -325,7 +324,7 @@ impl Coordinator {
         let mut batch = Vec::with_capacity(tabs.len());
         for &(tab, from) in tabs {
             let row = self.placed_row(session, tab)?;
-            let entry = self.tabs.iter().find(|entry| entry.id == tab);
+            let entry = self.tabs.with_id(tab);
             batch.push(PlaceTab {
                 at: TabAuthority::from(row),
                 from,
@@ -361,8 +360,8 @@ impl Coordinator {
     fn placed_row(&self, session: Id, tab: TabId) -> io::Result<&CatalogTab> {
         let entry = self
             .tabs
-            .iter()
-            .find(|entry| entry.id == tab && entry.scope == Some(session))
+            .with_id(tab)
+            .filter(|entry| entry.scope == Some(session))
             .ok_or(PlacementError::Changed)?;
         // A saved-version comparison is private to this window, and a new
         // tab's row may not be committed yet.
@@ -385,8 +384,9 @@ impl Coordinator {
         let (mut published, view) = shared.profile.call(move |registry| {
             let request = Id::fresh()?;
             let (_, unconfirmed) = transact_made(registry, request, change)?;
-            // The change is made; if it cannot be read back now, the next
-            // observation shows it. Reading it confirms it on disk, too.
+            // The change is made, or only the disk's confirmation is open. If
+            // it cannot be read back now, the next observation shows what came
+            // of it. Reading it confirms it on disk, too.
             let view = registry.snapshot(Some(session), None).ok().flatten();
             let published = Published {
                 groups: Vec::new(),
@@ -407,13 +407,9 @@ impl Coordinator {
     /// without waiting for the next observation.
     fn follow_placement(&mut self, session: Id, view: &CatalogView) {
         let standing = self.standing(session, &[]);
-        for row in &view.tabs {
-            if let Some(attached) = self
-                .tabs
-                .iter_mut()
-                .filter_map(|tab| tab.shared.as_mut())
-                .find(|attached| attached.row.id == row.id)
-            {
+        let rows: HashMap<Id, &CatalogTab> = view.tabs.iter().map(|row| (row.id, row)).collect();
+        for attached in self.tabs.iter_mut().filter_map(|tab| tab.shared.as_mut()) {
+            if let Some(row) = rows.get(&attached.row.id) {
                 attached.adopt_placement(row);
             }
         }
@@ -425,12 +421,12 @@ impl Coordinator {
     /// the tab in its place. Another window may have pinned or grouped it since
     /// the last observation, and sections stay in one piece on the screen.
     pub(super) fn adopt_own_row(&mut self, tab: TabId, adopt: impl FnOnce(&mut AttachedTab)) {
-        let Some(entry) = self.tabs.iter().find(|entry| entry.id == tab) else {
+        let Some(entry) = self.tabs.with_id(tab) else {
             return;
         };
         let session = entry.scope;
         let standing = session.map(|session| self.standing(session, &[]));
-        let entry = self.tabs.iter_mut().find(|entry| entry.id == tab);
+        let entry = self.tabs.with_id_mut(tab);
         let Some(attached) = entry.and_then(|entry| entry.shared.as_mut()) else {
             return;
         };
@@ -438,6 +434,11 @@ impl Coordinator {
         if let Some((session, standing)) = session.zip(standing) {
             self.arrange(session, &standing);
         }
+    }
+
+    /// The same for a row whose tab stays as it is.
+    pub(in crate::editor) fn adopt_row(&mut self, tab: TabId, row: CatalogTab) {
+        self.adopt_own_row(tab, |attached| attached.row = row);
     }
 
     /// Guard the close of a tab that is closed because it sits in `section`.
@@ -455,8 +456,7 @@ impl Coordinator {
         // A comparison has no row, so no other window can place it.
         let row = self
             .tabs
-            .iter()
-            .find(|entry| entry.id == tab)
+            .with_id(tab)
             .and_then(|entry| entry.shared.as_ref())
             .map(|attached| attached.row.id);
         if let Some(row) = row
@@ -492,7 +492,7 @@ impl Coordinator {
 
     /// Where the catalog has the tab, or `None` for a tab without a row.
     pub(super) fn row_placement(&self, id: TabId) -> Option<Placement> {
-        let entry = self.tabs.iter().find(|tab| tab.id == id)?;
+        let entry = self.tabs.with_id(id)?;
         Some(entry.shared.as_ref()?.row.placement)
     }
 
@@ -505,6 +505,7 @@ impl Coordinator {
     /// Where the session's tabs stand, before their rows change. `staged` tabs
     /// were only just admitted, so they do not stand anywhere yet.
     pub(super) fn standing(&self, session: Id, staged: &[TabId]) -> Standing {
+        let staged: HashSet<_> = staged.iter().collect();
         self.tabs
             .iter()
             .filter(|tab| tab.scope == Some(session) && !staged.contains(&tab.id))
@@ -532,19 +533,20 @@ impl Coordinator {
             .and_then(|shared| shared.groups.get(&session))
             .map_or(&[][..], |groups| &groups.groups);
         let sequence = display_sequence(before, &now, &DisplayOrder::new(groups));
-        for (n, id) in sequence.iter().enumerate() {
-            let from = positions[n..]
-                .iter()
-                .copied()
-                .find(|index| self.tabs[*index].id == *id)
-                .expect("the sequence holds the session's tabs");
-            self.tabs.swap(positions[n], from);
+        let ids = now.iter().map(|(id, _)| *id);
+        let mut places: HashMap<TabId, usize> = ids.zip(positions.iter().copied()).collect();
+        for (&to, id) in positions.iter().zip(&sequence) {
+            let from = places[id];
+            if from != to {
+                places.insert(self.tabs[to].id, from);
+                self.tabs.swap(to, from);
+            }
         }
         // A search across tabs reports them in the order they had.
-        let old = before.iter().map(|(id, _)| id);
-        let kept = old.filter(|id| sequence.contains(id));
-        let known = |id: &&TabId| before.iter().any(|(old, _)| old == *id);
-        if !kept.eq(sequence.iter().filter(known)) {
+        let old: HashSet<_> = before.iter().map(|(id, _)| id).collect();
+        let kept = before.iter().map(|(id, _)| id);
+        let kept = kept.filter(|id| places.contains_key(id));
+        if !kept.eq(sequence.iter().filter(|id| old.contains(id))) {
             self.search.invalidate_documents();
         }
     }
@@ -570,17 +572,22 @@ impl Coordinator {
     /// The viewed session's groups in display order. One that has no tab here
     /// is about to be deleted or filled, and is left out.
     pub(in crate::editor) fn summarize_groups(&self) -> Vec<GroupSummary> {
+        let groups = self.viewed_groups();
+        if groups.is_empty() {
+            return Vec::new();
+        }
         let scope = self.session_scope();
-        self.viewed_groups()
+        let mut counts: HashMap<Id, usize> = HashMap::new();
+        for tab in self.tabs.iter().filter(|tab| tab.scope == scope) {
+            if let Some(Placement::Group(group)) = tab.shared.as_ref().map(|tab| tab.row.placement)
+            {
+                *counts.entry(group).or_default() += 1;
+            }
+        }
+        groups
             .iter()
             .filter_map(|group| {
-                let tabs = self
-                    .tabs
-                    .iter()
-                    .filter(|tab| tab.scope == scope)
-                    .filter_map(|tab| tab.shared.as_ref())
-                    .filter(|tab| tab.row.placement == Placement::Group(group.id))
-                    .count();
+                let tabs = counts.get(&group.id).copied().unwrap_or_default();
                 (tabs > 0).then(|| GroupSummary {
                     id: group.id,
                     name: group.name.as_str().into(),
@@ -725,7 +732,7 @@ fn tabs_text<'a>(names: impl Iterator<Item = &'a str>) -> String {
     let names: Vec<_> = names.collect();
     match names[..] {
         [name] => name.to_owned(),
-        _ => format!("{} tabs", names.len()),
+        _ => format!("{} tabs", crate::text::grouped(names.len() as u64)),
     }
 }
 
@@ -761,11 +768,13 @@ fn display_sequence(
     // Tabs without a row by the tab they follow. Every one of them is in
     // `before` unless it is new, and then it stays last.
     let mut followers: HashMap<Option<TabId>, Vec<TabId>> = HashMap::new();
+    let without_row = now.iter().filter(|(_, row)| row.is_none());
+    let without_row: HashSet<TabId> = without_row.map(|(id, _)| *id).collect();
     let mut anchor = None;
     for (id, _) in before {
         if staying.contains(id) {
             anchor = Some(*id);
-        } else if now.contains(&(*id, None)) {
+        } else if without_row.contains(id) {
             followers.entry(anchor).or_default().push(*id);
         }
     }
@@ -799,11 +808,13 @@ fn put_first(
     staying: &HashSet<TabId>,
     ungrouped: &[(TabId, Placement, u64)],
 ) -> usize {
+    let known = before.iter().enumerate();
+    let known = known.filter(|(_, (_, was))| was.is_some());
+    let known: HashMap<TabId, usize> = known.map(|(old, (id, _))| (*id, old)).collect();
     // Where the tab after this one stood, once there is a staying one.
     let mut next = None;
     for (index, (id, ..)) in ungrouped.iter().enumerate().rev() {
-        let known = |(old, was): &(TabId, Option<Placement>)| old == id && was.is_some();
-        match before.iter().position(known) {
+        match known.get(id).copied() {
             None if next.is_none() => {}
             Some(old) if staying.contains(id) && next.is_none_or(|next| old < next) => {
                 next = Some(old);
@@ -865,7 +876,7 @@ pub(in crate::editor::shared) mod tests {
             fs::write(&path, format!("{name}\n")).unwrap();
             local.open_and_switch(&path).unwrap();
         }
-        settle(local, loaded);
+        load_all(local);
     }
 
     pub(in crate::editor::shared) fn loaded(local: &Coordinator) -> bool {
@@ -880,6 +891,17 @@ pub(in crate::editor::shared) mod tests {
             })
     }
 
+    /// Load every tab of the session, as visiting each of them would.
+    pub(in crate::editor::shared) fn load_all(local: &mut Coordinator) {
+        let scope = local.session_scope();
+        let tabs = local.tabs.iter().filter(|tab| tab.scope == scope);
+        for id in tabs.map(|tab| tab.id).collect::<Vec<_>>() {
+            local.need(id).unwrap();
+        }
+        settle(local, loaded);
+    }
+
+    #[track_caller]
     pub(in crate::editor::shared) fn tab(local: &Coordinator, label: &str) -> TabId {
         let scope = local.session_scope();
         let mut tabs = local.tabs.iter().filter(|tab| tab.scope == scope);
@@ -1020,16 +1042,14 @@ pub(in crate::editor::shared) mod tests {
         settle(&mut local, |local| local.quit_ready);
     }
 
-    /// Fails the directory sync of the next publication after it is armed, and
-    /// `more` syncs after that one, so the publication has to be resolved by
+    /// Lets the disk refuse to confirm the next publication after it is armed,
+    /// and `more` times after that, so the publication has to be resolved by
     /// its receipt.
     #[derive(Debug, Default)]
     pub(in crate::editor) struct FailSync {
         pub(in crate::editor::shared) armed: AtomicBool,
         pub(in crate::editor::shared) more: AtomicUsize,
-        /// The syncs after the publication that succeed before any fails.
-        pub(in crate::editor::shared) passes: AtomicUsize,
-        /// The syncs that are still to fail.
+        /// How often it is still to refuse.
         pub(in crate::editor::shared) left: AtomicUsize,
     }
 
@@ -1057,13 +1077,11 @@ pub(in crate::editor::shared) mod tests {
                 self.left.store(1 + more, Ordering::Release);
             }
             let left = self.left.load(Ordering::Acquire);
-            if point == IoPoint::DirectorySync && left > 0 {
-                let passes = self.passes.load(Ordering::Acquire);
-                if passes > 0 {
-                    self.passes.store(passes - 1, Ordering::Release);
-                    return Ok(());
+            if point.confirms_catalog() && left > 0 {
+                // A block that is not confirmed leads to the other sync.
+                if point == IoPoint::DirectorySync {
+                    self.left.store(left - 1, Ordering::Release);
                 }
-                self.left.store(left - 1, Ordering::Release);
                 return Err(io::Error::other("injected directory sync failure"));
             }
             Ok(())
@@ -1131,7 +1149,7 @@ pub(in crate::editor::shared) mod tests {
         let refused = "This tab cannot be pinned or grouped.";
         assert_eq!(toggle(&mut local, private), refused, "row not committed");
         let named = tab(&local, "a");
-        let entry = local.tabs.iter_mut().find(|tab| tab.id == private);
+        let entry = local.tabs.with_id_mut(private);
         entry.unwrap().comparison_of = Some(named);
         assert_eq!(toggle(&mut local, private), refused, "a comparison");
         local.remove_tab(private).unwrap();
@@ -1145,7 +1163,7 @@ pub(in crate::editor::shared) mod tests {
         let shared = local.shared.as_mut().unwrap();
         shared.selected = None;
         assert_eq!(toggle(&mut local, named), "Pins and groups need a session.");
-        let entry = local.tabs.iter().find(|tab| tab.id == named).unwrap();
+        let entry = local.tabs.with_id(named).unwrap();
         let row = entry.shared.as_ref().unwrap().row();
         assert_eq!(row.placement, Placement::Ungrouped);
     }
@@ -1242,7 +1260,7 @@ pub(in crate::editor::shared) mod tests {
         let mut local = window(&options);
         let (events, inbox) = sync_channel(256);
         local.events = events;
-        settle(&mut local, loaded);
+        load_all(&mut local);
         assert_eq!(shown(&mut local), "a b c d");
 
         // An unsaved edit in `b`, which also conflicts with the file on disk,
@@ -1265,15 +1283,16 @@ pub(in crate::editor::shared) mod tests {
         });
         let conflict = conflict.unwrap();
         local.action(Action::OpenSavedVersion(conflict)).unwrap();
-        settle(&mut local, loaded);
+        load_all(&mut local);
         let comparison = local.tab.screen.tab.unwrap();
         assert_ne!(comparison, edited);
         local.switch_tab(edited).unwrap();
         // Shown between its neighbours, as after a reorder.
-        let from = local.tabs.iter().position(|tab| tab.id == comparison);
+        let from = local.tabs.place(comparison);
         let entry = local.tabs.remove(from.unwrap());
-        let after = local.tabs.iter().position(|tab| tab.id == edited).unwrap();
-        local.tabs.insert(after + 1, entry);
+        let after = local.tabs.place(edited).unwrap();
+        local.tabs.push(entry);
+        local.tabs[after + 1..].rotate_right(1);
         local.summarize();
         let saved_version = local.tabs[after + 1].label.to_string();
         assert_eq!(shown(&mut local), format!("a b {saved_version} c d"));
@@ -1290,7 +1309,7 @@ pub(in crate::editor::shared) mod tests {
         };
         let before = documents(&local);
         let row = |local: &Coordinator, id| {
-            let entry = local.tabs.iter().find(|tab| tab.id == id).unwrap();
+            let entry = local.tabs.with_id(id).unwrap();
             let attached = entry.shared.as_ref().unwrap();
             (attached.claim, TabAuthority::from(&attached.row))
         };
@@ -1629,8 +1648,10 @@ pub(in crate::editor::shared) mod tests {
         settle(&mut local, |local| local.viewed_groups().len() == 2);
         assert_eq!(shown(&mut local), "Text:a Docs:b c");
 
-        // Still no sync: the next change is not made, and the first one stays.
+        // What another window did is not confirmed either: no change is made
+        // on top of it, and the first one stays.
         fail.left.store(1, Ordering::Release);
+        crate::editor::shared::tests::create_elsewhere(&root, "Other");
         let request = PlacementRequest::TogglePin(tab(&local, "c"));
         assert!(local.action(Action::Placement(request)).is_err());
         assert_eq!(shown(&mut local), "Text:a Docs:b c");
@@ -1648,7 +1669,7 @@ pub(in crate::editor::shared) mod tests {
         assert_eq!(saved_flags(&local).0, [false, true]);
         quit(local);
         let mut again = window(&options);
-        settle(&mut again, loaded);
+        load_all(&mut again);
         assert_eq!(shown(&mut again), "*c Text:a Docs:b");
     }
 
@@ -2102,7 +2123,7 @@ pub(in crate::editor::shared) mod tests {
         let mut local = window(&options);
         open(&mut local, &root, "abc");
         let mut peer = window(&options);
-        settle(&mut peer, loaded);
+        load_all(&mut peer);
         let (events, inbox) = sync_channel(256);
         local.events = events;
         // `new_group` proposes color 0.
@@ -2350,14 +2371,15 @@ pub(in crate::editor::shared) mod tests {
             collapse(&mut local, docs, collapsed);
             // A private comparison of `f` beside it.
             let private = local.admit_tab(None).unwrap();
-            let mut entry = local.tabs.pop().unwrap();
+            let mut entry = local.tabs.remove(local.tabs.len() - 1);
             entry.comparison_of = Some(tab(&local, "f"));
             entry.label = "=".into();
-            entry.state.as_mut().unwrap().screen.loading = false;
+            entry.state.as_deref_mut().unwrap().screen.loading = false;
             assert_eq!(entry.id, private);
             let f = tab(&local, "f");
-            let at = local.tabs.iter().position(|tab| tab.id == f).unwrap();
-            local.tabs.insert(at + 1, entry);
+            let at = local.tabs.place(f).unwrap();
+            local.tabs.push(entry);
+            local.tabs[at + 1..].rotate_right(1);
             let all = "*a Docs:b Docs:c Docs:d Text:e f = g h";
             assert_eq!(shown(&mut local), all);
 
@@ -2418,6 +2440,9 @@ pub(in crate::editor::shared) mod tests {
         owner.action(Action::Insert("mine ".into())).unwrap();
         let mut peer = window(&options);
         let theirs = "Stdin (another window)";
+        for id in peer.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>() {
+            peer.need(id).unwrap();
+        }
         settle(&mut peer, |peer| {
             peer.tabs.iter().all(|entry| {
                 &*entry.label == theirs || peer.state(entry.id).unwrap().info.is_some()
@@ -2552,7 +2577,7 @@ pub(in crate::editor::shared) mod tests {
         new_group(&mut local, "f", "Text");
         let all = "Docs:a Docs:b Docs:c Docs:d Docs:e Text:f g";
         let mut peer = window(&options);
-        settle(&mut peer, loaded);
+        load_all(&mut peer);
         assert_eq!(shown(&mut peer), all);
         let mut window = Window::new(local, "a");
         let target = window.local.tab.screen.tab;
@@ -2603,7 +2628,7 @@ pub(in crate::editor::shared) mod tests {
             let mut local = window(&options);
             open(&mut local, &root, names);
             let mut peer = window(&options);
-            settle(&mut peer, loaded);
+            load_all(&mut peer);
             let mut window = Window::new(local, "a");
             let b = tab(&window.local, "b");
             window.command(Command::CloseTabsToRight, |local, action| {
@@ -2629,7 +2654,7 @@ pub(in crate::editor::shared) mod tests {
         let mut local = window(&options);
         open(&mut local, &root, "abc");
         let mut peer = window(&options);
-        settle(&mut peer, loaded);
+        load_all(&mut peer);
         local.switch_tab(tab(&local, "b")).unwrap();
         local.action(Action::Insert("mine ".into())).unwrap();
         let mut window = Window::new(local, "a");
@@ -2668,7 +2693,7 @@ pub(in crate::editor::shared) mod tests {
         let scratch = local.tab.screen.tab.unwrap();
         let guard = |local: &Coordinator| {
             let guard = local.shared.as_ref().unwrap().close_guard.unwrap();
-            let row = local.tabs.iter().find(|entry| entry.id == guard.tab);
+            let row = local.tabs.with_id(guard.tab);
             let row = row.unwrap().shared.as_ref().unwrap();
             assert!(guard.authority == row.authority());
             (guard.tab, guard.section, row.authority())
@@ -2704,7 +2729,7 @@ pub(in crate::editor::shared) mod tests {
             pin(&mut local, "a");
             let docs = new_group(&mut local, "bc", "Docs");
             let mut peer = window(&options);
-            settle(&mut peer, loaded);
+            load_all(&mut peer);
             let mut window = Window::new(local, "d");
             window.press(heading, button, |_, action| {
                 assert!(matches!(action, Action::Placement(_)));
@@ -2730,7 +2755,7 @@ pub(in crate::editor::shared) mod tests {
             open(&mut local, &root, "abcd");
             let docs = new_group(&mut local, "ab", "Docs");
             let mut peer = window(&options);
-            settle(&mut peer, loaded);
+            load_all(&mut peer);
             let mut window = Window::new(local, "c");
             let mut first = true;
             window.press("Docs", Button::CloseGroup, |_, action| {
@@ -2896,7 +2921,7 @@ pub(in crate::editor::shared) mod tests {
         open(&mut local, &root, "abc");
         let docs = new_group(&mut local, "a", "Docs");
         let mut peer = window(&options);
-        settle(&mut peer, loaded);
+        load_all(&mut peer);
         let session = local.session_scope().unwrap();
         let peer_renames = |peer: &mut Coordinator, from: &str, to: &str| {
             let request = PlacementRequest::RenameGroup {
@@ -3279,7 +3304,7 @@ pub(in crate::editor::shared) mod tests {
             let mut local = window(&options);
             open(&mut local, &root, "abc");
             let mut peer = window(&options);
-            settle(&mut peer, loaded);
+            load_all(&mut peer);
             let mut window = Window::new(local, "a");
             open_for(&mut window.app, "b", in_pane);
             pin(&mut peer, "c");

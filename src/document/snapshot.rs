@@ -12,7 +12,9 @@ use std::sync::{
 
 /// One immutable snapshot lease. Dropping it releases its bounded lease slot.
 pub struct Snapshot {
-    pub(super) store: Arc<Mutex<Store>>,
+    /// The generation that this pins. A text that was opened from closed files
+    /// (see [`ClosedText`](super::ClosedText)) pins none.
+    pub(super) store: Option<Arc<Mutex<Store>>>,
     pub(super) state: Box<State>,
     pub(super) reader: Box<Reader>,
     pub(super) document: DocumentId,
@@ -21,6 +23,21 @@ pub struct Snapshot {
     pub(super) blocking_leases: Option<Arc<AtomicUsize>>,
 }
 impl Snapshot {
+    /// Whether this is of the generation that `store` holds.
+    pub(super) fn is_of(&self, store: &Arc<Mutex<Store>>) -> bool {
+        self.store
+            .as_ref()
+            .is_some_and(|own| Arc::ptr_eq(own, store))
+    }
+    /// Stop counting among the readers of the document, which has gone on to
+    /// another generation.
+    pub(super) fn detach(&mut self) {
+        self.leases.fetch_sub(1, Ordering::AcqRel);
+        self.leases = Arc::new(AtomicUsize::new(1));
+        if let Some(blocking) = self.blocking_leases.take() {
+            blocking.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
     /// Pin the same published extent without consulting its possibly busy source owner.
     pub(crate) fn duplicate_live(&self) -> Result<Self, Error> {
         let reader = Box::new(Reader {

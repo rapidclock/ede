@@ -793,6 +793,12 @@ pub(crate) fn open_file_save_lock(profile: &Path) -> io::Result<File> {
     private_open(&profile.join("file-save.lock"), true)
 }
 
+/// The same for saves on servers. Their steps wait for the network, which must
+/// hold up nothing on this computer.
+pub(crate) fn open_server_save_lock(profile: &Path) -> io::Result<File> {
+    private_open(&profile.join("server-save.lock"), true)
+}
+
 /// File-descriptor-scoped exclusive lock. The lock inode remains on disk.
 pub(crate) struct Lock<'a>(&'a File);
 
@@ -815,6 +821,29 @@ pub(crate) fn try_lock_file(file: &File) -> io::Result<Option<Lock<'_>>> {
 impl Drop for Lock<'_> {
     fn drop(&mut self) {
         unlock(self.0);
+    }
+}
+
+/// The lock for the last steps of saves on servers, for work that goes on over
+/// many calls. Without a profile there is nobody to keep out.
+pub(crate) struct ServerSaves(Option<File>);
+
+impl ServerSaves {
+    /// Take the lock of this `profile` if nobody holds it. Never waits.
+    pub(crate) fn try_hold(profile: Option<&Path>) -> io::Result<Option<Self>> {
+        let Some(profile) = profile else {
+            return Ok(Some(Self(None)));
+        };
+        let file = open_server_save_lock(profile)?;
+        Ok(try_lock(&file)?.then_some(Self(Some(file))))
+    }
+}
+
+impl Drop for ServerSaves {
+    fn drop(&mut self) {
+        if let Some(file) = &self.0 {
+            unlock(file);
+        }
     }
 }
 
@@ -859,7 +888,13 @@ fn private_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn private_open(path: &Path, create: bool) -> io::Result<File> {
+/// Open the stored text at `path` to read it. See
+/// [`scratch_objects`](catalog::registry::Registry::scratch_objects).
+pub(crate) fn open_object(path: &Path) -> io::Result<File> {
+    private_open(path, false)
+}
+
+pub(crate) fn private_open(path: &Path, create: bool) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)

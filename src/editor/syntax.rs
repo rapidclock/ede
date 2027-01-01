@@ -198,7 +198,7 @@ impl State {
             let _ = handle.join();
         }
         if self.poll_config(&control) {
-            for tab in &mut editor.tabs {
+            for tab in editor.tabs.iter_mut() {
                 if let Some(state) = &mut tab.state {
                     state.resolve_syntax(&self.config);
                 }
@@ -209,7 +209,11 @@ impl State {
         let screen = &mut editor.tab.screen;
         let desired = (|| {
             let info = editor.tab.info.as_ref()?;
-            if screen.loading || control.paused() || !control.enabled() {
+            if screen.loading
+                || editor.tab.rest != super::session::Rest::Awake
+                || control.paused()
+                || !control.enabled()
+            {
                 return None;
             }
             Some(Identity {

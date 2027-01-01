@@ -1,6 +1,7 @@
 //! Small Unix filesystem boundary: nonblocking regular-file opens and metadata policy.
 
 use super::Error;
+use crate::recovery::catalog::NamedVersion;
 use nix::{libc, sys::statvfs::fstatvfs};
 use std::{
     fs::{self, File, Metadata, OpenOptions},
@@ -34,7 +35,95 @@ pub(super) fn check_descriptors() -> io::Result<()> {
     Ok(())
 }
 
-/// Copy a captured immutable prefix without holding an owner or shared cache lock.
+/// Whether a file could not be opened because this program or the system has too many
+/// open at the moment.
+pub(crate) fn is_short_of_files(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+}
+
+/// Whether `path` is the file that `file` holds open. A path that cannot be
+/// looked at is not.
+pub(super) fn is_named(path: &Path, file: &File) -> bool {
+    let (Ok(named), Ok(held)) = (fs::symlink_metadata(path), file.metadata()) else {
+        return false;
+    };
+    (named.dev(), named.ino()) == (held.dev(), held.ino())
+}
+
+/// How much a working file may get before its writer waits for the disk.
+pub(super) const UNSYNCED_BYTES: u64 = 8 << 20;
+
+/// How much less than that may be left in the working files of all documents
+/// together. An ordinary Replace Next stays below it.
+pub(super) const LEFT_BYTES: u64 = 64 << 20;
+
+/// What a worker has written to a working file that the disk may not have yet.
+///
+/// Linux counts it as memory of ede, and kills ede when a limit (of a container,
+/// of a service) is reached before the disk has taken enough. No other system
+/// needs the wait, and it is much slower on macOS, where a sync also empties
+/// the disk's own cache.
+#[derive(Debug, Default)]
+pub(crate) struct Unsynced(u64);
+impl Unsynced {
+    /// Count `bytes` that were written to `file`, and wait for the disk each
+    /// time that [`UNSYNCED_BYTES`] have come together.
+    ///
+    /// An error is about all that was written to `file` until now, and is
+    /// reported once: what the disk did not take reads as zeros later.
+    pub(crate) fn wrote(
+        &mut self,
+        bytes: u64,
+        file: &File,
+        faults: Option<&dyn super::FaultInjector>,
+    ) -> io::Result<()> {
+        if !cfg!(target_os = "linux") {
+            return Ok(());
+        }
+        self.0 += bytes;
+        if self.0 >= UNSYNCED_BYTES {
+            if let Some(faults) = faults {
+                faults.check(super::IoPoint::Sync)?;
+            }
+            file.sync_data()?;
+            self.0 = 0;
+        }
+        Ok(())
+    }
+
+    /// How much that is now, which is less than [`UNSYNCED_BYTES`]. Nothing where
+    /// no one waits for it.
+    pub(super) fn bytes(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Give what was written to `file` to the disk, and wait for that. On macOS the
+/// disk can still have it in its cache, which [`File::sync_all`] on any file
+/// empties. That takes long, so many files need it once.
+pub(super) fn pass_to_disk(file: &File) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    return Ok(nix::unistd::fsync(file)?);
+    #[cfg(not(target_os = "macos"))]
+    file.sync_data()
+}
+
+/// Wait until the disk has this file, and that it is the one at `path`.
+pub(super) fn confirm(
+    file: &File,
+    path: &Path,
+    faults: Option<&dyn super::FaultInjector>,
+) -> io::Result<()> {
+    if let Some(faults) = faults {
+        faults.check(super::IoPoint::DirectorySync)?;
+    }
+    file.sync_all()?;
+    let parent = path.parent().unwrap_or(Path::new("/"));
+    File::open(parent)?.sync_all()
+}
+
+/// Copy a captured immutable prefix without holding an owner or shared cache
+/// lock, and tell what of it the disk may not have yet.
 pub(super) fn copy_prefix(
     input: &File,
     output: &File,
@@ -42,7 +131,8 @@ pub(super) fn copy_prefix(
     buffer: &mut [u8],
     cancel: &super::Cancellation,
     faults: Option<&dyn super::FaultInjector>,
-) -> Result<(), Error> {
+) -> Result<Unsynced, Error> {
+    let mut unsynced = Unsynced::default();
     let mut offset = 0;
     while offset < length {
         cancel.check()?;
@@ -55,10 +145,11 @@ pub(super) fn copy_prefix(
             faults.check(super::IoPoint::Write)?;
         }
         output.write_all_at(&buffer[..count], offset)?;
+        unsynced.wrote(count as u64, output, faults)?;
         offset += count as u64;
     }
     output.set_len(length)?;
-    Ok(())
+    Ok(unsynced)
 }
 
 /// File identity and observed version; contents are additionally compared on save.
@@ -94,6 +185,46 @@ impl Version {
             modified: (metadata.mtime(), metadata.mtime_nsec()),
             changed: (metadata.ctime(), metadata.ctime_nsec()),
             flags: flags(metadata),
+        }
+    }
+    /// What a server says about one of its files. It has no numbers that tell
+    /// one file from another, and its times are whole seconds.
+    pub(super) fn on_server(file: &crate::ssh::files::Attributes) -> Self {
+        Self::noted(
+            file.size.unwrap_or_default(),
+            file.mode.unwrap_or_default(),
+            file.owner.unwrap_or((u32::MAX, u32::MAX)),
+            file.times.map_or(-1, |(_, changed)| changed.into()),
+        )
+    }
+    /// The same from what was noted of an earlier answer.
+    pub(super) fn noted(len: u64, mode: u32, (uid, gid): (u32, u32), modified: i64) -> Self {
+        Self {
+            dev: 0,
+            ino: 0,
+            len,
+            mode,
+            uid,
+            gid,
+            links: 1,
+            modified: (modified, 0),
+            changed: (0, 0),
+            flags: 0,
+        }
+    }
+    /// When the file of a server was changed, in seconds since 1970. It is -1
+    /// when the server does not say.
+    pub(super) fn modified_on_server(&self) -> i64 {
+        self.modified.0
+    }
+    /// What is stored of it in the profile.
+    pub(super) fn named(&self) -> NamedVersion {
+        NamedVersion {
+            device: self.dev,
+            inode: self.ino,
+            len: self.len,
+            modified: (self.modified.0, self.modified.1 as u32),
+            changed: (self.changed.0, self.changed.1 as u32),
         }
     }
     /// Whether two observations refer to the same filesystem object.
@@ -475,6 +606,29 @@ fn copy_xattrs(original: &File, output: &File) -> Result<(), Error> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod unsynced_tests {
+    use super::*;
+
+    /// Whoever takes over a file goes on with this count, so that it may not
+    /// grow where no one waits: the first letter typed would wait then.
+    #[test]
+    fn less_than_a_wait_is_left() {
+        let file = tempfile::tempfile().unwrap();
+        let mut unsynced = Unsynced::default();
+        for _ in 0..20 {
+            unsynced.wrote(1 << 20, &file, None).unwrap();
+            assert!(unsynced.bytes() < UNSYNCED_BYTES);
+        }
+        let left = if cfg!(target_os = "linux") {
+            4 << 20
+        } else {
+            0
+        };
+        assert_eq!(unsynced.bytes(), left);
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

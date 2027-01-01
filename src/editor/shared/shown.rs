@@ -56,9 +56,10 @@ impl Coordinator {
                 .or_else(|| saved().map(|group| group.collapsed))
                 .unwrap_or(false)
         };
+        let rows: HashMap<Id, &CatalogTab> = view.tabs.iter().map(|row| (row.id, row)).collect();
         let visible = |tab: &&Tab| {
             let row = tab.shared.as_ref().map(|tab| &tab.row);
-            let row = row.map(|row| view.tabs.iter().find(|new| new.id == row.id).unwrap_or(row));
+            let row = row.map(|row| rows.get(&row.id).copied().unwrap_or(row));
             tab.scope == Some(view.session.id)
                 && !matches!(row.map(|row| row.placement), Some(Placement::Group(id)) if collapsed(id))
         };
@@ -92,7 +93,7 @@ impl Coordinator {
         let one = hidden.clone().all(|tab| self.collapsed_group(tab) == group);
         let count = match 1 + hidden.count() {
             1 => "1 tab".into(),
-            count => format!("{count} tabs"),
+            count => format!("{} tabs", crate::text::grouped(count as u64)),
         };
         match (group, scope) {
             (Some(group), Some(session)) if one => {
@@ -146,7 +147,7 @@ impl Coordinator {
     /// visible tab when none is shown. Returns whether anything changed.
     pub(in crate::editor) fn settle_shown(&mut self) -> Result<bool, Error> {
         if let Some(active) = self.tab.screen.tab {
-            let tab = self.tabs.iter().find(|tab| tab.id == active);
+            let tab = self.tabs.with_id(active);
             let Some((session, group)) =
                 tab.and_then(|tab| Some((tab.scope?, self.collapsed_group(tab)?)))
             else {
@@ -468,7 +469,7 @@ mod tests {
             fs::write(&path, "b\n").unwrap();
             local.open_and_switch(&path).unwrap();
         }
-        settle(&mut local, crate::editor::shared::placement::tests::loaded);
+        crate::editor::shared::placement::tests::load_all(&mut local);
         pin(&mut local, "e");
         let docs = new_group(&mut local, "bd", "Docs");
         assert_eq!(shown(&mut local), "*e Docs:b Docs:d a c");
@@ -805,7 +806,7 @@ mod tests {
         collapse(&mut local, one, true);
         switch(&mut local, "e");
         let failed = tab(&local, "e");
-        local.start(root.path().into(), Vec::new());
+        local.start(root.path().into(), vec!["e".into()]);
         local.tab.screen.document = None;
         local.shared_open_failed(failed, &Error::Binary);
         assert_eq!(active(&local), "d");

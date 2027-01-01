@@ -2,6 +2,15 @@
 //!
 //! These exercise terminal protocols and job control, not a graphical terminal emulator.
 
+/// Unsaved edits after a crash.
+#[path = "terminal/crash.rs"]
+mod crash;
+/// Saving all files of a session.
+#[path = "terminal/save_all.rs"]
+mod save_all;
+/// Logging in to servers from Settings.
+#[path = "terminal/ssh.rs"]
+mod ssh;
 mod support;
 
 use std::{
@@ -15,7 +24,7 @@ use std::{
 };
 
 use nix::{
-    fcntl::{FcntlArg, OFlag, fcntl},
+    fcntl::{FcntlArg, FdFlag, OFlag, fcntl},
     libc,
     pty::{Winsize, openpty},
     sys::{
@@ -32,6 +41,10 @@ const ALL_COLUMNS: u16 = u16::MAX;
 /// Bytes of raw output quoted in a failure message. The full transcript is
 /// saved to a file named in the message; see [`PtyChild::transcript`].
 const TRANSCRIPT_TAIL: usize = 4096;
+
+/// How many tabs a session has in the tests of large sessions, unless they need
+/// thousands.
+const MANY_TABS: usize = 150;
 
 /// Minimize and restore either search mode through real keyboard and mouse input.
 #[test]
@@ -508,6 +521,9 @@ fn search_window_jumps_to_another_unsaved_tab() {
     process.expect_body("apple left", support::timeout());
     process.click_label("1:1 third.txt", 1);
     process.expect_status("2 lines · 13 B │ CRLF │ Plain Text");
+    // That tab was not loaded before. Its match is selected once it is, and
+    // a click that the list scrolls under is ignored.
+    process.expect("3 of 3 matches");
     process.click_label("2:1 right.txt", 1);
     process.expect_body("apple right", support::timeout());
     process.expect_status("Ln 2, Col 1");
@@ -786,9 +802,9 @@ fn remote_url_argument_opens_read_only_tab() {
         Some(root.path()),
         None,
     );
-    disabled.expect("Remote file opening is disabled");
+    disabled.expect("HTTP(S) is turned off");
     disabled.send(b"\x1b");
-    disabled.expect_absent("Remote file opening is disabled");
+    disabled.expect_absent("HTTP(S) is turned off");
     disabled.send(b"\x11");
     assert!(disabled.wait().success());
 
@@ -864,7 +880,7 @@ fn remote_tab_returns_from_its_cache_after_a_restart() {
     assert!(restored.wait().success());
 }
 
-/// Open Remote File, then Ctrl+S on the remote tab: it asks for a new file,
+/// Open Remote with an address over HTTP, then Ctrl+S on the remote tab: it asks for a new file,
 /// writes the download there, and turns the tab into that editable file,
 /// which the session then restores.
 #[test]
@@ -892,8 +908,9 @@ fn saving_a_remote_tab_switches_it_to_the_local_copy() {
     let mut process = launch();
     process.expect_status("No open tabs");
     run_action(&mut process, "File", 2);
-    process.expect("Open Remote File");
-    process.expect("Must be http:// or https://.");
+    // The servers below it are those of the user who runs the test: like
+    // `ssh`, ede finds ~/.ssh/config through the account, not through HOME.
+    process.expect("Pick an SSH server, or type an ssh:// or http(s):// address below");
     process.send(url.as_bytes());
     process.send(b"\r");
     process.expect("@ main.rs");
@@ -989,8 +1006,10 @@ fn settings_sections_and_menu_about_at_minimum_size() {
     process.click_label("[Syntax]", 1);
     process.expect("Document limit");
     process.expect_absent("Checkpoint interval");
-    // The compact header scrolls: step past Clip, Rec, and Remote to Keys.
+    // The compact header scrolls: step past Clip, Rec, Remote, and SSH to Keys.
     process.click_label("›", 4);
+    process.expect(">SSH<");
+    process.click_label_until("[Keys]", "App commands");
     process.expect("Command");
     process.expect("Shortcut");
     process.expect("App commands");
@@ -1010,7 +1029,7 @@ fn settings_sections_and_menu_about_at_minimum_size() {
     assert!(config.contains("[keybindings.controls]") && config.contains("activate = [\"F10\"]"));
     process.send(b"\x1b\x1bOQ\x1b[F\x1b[C\x1b[B\r");
     process.expect(concat!("ede ", env!("CARGO_PKG_VERSION")));
-    process.resize(100, 18);
+    process.resize(100, 19);
     process.expect("ede/config.toml");
     process.send(b"\x1b");
     process.expect_absent("About");
@@ -1068,7 +1087,8 @@ fn settings_diagnostic_opens_and_returns_to_settings() {
     process.send(b"\x1b");
     process.expect("Show line numbers");
     process.click_label("›", 5);
-    process.expect(">Keys<");
+    process.expect(">SSH<");
+    process.click_label_until("[Keys]", "App commands");
     process.click_label("[›]", 2);
     process.expect("Focused buttons");
     process.click_label("Activate button", 1);
@@ -1298,7 +1318,7 @@ fn settings_ssl_skip_list_saves_from_the_remote_pages() {
     process.send(b"\x1b[B\x1b[B");
     process.expect("Remote › HTTP");
     process.send(b"\x1b[C");
-    process.expect(">Open remote files · Off");
+    process.expect(">Open HTTP(S) addresses · Off");
     process.send(&b"\x1b[B".repeat(8));
     process.expect(">Skip SSL Verification · Off");
     process.send(b"\r");
@@ -1324,6 +1344,67 @@ fn settings_ssl_skip_list_saves_from_the_remote_pages() {
     process.resize(40, 8);
     process.expect("[HTTP");
     process.expect("Only for these domains (1)");
+}
+
+/// A target for SSH that is added in Settings is listed after a restart, and
+/// where the computer has an `ssh`, that says which values it would use.
+#[test]
+fn settings_ssh_target_is_there_after_a_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("ede/config.toml");
+    let open = || {
+        let mut process = PtyChild::editor_with_options(
+            Some("xterm-256color"),
+            std::iter::empty::<&str>(),
+            None,
+            Some(root.path()),
+            None,
+        );
+        process.resize(100, 30);
+        process.expect("New Scratch");
+        process.send(b"\x1b[15~");
+        process.expect("Show line numbers");
+        process.click_label("[SSH]", 1);
+        process.expect("SSH › Targets");
+        process
+    };
+    let mut process = open();
+    process.click_label("[ + ]", 1);
+    process.expect("[Add] [Cancel]");
+    process.send(b"buildbox\r");
+    process.expect("SSH › Targets › buildbox");
+    process.expect(">Host                      (not set)");
+    process.send(b"\rbuildbox.lan\r");
+    process.expect(">Host                      buildbox.lan");
+    process.send(b"\x1b[B\r2222\r");
+    process.expect(">Port                      2222");
+    process.send(b"\x1b[B\x1b[B\r~/.ssh/id_ed25519\r");
+    process.expect(">Key file                  ~/.ssh/id_ed25519");
+    assert!(!config.exists());
+    process.click_label("[Save]", 1);
+    process.expect_status("Settings saved");
+    let quit = |mut process: PtyChild| {
+        process.click_label("[Exit]", 1);
+        process.expect_absent("Settings ·");
+        process.send(b"\x11");
+        assert!(process.wait().success());
+    };
+    quit(process);
+    assert_eq!(
+        std::fs::read_to_string(&config).unwrap(),
+        "[[ssh.targets]]\nname = \"buildbox\"\nhost = \"buildbox.lan\"\nport = 2222\n\n\
+         [ssh.targets.options]\nIdentityFile = \"~/.ssh/id_ed25519\"\n"
+    );
+
+    let mut restarted = open();
+    restarted.click_label_until("buildbox.lan:2222", "SSH › Targets › buildbox");
+    restarted.expect(" Key file                  ~/.ssh/id_ed25519");
+    if Command::new("ssh").arg("-V").output().is_ok() {
+        restarted.click_label_until("Values in effect ›", "What ssh will use for buildbox");
+        restarted.expect(" Port                      2222");
+        restarted.expect("All values (");
+    }
+    quit(restarted);
 }
 
 /// Save commits a still-focused scalar, and a failed scalar edit survives a resize.
@@ -2138,6 +2219,9 @@ impl PtyChild {
             None,
         )
         .unwrap();
+        // Who starts there does not hold the terminal's own end, or closing it would
+        // be noticed by nobody.
+        fcntl(&pty.master, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).unwrap();
         let slave = File::from(pty.slave);
         let mut original = termios::tcgetattr(&slave).unwrap();
         original.input_flags.insert(InputFlags::IXON);
@@ -2296,6 +2380,22 @@ impl PtyChild {
             thread::sleep(Duration::from_millis(5));
         }
     }
+    /// Wait until ede says that an entry is deleted. When the Tab on screen shows a
+    /// file of it, that Tab soon says that its file is gone, in the place of `text`.
+    #[track_caller]
+    fn expect_deleted(&mut self, text: &str) {
+        let deadline = support::deadline();
+        loop {
+            self.drain();
+            let screen = self.parser.screen().contents();
+            if screen.contains(text) || screen.contains("File refresh unavailable") {
+                return;
+            }
+            assert!(Instant::now() < deadline, "missing {text:?}: {screen}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Larger fixture preparation and long-line seeks have separately measured deadlines.
     #[track_caller]
     fn expect_with_timeout(&mut self, text: &str, timeout: Duration) {
@@ -4531,7 +4631,8 @@ fn settings_capture_and_dirty_confirmation_at_minimum_size() {
     process.send(b"\x1b[20~");
     process.expect("Show line numbers");
     process.click_label("›", 5);
-    process.expect(">Keys<");
+    process.expect(">SSH<");
+    process.click_label_until("[Keys]", "App commands");
     process.send(b"\t\x1b[C\x1b[C\x1b[B");
     process.click_label("Activate button", 1);
     process.expect("1/1 Enter (Default)");
@@ -4572,6 +4673,13 @@ fn settings_capture_and_dirty_confirmation_at_minimum_size() {
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
+}
+
+impl PtyChild {
+    /// Close the terminal, as when its window is closed.
+    fn close_terminal(&mut self) {
+        self.master = File::open("/dev/null").unwrap();
+    }
 }
 
 impl Drop for PtyChild {
@@ -5993,10 +6101,10 @@ fn refresh_recovers_after_missing_invalid_and_retargeted_sources() {
     process.assert_restored();
 }
 
-/// Two windows share the 150 ordinary slots and can reuse a slot after its peer closes a tab.
+/// Two windows add tabs to a session of 160, and each shows the other's.
 #[test]
-fn shared_session_capacity_is_reused_after_a_peer_closes_a_tab() {
-    let _turn = full_session_turn();
+fn two_windows_add_tabs_to_a_session_that_has_many() {
+    let _turn = large_session_turn();
     let directory = tempfile::tempdir().unwrap();
     let profile = directory.path().join("state");
     let launch = || {
@@ -6008,31 +6116,99 @@ fn shared_session_capacity_is_reused_after_a_peer_closes_a_tab() {
     };
     let mut first = launch();
     first.new_scratch();
-    first.send(&[0x0e; ede::TAB_LIMIT - 1]);
-    first.expect_with_timeout("Untitled 150", Duration::from_secs(60));
+    first.send(&[0x0e; 159]);
+    first.expect_with_timeout("Untitled 160", Duration::from_secs(60));
     let mut peer = launch();
     peer.expect_status("Ready");
     peer.send(b"\x0e");
-    peer.expect("150 open tabs");
-    peer.send(b"\x1b");
-    peer.expect_absent("Details");
-    peer.send(b"\x1b[18~");
-    peer.expect_active_tab("Untitled 150");
-    // The last tab can still be queued behind 149 recovery reads on a busy runner.
-    peer.expect_with_timeout("Ready", Duration::from_secs(60));
+    peer.expect_active_tab("Untitled 161");
     peer.expect_status("Ready");
-    first.send(b"\x17");
-    first.expect("Unsaved changes");
-    first.send(b"\t\t\r");
-    first.expect_active_tab("Untitled 149");
-    peer.expect_active_tab("Untitled 149");
-    peer.send(b"\x0e");
-    peer.expect_status("Ready");
-    peer.expect_active_tab("Untitled 151");
+    first.expect("1›"); // One tab more after the active one.
+    first.send(b"\x1b[19~"); // Next tab (F8).
+    first.expect_active_tab("Untitled 161");
+    first.send(b"\x0e");
+    first.expect_active_tab("Untitled 162");
+    peer.expect("1›");
+    peer.send(b"\x1b[19~");
+    peer.expect_active_tab("Untitled 162");
     for editor in [&mut first, &mut peer] {
         editor.send(b"\x11");
         assert!(editor.wait().success());
         editor.assert_restored();
+    }
+}
+
+/// Stage 04, C11: with 2,000 tabs a name typed into the Tabs pane leaves the
+/// tab that has it, and Enter shows that tab.
+#[test]
+fn a_typed_name_finds_one_of_thousands_of_tabs() {
+    let _turn = large_session_turn();
+    let directory = tempfile::tempdir().unwrap();
+    let paths = numbered_files(directory.path(), "part", 2_000);
+    let mut editor = PtyChild::editor_with_args(Some("xterm-256color"), &paths);
+    editor.expect_body("body part-000", support::timeout());
+    editor.click_label("[Tabs]", 1);
+    editor.expect(" 2,000 tabs");
+    editor.send(b"T-1729.");
+    editor.expect(" 1 of 2,000 tabs");
+    editor.expect("Selected: part-1729.txt");
+    editor.send(b"\r");
+    editor.expect_body("body part-1729", support::timeout());
+    editor.expect_active_tab("part-1729.txt");
+    editor.expect_absent("Selected: ");
+    editor.send(b"\x11");
+    assert!(editor.wait().success());
+    editor.assert_restored();
+}
+
+/// C4: a visit to hundreds of thousands of tabs keeps the edits made on the
+/// way, with no more files open than for a few tabs.
+#[test]
+fn edits_stay_on_a_visit_to_hundreds_of_tabs() {
+    let _turn = large_session_turn();
+    let directory = tempfile::tempdir().unwrap();
+    let paths = numbered_files(directory.path(), "part", 2_000);
+    let mut editor = PtyChild::editor_with_args(Some("xterm-256color"), &paths);
+    editor.expect_body("body part-000", support::timeout());
+    let edited = |index: &usize| index.is_multiple_of(10);
+    for index in 0..200 {
+        if index > 0 {
+            editor.send(b"\x1b[19~"); // Next tab (F8).
+            editor.expect_body(&format!("body part-{index:03}"), support::timeout());
+        }
+        if edited(&index) {
+            editor.expect_status("Ready");
+            editor.send(b"X");
+            editor.expect_body(&format!("Xbody part-{index:03}"), support::timeout());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let open = open_descriptors(&editor);
+            assert!(open < 100, "{open} descriptors are open at tab {index}");
+        }
+    }
+    editor.send(b"\x11");
+    for index in (0..200).filter(edited) {
+        editor.expect("Unsaved changes");
+        editor.expect(">Cancel<");
+        editor.send(b"\t");
+        editor.expect(">Save<");
+        editor.send(b"\r");
+        // After the last one ede ends at once.
+        if index < 190 {
+            editor.expect_status(&format!("part-{index:03}.txt — Saved"));
+        }
+    }
+    assert!(editor.wait().success());
+    editor.assert_restored();
+    for (index, path) in paths.iter().enumerate() {
+        let edit = if index < 200 && edited(&index) {
+            "X"
+        } else {
+            ""
+        };
+        let text = std::fs::read_to_string(path).unwrap();
+        assert_eq!(text, format!("{edit}body part-{index:03}\n"));
     }
 }
 
@@ -6247,14 +6423,14 @@ fn export_picker_cancels_and_publishes_only_to_a_new_path() {
     process.expect_body("retained stream payload", support::timeout());
     writer.write_all(b"\xff").unwrap();
     process.expect_status("Incomplete capture");
-    run_action(&mut process, "Streams", 5);
+    run_action(&mut process, "Streams", 6);
     process.expect("Export Retained Copy (new path)");
     process.expect("Only the committed prefix will be copied.");
     process.send(destination.as_os_str().as_encoded_bytes());
     process.send(b"\x1b");
     process.expect_absent("Export Retained Copy (new path)");
     assert!(!destination.exists());
-    run_action(&mut process, "Streams", 5);
+    run_action(&mut process, "Streams", 6);
     process.expect("Export Retained Copy (new path)");
     process.send(b"\x1b[200~");
     process.send(destination.as_os_str().as_encoded_bytes());
@@ -6862,6 +7038,32 @@ fn startup_reports_each_failure_and_falls_back() {
     assert!(process.wait().success());
     process.assert_restored();
 
+    // A pipe fails at the start as well. That a file is not UTF-8 is seen
+    // when it is read, which is when its tab is shown.
+    let pipe = directory.path().join("pipe");
+    nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRUSR).unwrap();
+    let binary = directory.path().join("binary");
+    std::fs::write(&binary, b"\xff\xfe\xfd").unwrap();
+    let mut process =
+        PtyChild::editor_with_args(Some("xterm-256color"), [&a, &pipe, &good, &binary]);
+    process.expect("Open missing-A:");
+    process.send(b"\r");
+    process.expect("Open pipe:");
+    process.send(b"\r");
+    process.expect_absent("Details");
+    process.expect_body("dash body", support::timeout());
+    process.expect_absent("Open binary:");
+    process.send(b"\x1b[19~");
+    process.expect("Open binary:");
+    process.expect("Unsupported text encoding");
+    process.expect("[Close Tab]");
+    process.send(b"\r");
+    process.expect_absent("Details");
+    process.expect_active_tab("! binary");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+
     let mut process = PtyChild::editor_with_args(Some("xterm-256color"), [&a, &b]);
     process.expect("Open missing-A:");
     process.send(b"\r");
@@ -7170,8 +7372,8 @@ fn default_line_ending_applies_to_open_documents_without_endings() {
             .unwrap()
             .contains("[editor]\ndefault_line_ending = \"crlf\"")
     );
-    // The sidebar needs a row per section, so 64x9 is its smallest size.
-    process.resize(64, 9);
+    // The sidebar needs a row per section, so 64x10 is its smallest size.
+    process.resize(64, 10);
     process.click_label("[Keyboard Shortcuts]", 1);
     process.expect(">Keyboard Shortcuts<");
     process.expect("App commands");
@@ -7829,6 +8031,8 @@ fn text_mouse_drag_copy_paste_round_trip() {
     std::fs::write(&path, original).unwrap();
     let mut process = PtyChild::editor_with_path(Some("xterm-256color"), Some(&path));
     process.expect("Ready");
+    // The status can come first. A drag needs text on the screen.
+    process.expect("0123456789");
     process.send(b"\x1b[<0;7;3M\x1b[<32;8;4M\x1b[<0;9;4m\x03\x1b[1;5F\r\x16\x13");
     let expected = format!("{original}\nc界def\n0123");
     let deadline = support::deadline();
@@ -9254,15 +9458,15 @@ fn highlighting_line_fallback_preserves_editor_and_recovers_on_refresh() {
 }
 /// H05: parking highlighted tabs releases their projection charges.
 #[test]
-fn a_full_session_of_highlighted_tabs_keeps_foreground_budget() {
-    full_session_keeps_budget(0, 0);
+fn a_large_session_of_highlighted_tabs_keeps_foreground_budget() {
+    large_session_keeps_budget(0, 0);
 }
 
 /// Tab grouping stages 04 and 08: the same with eight pinned tabs and ten
 /// groups of ten tabs in the strip.
 #[test]
-fn a_full_session_with_pins_and_groups_keeps_foreground_budget() {
-    full_session_keeps_budget(8, 10);
+fn a_large_session_with_pins_and_groups_keeps_foreground_budget() {
+    large_session_keeps_budget(8, 10);
 }
 
 /// Write `count` small Markdown files named after their index, each with a
@@ -9358,14 +9562,14 @@ fn expect_highlighted_heading(process: &mut PtyChild, index: usize) -> bool {
     }
 }
 
-/// Open a full session of Markdown files, pin the first `pins` tabs, put ten
+/// Open a large session of Markdown files, pin the first `pins` tabs, put ten
 /// tabs in each of `groups` groups, and walk over every tab: each must show
 /// and highlight in time. A few may take a second try.
-fn full_session_keeps_budget(pins: usize, groups: usize) {
-    let _turn = full_session_turn();
+fn large_session_keeps_budget(pins: usize, groups: usize) {
+    let _turn = large_session_turn();
     let directory = tempfile::tempdir().unwrap();
     let config = placement_config("");
-    let paths = headed_files(directory.path(), ede::TAB_LIMIT);
+    let paths = headed_files(directory.path(), MANY_TABS);
     let mut process = PtyChild::editor_with_options(
         Some("xterm-256color"),
         &paths,
@@ -9376,21 +9580,21 @@ fn full_session_keeps_budget(pins: usize, groups: usize) {
     place_tabs(&mut process, pins, groups);
     let placed = pins + groups * 10;
     if placed > 0 {
-        for index in placed..ede::TAB_LIMIT {
+        for index in placed..MANY_TABS {
             process.expect_body(&format!("# Heading {index:03}"), support::timeout());
             process.send(b"\x1b[19~");
         }
     }
     let mut late = 0;
-    for index in 0..ede::TAB_LIMIT {
+    for index in 0..MANY_TABS {
         process.expect_body(&format!("# Heading {index:03}"), support::timeout());
         late += usize::from(expect_highlighted_heading(&mut process, index));
         assert!(
-            late <= ede::TAB_LIMIT / 10,
+            late <= MANY_TABS / 10,
             "{late} of {} tabs were highlighted too late",
             index + 1
         );
-        if index < ede::TAB_LIMIT - 1 {
+        if index < MANY_TABS - 1 {
             process.send(b"\x1b[19~");
         }
     }
@@ -9542,6 +9746,12 @@ fn placement_benchmark(
     other.check_followed();
     other.report("… until the second window shows it");
 
+    let every = match tabs {
+        1_000.. => format!("{},{:03} tabs", tabs / 1_000, tabs % 1_000),
+        _ => format!("{tabs} tabs"),
+    };
+    let (pinned, unpinned) = (format!("Pinned {every}"), format!("Unpinned {every}"));
+    let every = format!(" Selected: {every} ");
     let click = click_on(editor, "[Tabs]");
     editor.send(click.as_bytes());
     editor.expect("[Multi Select: Off]");
@@ -9553,7 +9763,7 @@ fn placement_benchmark(
             .0
             .extend(time_until([editor], click.as_bytes(), [&on]));
         let click = click_on(editor, "[Select All]");
-        let all = contains(&format!(" Selected: {tabs} tabs "));
+        let all = contains(&every);
         select
             .0
             .extend(time_until([editor], click.as_bytes(), [&all]));
@@ -9586,6 +9796,9 @@ fn placement_benchmark(
         ungroup
             .0
             .extend(time_until([editor], click.as_bytes(), [&done]));
+        // The message can be a frame ahead of the list. Home would still find
+        // the old heading then, and the highlight would follow its first tab.
+        editor.expect_absent(&format!("Selected: group Group {group}"));
     }
     medians.push(ungroup.report("ungroup a group of ten"));
     let click = click_on(editor, "[Multi Select: Off]");
@@ -9593,9 +9806,9 @@ fn placement_benchmark(
     let [mut own, mut other] = <[Latency; 2]>::default();
     let click = click_on(editor, "[Select All]");
     editor.send(click.as_bytes());
-    editor.expect(&format!(" Selected: {tabs} tabs "));
+    editor.expect(&every);
     for index in 0..10 {
-        let (button, done) = [("[Pin]", "Pinned 1"), ("[Unpin]", "Unpinned 1")][index % 2];
+        let (button, done) = [("[Pin]", &pinned), ("[Unpin]", &unpinned)][index % 2];
         let click = click_on(editor, button);
         change(editor, peer, click.as_bytes(), done, [&mut own, &mut other]);
     }
@@ -9607,23 +9820,25 @@ fn placement_benchmark(
     medians
 }
 
-/// Tab grouping stage 08: how fast a full session with eight pinned tabs and
+/// Tab grouping stage 08: how fast a session of 150 tabs with eight pinned tabs and
 /// ten groups answers, and how soon a second window shows a change to it.
+/// `EDE_BENCH_TABS` asks for so many tabs instead.
 ///
 /// `EDE_BENCH_PLAIN_TABS` asks for a session of so many tabs instead, none of
 /// them pinned or in a group. Then only the actions are timed that builds
 /// before pins and groups have too, so that `EDE_BENCH_EDITOR` can name one.
 #[test]
-#[ignore = "latency benchmark of a full session with pins and groups; run in release mode"]
+#[ignore = "latency benchmark of a large session with pins and groups; run in release mode"]
 fn full_session_benchmark() {
     const SAMPLES: usize = 40;
-    let (tabs, pins, groups) = match std::env::var("EDE_BENCH_PLAIN_TABS") {
-        Ok(tabs) => (tabs.parse().unwrap(), 0, 0),
-        Err(_) => (ede::TAB_LIMIT, 8, 10),
+    let count = |name| std::env::var(name).ok().map(|count| count.parse().unwrap());
+    let (tabs, pins, groups) = match count("EDE_BENCH_PLAIN_TABS") {
+        Some(tabs) => (tabs, 0, 0),
+        None => (count("EDE_BENCH_TABS").unwrap_or(MANY_TABS), 8, 10),
     };
     let placed = pins + groups * 10;
     assert!(placed + SAMPLES < tabs, "too few tabs");
-    let _turn = full_session_turn();
+    let _turn = large_session_turn();
     let root = tempfile::tempdir().unwrap();
     let state = root.path().join("state");
     let config = (placed > 0).then(|| placement_config(""));
@@ -9732,10 +9947,47 @@ fn full_session_benchmark() {
     assert!(medians.iter().all(|&median| median < 250.0), "{medians:?}");
 }
 
+/// How many descriptors the editor in `process` has open.
+#[cfg(target_os = "linux")]
+fn open_descriptors(process: &PtyChild) -> usize {
+    let folder = format!("/proc/{}/fd", process.editor_pid());
+    std::fs::read_dir(folder).unwrap().count()
+}
+
+/// Wait until the editor in `process` has fewer than `limit` descriptors open.
+#[cfg(target_os = "linux")]
+fn expect_descriptors_below(process: &mut PtyChild, limit: usize) {
+    let deadline = support::deadline();
+    while open_descriptors(process) >= limit {
+        process.drain();
+        let open = open_descriptors(process);
+        assert!(Instant::now() < deadline, "{open} descriptors are open");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Change how many descriptors the running editor in `process` may have open.
+#[cfg(target_os = "linux")]
+fn limit_descriptors(process: &PtyChild, soft: u64) {
+    use nix::libc;
+    let pid = process.editor_pid().as_raw();
+    let mut limits = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both pointers are to a valid `rlimit` or null, as prlimit allows.
+    unsafe {
+        let nofile = libc::RLIMIT_NOFILE;
+        assert_eq!(libc::prlimit(pid, nofile, std::ptr::null(), &mut limits), 0);
+        limits.rlim_cur = soft;
+        assert_eq!(libc::prlimit(pid, nofile, &limits, std::ptr::null_mut()), 0);
+    }
+}
+
 /// Hold the returned guard for a test that opens about a hundred tabs or more.
 /// Such tests run one at a time, so that together they do not take every core
 /// from the timing of the tests beside them.
-fn full_session_turn() -> std::sync::MutexGuard<'static, ()> {
+fn large_session_turn() -> std::sync::MutexGuard<'static, ()> {
     static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
     TURN.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -9761,14 +10013,18 @@ fn numbered_files(
 /// C5: a session of 150 tabs comes back after Quit in the same order, with
 /// its carets and scratches.
 #[test]
-fn a_full_session_survives_quit_and_relaunch() {
-    let _turn = full_session_turn();
+fn a_large_session_survives_quit_and_relaunch() {
+    let _turn = large_session_turn();
     let directory = tempfile::tempdir().unwrap();
     let profile = directory.path().join("state");
-    let paths = numbered_files(directory.path(), "f", ede::TAB_LIMIT - 2);
+    let paths = numbered_files(directory.path(), "f", MANY_TABS - 2);
     let mut first = PtyChild::editor_with_state(Some("xterm-256color"), &paths, Some(&profile));
     first.expect_body("body f-000", support::timeout());
     first.expect_status("Ready");
+    // Only the tab on screen was loaded.
+    assert_eq!(document_folders(&profile).len(), 1);
+    #[cfg(target_os = "linux")]
+    expect_descriptors_below(&mut first, 40);
     first.send(b"\x1b[C\x1b[C\x1b[C");
     first.expect("Ln 1, Col 4");
     for (label, text) in [("Untitled 1", "scratch one"), ("Untitled 2", "scratch two")] {
@@ -9778,10 +10034,6 @@ fn a_full_session_survives_quit_and_relaunch() {
         first.send(text.as_bytes());
         first.expect_body(text, support::timeout());
     }
-    first.send(b"\x0e");
-    first.expect("150 open tabs");
-    first.send(b"\x1b");
-    first.expect_absent("150 open tabs");
     first.send(b"\x11");
     assert!(first.wait().success());
     first.assert_restored();
@@ -9806,6 +10058,15 @@ fn a_full_session_survives_quit_and_relaunch() {
             second.expect("Ln 1, Col 4");
         }
     }
+    // The tabs used last keep their files open, and the others sleep.
+    assert_eq!(document_folders(&profile).len(), MANY_TABS);
+    #[cfg(target_os = "linux")]
+    expect_descriptors_below(&mut second, 80);
+    let awake = |folder: &std::path::PathBuf| !folder.join("view").exists();
+    wait_until(&mut second, "more than 12 tabs stay awake", || {
+        let folders = document_folders(&profile).into_iter();
+        folders.filter(awake).count() <= 12
+    });
     second.send(b"\x1b[19~");
     second.expect_body("scratch one", support::timeout());
     second.send(b"\x11");
@@ -9816,10 +10077,10 @@ fn a_full_session_survives_quit_and_relaunch() {
 /// C9: a large file opens, edits and saves as the last tab of a full
 /// session under the default storage limits.
 #[test]
-fn a_large_file_edits_beside_a_full_session() {
-    let _turn = full_session_turn();
+fn a_large_file_edits_beside_many_tabs() {
+    let _turn = large_session_turn();
     let directory = tempfile::tempdir().unwrap();
-    let mut paths = numbered_files(directory.path(), "f", ede::TAB_LIMIT - 1);
+    let mut paths = numbered_files(directory.path(), "f", MANY_TABS - 1);
     let large = directory.path().join("large.txt");
     let line = "a line of ordinary text in a large file\n";
     let body = format!("large start\n{}", line.repeat((32 << 20) / line.len()));
@@ -9842,13 +10103,11 @@ fn a_large_file_edits_beside_a_full_session() {
     process.assert_restored();
 }
 
-/// C8: under a hard limit of 256 descriptors, tabs open until descriptors
-/// run out. A tab that gets none reports it, whether from the command line or
-/// New, the earlier tabs keep editing and saving, and Quit restores the
-/// terminal.
+/// Under a hard limit of 256 descriptors a hundred tabs all open, edit and
+/// save, because those that are not in use have no file open.
 #[test]
-fn running_out_of_descriptors_fails_only_the_tab_being_opened() {
-    let _turn = full_session_turn();
+fn a_low_descriptor_limit_does_not_limit_the_tabs() {
+    let _turn = large_session_turn();
     let directory = tempfile::tempdir().unwrap();
     let paths = numbered_files(directory.path(), "f", 100);
     let mut process = PtyChild::editor_with_options(
@@ -9858,18 +10117,13 @@ fn running_out_of_descriptors_fails_only_the_tab_being_opened() {
         None,
         Some(DescriptorLimit::Hard(256)),
     );
-    // Files open in order, and each that could not has its own alert.
-    process.expect("Too many open files");
-    let screen = process.parser.screen().contents();
-    let (_, alert) = screen.split_once("Open f-").unwrap();
-    let failed: usize = alert[..3].parse().unwrap();
-    assert!(failed > 40, "only {failed} tabs opened");
-    for index in failed..paths.len() {
-        let alert = format!("Open f-{index:03}.txt: Too many open files");
-        process.expect(&alert);
-        process.send(b"\x1b");
-        process.expect_absent(&alert);
+    process.expect_body("body f-000", support::timeout());
+    process.expect_status("Ready");
+    for index in 1..paths.len() {
+        process.send(b"\x1b[19~");
+        process.expect_body(&format!("body f-{index:03}"), support::timeout());
     }
+    process.send(b"\x1b[19~");
     process.expect_body("body f-000", support::timeout());
     process.send(b"kept \x13");
     process.expect_body("kept body f-000", support::timeout());
@@ -9878,30 +10132,79 @@ fn running_out_of_descriptors_fails_only_the_tab_being_opened() {
         std::fs::read_to_string(&paths[0]).unwrap(),
         "kept body f-000\n"
     );
+    process.expect_absent("Too many open files");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
+/// C10: when descriptors run out, the tab that is shown says so and keeps its
+/// text, and it is shown by itself once there are some again. The other tabs
+/// are not harmed.
+#[cfg(target_os = "linux")]
+#[test]
+fn running_out_of_descriptors_fails_only_the_tab_being_shown() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = directory.path().join("state");
+    let paths = numbered_files(directory.path(), "f", 20);
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), &paths, Some(&profile));
+    process.expect_body("body f-000", support::timeout());
+    process.expect_status("Ready");
+    process.send(b"mine ");
+    process.expect_body("mine body f-000", support::timeout());
+    for index in 1..paths.len() - 1 {
+        process.send(b"\x1b[19~");
+        process.expect_body(&format!("body f-{index:03}"), support::timeout());
+    }
+    let asleep = |folder: &std::path::PathBuf| folder.join("view").exists();
+    wait_until(&mut process, "no tab went to sleep", || {
+        document_folders(&profile).iter().any(asleep)
+    });
+
+    // One that was never loaded, and New.
+    limit_descriptors(&process, 32);
     process.send(b"\x1b[19~");
-    process.expect_body("body f-001", support::timeout());
+    process.expect("Too many open files");
+    process.send(b"\x1b");
+    process.expect_absent("┌ Details");
     process.send(b"\x0e");
     process.expect("Too many open files");
     process.send(b"\x1b");
     process.expect_absent("┌ Details");
+    // One that sleeps, with edits that were not saved.
+    process.send(b"\x1b[19~");
+    process.expect("┌ Details");
+    process.send(b"\x1b");
+    process.expect_absent("┌ Details");
+    process.expect_active_tab("* f-000.txt");
+    process.expect_status("Too many open files");
+    limit_descriptors(&process, 1024);
+    process.expect_body("mine body f-000", support::timeout());
+    process.send(b"all \x13");
+    process.expect_body("mine all body f-000", support::timeout());
+    process.expect_status("Saved");
+    assert_eq!(
+        std::fs::read_to_string(&paths[0]).unwrap(),
+        "mine all body f-000\n"
+    );
+    process.send(b"\x1b[19~");
     process.expect_body("body f-001", support::timeout());
     process.send(b"\x11");
     assert!(process.wait().success());
     process.assert_restored();
 }
 
-/// C11: one window attaches three full sessions in turn and returns to the
-/// first under a soft limit of 256 descriptors. Tabs in each open and edit,
-/// and at least 256 descriptors stay free, more than three full sessions of
-/// 64 tabs left of the 1,024 asked for before.
+/// C11: one window attaches three large sessions in turn and returns to the
+/// first. Tabs in each open and edit, and only those that were used have files
+/// open.
 #[test]
-fn a_window_visits_three_full_sessions() {
-    let _turn = full_session_turn();
+fn a_window_visits_three_large_sessions() {
+    let _turn = large_session_turn();
     let directory = tempfile::tempdir().unwrap();
     let profile = directory.path().join("state");
     let names = ["one", "two", "three"];
     for name in names {
-        let paths = numbered_files(directory.path(), name, ede::TAB_LIMIT);
+        let paths = numbered_files(directory.path(), name, MANY_TABS);
         let mut editor =
             PtyChild::editor_with_state(Some("xterm-256color"), &paths, Some(&profile));
         editor.expect_body(&format!("body {name}-000"), support::timeout());
@@ -9919,7 +10222,6 @@ fn a_window_visits_three_full_sessions() {
     for (index, name) in names.iter().enumerate() {
         window.choose_session(&format!("Session {}", index + 1));
         window.expect_body(&format!("body {name}-000"), support::timeout());
-        // Tabs load in order, so the last one shows once all have opened.
         window.send(b"\x1b[18~");
         window.expect_body(&format!("body {name}-149"), support::timeout());
         // The text can be a read-only preview, which takes no input yet.
@@ -9932,20 +10234,7 @@ fn a_window_visits_three_full_sessions() {
         window.expect_absent("↑ ");
     }
     #[cfg(target_os = "linux")]
-    {
-        let process = std::path::PathBuf::from(format!("/proc/{}", window.editor_pid()));
-        let open = std::fs::read_dir(process.join("fd")).unwrap().count();
-        let limits = std::fs::read_to_string(process.join("limits")).unwrap();
-        let soft: usize = limits
-            .lines()
-            .find_map(|line| line.strip_prefix("Max open files"))
-            .and_then(|line| line.split_whitespace().next())
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert!(open >= 3 * 4 * ede::TAB_LIMIT, "{open} descriptors");
-        assert!(soft - open >= 256, "{open} of {soft} descriptors");
-    }
+    expect_descriptors_below(&mut window, 80);
     window.choose_session("Session 1");
     window.expect_body("new body one-149", support::timeout());
     window.send(b"\x11");
@@ -10367,17 +10656,18 @@ fn move_tabs_duplicate_keeps_checks_across_resize_and_dismissal() {
     editor.resize(40, 8);
     editor.click_label("[Tabs]", 1);
     editor.expect("[Multi Select: Off]");
-    // Shift+Tab goes from the list to Multi Select, and Tab from there to
-    // Select All and Clear Selection, which exists once a tab is checked.
-    editor.send(b"\x1b[Z\r");
-    editor.expect(">Multi Select: On<");
+    // Shift+Tab goes from the list to the filter and to Multi Select, and Tab
+    // from there to Select All and Clear Selection, which exists once a tab is
+    // checked. The buttons have short labels in this narrow window.
+    editor.send(b"\x1b[Z\x1b[Z\r");
+    editor.expect(">Multi: On<");
     editor.expect(" Nothing selected ");
     editor.send(b"\t\r");
     editor.expect(" Selected: 5 tabs ");
     editor.send(b"\t\r");
     editor.expect(" Nothing selected ");
     // Clear Selection is gone again, so Select All has the focus.
-    editor.click_label(">Select All<", 1);
+    editor.click_label(">All<", 1);
     editor.expect(" Selected: 5 tabs ");
     editor.click_label("[Move]", 1);
     editor.expect("[Move Here]");
@@ -10809,7 +11099,7 @@ fn damaged_catalog_is_refused_and_retained() {
     let catalog = profile.join("catalog");
     let original = std::fs::read(&catalog).unwrap();
     let mut future = original.clone();
-    future[..8].copy_from_slice(b"EDECAT03");
+    future[..8].copy_from_slice(b"EDECAT04");
     let truncated = original[..original.len() - 1].to_vec();
     for (bytes, message) in [
         (
@@ -11339,7 +11629,7 @@ fn folder_delete_with_unsaved_edits_asks_again_and_keeps_the_tab() {
     process.send(b"\t");
     process.expect(">Delete Anyway<");
     process.send(b"\r");
-    process.expect("Deleted src.");
+    process.expect_deleted("Deleted src.");
     let deadline = support::deadline();
     while folder.join("src").exists() {
         assert!(Instant::now() < deadline, "src was not deleted");
@@ -11583,8 +11873,7 @@ exit "$result"
 /// F15: the library's public entry points run a whole session on the
 /// caller's terminal and give it back as they found it: `run` starts with
 /// no tabs, `run_with_status` shows the caller's messages, `run_with_path`
-/// and `run_with_paths` open their files in order, and more than 150 paths
-/// are refused with exit status 2 before the terminal is touched.
+/// and `run_with_paths` open their files in order, any number of them.
 #[test]
 fn library_entry_points_run_a_session() {
     let directory = tempfile::tempdir().unwrap();
@@ -11625,17 +11914,14 @@ fn library_entry_points_run_a_session() {
     assert!(process.wait().success());
     process.assert_restored();
 
-    let mut process = library_child("too-many", &[]);
-    process.expect_raw("Expected at most 150 startup paths");
-    assert_eq!(process.wait().code(), Some(2));
-    assert_eq!(process.restored.clone().unwrap(), process.original);
-    assert!(
-        !process
-            .output
-            .windows(8)
-            .any(|window| window == b"\x1b[?1049h"),
-        "the refused session entered the alternate screen"
-    );
+    let mut process = library_child("many", &[&first]);
+    process.expect_body("first text", support::timeout());
+    process.expect_ready();
+    process.send(b"\x1b[18~"); // Previous tab (F7).
+    process.expect_active_tab("more-200.txt");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
 }
 
 /// The child half of `library_entry_points_run_a_session`: runs one entry
@@ -11673,7 +11959,15 @@ fn library_entry_point_child() {
         }
         "path" => ede::run_with_path(paths.into_iter().next()),
         "paths" => ede::run_with_paths(paths),
-        "too-many" => ede::run_with_paths(vec!["file".into(); ede::TAB_LIMIT + 1]),
+        "many" => {
+            let folder = paths[0].parent().unwrap();
+            let more = (1..=200).map(|n| folder.join(format!("more-{n}.txt")));
+            let more: Vec<_> = more.collect();
+            for path in &more {
+                std::fs::write(path, b"more text").unwrap();
+            }
+            ede::run_with_paths([paths[0].clone()].into_iter().chain(more).collect())
+        }
         other => panic!("unknown mode {other}"),
     };
     let code = match result {
@@ -12238,22 +12532,378 @@ fn keyboard_switches_and_closes_a_tab_from_the_strip() {
     process.assert_restored();
 }
 
-// ---- Coverage review: startup races and exit cleanup ----
+// ---- Working files in the profile, and exit cleanup ----
 
-/// Names left in `directory` that look like an ede document working
-/// directory (`ede-` followed by random characters).
-fn working_directories(directory: &std::path::Path) -> Vec<String> {
-    std::fs::read_dir(directory)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with("ede-"))
+/// Everything directly in `directory`; nothing when it does not exist.
+fn entries(directory: &std::path::Path) -> Vec<std::path::PathBuf> {
+    match std::fs::read_dir(directory) {
+        Ok(entries) => entries.map(|entry| entry.unwrap().path()).collect(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!("{}: {error}", directory.display()),
+    }
+}
+
+/// The folder of every Instance `profile` knows, running or left behind.
+fn instance_folders(profile: &std::path::Path) -> Vec<std::path::PathBuf> {
+    entries(&profile.join("instances"))
+}
+
+/// An ede that has followed a file or read Stdin has left nothing of its own in
+/// `profile`. It gives its last work 250 ms, which a very slow disk can exceed, and
+/// ends without it then. Only after an end that took so long (`took`) may something be
+/// left, and the next start removes that.
+fn expect_no_instance_left(profile: &std::path::Path, took: Duration, what: &str) {
+    let left = instance_folders(profile);
+    if left.is_empty() {
+        return;
+    }
+    assert!(
+        took >= Duration::from_millis(250),
+        "{what}: ended after {took:?} and left {left:?}"
+    );
+    let mut next = PtyChild::editor_with_state(
+        Some("xterm-256color"),
+        std::iter::empty::<&str>(),
+        Some(profile),
+    );
+    next.expect_status("No open tabs");
+    wait_until(&mut next, "the next start left the folder", || {
+        left.iter().all(|folder| !folder.exists())
+    });
+    next.send(b"\x11");
+    assert!(next.wait().success(), "{what}");
+    assert_eq!(instance_folders(profile), Vec::<std::path::PathBuf>::new());
+}
+
+/// The document folders (`ede-` and random characters) of every Instance of
+/// `profile`.
+fn document_folders(profile: &std::path::Path) -> Vec<std::path::PathBuf> {
+    instance_folders(profile)
+        .iter()
+        .flat_map(|instance| entries(&instance.join("work")))
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with("ede-")
+        })
         .collect()
 }
 
-/// Quitting with a followed file open, normally or by SIGTERM, removes every
-/// working directory ede made in `TMPDIR`, including the one the capture
-/// thread still owns when the editor shuts down. Several runs each, since
-/// the capture thread used to lose the race against process exit about
+/// Check that nobody but the user can enter `folder` or read what is in it.
+/// ede removes files while this looks at them; those are passed over.
+fn assert_private(folder: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(folder).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o700, "{}", folder.display());
+    for path in entries(folder) {
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.is_dir() {
+            assert_private(&path);
+        } else {
+            let mode = metadata.permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o600, "{}", path.display());
+        }
+    }
+}
+
+/// The regular files that process `pid` has open. A file without a name,
+/// such as a paste being received, still shows the folder it was made in.
+#[cfg(target_os = "linux")]
+fn open_files(pid: Pid) -> Vec<std::path::PathBuf> {
+    entries(std::path::Path::new(&format!("/proc/{pid}/fd")))
+        .iter()
+        .filter(|descriptor| {
+            // Follows the link to the open file itself, deleted or not.
+            std::fs::metadata(descriptor).is_ok_and(|metadata| metadata.is_file())
+        })
+        .filter_map(|descriptor| std::fs::read_link(descriptor).ok())
+        .collect()
+}
+
+/// Wait until `ready`, taking in the editor's output meanwhile.
+#[track_caller]
+fn wait_until(process: &mut PtyChild, what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = support::deadline();
+    while !ready() {
+        process.drain();
+        assert!(
+            Instant::now() < deadline,
+            "{what}: {}",
+            process.parser.screen().contents()
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// One running editor, its profile, and the folder with the files it opens.
+struct WorkingFiles<'a> {
+    profile: &'a std::path::Path,
+    /// Every regular file the editor has open is in here or in the profile.
+    files: &'a std::path::Path,
+}
+
+impl WorkingFiles<'_> {
+    /// Check that `process` made nothing in the system's temporary folder and
+    /// that its working files are private. On Linux, also check every file it
+    /// has open, and return how many of its working files have no name: the
+    /// paste being received and the list of a search.
+    #[track_caller]
+    fn check(&self, process: &PtyChild) -> usize {
+        let temporary = process.temporary.as_ref().unwrap().path();
+        assert_eq!(entries(temporary), Vec::<std::path::PathBuf>::new());
+        let instances = instance_folders(self.profile);
+        let [instance] = instances.as_slice() else {
+            panic!("expected one Instance: {instances:?}");
+        };
+        let work = instance.join("work");
+        assert_private(&work);
+        #[cfg(target_os = "linux")]
+        {
+            let mut unnamed = 0;
+            for path in open_files(process.editor_pid()) {
+                assert!(
+                    path.starts_with(self.profile) || path.starts_with(self.files),
+                    "open outside the profile: {}",
+                    path.display()
+                );
+                unnamed += usize::from(path.parent() == Some(&work));
+            }
+            unnamed
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = self.files;
+            0
+        }
+    }
+
+    /// Wait until `process` has a working file without a name.
+    #[track_caller]
+    fn expect_unnamed(&self, process: &mut PtyChild, what: &str) {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let deadline = support::deadline();
+        while self.check(process) == 0 {
+            process.drain();
+            assert!(Instant::now() < deadline, "{what} never got a file");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+/// Everything ede writes for its own use while it runs is in its Instance's
+/// folder inside the profile, private to the user, and gone after Quit. The
+/// system's temporary folder stays empty throughout. Covers opened, refreshed,
+/// replaced and saved files, a followed file, an HTTP Tab, a search's result
+/// list, and a paste that starts before the profile is open.
+#[test]
+fn working_files_stay_in_the_profile() {
+    use nix::fcntl::{Flock, FlockArg};
+    let root = tempfile::tempdir().unwrap();
+    // The kernel reports open files by their real path.
+    let root = root.path().canonicalize().unwrap();
+    let profile = root.join("state");
+    let files = root.join("files");
+    let config = root.join("config");
+    std::fs::create_dir(&files).unwrap();
+    std::fs::create_dir_all(config.join("ede")).unwrap();
+    std::fs::write(
+        config.join("ede/config.toml"),
+        "[remote]\nenabled = true\n\n[remote.http]\nallowed_domains = ['127.0.0.1']\n",
+    )
+    .unwrap();
+    let one = files.join("one.txt");
+    let two = files.join("two.txt");
+    let log = files.join("app.log");
+    std::fs::write(&one, "apple one\n").unwrap();
+    std::fs::write(&two, "apple two\n").unwrap();
+    std::fs::write(&log, "apple log\n").unwrap();
+    let port = serve_once_per_connection(b"apple page\n", "text/plain");
+    let url = format!("http://127.0.0.1:{port}/page.txt");
+    let launch = |args: &[&std::ffi::OsStr]| {
+        PtyChild::editor_with_options(
+            Some("xterm-256color"),
+            args,
+            Some(&profile),
+            Some(&config),
+            None,
+        )
+    };
+    let mut first = launch(&[]);
+    first.expect_status("No open tabs");
+    first.send(b"\x11");
+    assert!(first.wait().success());
+    let names = |directory: &std::path::Path| {
+        let mut names: Vec<_> = entries(directory)
+            .iter()
+            .map(|path| path.file_name().unwrap().to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let left_by_first = names(&profile);
+
+    // While the profile's lock is held, ede cannot open the profile, and so
+    // has no folder yet when the paste starts.
+    let lock = File::open(profile.join("registry.lock")).unwrap();
+    let lock = Flock::lock(lock, FlockArg::LockExclusive).unwrap();
+    let mut process = launch(&[one.as_os_str(), two.as_os_str()]);
+    let working = WorkingFiles {
+        profile: &profile,
+        files: &files,
+    };
+    process.expect_ready();
+    process.send(b"\x1b[200~");
+    process.barrier();
+    process.send(b"early ");
+    process.expect_input_read();
+    let temporary = process.temporary.as_ref().unwrap().path().to_owned();
+    assert_eq!(instance_folders(&profile), Vec::<std::path::PathBuf>::new());
+    assert_eq!(entries(&temporary), Vec::<std::path::PathBuf>::new());
+    drop(lock.unlock().unwrap());
+    wait_until(&mut process, "the profile never opened", || {
+        instance_folders(&profile)
+            .iter()
+            .any(|instance| instance.join("work").exists())
+    });
+    working.expect_unnamed(&mut process, "the early paste");
+    process.send(&[b'p'; 100 << 10]);
+    working.check(&process);
+    process.send(b"\x1b[201~");
+    // No Tab was open when this paste started, so ede refuses it, as before.
+    // By then it has also closed the paste's file, and takes another paste.
+    process.expect_status("Paste requires editor or path field focus");
+    process.expect_body("apple one", support::timeout());
+    process.expect_status("Ln 1, Col 1 ");
+
+    // A paste of more than the reader's 64 KiB buffer, into a loaded file.
+    process.send(b"\x1b[200~");
+    process.send(&b"pasted line\n".repeat(20 << 10));
+    working.expect_unnamed(&mut process, "the paste");
+    process.send(b"PASTE_END\x1b[201~");
+    process.expect_body("PASTE_ENDapple one", support::timeout());
+    process.send(b"\x13");
+    process.expect_status("Saved");
+    working.check(&process);
+
+    // Refresh, HTTP and Follow.
+    process.send(b"\x1b[19~");
+    process.expect_body("apple two", support::timeout());
+    process.expect_status("Ready");
+    std::fs::write(&two, "apple two\napple again\n").unwrap();
+    process.expect_body("apple again", support::timeout());
+    run_action(&mut process, "File", 2);
+    process.send(url.as_bytes());
+    process.send(b"\r");
+    process.expect_body("apple page", support::timeout());
+    run_action(&mut process, "Streams", 0);
+    process.expect("Follow file");
+    process.send(b"\t\x01");
+    process.send(log.as_os_str().as_encoded_bytes());
+    process.send(b"\r");
+    process.expect_body("apple log", support::timeout());
+    process.expect_status("Waiting for more");
+    working.check(&process);
+
+    // The result list of a search, then Replace All over several Tabs.
+    process.click_label("two.txt", 1);
+    process.expect_body("apple two", support::timeout());
+    process.send(b"\x08apple\tpear");
+    process.expect("pear");
+    process.click_label("› Options", 1);
+    process.click_label("[Current tab]", 1);
+    process.expect("Current session<");
+    process.click_label("[Find]", 1);
+    // The count is final only once the whole Session has been searched.
+    process.expect(" of 5 matches");
+    working.expect_unnamed(&mut process, "the result list");
+    process.click_label("[Replace All]", 1);
+    process.expect("Replace all — confirm scope");
+    process.send(b"\x1b[D\r");
+    process.expect_absent("confirm scope");
+    process.expect("2 changed documents");
+    working.check(&process);
+    process.send(b"\x1b");
+    process.expect_absent("Options");
+    // Replace All leaves either file on screen, and ede takes no Save until a
+    // clicked Tab is on screen. Coming from a third Tab, its text shows when.
+    process.barrier();
+    process.click_label("page.txt", 1);
+    process.expect_body("apple page", support::timeout());
+    process.click_label("two.txt", 1);
+    process.expect_body("pear two", support::timeout());
+    process.send(b"\x13");
+    // `* two.txt` becomes `*↑ two.txt` while the file is written, so only the
+    // name without a mark says that it is saved.
+    process.expect("│two.txt ×");
+    // The names in the strip have moved. A click on the old frame is ignored.
+    process.barrier();
+    process.click_label("one.txt", 1);
+    process.expect_body("pear one", support::timeout());
+    process.send(b"\x13");
+    process.expect("│one.txt ×");
+    working.check(&process);
+    assert_eq!(
+        std::fs::read_to_string(&two).unwrap(),
+        "pear two\npear again\n"
+    );
+    let saved = std::fs::read_to_string(&one).unwrap();
+    assert!(saved.ends_with("PASTE_ENDpear one\n"));
+
+    process.send(b"\x11");
+    process.expect("discard retained stream history");
+    let quit = Instant::now();
+    process.send(b"\x1b[Z\r");
+    assert!(process.wait().success());
+    let took = quit.elapsed();
+    process.assert_restored();
+    assert_eq!(entries(&temporary), Vec::<std::path::PathBuf>::new());
+    expect_no_instance_left(&profile, took, "a followed file and others");
+    let mut left = names(&profile);
+    // Saving a file makes this lock, as in earlier versions.
+    left.retain(|name| name != "file-save.lock");
+    assert_eq!(left, left_by_first);
+}
+
+/// Text read from a pipe is kept in the profile as well, while the producer
+/// still writes and after its end.
+#[test]
+fn piped_input_is_kept_in_the_profile() {
+    let (mut process, mut producer) = piped_editor();
+    let root = process._state_root.as_ref().unwrap().path();
+    let root = root.canonicalize().unwrap();
+    let profile = root.join("state");
+    let temporary = process.temporary.as_ref().unwrap().path().to_owned();
+    let working = WorkingFiles {
+        profile: &profile,
+        files: &root,
+    };
+    producer.write_all(b"piped apple\n").unwrap();
+    process.expect_body("piped apple", support::timeout());
+    working.check(&process);
+    assert_eq!(document_folders(&profile).len(), 1);
+    producer.write_all(b"last line\n").unwrap();
+    drop(producer);
+    process.expect_status("Editable scratch");
+    process.expect_body("last line", support::timeout());
+    process.send(b"typed");
+    process.expect_body("typed", support::timeout());
+    working.check(&process);
+    let quit = Instant::now();
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    let took = quit.elapsed();
+    process.assert_restored();
+    assert_eq!(entries(&temporary), Vec::<std::path::PathBuf>::new());
+    expect_no_instance_left(&profile, took, "Stdin");
+}
+
+/// Quitting with a followed file open, normally or by SIGTERM, removes the
+/// Instance's folder with every document folder in it, including the one the
+/// capture thread still owns when the editor shuts down. Several runs each,
+/// since the capture thread used to lose the race against process exit about
 /// half of the time.
 #[test]
 fn quitting_while_following_leaves_no_working_directory() {
@@ -12266,26 +12916,590 @@ fn quitting_while_following_leaves_no_working_directory() {
             [std::ffi::OsStr::new("--follow"), path.as_os_str()],
         );
         let temporary = process.temporary.as_ref().unwrap().path().to_owned();
+        let profile = process._state_root.as_ref().unwrap().path().join("state");
         process.expect_body("followed line", support::timeout());
         process.expect_status("Waiting for more");
         assert!(
-            !working_directories(&temporary).is_empty(),
-            "the follow capture should work in TMPDIR"
+            !document_folders(&profile).is_empty(),
+            "the follow capture should work in the profile"
         );
-        if terminate {
+        let quit = if terminate {
+            let quit = Instant::now();
             nix::sys::signal::kill(process.editor_pid(), Signal::SIGTERM).unwrap();
             assert_eq!(process.wait().code(), Some(143));
+            quit
         } else {
             process.send(b"\x11");
             process.expect("discard retained stream history");
+            let quit = Instant::now();
             process.send(b"\x1b[Z\r");
             assert!(process.wait().success());
-        }
+            quit
+        };
+        let took = quit.elapsed();
         process.assert_restored();
+        let what = format!("run {run} (SIGTERM: {terminate})");
+        expect_no_instance_left(&profile, took, &what);
+        assert_eq!(entries(&temporary), Vec::<std::path::PathBuf>::new());
+    }
+}
+
+/// What ede was doing when it was killed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Killed {
+    Idle,
+    TwentyTabs,
+    Loading,
+    Saving,
+    Replacing,
+    Following,
+}
+
+/// ede killed by SIGKILL cannot clean up. Whatever it was doing, the next start
+/// with the profile shows the Session's Tabs and soon removes what the dead
+/// Instance left, except for unsaved edits that it had backed up. No file of the user
+/// is damaged.
+#[test]
+fn a_killed_instance_is_cleared_by_the_next_start() {
+    const LARGE: usize = 64 << 20;
+    for killed in [
+        Killed::Idle,
+        Killed::TwentyTabs,
+        Killed::Loading,
+        Killed::Saving,
+        Killed::Replacing,
+        Killed::Following,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("state");
+        let files = root.path().join("files");
+        std::fs::create_dir(&files).unwrap();
+        let count = match killed {
+            Killed::Idle => 0,
+            Killed::TwentyTabs | Killed::Replacing => 20,
+            _ => 1,
+        };
+        let paths: Vec<_> = (0..count)
+            .map(|index| {
+                let path = files.join(format!("file{index:02}.txt"));
+                let text = if matches!(killed, Killed::Loading | Killed::Saving) {
+                    let mut text = b"apple line\n".repeat(LARGE / 11 + 1);
+                    text.truncate(LARGE);
+                    text
+                } else {
+                    format!("apple {index}\n").into_bytes()
+                };
+                std::fs::write(&path, text).unwrap();
+                path
+            })
+            .collect();
+        let mut args: Vec<&std::ffi::OsStr> = Vec::new();
+        if killed == Killed::Following {
+            args.push("--follow".as_ref());
+        }
+        args.extend(paths.iter().map(|path| path.as_os_str()));
+        let mut process = PtyChild::editor_with_state(Some("xterm-256color"), args, Some(&profile));
+        match killed {
+            Killed::Idle => process.expect_status("No open tabs"),
+            Killed::Loading => {
+                wait_until(&mut process, "the file never started to load", || {
+                    document_folders(&profile)
+                        .iter()
+                        .any(|folder| folder.join("text").exists())
+                });
+            }
+            Killed::Following => {
+                process.expect_body("apple 0", support::timeout());
+                process.expect_status("Waiting for more");
+            }
+            Killed::Saving => {
+                process.expect_body("apple line", support::timeout());
+                process.expect_status("Ready");
+                process.send(b"!");
+                process.expect_body("!apple line", support::timeout());
+                process.send(b"\x13");
+                // Save writes a new file beside the old one first.
+                wait_until(&mut process, "Save never started", || {
+                    entries(&files).len() > 1
+                });
+            }
+            Killed::TwentyTabs => {
+                process.expect_body("apple 0", support::timeout());
+                process.expect_status("Ready");
+                for index in 1..count {
+                    process.send(b"\x1b[19~");
+                    process.expect_body(&format!("apple {index}"), support::timeout());
+                }
+                // Tabs that sleep leave their files behind as well.
+                wait_until(&mut process, "no Tab went to sleep", || {
+                    let folders = document_folders(&profile);
+                    let asleep = |folder: &&std::path::PathBuf| folder.join("view").exists();
+                    folders.iter().filter(asleep).count() >= count - 12
+                });
+            }
+            Killed::Replacing => {
+                process.expect_body("apple 0", support::timeout());
+                process.expect_status("Ready");
+            }
+        }
+        if killed == Killed::Replacing {
+            process.send(b"\x08apple\tpear");
+            process.expect("pear");
+            process.click_label("› Options", 1);
+            process.click_label("[Current tab]", 1);
+            process.expect("Current session<");
+            process.click_label("[Find]", 1);
+            process.expect("1 of 20 matches");
+            process.click_label("[Replace All]", 1);
+            process.expect("Replace all — confirm scope");
+            process.send(b"\x1b[D\r");
+            // Now ede has read the keys and replaces. On macOS the shell gets
+            // keys that ede left unread, and an Enter among them would end it.
+            process.expect_absent("confirm scope");
+        }
+        kill(process.editor_pid(), Signal::SIGKILL).unwrap();
+        process.expect_raw("EDE_EXIT:137");
+        // The shell waits for a line. ede may have been killed before it had
+        // its settings, which sending a key waits for.
+        process.keep_alive = false;
+        process.reply(b"\n");
+        assert_eq!(process.wait().code(), Some(137), "{killed:?}");
+        let left = instance_folders(&profile);
+        let [dead] = left.as_slice() else {
+            panic!("{killed:?}: expected the dead Instance: {left:?}");
+        };
+        assert!(dead.join("work").exists(), "{killed:?}");
+        let has_edits = dead.join("backup").exists();
+        let may_have_edits = matches!(killed, Killed::Saving | Killed::Replacing);
+        assert!(may_have_edits || !has_edits, "{killed:?}");
+
+        let started = Instant::now();
+        let mut next = PtyChild::editor_with_state(
+            Some("xterm-256color"),
+            std::iter::empty::<&str>(),
+            Some(&profile),
+        );
+        if has_edits {
+            next.expect_status("Restored your unsaved edits to file");
+            wait_until(&mut next, "the backup stayed", || {
+                !dead.join("backup").exists()
+            });
+        } else {
+            next.expect_status("No open tabs");
+            wait_until(&mut next, "the dead Instance's folder stayed", || {
+                !dead.exists()
+            });
+        }
+        let took = started.elapsed();
+        assert!(
+            took < Duration::from_secs(5),
+            "{killed:?}: gone in {took:?}"
+        );
+        match killed {
+            _ if has_edits => {
+                next.choose_session("Session 1");
+                next.expect("* file");
+            }
+            // The Tab of a followed file ends with its Instance.
+            Killed::Idle | Killed::Following => {}
+            Killed::TwentyTabs | Killed::Replacing => {
+                next.choose_session("Session 1");
+                next.expect_body("apple 0", support::timeout());
+                next.expect("file00.txt");
+                next.expect("file01.txt");
+                // Shift+F8 or F7 goes back from the first Tab to the last.
+                next.send(b"\x1b[18~");
+                next.expect_body("apple 19", support::timeout());
+            }
+            Killed::Loading | Killed::Saving => {
+                next.choose_session("Session 1");
+                next.expect_body("apple line", support::timeout());
+                next.expect("file00.txt");
+                next.expect_status("Ready");
+            }
+        }
+        for (index, path) in paths.iter().enumerate() {
+            let text = std::fs::read(path).unwrap();
+            let text = text.strip_prefix(b"!").unwrap_or(&text);
+            if matches!(killed, Killed::Loading | Killed::Saving) {
+                assert_eq!(text.len(), LARGE, "{killed:?}");
+                assert!(text.starts_with(b"apple line\n"), "{killed:?}");
+            } else {
+                assert_eq!(text, format!("apple {index}\n").as_bytes(), "{killed:?}");
+            }
+        }
+        if has_edits {
+            assert!(dead.join("work").exists(), "{killed:?}");
+            continue;
+        }
+        next.send(b"\x11");
+        assert!(next.wait().success(), "{killed:?}");
         assert_eq!(
-            working_directories(&temporary),
-            Vec::<String>::new(),
-            "run {run} (SIGTERM: {terminate}) left working directories"
+            instance_folders(&profile),
+            Vec::<std::path::PathBuf>::new(),
+            "{killed:?}"
+        );
+    }
+}
+
+/// A second Instance on the same profile, starting and quitting, leaves the
+/// working files of the first alone: its Tabs still read, edit and save.
+#[test]
+fn a_second_instance_leaves_the_working_files_of_the_first() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("state");
+    let paths = ["one.txt", "two.txt"].map(|name| root.path().join(name));
+    for (path, text) in paths.iter().zip(["first text\n", "second text\n"]) {
+        std::fs::write(path, text).unwrap();
+    }
+    let mut first = PtyChild::editor_with_state(Some("xterm-256color"), &paths, Some(&profile));
+    first.expect_body("first text", support::timeout());
+    first.expect_status("Ready");
+    first.send(b"\x1b[19~");
+    first.expect_body("second text", support::timeout());
+    first.expect_status("Ready");
+    first.send(b"\x1b[18~");
+    first.expect_body("first text", support::timeout());
+    assert_eq!(document_folders(&profile).len(), 2);
+    let [instance] = instance_folders(&profile).try_into().unwrap();
+    let files = |folder: &std::path::Path| {
+        let mut names: Vec<_> = entries(folder)
+            .iter()
+            .flat_map(|path| entries(path).into_iter().chain([path.clone()]))
+            .collect();
+        names.sort();
+        names
+    };
+    let before = files(&instance.join("work"));
+    assert!(before.len() > 2, "{before:?}");
+
+    let mut second = PtyChild::editor_with_state(
+        Some("xterm-256color"),
+        std::iter::empty::<&str>(),
+        Some(&profile),
+    );
+    second.expect_status("No open tabs");
+    assert_eq!(instance_folders(&profile).len(), 2);
+    assert_eq!(files(&instance.join("work")), before);
+    first.send(b"!");
+    first.expect_body("!first text", support::timeout());
+    first.send(b"\x1b[19~");
+    first.expect_body("second text", support::timeout());
+    second.send(b"\x11");
+    assert!(second.wait().success());
+    assert_eq!(instance_folders(&profile), std::slice::from_ref(&instance));
+    assert_eq!(files(&instance.join("work")), before);
+    first.send(b"\x1b[18~");
+    first.expect_body("!first text", support::timeout());
+    first.send(b"\x13");
+    first.expect_status("Saved");
+    assert_eq!(std::fs::read(&paths[0]).unwrap(), b"!first text\n");
+    first.send(b"\x11");
+    assert!(first.wait().success());
+    assert_eq!(instance_folders(&profile), Vec::<std::path::PathBuf>::new());
+}
+
+/// The catalog has the form that ede 0.4 refuses while any ede runs, and after
+/// a crash. The last one that quits leaves it as ede 0.4 reads it. What one
+/// does the other shows, however each of them ends.
+#[test]
+fn two_instances_share_the_catalog_and_the_last_puts_it_to_rest() {
+    use nix::sys::signal::{Signal, kill};
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("state");
+    let magic = || std::fs::read(profile.join("catalog")).unwrap()[..8].to_vec();
+    let mut first = recovery_editor(&profile);
+    first.expect_status("No open tabs");
+    assert_eq!(magic(), b"EDECAT03");
+    let mut second = recovery_editor(&profile);
+    second.expect_status("No open tabs");
+    first.new_scratch();
+    second.expect("Untitled 1");
+    // Ctrl+N: a new scratch.
+    second.send(b"\x0e");
+    second.expect_active_tab("Untitled 2");
+    first.expect("Untitled 2");
+    first.send(b"\x11");
+    assert!(first.wait().success());
+    assert_eq!(magic(), b"EDECAT03", "the second one runs");
+
+    kill(second.editor_pid(), Signal::SIGKILL).unwrap();
+    assert_eq!(second.wait().code(), Some(128 + 9));
+    assert_eq!(magic(), b"EDECAT03", "nobody could put it to rest");
+    let mut third = recovery_editor(&profile);
+    third.expect("Untitled 1");
+    third.expect("Untitled 2");
+    third.expect_ready();
+    third.send(b"\x11");
+    assert!(third.wait().success());
+    assert_eq!(magic(), b"EDECAT02");
+    assert_eq!(instance_folders(&profile), Vec::<std::path::PathBuf>::new());
+}
+
+/// Too little space on the profile's disk fails only what needs more of it,
+/// with the reason. Open Tabs can still be read, nothing in them is lost, and
+/// ede can be ended and shows the scratch's last checkpoint when it starts
+/// again.
+///
+/// `EDE_TEST_SMALL_DISK` is an empty folder on a file system with between 530
+/// and 700 MiB of free space, of which ede keeps 512 MiB free. On Linux:
+/// `mount -t tmpfs -o size=600m tmpfs FOLDER`.
+#[test]
+#[ignore = "needs a small file system: set EDE_TEST_SMALL_DISK"]
+fn a_full_disk_fails_only_what_needs_space() {
+    let disk = std::env::var_os("EDE_TEST_SMALL_DISK").expect("set EDE_TEST_SMALL_DISK");
+    let root = tempfile::tempdir_in(disk).unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let profile = root.path().join("state");
+    let one = files.path().join("one.txt");
+    let two = files.path().join("two.txt");
+    std::fs::write(&one, "first text\n").unwrap();
+    std::fs::write(&two, "second text\n").unwrap();
+    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&one], Some(&profile));
+    process.expect_body("first text", support::timeout());
+    process.expect_status("Ready");
+    process.send(b"\x0e");
+    process.expect("Untitled");
+    process.expect_status("Ready");
+    process.send(b"checkpointed");
+    process.expect_body("checkpointed", support::timeout());
+    wait_until(&mut process, "the scratch was never checkpointed", || {
+        entries(&profile.join("objects"))
+            .iter()
+            .any(|object| std::fs::read(object).is_ok_and(|text| text == b"checkpointed"))
+    });
+
+    let filler = root.path().join("filler");
+    std::fs::write(&filler, vec![1; 100 << 20]).unwrap();
+    process.send(b"\x0f");
+    process.expect("Open file");
+    process.send(b"\t\x01");
+    process.send(two.as_os_str().as_encoded_bytes());
+    process.send(b"\r");
+    // ede says so when it lists the new Tab in the catalog, the first thing
+    // here that needs space. Later steps need some for a working file.
+    let refused = |process: &mut PtyChild, reason: &str| {
+        process.expect(reason);
+        process.expect("Dismiss");
+        process.send(b"\r");
+        process.expect_absent("Dismiss");
+    };
+    refused(&mut process, "Insufficient recovery disk space");
+    process.click_label("one.txt", 1);
+    process.expect_status("2 lines · 11 B");
+    process.barrier();
+    if process.parser.screen().contents().contains("Dismiss") {
+        // Showing the Tab again compared it with its file.
+        refused(&mut process, "insufficient working disk space");
+    }
+    process.expect_body("first text", support::timeout());
+    process.send(b"!");
+    refused(&mut process, "insufficient working disk space");
+    process.expect_body("first text", support::timeout());
+    process.expect_absent("!first text");
+
+    std::fs::remove_file(&filler).unwrap();
+    process.send(b"!");
+    process.expect_body("!first text", support::timeout());
+    process.send(b"\x13");
+    process.expect_status("Saved");
+    std::fs::write(&filler, vec![1; 100 << 20]).unwrap();
+    // Quit first saves where the scratch's caret is, and says why it cannot.
+    process.send(b"\x11");
+    refused(&mut process, "Insufficient recovery disk space");
+    process.expect_body("!first text", support::timeout());
+    kill(process.editor_pid(), Signal::SIGTERM).unwrap();
+    assert_eq!(process.wait().code(), Some(143));
+    process.assert_restored();
+    assert_eq!(instance_folders(&profile), Vec::<std::path::PathBuf>::new());
+    std::fs::remove_file(&filler).unwrap();
+    let mut next = PtyChild::editor_with_state(
+        Some("xterm-256color"),
+        std::iter::empty::<&str>(),
+        Some(&profile),
+    );
+    next.choose_session("Session 1");
+    next.expect_body("!first text", support::timeout());
+    next.expect_status("Ready");
+    next.click_label("Untitled", 1);
+    next.expect_body("checkpointed", support::timeout());
+    next.send(b"\x11");
+    assert!(next.wait().success());
+}
+
+/// Removing the working files of an Instance holds nobody up, however large
+/// they are: `EDE_BENCH_MIB` (2,048) in 2,000 files, first left by an Instance
+/// that was killed and then by one that quits. Meanwhile a start shows its
+/// text and another Instance opens Tabs, which changes the shared catalog.
+#[test]
+#[ignore = "writes 4 GiB; run in release mode"]
+fn removing_large_working_files_holds_nobody_up() {
+    let size = std::env::var("EDE_BENCH_MIB").map_or(2048, |value| value.parse().unwrap());
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("state");
+    let path = root.path().join("file.txt");
+    std::fs::write(&path, "hello\n").unwrap();
+    let block = vec![b'x'; (size << 20) / 2000];
+    let plant = |instance: &std::path::Path| {
+        for number in 0..2000 {
+            let name = format!("planted-{number}");
+            std::fs::write(instance.join("work").join(name), &block).unwrap();
+        }
+        // Data that is not on the disk yet is removed for free.
+        nix::unistd::sync();
+    };
+    let start = |profile: &std::path::Path| {
+        let started = Instant::now();
+        let mut process = PtyChild::editor_with_state(
+            Some("xterm-256color"),
+            std::slice::from_ref(&path),
+            Some(profile),
+        );
+        process.expect_body("hello", support::timeout());
+        (process, started.elapsed())
+    };
+    // Open Tabs while `busy` holds, and return the slowest one. Each is given
+    // some text, so that the size on screen shows when the next one is there.
+    let open_tabs = |process: &mut PtyChild, busy: &dyn Fn() -> bool| {
+        let (mut slowest, mut count) = (Duration::ZERO, 0);
+        while busy() || count < 5 {
+            count += 1;
+            let started = Instant::now();
+            process.send(b"\x0e");
+            process.expect_status("1 line · 0 B");
+            slowest = slowest.max(started.elapsed());
+            process.send(b"hello");
+            process.expect_body("hello", support::timeout());
+        }
+        (slowest, count)
+    };
+
+    let (mut process, empty) = start(&root.path().join("other"));
+    let (usual, _) = open_tabs(&mut process, &|| false);
+    process.send(b"\x11");
+    assert!(process.wait().success());
+
+    // Left by a killed Instance.
+    let (mut killed, _) = start(&profile);
+    let [dead] = instance_folders(&profile).try_into().unwrap();
+    plant(&dead);
+    kill(killed.editor_pid(), Signal::SIGKILL).unwrap();
+    assert_eq!(killed.wait().code(), Some(137));
+    let (mut process, full) = start(&profile);
+    let left = dead.exists();
+    let (during_sweep, tabs) = open_tabs(&mut process, &|| dead.exists());
+    eprintln!(
+        "large_work first_text_ms empty={:.0} full={:.0} still_there={left}",
+        empty.as_secs_f64() * 1e3,
+        full.as_secs_f64() * 1e3
+    );
+    eprintln!(
+        "large_work tab_ms usual={:.0} during_sweep={:.0} tabs={tabs}",
+        usual.as_secs_f64() * 1e3,
+        during_sweep.as_secs_f64() * 1e3
+    );
+
+    // Left by an Instance that quits.
+    let before = instance_folders(&profile);
+    let (mut quits, _) = start(&profile);
+    let quitting = instance_folders(&profile)
+        .into_iter()
+        .find(|instance| !before.contains(instance))
+        .unwrap();
+    plant(&quitting);
+    let started = Instant::now();
+    quits.send(b"\x11");
+    let (during_quit, tabs) = open_tabs(&mut process, &|| quitting.exists());
+    eprintln!(
+        "large_work tab_ms during_quit={:.0} tabs={tabs} quit_ms={:.0}",
+        during_quit.as_secs_f64() * 1e3,
+        started.elapsed().as_secs_f64() * 1e3
+    );
+    assert!(quits.wait().success());
+    let limit = usual + Duration::from_millis(100);
+    assert!(during_sweep < limit && during_quit < limit);
+    assert!(full < empty + Duration::from_millis(100));
+}
+
+/// How long the steps take that go through working files: opening a file of
+/// `EDE_BENCH_MIB` (200) until it can be edited, typing in it, saving it, and
+/// pasting `EDE_PASTE_MIB` (64) into a new scratch. `EDE_BENCH_EDITOR` names
+/// another build of ede to compare with. The files and the profile go in the
+/// folder `EDE_BENCH_PROFILE`, else in the system's temporary folder.
+#[test]
+#[ignore = "speed of the working files; run in release mode"]
+fn working_files_benchmark() {
+    let mib = |name: &str, default: usize| {
+        std::env::var(name).map_or(default, |value| value.parse().unwrap())
+    };
+    let (size, paste) = (mib("EDE_BENCH_MIB", 200), mib("EDE_PASTE_MIB", 64));
+    let binary = std::env::var_os("EDE_BENCH_EDITOR");
+    let binary = binary.unwrap_or_else(|| env!("CARGO_BIN_EXE_ede").into());
+    let root = match std::env::var_os("EDE_BENCH_PROFILE") {
+        Some(parent) => tempfile::tempdir_in(parent).unwrap(),
+        None => tempfile::tempdir().unwrap(),
+    };
+    let path = root.path().join("large.txt");
+    let mut block = b"0123456789abcdef0123456789abcdef0123456789abcde\n".repeat((1 << 20) / 48 + 1);
+    block.truncate(1 << 20);
+    let mut file = File::create(&path).unwrap();
+    for _ in 0..size {
+        file.write_all(&block).unwrap();
+    }
+    file.sync_all().unwrap();
+    let mut results: [Vec<f64>; 5] = Default::default();
+    // Each run types a letter of its own, because the file keeps the others.
+    for (run, letter) in ["V", "W", "X", "Y", "Z"].into_iter().enumerate() {
+        let profile = root.path().join(format!("state{run}"));
+        let millis = |started: Instant| started.elapsed().as_secs_f64() * 1000.0;
+        let started = Instant::now();
+        let mut process = PtyChild::other_editor(
+            &binary,
+            Some("xterm-256color"),
+            [&path],
+            Some(&profile),
+            None,
+            None,
+        );
+        process.expect_with_timeout("Ready", Duration::from_secs(120));
+        results[0].push(millis(started));
+        let mut typed = Vec::new();
+        for count in 1..=20 {
+            let started = Instant::now();
+            process.send(letter.as_bytes());
+            process.expect_body(&letter.repeat(count), support::timeout());
+            typed.push(millis(started));
+        }
+        typed.sort_by(f64::total_cmp);
+        results[1].push(typed[10]);
+        let started = Instant::now();
+        process.send(b"\x13");
+        process.expect_with_timeout("Saved", Duration::from_secs(120));
+        results[2].push(millis(started));
+        process.send(b"\x0e");
+        process.expect("Untitled");
+        process.expect_status("Ready");
+        let started = Instant::now();
+        process.send(b"\x1b[200~");
+        for _ in 0..paste * 16 {
+            process.send(&[b'p'; 64 << 10]);
+        }
+        process.send(b"PASTE_END\x1b[201~");
+        process.expect_body("PASTE_END", Duration::from_secs(120));
+        results[3].push(millis(started));
+        let started = Instant::now();
+        kill(process.editor_pid(), Signal::SIGTERM).unwrap();
+        assert_eq!(process.wait().code(), Some(143));
+        results[4].push(millis(started));
+    }
+    for (step, times) in ["open", "type", "save", "paste", "quit"]
+        .into_iter()
+        .zip(&mut results)
+    {
+        times.sort_by(f64::total_cmp);
+        eprintln!(
+            "working_files step={step} size_MiB={size} paste_MiB={paste} median_ms={:.2} min_ms={:.2} max_ms={:.2}",
+            times[2], times[0], times[4]
         );
     }
 }

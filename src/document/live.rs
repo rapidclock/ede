@@ -1,13 +1,18 @@
 //! Append-only text for live captures, using the document store's paged source and index.
 
 use super::{
-    Cancellation, Document, Error, Format, Newline, OpenOptions, Revision, Snapshot,
+    Cancellation, Document, DocumentId, Earlier, Error, Format, Newline, OpenOptions, Revision,
+    SaveOutcome, SaveReport, Snapshot,
     history::{History, State},
+    kept::{KeptTexts, OneText},
     resources::Resources,
+    source::{HISTORY, replacement_file},
     tree::{Entry, Root},
     types::identity,
 };
 use std::{
+    fs::File,
+    path::PathBuf,
     sync::{Arc, Condvar, Mutex},
     time::Duration,
 };
@@ -19,6 +24,14 @@ pub(crate) struct CaptureFactory {
     resources: Arc<Resources>,
     quota: Arc<Quota>,
     per_stream: u64,
+}
+
+/// A text in the profile that is to be copied.
+pub(crate) enum StoredCopy {
+    /// Of an unnamed tab.
+    Scratch(File),
+    /// Kept edits.
+    Kept(KeptTexts, Format),
 }
 
 /// Single-use handoff prepared at clean EOF. Failed admission leaves the capture owned here.
@@ -66,16 +79,50 @@ impl CaptureFactory {
         self
     }
 
+    /// Write a text that is in the profile to a new file at `path` on this
+    /// computer. Kept edits have to be as they were.
+    pub(crate) fn copy_stored(
+        &self,
+        text: StoredCopy,
+        path: PathBuf,
+        cancel: &Cancellation,
+    ) -> SaveReport {
+        let open = || {
+            let options = self.options.clone();
+            let resources = self.resources.clone();
+            let file = match text {
+                StoredCopy::Scratch(file) => file,
+                StoredCopy::Kept(texts, format) => {
+                    match texts.edited(format, &options, &resources, cancel)? {
+                        None => return Err(Error::CorruptStorage),
+                        Some(OneText::Stored(text, _)) => text.file,
+                        Some(OneText::Left(text)) => return Ok((None, text)),
+                    }
+                }
+            };
+            let document = Document::open_pinned(file, options, resources, cancel, |_| {})?;
+            let snapshot = document.snapshot()?;
+            Ok((Some(document), snapshot))
+        };
+        match open() {
+            Ok((_document, snapshot)) => {
+                snapshot.export_retained(path, [None; 2], Ok(None), Earlier::Nothing, cancel)
+            }
+            Err(error) => SaveReport {
+                document: DocumentId(0),
+                revision: Revision(0),
+                outcome: SaveOutcome::NotCommitted,
+                error: Some(error),
+            },
+        }
+    }
+
     /// Allocate a private contiguous source on its own worker.
     pub(crate) fn open(&self) -> Result<Capture, Error> {
         let document = Document::new_shared(self.options.clone(), self.resources.clone())?;
         let staging = self.resources.buffers.acquire((64 << 10) + 512)?;
         {
             let mut store = document.store.lock().map_err(|_| Error::CorruptStorage)?;
-            // Open descriptors pin captured data, even if process exit abandons a blocked write.
-            for name in ["text", "lines", "tree", "history"] {
-                std::fs::remove_file(store.directory.path().join(name))?;
-            }
             store.captured = Some(Payload {
                 quota: self.quota.clone(),
                 committed: 0,
@@ -301,7 +348,10 @@ impl Capture {
                 identity: id,
                 ..old
             };
-            let history = History::new(tempfile::tempfile_in(store.directory.path())?, state)?;
+            let history = History::new(
+                replacement_file(&store.directory.path().join(HISTORY))?,
+                state,
+            )?;
             cancel.check()?;
             self.document.current = state;
             self.document.revision = revision;

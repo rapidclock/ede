@@ -9,8 +9,12 @@ use std::{env, panic, path::PathBuf, process::ExitCode};
 
 /// Parse native path arguments and report usage errors before acquiring the terminal.
 fn main() -> ExitCode {
-    // Retain only enough arguments to recognize flags and reject an overlong list.
-    let args: Vec<_> = env::args_os().skip(1).take(ede::TAB_LIMIT + 3).collect();
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    // `ssh` starts ede to ask its questions. The question is the argument, so
+    // this comes before the arguments are read.
+    if let Some(status) = ede::ssh_helper(&args) {
+        return ExitCode::from(status);
+    }
     match args.as_slice() {
         #[cfg(target_os = "macos")]
         [arg] if arg == "--ede-pasteboard-read" || arg == "--ede-pasteboard-write" => {
@@ -36,7 +40,7 @@ fn main() -> ExitCode {
         }
         [arg] if arg == "--help" || arg == "-h" => {
             println!(
-                "ede {}\n\nUsage: ede [--safe-config] [--] [FILE|URL ...]\n       ede [--safe-config] [--] DIR\n       producer | ede [--safe-config] [--] [FILE ...]\n       ede [--safe-config] [--] [FILE ...] < INPUT\n       ede [--safe-config] --follow FILE\n       ede --help | --version\n\nOpen UTF-8 files in tabs. Piped stdin needs a foreground tty and becomes\nan editable scratch at valid EOF. --follow requires terminal stdin and\nopens a read-only file follower. http:// and https:// arguments open\nread-only remote tabs when Settings > Remote allows them. A DIR argument\nopens that folder in a new folder session.\nInteractive output needs a terminal.\n--safe-config uses bundled configuration for this run.\nF1: Help    F2: Actions    Ctrl+Q: Quit",
+                "ede {}\n\nUsage: ede [--safe-config] [--] [FILE|URL ...]\n       ede [--safe-config] [--] DIR\n       producer | ede [--safe-config] [--] [FILE ...]\n       ede [--safe-config] [--] [FILE ...] < INPUT\n       ede [--safe-config] --follow FILE\n       ede --help | --version\n\nOpen UTF-8 files in tabs. Piped stdin needs a foreground tty and becomes\nan editable scratch at valid EOF. --follow requires terminal stdin and\nopens a read-only file follower. http:// and https:// arguments open\nread-only remote tabs when Settings > Remote allows them.\nssh://[USER@]SERVER[:PORT]/PATH is a file or a folder of a server. It opens\nin a new Session on that server, and can stand for the FILE of --follow. A\nDIR argument opens that folder in a new folder Session.\nInteractive output needs a terminal.\n--safe-config uses bundled configuration for this run.\nF1: Help    F2: Actions    Ctrl+Q: Quit",
                 env!("CARGO_PKG_VERSION")
             );
             return ExitCode::SUCCESS;
@@ -57,16 +61,12 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     if !follow
-        && (paths.len() > ede::TAB_LIMIT
-            || (!separated
-                && paths
-                    .iter()
-                    .any(|arg| arg.as_encoded_bytes().starts_with(b"-"))))
+        && !separated
+        && paths
+            .iter()
+            .any(|arg| arg.as_encoded_bytes().starts_with(b"-"))
     {
-        eprintln!(
-            "ede: expected at most {} file paths; use -- before dash-prefixed paths",
-            ede::TAB_LIMIT
-        );
+        eprintln!("ede: use -- before dash-prefixed paths");
         return ExitCode::from(2);
     };
     // Printing a panic from the default hook while raw/alternate-screen modes are active

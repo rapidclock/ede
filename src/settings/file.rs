@@ -2,6 +2,7 @@
 
 use super::{
     AddCaretClick, ClipboardMode, ClipboardUnit, Context, Flag, LineNumberStyle, Revision, Scalar,
+    ssh,
     values::{HTTP, POLLING, REDIRECTS, REMOTE, SSL, Values},
 };
 use crate::document::Newline;
@@ -97,7 +98,7 @@ pub(crate) struct Failure {
     pub uncertain: bool,
 }
 
-fn invalid(reason: impl Into<String>) -> io::Error {
+pub(super) fn invalid(reason: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.into())
 }
 
@@ -115,7 +116,7 @@ fn diagnostic(root: &Path, error: io::Error, uncertain: bool) -> Failure {
     }
 }
 
-fn parse(text: &str) -> io::Result<Revision> {
+pub(super) fn parse(text: &str) -> io::Result<Revision> {
     let mut table = text.parse::<Table>().map_err(|error| {
         let (line, column) = error.span().map_or((1, 1), |span| {
             let prefix = &text.as_bytes()[..span.start.min(text.len())];
@@ -305,6 +306,9 @@ fn parse(text: &str) -> io::Result<Revision> {
     }
     if let Some(remote) = table.remove(REMOTE) {
         parse_remote(remote, &mut settings)?;
+    }
+    if let Some(table) = table.remove("ssh") {
+        ssh::parse(table, &mut settings)?;
     }
     for (name, entries) in table {
         if !matches!(name.as_str(), "recovery" | "highlighting") {
@@ -582,7 +586,10 @@ fn remote_scalars() -> impl Iterator<Item = Scalar> {
 ///
 /// New tables are implicit, so a parent that only holds sub-tables gets no
 /// empty header of its own.
-fn table_path<'a>(root: &'a mut dyn TableLike, path: &str) -> io::Result<&'a mut dyn TableLike> {
+pub(super) fn table_path<'a>(
+    root: &'a mut dyn TableLike,
+    path: &str,
+) -> io::Result<&'a mut dyn TableLike> {
     let mut current = root;
     for name in path.split('.') {
         if !current.contains_key(name) {
@@ -689,7 +696,10 @@ pub(crate) fn load(root: &Path) -> Result<(Revision, Base), Failure> {
     read().map_err(|error| diagnostic(root, error, false))
 }
 
-fn table<'a>(parent: &'a mut dyn TableLike, name: &str) -> io::Result<&'a mut dyn TableLike> {
+pub(super) fn table<'a>(
+    parent: &'a mut dyn TableLike,
+    name: &str,
+) -> io::Result<&'a mut dyn TableLike> {
     if !parent.contains_key(name) {
         parent.insert(name, Item::Table(toml_edit::Table::new()));
     }
@@ -699,7 +709,7 @@ fn table<'a>(parent: &'a mut dyn TableLike, name: &str) -> io::Result<&'a mut dy
         .ok_or_else(|| invalid("expected editable TOML table"))
 }
 
-fn change(table: &mut dyn TableLike, key: &str, mut item: Item) {
+pub(super) fn change(table: &mut dyn TableLike, key: &str, mut item: Item) {
     if let Some(old) = table.get_mut(key) {
         if let (Some(current), Some(replacement)) = (old.as_value(), item.as_value_mut()) {
             *replacement.decor_mut() = current.decor().clone();
@@ -710,7 +720,7 @@ fn change(table: &mut dyn TableLike, key: &str, mut item: Item) {
     }
 }
 
-fn serialize(base: &Base, draft: &Revision) -> io::Result<String> {
+pub(super) fn serialize(base: &Base, draft: &Revision) -> io::Result<String> {
     let previous = parse(base.bytes())?;
     let mut doc = base
         .bytes()
@@ -811,6 +821,7 @@ fn serialize(base: &Base, draft: &Revision) -> io::Result<String> {
         }
     }
     serialize_remote(&mut doc, &previous, draft, &mut comments)?;
+    ssh::serialize(&mut doc, &previous.ssh, &draft.ssh, &mut comments)?;
     for (before, after) in previous.map.rows.iter().zip(&draft.map.rows) {
         if before.override_keys == after.override_keys {
             continue;
@@ -891,7 +902,7 @@ fn edit_array(array: &mut Array, chords: &[super::Chord], comments: &mut String)
 }
 
 /// Keep orphaned comments as standalone comments when an override is removed.
-fn remove(table: &mut dyn TableLike, key: &str, comments: &mut String) {
+pub(super) fn remove(table: &mut dyn TableLike, key: &str, comments: &mut String) {
     if let Some(key) = table.key(key) {
         collect_decor(key.leaf_decor(), comments);
         collect_decor(key.dotted_decor(), comments);
@@ -909,7 +920,37 @@ fn remove(table: &mut dyn TableLike, key: &str, comments: &mut String) {
     }
 }
 
-fn collect_decor(decor: &toml_edit::Decor, comments: &mut String) {
+/// Collect every comment in a removed table or list.
+pub(super) fn collect_item(item: &Item, comments: &mut String) {
+    if let Some(table) = item.as_table() {
+        collect_decor(table.decor(), comments);
+    }
+    if let Some(tables) = item.as_array_of_tables() {
+        for table in tables {
+            collect_item(&Item::Table(table.clone()), comments);
+        }
+    }
+    if let Some(value) = item.as_value() {
+        collect_decor(value.decor(), comments);
+        if let Some(array) = value.as_array() {
+            for value in array {
+                collect_item(&Item::Value(value.clone()), comments);
+            }
+            collect_comments(array.trailing(), comments);
+        }
+    }
+    if let Some(table) = item.as_table_like() {
+        for (name, item) in table.iter() {
+            if let Some(key) = table.key(name) {
+                collect_decor(key.leaf_decor(), comments);
+                collect_decor(key.dotted_decor(), comments);
+            }
+            collect_item(item, comments);
+        }
+    }
+}
+
+pub(super) fn collect_decor(decor: &toml_edit::Decor, comments: &mut String) {
     for raw in [decor.prefix(), decor.suffix()].into_iter().flatten() {
         collect_comments(raw, comments);
     }

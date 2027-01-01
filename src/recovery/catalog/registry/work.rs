@@ -1,14 +1,18 @@
 //! Process-backed presence and work guards for profile catalog transactions.
 
 use super::{
-    KeptElsewhere, Registry, TabAuthority, instance_directory, instance_is_live, invalid, tabs,
+    KeptElsewhere, Records, Registry, TabAuthority, instance_directory, instance_is_live, invalid,
+    tabs,
 };
-use crate::document::Cancellation;
-use crate::recovery::{Id, catalog::TabKind, lock_file, private_open};
+use crate::{
+    recovery::{Id, catalog::TabKind, private_open},
+    ssh::address::Server,
+};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
+    ffi::OsString,
     fs,
-    io::{self, Read, Write},
+    io::{self, BufReader, Read, Write},
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
 };
@@ -48,6 +52,47 @@ impl Claim {
     }
 }
 
+/// What live peers have under way. A change that looks at many tabs reads it
+/// once: it stays true for as long as this Instance holds the registry lock.
+#[derive(Default)]
+pub(super) struct Peers {
+    /// Tabs with unsaved changes.
+    dirty: HashSet<Id>,
+    /// Tabs that are being saved.
+    saving: HashSet<Id>,
+    /// The paths that these saves have reserved for themselves, each with the
+    /// server that it is on.
+    reserved: HashSet<(Option<String>, OsString)>,
+}
+
+impl Peers {
+    /// A live process with unfinished work keeps its authority even if
+    /// suspended.
+    pub(super) fn check_work(&self, id: Id, exclusive: bool) -> io::Result<()> {
+        if self.saving.contains(&id) || (exclusive && self.dirty.contains(&id)) {
+            return Err(KeptElsewhere::error("Another window has work in this tab"));
+        }
+        Ok(())
+    }
+
+    /// Refuse a new tab or a Save As at `destination` while a peer's Save As
+    /// reserved it. A peer's save in place does not reserve its own path
+    /// against opening the file elsewhere.
+    pub(super) fn check_path(&self, on: Option<&Server>, destination: &Path) -> io::Result<()> {
+        let destination = destination.as_os_str().to_owned();
+        if self
+            .reserved
+            .contains(&(on.map(Server::to_string), destination))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Another window reserved this Save As path",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct State {
     pub(super) active: Option<Id>,
@@ -63,9 +108,7 @@ impl Registry {
         request: Id,
         destination: &Path,
     ) -> io::Result<Option<super::Tab>> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let path = self.path();
-        self.verify(&path)?;
+        let catalog = self.catalog.verify()?;
         if !self.state.claims.get(&before.id).is_some_and(|claim| {
             claim.at == before
                 && claim.transition == Some(request)
@@ -73,9 +116,9 @@ impl Registry {
         }) {
             return Err(invalid("Save As reservation no longer exists"));
         }
-        Ok(tabs::find_tab(&path, before.id)?.filter(|tab| tab.session == before.session
+        Ok(catalog.records().tab(before.id).filter(|tab| tab.session == before.session
             && tab.membership > before.membership
-            && matches!(&tab.kind, TabKind::Named { path, .. } if path.as_os_str() == destination.as_os_str())))
+            && matches!(&tab.kind, TabKind::Named { path, .. } if path.as_os_str() == destination.as_os_str())).cloned())
     }
 
     /// Transfer protected work from the reserved revision to its confirmed replacement.
@@ -86,7 +129,7 @@ impl Registry {
         request: Id,
         dirty: bool,
     ) -> io::Result<()> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
+        let _guard = self.catalog.lock()?;
         let mut state = self.state.clone();
         let claim = state
             .claims
@@ -107,11 +150,9 @@ impl Registry {
 
     /// Advertise both views during switch, then commit active presence under the same authority.
     pub(crate) fn presence(&mut self, active: Option<Id>, attaching: Option<Id>) -> io::Result<()> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let path = self.path();
-        self.verify(&path)?;
+        let catalog = self.catalog.verify()?;
         for target in [active, attaching].into_iter().flatten() {
-            tabs::require_session(&path, target)?;
+            tabs::require_session(catalog.records(), target)?;
         }
         let state = State {
             active,
@@ -130,9 +171,8 @@ impl Registry {
         target: Id,
         expected: u64,
     ) -> io::Result<()> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let path = self.path();
-        if self.verify(&path)? != expected
+        let catalog = self.catalog.verify()?;
+        if catalog.generation() != expected
             || self.state.active != previous
             || self.state.attaching != Some(target)
         {
@@ -141,7 +181,7 @@ impl Registry {
                 "Session changed during attachment; retry the switch",
             ));
         }
-        tabs::require_session(&path, target)?;
+        tabs::require_session(catalog.records(), target)?;
         let state = State {
             active: Some(target),
             attaching: None,
@@ -172,6 +212,29 @@ impl Registry {
         self.claim_work(at, content, Work::Transition(request), Some(destination))
     }
 
+    /// How many more tabs this window can protect.
+    pub(crate) fn claims_left(&self) -> usize {
+        MAX_CLAIMS.saturating_sub(self.state.claims.len())
+    }
+
+    /// Protect as many tabs beside `at` as leave room for `left` more, in memory
+    /// only, for tests of the limit.
+    #[cfg(test)]
+    pub(crate) fn fill_claims(&mut self, at: TabAuthority, left: usize) {
+        while self.claims_left() > left {
+            let id = Id::fresh().unwrap();
+            self.state.claims.insert(
+                id,
+                Claim {
+                    at: TabAuthority { id, ..at },
+                    dirty: true,
+                    transition: None,
+                    destination: None,
+                },
+            );
+        }
+    }
+
     fn claim_work(
         &mut self,
         at: TabAuthority,
@@ -179,10 +242,8 @@ impl Registry {
         work: Work,
         destination: Option<PathBuf>,
     ) -> io::Result<()> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let path = self.path();
-        self.verify(&path)?;
-        let tab = tabs::require_tab(&path, at)?;
+        let catalog = self.catalog.verify()?;
+        let tab = tabs::require_tab(catalog.records(), at)?;
         if let Some(content) = content
             && !matches!(tab.kind, TabKind::Scratch { content: current, .. } if content == current)
         {
@@ -191,15 +252,17 @@ impl Registry {
                 "Scratch changed in another window; retry after refresh",
             ));
         }
-        self.check_peer_work(at.id, matches!(work, Work::Transition(_)))?;
+        let rows = catalog.records();
+        let peers = self.peers(rows)?;
+        peers.check_work(at.id, matches!(work, Work::Transition(_)))?;
         if let Some(destination) = destination.as_ref() {
             if !destination.is_absolute() || destination.as_os_str().len() > MAX_PATH_BYTES {
                 return Err(invalid(
                     "Save As path exceeds the profile reservation limit",
                 ));
             }
-            self.check_peer_path(destination)?;
-            tabs::check_path_duplicate(&path, at.session, at.id, destination)?;
+            peers.check_path(rows.server(at.session), destination)?;
+            tabs::check_path_duplicate(rows, at.session, at.id, destination)?;
         }
         let mut state = self.state.clone();
         if !state.claims.contains_key(&at.id) && state.claims.len() == MAX_CLAIMS {
@@ -241,10 +304,8 @@ impl Registry {
         at: TabAuthority,
         path: PathBuf,
     ) -> io::Result<()> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let catalog = self.path();
-        self.verify(&catalog)?;
-        let tab = tabs::require_tab(&catalog, at)?;
+        let catalog = self.catalog.verify()?;
+        let tab = tabs::require_tab(catalog.records(), at)?;
         // A peer may have renamed the file since this window last polled;
         // its save must not publish under the old name.
         if !matches!(&tab.kind, TabKind::Named { path: current, .. } if current == &path) {
@@ -283,7 +344,7 @@ impl Registry {
     /// End the in-place save advertised by [`Registry::claim_save_in_place`],
     /// keeping any dirty claim on the tab.
     pub(crate) fn release_save_in_place(&mut self, at: TabAuthority) -> io::Result<()> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
+        let _guard = self.catalog.lock()?;
         let mut state = self.state.clone();
         let Some(claim) = state
             .claims
@@ -303,7 +364,7 @@ impl Registry {
 
     /// Release precisely the completed kind of work while retaining other claims.
     pub(crate) fn release(&mut self, at: TabAuthority, work: Work) -> io::Result<()> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
+        let _guard = self.catalog.lock()?;
         let mut state = self.state.clone();
         let Some(claim) = state.claims.get_mut(&at.id).filter(|claim| claim.at == at) else {
             return Ok(());
@@ -325,22 +386,17 @@ impl Registry {
         Ok(())
     }
 
-    /// A live process with unfinished work keeps its authority even if suspended.
-    pub(super) fn check_peer_work(&self, id: Id, exclusive: bool) -> io::Result<()> {
-        self.check_peer_claims(|claim| {
-            if claim.at.id == id && (claim.transition.is_some() || (exclusive && claim.dirty)) {
-                Err(KeptElsewhere::error("Another window has work in this tab"))
-            } else {
-                Ok(())
-            }
-        })
-    }
-
     /// Refuse a rename while another window is saving one of the `tabs`
     /// being retargeted, or has reserved a Save As or in-place save path at
     /// or under `from`.
-    pub(super) fn check_peer_retarget(&self, tabs: &[Id], from: &[PathBuf]) -> io::Result<()> {
-        self.check_peer_claims(|claim| {
+    pub(super) fn check_peer_retarget(
+        &self,
+        rows: &Records,
+        server: Option<&Server>,
+        tabs: &[Id],
+        from: &[PathBuf],
+    ) -> io::Result<()> {
+        self.check_peer_claims(rows, server, |claim| {
             let saving = claim.transition.is_some() && tabs.contains(&claim.at.id);
             let reserved = claim
                 .destination
@@ -360,8 +416,12 @@ impl Registry {
     /// Refuse a rename while another window has reserved a Save As or
     /// in-place save path inside the renamed entry under any spelling: a
     /// path through a link to it that no tab or session record uses.
-    pub(super) fn check_peer_destinations(&self, renamed: &super::Renamed) -> io::Result<()> {
-        self.check_peer_claims(|claim| {
+    pub(super) fn check_peer_destinations(
+        &self,
+        rows: &Records,
+        renamed: &super::Renamed,
+    ) -> io::Result<()> {
+        self.check_peer_claims(rows, renamed.server(), |claim| {
             if claim
                 .destination
                 .as_ref()
@@ -377,29 +437,45 @@ impl Registry {
         })
     }
 
-    /// Refuse a new tab or a Save As at `destination` while a peer's Save
-    /// As reserved it. A peer's save in place does not reserve its own path
-    /// against opening the file elsewhere.
-    pub(super) fn check_peer_path(&self, destination: &Path) -> io::Result<()> {
-        self.check_peer_claims(|claim| {
-            if claim.transition.is_some()
-                && claim
-                    .destination
-                    .as_ref()
-                    .is_some_and(|path| path.as_os_str() == destination.as_os_str())
-            {
-                Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "Another window reserved this Save As path",
-                ))
-            } else {
+    /// What the live peers have under way.
+    pub(super) fn peers(&self, rows: &Records) -> io::Result<Peers> {
+        let mut peers = Peers::default();
+        self.scan_peers(
+            |_| Ok(()),
+            |_, claim| {
+                if claim.transition.is_some() {
+                    peers.saving.insert(claim.at.id);
+                    let on = rows.server(claim.at.session).map(Server::to_string);
+                    let destination = claim.destination.map(|path| (on, path.into()));
+                    peers.reserved.extend(destination);
+                }
+                if claim.dirty {
+                    peers.dirty.insert(claim.at.id);
+                }
                 Ok(())
-            }
-        })
+            },
+        )?;
+        Ok(peers)
     }
 
-    fn check_peer_claims(&self, check: impl Fn(Claim) -> io::Result<()>) -> io::Result<()> {
-        self.scan_peers(|_| Ok(()), |_, claim| check(claim))
+    /// Check the claims on the files of `server`, or of this computer, and on
+    /// tabs there without a file.
+    fn check_peer_claims(
+        &self,
+        rows: &Records,
+        server: Option<&Server>,
+        check: impl Fn(Claim) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.scan_peers(
+            |_| Ok(()),
+            |_, claim| {
+                if super::retarget::is_same_computer(rows.server(claim.at.session), server) {
+                    check(claim)
+                } else {
+                    Ok(())
+                }
+            },
+        )
     }
 
     /// Visit each live peer's advertised presence and its protected claims.
@@ -423,7 +499,7 @@ impl Registry {
                 continue;
             }
             let mut file = match private_open(&entry.path().join("state"), false) {
-                Ok(file) => file,
+                Ok(file) => BufReader::new(file),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
@@ -481,25 +557,26 @@ impl Registry {
 
     pub(super) fn write_state(&self, state: &State) -> io::Result<()> {
         let directory = instance_directory(&self.options.root.join("instances"), self.instance);
-        let mut file = tempfile::NamedTempFile::new_in(&directory)?;
-        file.write_all(MAGIC)?;
-        write_id(&mut file, self.instance)?;
-        write_id(&mut file, state.active.unwrap_or_default())?;
-        write_id(&mut file, state.attaching.unwrap_or_default())?;
-        file.write_all(&(state.claims.len() as u32).to_le_bytes())?;
+        let mut bytes = MAGIC.to_vec();
+        write_id(&mut bytes, self.instance);
+        write_id(&mut bytes, state.active.unwrap_or_default());
+        write_id(&mut bytes, state.attaching.unwrap_or_default());
+        bytes.extend((state.claims.len() as u32).to_le_bytes());
         for claim in state.claims.values() {
-            write_id(&mut file, claim.at.id)?;
-            write_id(&mut file, claim.at.session)?;
-            file.write_all(&claim.at.membership.to_le_bytes())?;
-            file.write_all(&[u8::from(claim.dirty)])?;
-            write_id(&mut file, claim.transition.unwrap_or_default())?;
+            write_id(&mut bytes, claim.at.id);
+            write_id(&mut bytes, claim.at.session);
+            bytes.extend(claim.at.membership.to_le_bytes());
+            bytes.push(claim.dirty.into());
+            write_id(&mut bytes, claim.transition.unwrap_or_default());
             let destination = claim
                 .destination
                 .as_ref()
                 .map_or(&[][..], |path| path.as_os_str().as_bytes());
-            file.write_all(&(destination.len() as u32).to_le_bytes())?;
-            file.write_all(destination)?;
+            bytes.extend((destination.len() as u32).to_le_bytes());
+            bytes.extend(destination);
         }
+        let mut file = tempfile::NamedTempFile::new_in(&directory)?;
+        file.write_all(&bytes)?;
         file.persist(directory.join("state"))
             .map_err(|error| error.error)?;
         Ok(())
@@ -512,13 +589,13 @@ fn read_id(file: &mut impl Read) -> io::Result<Id> {
     Ok(Id(u128::from_le_bytes(bytes)))
 }
 
-fn write_id(file: &mut impl Write, id: Id) -> io::Result<()> {
-    file.write_all(&id.0.to_le_bytes())
+fn write_id(bytes: &mut Vec<u8>, id: Id) {
+    bytes.extend(id.0.to_le_bytes());
 }
 
 impl Registry {
     /// A local dirty claim can follow its tab. An in-flight transition cannot.
-    pub(super) fn check_move_claims(&self, at: TabAuthority) -> io::Result<()> {
+    pub(super) fn check_move_claims(&self, peers: &Peers, at: TabAuthority) -> io::Result<()> {
         if self
             .state
             .claims
@@ -527,12 +604,12 @@ impl Registry {
         {
             return Err(io::Error::other("Finish saving before moving tabs"));
         }
-        self.check_peer_work(at.id, true)
+        peers.check_work(at.id, true)
     }
 
     /// Replace all local claims together. Until this succeeds, peers still check the stable ID.
     pub(crate) fn finish_move(&mut self, request: Id) -> io::Result<Vec<super::Tab>> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
+        let _guard = self.catalog.lock()?;
         let rows = self.published_rows(request)?.to_vec();
         if !rows
             .iter()
@@ -623,19 +700,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (mut registry, at) = fixture(directory.path());
         registry.claim(at, None, Work::Dirty).unwrap();
-        // Fill the rest of the table in memory; only the limit is under test.
-        while registry.state.claims.len() < MAX_CLAIMS {
-            let id = Id::fresh().unwrap();
-            registry.state.claims.insert(
-                id,
-                Claim {
-                    at: TabAuthority { id, ..at },
-                    dirty: true,
-                    transition: None,
-                    destination: None,
-                },
-            );
-        }
+        registry.fill_claims(at, 0);
         let session = at.session;
         let other = transact_tab(
             &mut registry,

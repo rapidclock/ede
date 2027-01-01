@@ -45,6 +45,8 @@ impl Category {
                 | C::OpenUrl
                 | C::Save
                 | C::SaveAs
+                | C::SaveAll
+                | C::SaveCopy
                 | C::RetryRefresh
                 | C::Recovery => Self::Files,
                 C::Tabs
@@ -70,6 +72,7 @@ impl Category {
                     Self::Highlighting
                 }
                 C::FollowFile
+                | C::FollowRemoteFile
                 | C::ToggleFollow
                 | C::TogglePoll
                 | C::RefreshRemote

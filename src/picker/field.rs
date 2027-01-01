@@ -28,9 +28,23 @@ pub(crate) struct Field {
     pub selected: bool,
     pub native_only: bool,
     supplied: bool,
+    /// The most characters it holds, besides `MAX_BYTES`.
+    max_chars: usize,
 }
 
 impl Field {
+    /// An empty field for at most `max_chars` characters of plain text.
+    pub fn empty(max_chars: usize) -> Self {
+        Self {
+            text: String::new(),
+            caret: 0,
+            selected: false,
+            native_only: false,
+            supplied: false,
+            max_chars,
+        }
+    }
+
     /// Prepare an exact path for display, falling back to a marked native representation.
     pub fn from_path(path: &Path, directory: bool) -> Self {
         let mut text = path.to_string_lossy().into_owned();
@@ -43,6 +57,7 @@ impl Field {
             text,
             selected: false,
             supplied: true,
+            max_chars: usize::MAX,
         }
     }
 
@@ -107,7 +122,14 @@ impl Field {
 
     /// Replace a validated byte range with text while retaining the previous draft on rejection.
     pub fn replace(&mut self, range: Range<usize>, text: &str) -> Result<bool, &'static str> {
-        if text.contains('\0') || self.text.len() - range.len() + text.len() > MAX_BYTES {
+        let bytes = self.text.len() - range.len() + text.len();
+        let chars = |text: &str| text.chars().count();
+        if text.contains('\0')
+            || bytes > MAX_BYTES
+            || bytes > self.max_chars
+                && chars(&self.text) - chars(&self.text[range.clone()]) + chars(text)
+                    > self.max_chars
+        {
             return Err("Invalid or oversized field paste/input");
         }
         let changed = self.native_only || self.text[range.clone()] != *text;

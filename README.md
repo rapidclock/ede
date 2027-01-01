@@ -29,6 +29,8 @@ producer | cargo run --locked
 cargo run --locked < path/to/input.txt
 cargo run --locked -- --follow path/to/current.log
 cargo run --locked -- https://example.com/notes.md
+cargo run --locked -- ssh://web1/etc/hosts
+cargo run --locked -- --follow ssh://web1/var/log/syslog
 cargo run --locked -- --safe-config path/to/file.txt
 cargo run --locked -- path/to/project
 ```
@@ -132,6 +134,62 @@ nearest one that remains. If the opened folder disappears, the panel shows
 `Folder not found` with **Retry**; tabs and editing carry on, and the tree comes
 back with its expanded folders once the folder returns.
 
+#### A folder on a server
+
+**Menu → File → Open Remote…** also opens a folder of a server: pick the server,
+then select a folder or type its path and press **[Open Folder]**. Or type its
+address, such as `ssh://web1/home/rt/site`, there or when you start ede:
+`ede ssh://web1/home/rt/site`. `ssh://web1` alone is your home folder on `web1`,
+and `ssh://web1/` is the top of the server.
+
+A folder of a server always opens in a new session, which is named `site @ web1`.
+Its panel works like the one of a folder on this computer. Nothing is installed on
+the server and no command runs there for the panel, so a login that allows only
+file transfer is enough. What is different:
+
+| | On a server |
+| --- | --- |
+| Heading | It ends with the state of the connection when ede is not connected, such as `(reconnecting)`. Where the panel is narrow, the name in front of it is shortened. |
+| Links | The server follows them, however long the chain is. For a broken link the status line shows what the server says. |
+| Changes made outside ede | Folders on screen are checked every 5 seconds, at most 64 at a time. |
+| Large folders | ede reads at most 50,000 entries of a folder. When there are more, the last row says `or more not shown`. |
+| No connection | The tree stays as it was. A folder that was not listed yet shows `Waiting for web1…` while ede tries to connect, and `Not connected to web1` when it does not. Every expanded folder is listed again when ede is connected. When the folder of the session itself was not listed yet, **[Retry]** below that text connects. |
+
+**New File**, **New Folder**, **Rename** and **Delete** need the connection. Without
+one they are refused with `Not connected to web1`, and nothing is done later by
+itself. You can go on working while the server carries them out. When a new entry
+or a rename takes longer than half a second, the status line says
+`Waiting for web1…`. **Enter** sends the name to the server. After that **Escape**
+only closes the field, and the status line tells you when it is done. A new file
+opens in a tab when you have not gone on to something else in the meantime. A
+save to the same server waits while a rename there is running.
+
+- A **Rename** never replaces another entry. On a server that takes `readme.md` and
+  `README.md` for the same name, you can still change only the capitals, if the
+  server can swap files (`posix-rename@openssh.com`). A tab that was opened under the
+  other spelling follows, and counts as inside for **Delete**.
+- When the connection drops before the server has answered, ede cannot know
+  whether **New File**, **New Folder** or **Rename** was done. It looks as soon as it
+  is connected again and tells you, for example `Renamed old to new on web1` or
+  `old was not renamed`. Your tabs follow only a rename that was done.
+- **Delete** counts first, without a limit, and remembers every entry that it
+  counted. It removes those and nothing else. When something new has appeared in a
+  folder, that stays, its folder with it, and the deletion stops there. When the
+  entry changed after ede asked you, nothing is deleted.
+- Before ede removes anything in a folder, it checks that this is still the same
+  folder and not a link to another one. Someone who can change that folder on the
+  server at the very moment of the deletion could still redirect a removal. That is
+  so for every program that deletes over SFTP.
+- After you press **[Delete]** ede looks at the entry on the server once more. Until
+  the deletion starts, **[Cancel]** or Escape gives it up.
+- When the connection drops during a deletion, the rest stays on the server, and the
+  status line says how much was deleted.
+- This ede saves no file into a folder while it deletes that. Another ede, or any
+  other program, can. Such a file is deleted too when ede had counted one of that
+  name. A tab that has it open keeps its text.
+
+### Starting ede and live tabs
+
 Start with `--safe-config` to use bundled configuration for that run. The
 option comes before file arguments, `--`, or `--follow`. Safe mode skips local
 highlighting overrides and query files and disables Reload Highlighting. Press
@@ -140,8 +198,11 @@ F1 to see the expected config path. Editing and scratch recovery work as usual.
 Pipe, FIFO, and regular-file stdin open a read-only **Stdin** tab ahead of any
 named files. Use a foreground controlling terminal and leave stdout attached to
 a terminal. A clean text EOF converts the same tab into an editable, recoverable
-scratch. `--follow FILE` requires terminal stdin and accepts exactly one path.
-**Menu → Streams → Follow File** opens the same kind of read-only follower from the picker.
+scratch. `--follow FILE` requires terminal stdin and accepts exactly one path,
+which can be an address such as `ssh://web1/var/log/syslog`.
+**Menu → Streams → Follow File…** opens the same kind of read-only follower from the
+picker, and **Follow Remote File…** below it one for a file on a server (see
+[Following a file on a server](#following-a-file-on-a-server)).
 
 Live tabs open at the tail. The **[Follow: On]** button at the top right of the
 editor, on the line under the tabs, switches to **Follow: Off** to keep the
@@ -156,17 +217,182 @@ offers **Export Retained Copy** to a new path. A failed EOF conversion also
 offers **Retry Finish**. Other windows of the session show a live tab without its
 text, and cannot close it while the window that reads it is running.
 
-### Remote files
+### Files on a server
 
-ede can open `http://` and `https://` URLs read-only. The feature is off until
-you turn on **Open remote files** and list **Allowed domains** under
-**Settings → Remote → HTTP**. Then open a URL with **Menu → File → Open Remote File…**
-(type an `http://` or `https://` URL in its **URL** field) or
-pass it as an argument; arguments starting with `http://` or `https://` are
-URLs, and a `./` prefix keeps a URL-like name local. URL arguments open after
-local files once settings have loaded.
+**Menu → File → Open Remote…** opens a file or a folder on a server over SSH, or
+an HTTP(S) address (see [Files over HTTP(S)](#files-over-https)). The first step
+lists the targets of **Settings → SSH** and the hosts of your ssh config. Enter
+or a double click logs in with your `ssh` (see [SSH](#ssh) for its questions)
+and shows the files in your home folder there. **Path** takes a full path, a
+name in the folder shown, `~/…`, or an address as in the table below. In a session
+on a server the files of that server come first. **[Change]** leads to the list of
+servers, and to the field for an address. A folder with more than 50,000 entries is listed in part; type a name
+to open any other file in it.
 
-A remote tab is marked `@` in the tab strip and the Tabs pane. Its text is
+In place of picking a server you can type an address, also when you start ede:
+
+| Address | Opens |
+| --- | --- |
+| `ssh://web1/etc/hosts` | A file on `web1`, which is a target, a host of your ssh config, or any host name |
+| `ssh://rt@files.example.net:2222/srv/x` | The same with a user and a port |
+| `ssh://[2001:db8::1]/srv/x` | An IPv6 address |
+
+The path starts at the top of the server and is taken as it is typed: `%20` is
+those three characters. `ede ssh://web1/a ssh://web1/b` opens both files in one
+new session. Files that are named together must be on one computer, and HTTP(S)
+addresses can join them. The address of a folder opens the folder (see
+[A folder on a server](#a-folder-on-a-server)).
+
+**Where things open.** A session has the files of one computer: this one, or one
+server. The name of a server's session ends with ` @ ` and the server's name.
+
+| What you open | In a local session | In a session on `web1` |
+| --- | --- | --- |
+| A file on this computer (**Open**) | A tab there | A new local session |
+| A file on `web1` (**Open Remote**) | A new session on `web1` | A tab there |
+| A folder on this computer (**Open Folder**) | A new local session | A new local session |
+| A file on another server (**Open Remote**) | A new session on that server | A new session on that server |
+| A file on a server to follow (**Follow Remote File**) | A new session on that server | A tab there for a file on `web1`, else a new session on that server |
+| A folder on a server (**Open Remote**) | A new session on that server | A new session on that server |
+| An HTTP(S) address (**Open Remote**) | A tab there | A tab there |
+
+**Follow File** also means a file on this computer. From a server's session it
+follows the file in a new local session.
+
+A tab of a server's file moves only to a session on the same server, and a tab of
+a file on this computer only to a local session. Scratches and HTTP(S) tabs move
+anywhere.
+
+**Editing.** The whole file is copied to this computer when it opens. After that
+its tab works like any other: editing, Find and Replace, pins, groups and
+highlighting need no connection. ede looks every 5 seconds whether the file on
+screen changed on the server, and at any other one when you switch to it. A tab
+without unsaved changes shows the new text. A change to a text of the same length
+within the same second can go unnoticed there. A save finds it, because it compares the
+whole text.
+
+**Saving.** **Save** and **Save As** write where the session is. Before a save
+replaces a file, ede
+
+1. reads the whole file on the server once more and compares it with what you
+   opened, so that nobody's change is lost. When it differs, the dialog
+   `Save conflict` offers to keep editing, to open the version on the server, or
+   to save under another name. Only [kept edits](#edits-kept-when-you-quit), which
+   have come back after a quit or a crash, can also be put over the changed file.
+   Saving a large file therefore takes about as long as opening it and saving it
+   together;
+2. writes the new text into a new file in the same folder and has the server write
+   it to its disk;
+3. checks the old file again and swaps the two in one step, so that the file is
+   always the old or the new one, also when the connection ends in the middle.
+
+The file keeps its permissions. When it is reached through a link, the link
+stays. ede does not replace a file that would lose something by it, and says why:
+
+- a file with more than one name (hard links),
+- a file whose owner or group ede could not give to the new one,
+- a file with a set-user-ID, set-group-ID or sticky bit,
+- a file with an access control list, or in a folder that gives one to new files,
+- any file for which the server gives no clear answer about these,
+- any file on a server that cannot swap two files in one step,
+- a file on a Mac that has flags, such as the lock of the Finder.
+
+**Save As** works in all these cases. A file that it makes can be read and written only
+by you on the server (mode 0600), as on this computer. The limits: extended attributes and
+security labels (SELinux) are not kept by a save on a server. And where the login
+allows only file transfer and no commands, ede cannot see access control lists and
+those flags, and does not notice that it drops them. The same goes for a server whose
+file transfer shows other folders than its commands, as some storage devices do.
+
+While a file is written, an answer of the server can take 60 seconds, or longer with a
+longer drop time, and 10 minutes while its disk finishes the file. When the server stops
+answering twice during one save, ede does not begin a third time:
+`Save failed: web1 stopped answering twice.` Your changes stay in the tab. Only a save
+that was cut off as it swapped the two files goes on until the server says which of them
+is there. With the new one your file is saved. With the old one ede gives up then as well.
+
+A file named `.ede-save-` and 8 more characters on a server is a save that was not
+finished. ede removes its own ones at the next login. When no ede is saving in
+that folder, it can be deleted.
+
+**Save Copy to This Computer…** writes the text of a tab in a server's session,
+with its unsaved changes, to a new file on this computer. The tab stays what it
+is.
+
+#### Following a file on a server
+
+**Menu → Streams → Follow Remote File…** follows a file that grows on a server, such
+as a log. Pick the server and then the file, or type its address. The tab works like
+that of a followed file on this computer: it is read-only, opens at its end, counts
+as one of the four live sources, and is not restored after a restart. ede asks the
+server for new text once a second. A pipe, a device or a folder cannot be followed.
+
+**When the file is replaced.** Over SFTP a server does not tell which file a path
+leads to, only its size, its times and its owner, and those of a busy log change all
+the time. So ede also remembers the last 4 KiB that it has read. When something
+differs, it reads that part again:
+
+- It is still the same: ede goes on where it was.
+- It is not, or the file is shorter now: this is a new text, which ede follows from
+  its start. When the old file was only renamed, as in log rotation, ede first reads
+  it to its end, and stays with it until nothing has been added for a second (for at
+  most five).
+
+**Tab Details** says what happened last, for example that the file was replaced. Two
+things can go unnoticed: a file that is overwritten with a text that is just as long
+and ends the same way, and one that is replaced again within a second.
+
+**When the connection drops**, the tab keeps its text and shows `waiting for web1`.
+When ede is connected again it compares the last 4 KiB and goes on after them, so no
+line is missing and none comes twice. When the file was replaced in the meantime, ede
+follows the new one from its start and says
+`File replaced while not connected`: what was added to the old file during that time
+is not in the tab. Of a file that was empty when the connection dropped, ede cannot
+tell whether it was replaced.
+
+**Export Retained Copy** writes to the server in a session on a server, but never to
+the path of the followed file, even while nothing is there. To write the text to a
+file on this computer, use **Save Copy to This Computer…**.
+
+#### Login and connection
+
+**The connection.** Everything that this ede has open on a server uses one login.
+It ends with the last session on that server. When the connection is lost, your
+tabs and unsaved changes stay and ede reconnects by itself (see
+[When a connection drops](#when-a-connection-drops)). When ede starts it connects
+to no server by itself (see
+[Sessions on a server after a restart](#sessions-on-a-server-after-a-restart)).
+When a target is no longer in Settings, its sessions cannot connect until you add
+it again, as the same name could lead to another computer.
+
+ede 0.4.x cannot open a profile that has a session on a server. It reports
+`Unknown session record kind` and leaves the data in place. To go back to it, close
+those sessions in this version first, and quit every window.
+
+#### What ede does not do on a server
+
+- There is no terminal, no port forwarding and no saving with `sudo`: ede reads and
+  writes what the user of the login can.
+- Servers that run Windows are not supported.
+- A session has the files of one computer.
+- After a restart of ede no session connects by itself.
+- ede never remembers a key's passphrase, a one-time code or the password of a jump
+  host.
+- Extended attributes and security labels are not kept by a save.
+- A save never writes over a file that changed since you opened it. The one exception
+  is **[Overwrite]** for [edits kept over a restart](#edits-kept-when-you-quit).
+
+### Files over HTTP(S)
+
+ede can open `http://` and `https://` addresses read-only. The feature is off
+until you turn on **Open HTTP(S) addresses** and list **Allowed domains** under
+**Settings → Remote → HTTP**. Then type the address into **Menu → File → Open
+Remote…**, or pass it as an argument; arguments starting with `http://` or
+`https://` are addresses, and a `./` prefix keeps such a name local. They open
+after the files of this computer once settings have loaded. In a session on a server, too, the
+page is fetched from this computer: `http://localhost` is this computer there.
+
+The tab of such an address is a **remote tab**. It is marked `@` in the tab strip and the Tabs pane. Its text is
 read-only, searchable, and highlighted from the URL's file name, or from the
 response Content-Type when the name is not recognized. The status bar shows
 `Remote | Downloaded · N bytes · read-only` when the download ends. Tab
@@ -187,15 +413,15 @@ turn it on again. A new delay applies to every open tab. Poll and Refresh are
 also in Tab Details and the **Streams** menu (**Poll Remote Tab**, **Refresh
 Now**).
 
-To edit a remote file, save a local copy: **Save** (Ctrl+S) or **Save As**
-(F4) on a remote tab opens the file browser where Save As starts with no
-file name filled in. Like every Save As, it only creates a new file. The copy
-holds the downloaded bytes unchanged, and the tab, in the same place, becomes
-that editable local file: polling stops and the session restores the file.
-Saving waits until the download and any check have finished; a download that
-failed part-way can be saved, under the title **Save partial download as**.
-**Export Retained Copy** writes the same bytes to a new file and keeps the
-remote tab.
+To edit a file opened over HTTP(S), save a copy of it: **Save** (Ctrl+S) or
+**Save As** (F4) on its tab opens the file browser where Save As starts with
+no file name filled in, on the computer that the session has the files of.
+Like every Save As, it only creates a new file. The copy holds the downloaded
+bytes unchanged, and the tab, in the same place, becomes that editable file:
+polling stops and the session restores the file. Saving waits until the
+download and any check have finished; a download that failed part-way can be
+saved, under the title **Save partial download as**. **Export Retained Copy**
+writes the same bytes to a new file and keeps the remote tab.
 
 Each check sends the `ETag` and `Last-Modified` validators from the copy shown
 to the server that issued them.
@@ -215,9 +441,10 @@ opens the session shows that copy with Poll off and
 fetched until you press Refresh or turn Poll on. Closing the tab deletes its
 copy, and Quit does not ask about remote tabs that will come back. Stdin and
 followed files are not restored. On exit, ede waits up to 200 ms for stdin,
-followed files and downloads to stop and remove their working files under
-`TMPDIR`; one still blocked reading, such as a stalled download, may leave its
-folder behind.
+followed files and downloads to stop and remove their working files, which are
+in the profile directory (see [Storage and architecture](#storage-and-architecture)).
+One still blocked reading, such as a stalled download, may leave its folder
+behind until ede starts again.
 
 As with a live tab, other windows of the session show a remote tab without its
 text, and cannot close it while the window that opened it is running.
@@ -269,6 +496,7 @@ for a `!` tab, such as one whose file was deleted, offers **Close Tab** too.
 | Previous / next tab | F7 / F8 | Same |
 | Close tab | Ctrl+W | Cmd+W |
 | Save / Save As | Ctrl+S / F4 | Cmd+S / Cmd+Shift+S |
+| [Save All](#save-all) | Shift+F4 | Option+Cmd+S |
 | Quit | Ctrl+Q | Cmd+Q |
 | Select all | Ctrl+A | Cmd+A |
 | Add a caret | Ctrl+click | Same |
@@ -296,9 +524,14 @@ happened, and keeps saying it at least until your next key or click, unless the
 tab has something new to report. Otherwise it shows the state of the tab, such as
 `Ready`.
 
-A session holds up to 150 tabs. Each tab uses four of the files a process may have
-open; when the system's hard limit is too low for another tab, that tab reports
-`Too many open files` and the others keep working.
+A session can have as many tabs as you like, thousands too. ede loads a tab when you
+first show it, and keeps files open, about four each, only for the 12 tabs you used
+last and for those with something under way, such as a followed file or a save. The
+others sleep on disk until you show them again: unsaved edits, undo history, carets,
+selection, and scrolling stay as they were. A file that changed on disk meanwhile is
+noticed when you show its tab. When the system allows no more open files for the tab
+you show, that tab reports `Too many open files` and the others keep working. In one
+running ede, up to 4,096 tabs can have unsaved changes at the same time.
 
 New and Open add tabs, and switching restores each tab's caret, selection,
 scrolling, and undo history. The Tabs button or **Menu → Tabs → Tabs** opens the
@@ -383,6 +616,14 @@ highlight with the arrow keys, Page Up, Page Down, Home and End, or with a
 click. Enter or a double-click on a tab switches to it. Escape or **Back**
 closes the pane.
 
+Type in the pane to filter it. The **Filter** field at the top takes the text, and
+the list keeps the tabs whose name contains it, whatever its case, and all tabs of a
+group whose name does. `12 of 2,000 tabs` beside the field says how many are shown.
+Up and Down move the highlight from the field too, and Enter switches to the
+highlighted tab. Escape clears the filter first, and closes the pane when there is
+none. In Multi Select, tabs you checked stay checked while the filter hides them, and
+**Select All** checks the tabs that are shown.
+
 The bottom border names what the buttons act on, and only the buttons that
 apply are shown:
 
@@ -394,7 +635,8 @@ apply are shown:
 
 A right-click on a row, or Shift+F10 in the list for the highlighted one, opens a
 menu. It has these actions, but for a tab neither **Details** nor **Move to
-Session**. Instead it can also close the tabs to the left or right of the tab.
+Session**. Instead it can also close the tabs to the left or right of the tab,
+unless a filter is set.
 Where Shift+F10 does not arrive, as in GNOME Terminal, Ptyxis, Xfce Terminal and
 in tmux in macOS's Terminal.app, bind another key to `tab_context_menu` in the
 `dialog` context.
@@ -429,13 +671,13 @@ its name, `Docs` arrives as `Docs (2)`, with a long name cut to make room, and t
 status row says so. When its color is taken, it gets a random color that no other
 group there has while one is free. If another window changes the group while you
 choose, nothing moves; choose the session again to move the group as it is now. A
-group with a Stdin tab, a follower or a remote tab cannot move until you take that
-tab out of it.
+group with a Stdin tab or a follower cannot move until you take that tab out of
+it.
 
 You stay in the source session. Switch sessions to resume editing with your
 selection and Undo history intact. Moving a file leaves unsaved changes in this
-window until you save. A full destination, duplicate path, live stream, private
-comparison, or unresolved work in another window can block the entire move.
+window until you save. A duplicate path, Stdin tab or follower, private comparison,
+or unresolved work in another window can block the entire move.
 
 To remove a session for good, highlight it in **Sessions** and choose **Close Session**
 (**Close** in narrow windows).
@@ -448,14 +690,16 @@ to `default`. Cancel is selected initially. A session with scratches offers:
 - **Save Individually** opens Save As for each scratch in order, showing
   progress such as `2 of 4`. Each saved scratch becomes a named file. Canceling
   or a failed save keeps the session open with the remaining scratches; files
-  already saved stay on disk.
+  already saved stay on disk. A session on a server that is not connected does not
+  offer it.
 - **Move All** moves every scratch, including those in Recovery, to another
-  session you choose. They arrive at its end, neither pinned nor in a group. If
-  that session lacks room for the whole set, nothing moves and you can pick another.
+  session you choose. They arrive at its end, neither pinned nor in a group.
 
-Unsaved named files in this window ask Save / Discard / Cancel first. Unsaved
+Unsaved named files in this window ask Save / Discard / Cancel first, and **Save All**
+settles them [together](#save-all-when-you-quit-or-close-a-session). Unsaved
 work, a running save, or a live or remote tab in another window blocks the close
-until it is resolved there. Other windows viewing the session switch to `default`
+until it is resolved there. A **Save All** that is still running in the session has to
+end first. Other windows viewing the session switch to `default`
 only after the close succeeds and show which session closed. A later session
 can reuse the closed session's number.
 
@@ -534,7 +778,8 @@ Enter the query and press Enter or click **Find** to select the first match and
 focus the results. Expand **Options** with a click, Enter, or Right to change
 **Match case**, **Match Whole Word**, or the search
 scope. **Current tab** searches the active tab. **Current session** searches
-every tab in the session, on its unsaved text. In a folder session it also
+every tab in the session, on its unsaved text, and leaves tabs that sleep or were
+not loaded yet as they are. In a folder session it also
 searches the folder's files that are not open, in tree order after the tabs:
 anything named `.git` (the folder, or the pointer file of a linked worktree or
 submodule), binary files, files over 16 MiB, files that are not UTF-8 text and,
@@ -542,8 +787,9 @@ while **Show hidden files** is off, hidden files are skipped, and the walk
 stops after 100,000 files. Results appear as they are found; the status shows
 `Searching N files…`, and **Cancel search** or Escape stops the walk and keeps
 what it found. Selecting a result from an unopened file opens it in the session
-at the match. Queries are literal, with optional Unicode case
-folding. Fields accept up to 4096 UTF-8 bytes, including pasted Tab, LF and CRLF.
+at the match. A folder on a server is searched as well (see
+[Searching a folder on a server](#searching-a-folder-on-a-server)). Queries are
+literal, with optional Unicode case folding. Fields accept up to 4096 UTF-8 bytes, including pasted Tab, LF and CRLF.
 The expanded options also insert those characters directly. Portable Backspace
 uses DEL (`0x7f`). In every text field, Backspace removes one whole displayed
 character, such as a letter with its combining accent.
@@ -561,9 +807,13 @@ per-tab and per-file counts, outcomes, and how many files were skipped and why.
 Current session of a folder session it counts first, for example `Replace 42
 matches in 3 tabs and 7 unopened files?`, then opens each affected file as a
 tab with the change unsaved, one Undo step per file. Nothing is written to disk
-until you save. If the files would not fit in the session's 150 tabs, nothing is
-changed. When the search stopped at its 100,000-file limit, the confirmation
-says so: files past the limit are not changed.
+until you save. If more than 4,096 tabs would have unsaved changes then, nothing is
+changed: ede reports `Too many files` with how many more can have some, so save tabs
+or narrow the search first. **Cancel search** or Escape stops between two tabs, and
+those that were already changed stay changed. When the search stopped at its
+100,000-file limit, the confirmation says so: files past the limit are not changed.
+Neither is a tab that the search could not read; **Summary** names it, and the next
+**Find** looks at it again.
 
 Click the blue **`−`** to collapse either window into its title row and return
 to the editor. The editor status bar shows progress or the match count. Click
@@ -582,18 +832,59 @@ Search navigation clears ordinary selection and keeps the
 caret on a grapheme boundary. The exact-match highlight shows the replacement
 range.
 
+#### Searching a folder on a server
+
+In the session of a server's folder, **Current session** searches the open tabs and
+then the files of that folder that are not open. The same files are left out as on
+this computer, and **Replace All** works in the same way: it opens the affected files
+as tabs with the change unsaved, and writes nothing to the server until you save.
+
+So that not every file has to come over the connection, the server's own `find` and
+`grep` first pick the files that can have a match (`Searching on web1…`). ede reads
+only those and searches them itself, so a match is the same thing everywhere. Every
+file is read (`Searching N files on web1 (reading each file)…`), which can take long
+in a large folder, when
+
+- the login allows only file transfer, or the server has no `find` or no `grep` that
+  can do this in the opened folder (those of GNU, BSD, macOS and BusyBox can),
+- **Match case** is off and the query has a letter outside ASCII, such as `é`, for
+  which `grep` does not know the capital letter.
+
+**Summary** says whether the files were picked or all read, how many folders or files could not be read,
+and when the search is not complete: after 100,000 files with a possible match (or as
+many links to folders), or because a program on the server was ended or failed. **Cancel search**, Escape and leaving
+ede end the programs on the server.
+
+ede needs the connection for this. Without it only the open tabs are searched, and
+**Summary** says `Files that are not open were not searched: not connected to web1`.
+When it drops during a search, what was found stays.
+
+There are three differences from a folder on this computer:
+
+- The server follows a chain of links of any length, and ede on this computer at most
+  three. A file behind a longer chain is found only on a server.
+- A file with two names (hard links) is searched under both on a server, because the
+  server does not say that they are one file.
+- **Summary** counts the files that were left out only among those that ede has read,
+  not among those that `grep` passed over.
+
+### File dialogs, mouse and selection
+
 Open and Follow File start in the active file's parent or the launch directory.
 In Open, **Open Folder** (compact **Folder** or **Dir**) opens the folder typed
-in Path, else the highlighted folder, else the folder being browsed.
-Save As starts in the opened folder in a folder session (unless that folder
-is missing) and in the launch directory otherwise; Export Retained Copy
-starts in the launch directory. Arrows, the
-wheel, and clicks select a row and fill the Path field. Enter or double-click a
-directory to browse it. **Up** at the bottom left opens the parent directory,
-and the primary button and **Cancel** sit at the bottom right. A directory with
-more than 128 entries shows **‹ Prev** and **Next ›** on the line above the
-Path field (compact **‹** and **›** buttons at the smallest size). The top row
-of the dialog shows errors on a red bar and notes such as Export's extent.
+in Path, else the highlighted folder, else the folder being browsed. Save As
+starts in the opened folder in a folder session (unless that folder is missing),
+in the folder of the tab's file in another session on a server, and in the
+launch directory otherwise. Export Retained Copy starts in the launch directory, and
+in a session on a server in the folder of the followed file. Follow Remote File
+starts like Open Remote.
+Arrows, the wheel, and clicks select a row and fill the Path field. Enter or
+double-click a directory to browse it. **Up** at the bottom left opens the
+parent directory, and the primary button and **Cancel** sit at the bottom right.
+A directory with more than 128 entries shows **‹ Prev** and **Next ›** on the
+line above the Path field (compact **‹** and **›** buttons at the smallest
+size). The top row of the dialog shows errors on a red bar and notes such as
+Export's extent.
 
 The Path field colors what each part names: `/` separators are orange,
 existing directories blue, and an existing file green in Open and Follow.
@@ -703,8 +994,10 @@ session. Cut waits for the desktop handoff before deleting the selection.
 Ctrl+V reads the current desktop clipboard on that route. Empty or unreadable
 clipboard data leaves the document intact.
 
-SSH, tmux, other remote transports, and unidentified sessions use OSC 52 for
-system copies and ede's retained selection for Ctrl+V. The remote copy limit is
+When ede itself runs over SSH, in tmux, over another remote transport or in a session
+that it cannot identify, it uses OSC 52 for system copies and its retained selection
+for Ctrl+V. Files that ede has open on a server change nothing here. The limit for
+these copies is
 10 MB by default. In **Settings → Clipboard**, enter a positive whole number
 and pick KB, MB, or GB from the dropdown beside it. The units are decimal and
 the limit counts UTF-8 bytes before encoding. Over-limit selections stay
@@ -778,13 +1071,18 @@ Mac clipboard text into ede.
 Save As creates a new destination; it does not overwrite an existing path. Normal
 Save checks the previously acknowledged destination for external changes. If the
 file changed on disk, Save stops with `NAME changed on disk. Your edits are
-still in this tab.` **Keep Editing** returns to the tab. **Open Saved Version**
+still in this Tab.` **Keep Editing** returns to the tab. **Open Saved Version**
 opens the disk version in a separate read-only tab for comparison. **Save As**
-writes your edits to a new file. Editing can continue during saving; a save of
-older content leaves newer edits unsaved.
+writes your edits to a new file. When the file is gone, Save stops as well and
+offers only **Save As**. Editing can continue during saving; a save of older
+content leaves newer edits unsaved.
 Close protects every scratch, including empty ones, with Save / Discard / Cancel
 and Cancel selected initially. Quit automatically retains scratches and checks
-modified named tabs in tab order. Canceling a later prompt cancels Quit.
+modified named tabs in tab order. Canceling a later prompt cancels Quit. When a session
+has more than one of them, the prompt offers
+[Save All](#save-all-when-you-quit-or-close-a-session) too. For a file on a server that
+is not connected, Quit offers to [keep the edits](#edits-kept-when-you-quit) on this
+computer.
 An uncertain save explicitly reports that the destination may have changed.
 
 Scratches checkpoint every five seconds and flush their final contents on normal
@@ -794,24 +1092,38 @@ membership and published contents. Each window keeps its own active tab, caret,
 and selection. If two windows edit the same scratch version, the first
 checkpoint wins. The other window can keep its edits, retain a separate scratch,
 or save a copy. Excess retained scratches remain in **Menu → File → Recovery**.
-A crash restores the last complete checkpoint.
+A crash restores the last complete checkpoint. When its terminal is closed, ede stores
+the scratches once more before it ends. Files with a name are backed up in another way:
+see [Unsaved edits after a crash](#unsaved-edits-after-a-crash).
 
 Recovery state lives in `$HOME/Library/Application Support/ede` on macOS, or
 `$XDG_STATE_HOME/ede` on Linux (falling back to `$HOME/.local/state/ede`). Set an
-absolute `EDE_STATE_DIR` to use another profile. Unusable state or a damaged
-or truncated catalog stops startup with a diagnostic that names the profile
-directory; the existing data is left untouched. Failed objects remain listed with their
-location and error so they can be repaired and retried. Persistence errors offer
-Retry, Save As, and Cancel; failed Close retries Close. Tab details keeps the
-checkpoint status and unresolved error visible.
+absolute `EDE_STATE_DIR` to use another profile. ede also keeps its working copies
+of open files there while it runs, so that disk needs room for them. Unusable
+state or a damaged or truncated catalog stops startup with a diagnostic that names
+the profile directory; the existing data is left untouched. Failed objects remain
+listed with their location and error so they can be repaired and retried.
+Persistence errors offer Retry, Save As, and Cancel; failed Close retries Close.
+Tab details keeps the checkpoint status and unresolved error visible.
 
-When you upgrade, quit the windows of older versions before you pin a tab, make a
-group or open more than 64 tabs in a session. ede 0.3.x cannot open a profile that
-has any of these: it reports `Unknown session record kind` or `Session has too many
-ordinary tabs` and leaves the data in place. A 0.3.x window that is still running
-shows the same message and keeps your text, but saves nothing: Save, Save As and Quit
-fail there. To get its unsaved text out, unpin, ungroup or close the extra tabs in the
-new version, and the old window saves again.
+When you upgrade, quit every window of the older version first. ede does not start
+while ede 0.4.x or older has the same profile open, and says so. While the new version
+runs, older ones do not open the profile: they report `Unsupported recovery catalog`
+and leave the data in place. They can open it again once every window of the new
+version has quit. After a crash, start the new version and quit it once more first. As
+long as it keeps [unsaved edits](#unsaved-edits-after-a-crash) from a crash or a quit,
+older versions report `Unknown session tab kind` or `Unsupported recovery catalog` and
+change nothing: save or discard those edits, then quit.
+A profile that has a [session on a server](#login-and-connection) stays closed to them
+until you close that session.
+ede 0.4.x accepts at most 150 tabs in a session. If one has more, it reports `Session
+has too many ordinary tabs` and leaves the data in place. To go back to it, start the
+new version again, close tabs or move some to other sessions until none has more than
+150, and quit.
+
+ede 0.3.x cannot open a profile that has pinned tabs, groups or a session with more
+than 64 tabs: it reports `Unknown session record kind` or `Session has too many
+ordinary tabs` and leaves the data in place.
 
 ede 0.3.x also rejects a `config.toml` that binds one of the commands added for pins,
 groups and their menus, and falls back to its defaults with a warning. Those are
@@ -826,11 +1138,122 @@ that budget, refresh resets history and reports it. Missing or invalid sources
 leave the last good text intact and retry with backoff. **Menu → File → Retry refresh**
 and Tab details provide an immediate retry.
 
+### Save All
+
+**Menu → File → Save All** (Shift+F4, or Option+Cmd+S) saves every tab of the
+current session that has unsaved changes, whether you typed them or **Replace All** made
+them. It works for files on this computer and on a server. Files without changes are not
+written, and other sessions are left alone. If your terminal sends neither shortcut, use
+the menu, or choose another one in **Settings**.
+
+Each save checks what a normal **Save** checks. A tab that needs your decision stays
+as it is, with its unsaved changes, and ede lists it when the others are saved:
+
+```text
+Saved 10 files. 3 Tabs were not saved:
+  config.toml — changed on disk
+  notes.txt — Permission denied (os error 13)
+  Untitled 2 — no file name yet
+ [Show Tab]  >Close<
+```
+
+Choose a row and **[Show Tab]**, or double-click it, to go to that tab. **Save** there
+asks what it always asks. The list can open while you type: it takes keys only once you
+have paused for half a second, so that nothing goes to a tab where you did not want it.
+When only tabs without a file name are left, the status row names them and no list opens.
+
+- ede saves one tab after the other, first the one on screen. You can go on typing.
+  Each file gets the text that its tab has when its turn comes; what you type into a
+  tab after that stays unsaved.
+- The status row counts along (`Save All: 12 of 300 saved`). **Escape** in the text
+  stops it after the file that is being saved. What is saved stays saved.
+- After **Replace All**, Save All waits until everything is replaced.
+- When a server is away, Save All
+  [waits for it](#when-a-connection-drops) and goes on when it is back.
+
+#### Save All when you quit or close a session
+
+Quit and **Close Session** ask about each file with unsaved changes. When a session has
+more than one, the questions have **[Save All]**:
+
+```text
+Quit — /home/me/site/index.html
+Save your changes before continuing? Save All saves the 12 unsaved
+files in site.
+ [Save]  [Discard]  [Save All]  >Cancel<
+```
+
+It saves the files of that session and goes on. When you quit with unsaved files in
+several sessions, each session has its own question. A file that you have already
+answered with **[Discard]** is not saved. When a file cannot be saved, ede or the
+session stays open and shows the list above. **[Cancel]** stops the saving and the quit;
+what is saved stays saved. Every button has the same place in all questions of one quit.
+
+Closing several tabs at once asks for each file.
+
+### Unsaved edits after a crash
+
+ede backs up the unsaved changes of every open file, on this computer and on servers,
+in all sessions. When ede is killed, the computer crashes or loses its power, or the
+terminal window is closed, the next start brings them back:
+
+```text
+Restored your unsaved edits to app.conf and 4 other files
+```
+
+The tabs have their `*` and your text, with the caret where it was. One Undo leads to
+the file as it was. **The files themselves are never changed by this**: nothing is
+written to them until you save.
+
+- **What a crash can take.** ede backs up five seconds after a change at the latest
+  ([`checkpoint_interval_seconds`](#configuration-and-keybindings)), and before each
+  save. So the last few seconds of typing can be lost. When the terminal is closed, or
+  ede is ended with SIGTERM, it backs up once more first, and nothing is lost.
+- **Quit is no crash.** It asks about each unsaved file, and what you discard there, or
+  when you close a tab or a session, does not come back.
+- **Where they are.** In the tab and session where you made them. `ede app.conf` opens
+  that session again, as long as the file has not changed. In other cases, and for other
+  files that you name with it, the status row names the session:
+  `Unsaved edits to app.conf are in the session docs`.
+  When their tab is gone, or has other edits by then, they are in a new session,
+  `Recovered edits`.
+- **With several windows.** When one of them crashes, another one that is open has the
+  edits a few seconds later. A tab in which you have typed there keeps its own text, and
+  closing it asks about the other one.
+
+ede compares the file with the one that you had edited:
+
+| The file | What happens |
+| --- | --- |
+| has not changed | You go on, and Save works as usual. |
+| already has your text | The tab has nothing to save any more. |
+| has changed, is gone or cannot be read | The status row says so. Save writes nothing over it, and offers **[Save As]**, and **[Open Saved Version]** when there still is one. For a file on a server see [below](#edits-kept-when-you-quit). |
+
+**How long they are kept.** Until you save the tab, or save it under another name, or
+choose **[Discard]** when you close it or quit. A second crash changes nothing about that.
+
+- Undo alone does not discard them: when you undo them and quit, they are back at the
+  next start.
+- When you undo them and type something else, your decision about the new text counts for
+  them too, whether you save it, discard it or keep it at a quit.
+- Closing a tab or a session with such edits asks first, also when you have not looked at
+  the tab since the start.
+
+The **Sessions** pane shows how many a session has, such as `2 kept edits`.
+
+The undo history is not kept. The backup needs hardly any disk space, because the text
+is already in ede's [working files](#storage-and-architecture). After a crash those of
+the unsaved files stay in ede's profile, where only you can read them, until you have
+saved or discarded the edits. When the backup does not work, for example because the
+disk is full, the status row says `Unsaved edits are not backed up` with the reason, and
+ede tries again.
+
 ## Configuration and keybindings
 
 ede looks for `config.toml` under `$XDG_CONFIG_HOME/ede` when
 `XDG_CONFIG_HOME` is absolute, or under `$HOME/.config/ede` when HOME is
-absolute. A remote session uses the environment of the host running ede.
+absolute. When you run ede in a terminal on another host, that host's environment
+counts.
 Configuration is optional. `highlighting.toml` and `queries/` in the same
 directory still control custom themes, language rules, and queries.
 
@@ -872,7 +1295,8 @@ reload_settings = []
 activate = ["Enter", "Ctrl+O"]
 ```
 
-The checkpoint interval accepts 1–3,600 seconds. Highlighting accepts 1–20,971,520
+The checkpoint interval accepts 1–3,600 seconds. It is for scratches and for the
+backup of [unsaved edits](#unsaved-edits-after-a-crash). Highlighting accepts 1–20,971,520
 logical document bytes, 1–65,536 bytes per logical line, and 1–250 ms per
 analysis. The example shows the scalar defaults. BOM bytes are excluded from
 logical text, and a CRLF's CR does not count toward its line limit.
@@ -912,16 +1336,16 @@ the inherited Settings shortcut until that conflict is removed. Explicit
 Settings bindings and unbindings take precedence.
 
 Choose **Editor**, **Highlighting**, **Clipboard**, **Recovery**, **Remote**,
-or **Keyboard Shortcuts** in the sidebar. Narrow or short panes use
-**Editor**, **Syntax**, **Clip**, **Rec**, **Remote**, and **Keys** above the
-list, scrolling with ‹ and › when they do not fit; the sidebar needs at least
-64×9. Use Tab or Shift+Tab to focus the section selectors or rows. Move
+**SSH**, or **Keyboard Shortcuts** in the sidebar. Narrow or short panes use
+**Editor**, **Syntax**, **Clip**, **Rec**, **Remote**, **SSH**, and **Keys**
+above the list, scrolling with ‹ and › when they do not fit; the sidebar needs
+at least 64×10. Use Tab or Shift+Tab to focus the section selectors or rows. Move
 between sections with Up/Down in the sidebar and Left/Right in the compact
 layout.
 
 **Remote** has two pages, listed under it in the sidebar while it is
 selected: **Protocols** (HTTP and HTTPS) and **HTTP**, which groups
-**General** (Open remote files), **Redirects**, **Polling** (Poll remote tabs,
+**General** (Open HTTP(S) addresses), **Redirects**, **Polling** (Poll remote tabs,
 Poll delay), **Allowed Domains** (**Allowed domains (N) ›**), and **SSL**
 (**Skip SSL Verification**, **Only for these domains (N) ›**). When the
 sidebar has no room for them, the pages appear above the list with ‹ and ›.
@@ -934,6 +1358,9 @@ then Enter or **[Add]** puts it at the top of the list, and Escape or
 **[Save]** and **[Cancel]**. A domain's red **[ - ]**, or Delete, asks
 **[Delete] [Cancel]** on the same row. Invalid or repeated domains are refused
 with a message.
+
+**SSH** has three pages: **Targets**, **Global Options**, and **Connection**.
+See [SSH](#ssh).
 
 **Keyboard Shortcuts** expands into groups for the screen or control that has
 focus. **App commands** covers workspace actions such as Open file and Open
@@ -963,6 +1390,369 @@ this session** or Escape bypasses a slow initial load. A rejected initial file
 uses defaults and keeps a diagnostic. A rejected reload retains the previous
 settings. Safe mode disables saving and reloading.
 
+### SSH
+
+ede can keep a list of servers, with the options that the system's `ssh` is to
+use for each, and log in to them with that `ssh`.
+[Files on a server](#files-on-a-server) says how to open and save files there.
+
+Open **Settings → SSH**. It has three pages:
+
+- **Targets** lists the targets that ede stores and, below them, the hosts of
+  your `~/.ssh/config`. **[ + ]** asks for the name of a new target and opens its
+  page. A target's red **[ - ]**, or Delete, asks before it deletes the target.
+  Enter or a click on a row opens it.
+- **Global Options** holds options for every connection.
+- **Connection** sets when a silent connection is dropped.
+
+A target's page has a row for the name, host, port, user, key file and jump host
+of the target, for the most common `ssh` options, and for its own drop time.
+Enter edits a row in place, and an empty value means that it is not set. The name
+is what `ssh` is asked for, so a target without a host uses its name as the host,
+or the `HostName` that your ssh config has for that name.
+**More options (N) ›** lists any other `ssh` option. An option has a key and a
+value. Tab moves between them. The value goes to `ssh` as you type it.
+**Values in effect ›** shows what `ssh` will use for the target, with everything
+that your ssh config adds, and **All values (N) ›** the complete answer of
+`ssh`.
+
+ede reads your ssh config and the files that it includes, and never writes them.
+As for `ssh`, it is the one in the home folder of your account, also when `$HOME`
+names another folder. `~` on an `Include` line follows `$HOME`.
+**[Add ede options for this host]** on the page of a host from your ssh config
+makes a target of the same name. The host's own entry stays in effect after it.
+
+**Which value wins.** `ssh` uses the first value that it finds for an option, and
+ede puts them in this order:
+
+1. the target in ede,
+2. your `~/.ssh/config`,
+3. the system's `/etc/ssh/ssh_config`,
+4. Global Options, and the general drop time.
+
+`IdentityFile`, `CertificateFile` and `SendEnv` can be given several times, and
+their values add up over all four places.
+
+**Drop a silent connection after** takes 5–3,600 seconds and is 45 by default.
+ede has `ssh` ask the server for a sign of life three times in that period, so
+45 becomes `ServerAliveInterval 15` and `ServerAliveCountMax 3`. `ssh` gives up
+when the time for one more question has come, so a dead network can be noticed up
+to a third later: with 45, after 45 to 60 seconds. A target can have its own time.
+It wins over your ssh config, and the general one does not.
+
+ede sets some options itself, because its connections carry data and are no
+terminal: `RemoteCommand`, `RequestTTY`, `EscapeChar`, `ClearAllForwardings`,
+`ForwardX11`, `PermitLocalCommand`, `LogLevel`, `StdinNull`,
+`ForkAfterAuthentication`, `ControlMaster`, `ControlPath` and `ControlPersist`.
+Settings refuses them, as it does `LocalForward`, `RemoteForward`,
+`DynamicForward`, `Tunnel`, `TunnelDevice`, `LocalCommand` and `SessionType`.
+It also refuses `ServerAliveInterval` and `ServerAliveCountMax`, for which there
+is the drop time, `Host`, `Match` and `Include`, which are no options, and in a
+target `HostName`, `Port` and `User`, which have rows of their own.
+
+**Save** asks `ssh` about the options that you changed, without connecting.
+When `ssh` refuses one, nothing is saved, and its message is shown under that
+row. When `ssh` is missing or does not answer in 5 seconds, the settings are
+saved, and a message says that they were not checked. For this check, and for
+**Values in effect**, `ssh` reads your ssh config as it always does, so a
+command on a `Match exec` line there runs.
+
+**[Test]** on the page of a target, or of a host from your ssh config, logs in
+with the settings as they are on the screen, saved or not, and logs out again. The
+first lines of the page say as whom ede logged in and whether the server allows
+commands, or why the login failed, with the message of `ssh`. Enter or a click on
+them shows the whole text. **[Stop]**, leaving the page, and changing the
+target's settings end a test. Its lines go away with the page.
+
+**Logging in.** ede starts your `ssh`, so the keys, your ssh-agent and your
+`known_hosts` work as in a terminal, and ede never sees a key. When `ssh` has a
+question, ede shows it in a dialog:
+
+- **New server** shows the fingerprint of a server that `ssh` does not know yet.
+  After **Accept and Connect** `ssh` saves the server's key in the file that your
+  options name.
+- **Password** can remember the password until ede closes, for this target,
+  server and question only.
+- **Key passphrase** never remembers a passphrase. `ssh-add` in a terminal gives
+  the key to your ssh-agent, and then nothing asks for it.
+- **Question** is for one-time codes and everything else. ede never remembers
+  the answer. Text that the server wrote starts with your user name and the
+  server's name in parentheses.
+- Above a question ede shows, indented, what else has arrived: messages of `ssh`, and
+  text that the server or a jump host wrote. Do not take such a line for ede's word.
+- Your ssh-agent can ask whether a key may be used, and a security key can ask to
+  be touched. ede shows both.
+
+A question can come up while you type. It takes keys and pasted text only after you have
+paused for half a second, so that what you were writing answers nothing, and the status
+row says when something was not taken. The mouse and Escape work at once. A question can
+also close by itself while you type or paste the answer. The rest of it then goes
+nowhere, not into your text and not into the next question, until you have paused for a
+second. If you were in another window to copy the answer, a paste within a second after
+you are back goes nowhere either. Nor does what you type then, when the next question is
+there. For this your terminal has to tell ede that you were away.
+
+**Cancel** and Escape end the login. Only where the question is one of yes or no,
+Escape stands for **No**, and `ssh` goes on. An answer has at most 1,024 bytes. A
+pasted answer loses the line breaks at its end, and is not taken when it has
+others, or a tab.
+
+A password is remembered only when the server accepted it. It is not offered to
+be remembered for a jump host, where the system does not let ede lock memory, and
+where `ssh` cannot recognize the server. That is so when `UserKnownHostsFile` is
+`/dev/null` or `none`, and for a server on this computer when
+`NoHostAuthenticationForLocalhost` is on. ede does not give a remembered password to a
+server whose key `ssh` saved during the same login. It remembers 12 passwords and
+forgets the oldest one for the next. **[Forget]** on the target's page deletes the
+password, and so does a server that refuses it. When you delete or rename a
+target, its password is deleted as you leave Settings.
+
+What **Remember until ede closes** protects: the password is not written to any
+file, is not swapped to disk, and is not in a crash dump. On Linux other programs
+of the same user cannot read ede's memory after a password was remembered. On
+macOS they can. On both systems ede cannot protect it from a program that runs as
+the same user and controls the terminal or the keyboard.
+
+**When a server's key changed**, your options decide what `ssh` does:
+
+| Options | What happens |
+| --- | --- |
+| None of these | `ssh` refuses. A dialog says why and shows the command that removes the old key. |
+| `StrictHostKeyChecking=no` | `ssh` logs in with a key or your ssh-agent. **[Test]** shows a warning, and the **Sessions** pane says `(key changed)`. `ssh` turns password login off. |
+| `StrictHostKeyChecking=no` and `UserKnownHostsFile=/dev/null` | `ssh` logs in and notices nothing. |
+
+ede runs its commands on the server in `sh`, whatever your login shell there is.
+Text that a start-up file such as `.bashrc` prints for programs breaks file
+transfer. The page then shows the start of that text.
+
+In `config.toml`:
+
+```toml
+[ssh]
+drop_silent_after_seconds = 45
+
+[ssh.options]
+AddKeysToAgent = "yes"
+IdentityFile = ["~/.ssh/id_work", "~/.ssh/id_ed25519"]
+
+[[ssh.targets]]
+name = "buildbox"
+host = "buildbox.lan"
+port = 22
+user = "rt"
+drop_silent_after_seconds = 20
+
+[ssh.targets.options]
+ProxyJump = "bastion"
+```
+
+Only a target's `name` is required. It has 1 to 64 letters, digits, dots, `_` and
+`-`, does not start with `-` or a dot, and is used once, in upper or lower case.
+`port` accepts 1–65,535. An option's value is a string, or a list of strings for
+the three options that add up. There can be 256 targets, 64 values in each list
+of options, and 1,024 bytes in a value. **Restore Defaults** keeps the targets.
+ede 0.4 rejects a file with an `[ssh]` table and runs with its defaults.
+
+Limits:
+
+- `ssh` on this computer must be OpenSSH 8.5 or newer.
+- The path to your ssh config must not contain `*`, `?`, `[`, `"`, `\`, `%` or
+  `$`.
+- `ssh` reads `/etc/ssh/ssh_config`, and what it includes, as if they were your
+  own files: a relative `Include` there is looked up under `~/.ssh`, and others
+  must not be able to write to them.
+- Global Options are meant for the targets that ede connects to. A jump host
+  gets them as well, but where your ssh config uses `CanonicalizeHostname` or
+  `Match final` for one of the two and not for the other, they can win over a
+  value of your ssh config for the jump host, or lose to one that they should
+  win over.
+- With two or more jump hosts in a row, ede can say that the last one refused the
+  login. When another one did, the page says that ede could not reach the server.
+- When ede is killed during a login, Linux ends its `ssh` too. On macOS that `ssh`
+  can stay until the server gives up, which is two minutes with the usual settings
+  of `sshd`. The `ssh` that leads through a jump host can stay as long on both.
+- The list of hosts leaves out names with `*`, `?` or `!`, names that a target
+  could not have, and everything after the first 1,000.
+
+#### When a connection drops
+
+A network that is gone for a moment, a server that restarts, a computer that
+sleeps: a connection can end at any time. The tabs of its sessions stay as they
+are, with their unsaved changes and their undo history. You can go on writing,
+and searching in the tabs that have loaded. ede tells it in the status line, tries
+to reconnect, and tells that too:
+
+```text
+Connection to web1 lost: the server stopped answering. Reconnecting…
+Reconnected to web1 after 42 s
+```
+
+What needs the server waits meanwhile and goes on when it is back:
+
+- **Save** and **Save As** (`Save of notes.txt waits for web1`). The file gets the
+  text that the tab had when you asked for it. When you save the tab again, only
+  the newer text is written. When somebody else changed the file meanwhile, you
+  get the usual `Save conflict`.
+- **Save All** (`Save All waits for web1: 12 files to go`). The tab whose turn it is
+  waits as with **Save**. The others get the text that they have when the server is back.
+  Escape does not end the waiting.
+- a file that is being opened, and the lists of **Open Remote** and **Save As**
+  (`Waiting for web1…`). Closing the tab or the dialog cancels that.
+- the check whether the file on screen changed on the server. It is done at once
+  when the connection is back.
+- a followed file (`waiting for web1`). It goes on where it was.
+
+A search over all tabs leaves out those that have not loaded and says so.
+
+You can close a tab, a session or ede while a save waits. ede asks first, and
+**[Discard]** gives the save up. **[Save]** leaves it waiting, and the tab stays open.
+To quit there is **[Keep Edits]** in place of **[Save]**, because ede does not wait
+for the server then (see [Edits kept when you quit](#edits-kept-when-you-quit)). A
+new tab that has no file yet keeps its text anyway.
+
+When a save was cut off in its last step, nobody knows at first whether the server
+has done it (`Save of notes.txt was cut off. ede checks it when web1 is back.`).
+After the reconnect ede looks at the file. It is saved, or ede saves it now, or
+somebody else has changed it, which is a `Save conflict`. Escape ends the **Save As** of a
+tab from the web, or an export, while it waits. When nobody knows by then what the server
+has done, ede says `It is not known whether copy.txt is on web1`, and the tab stays what it
+is.
+
+**When ede tries.** ede waits 1, 2, 4, 8 and 16 seconds before the first five
+tries, and 30 seconds before each later one. When ten minutes have passed since the
+drop it tries at 20, 30, 40, 50 and 60 minutes, and then it stops. It tries at
+once, and the times start over, when
+
+- the computer wakes up,
+- you switch to a session on that server, or expand a folder in its panel,
+- you save a file of it, or type in one (for this at most once in 30 seconds),
+- you press **[Reconnect]**.
+
+A connection has to stay for a minute before a new drop starts with short waits
+again.
+
+**What is going on** stands behind the name of the session, and in more words in
+the **Sessions** pane, next to **[Reconnect]**:
+
+| State | Meaning |
+| --- | --- |
+| no word | ede is connected. |
+| `(not connected)` | You have not reconnected the session since you started ede. |
+| `(reconnecting)` | ede tries by itself. |
+| `(paused)` | An hour has passed without a connection. |
+| `(needs you)` | ede cannot log in alone. |
+| `(disconnected)` | You have disconnected. |
+
+With `(not connected)` nothing happens until you press **[Reconnect]**, or open or follow
+a file of the server in that session. With `(needs you)` and `(disconnected)` it is **[Reconnect]**,
+or picking the server in **Open Remote**. With `(paused)` each of the causes above makes
+ede try again.
+In a window that is too narrow for the word, only the **Sessions** pane shows it. In a
+very narrow one that has the dimmed name and **[Reconnect]** only.
+
+ede asks you nothing while it tries, so no dialog comes between you and your text.
+Where `ssh` would ask, or refuses to go on, ede stops trying and says why:
+`web1 needs you: the server asks for a password. Use Reconnect.` The same goes for
+a key with a passphrase, a server whose key changed or is unknown, a login that is
+refused, and a target that is no longer in Settings. **[Reconnect]** then shows the
+question or the whole reason. A key in your ssh-agent, a key without a passphrase
+and a password that ede remembers bring the connection back without you.
+
+**Menu → Sessions** has **Disconnect from Server** and **Reconnect to Server** for
+the server of the session on screen. Both have no shortcut at first (see
+[Command IDs](#command-ids-and-default-shortcuts)). **Disconnect from Server** ends
+the connection for all sessions on that server in this ede, and ede forgets the
+password. The tabs and their text stay.
+
+How soon a silent connection counts as dropped is set by **Drop a silent
+connection after**. A shorter time notices a dead network sooner. A longer one
+survives longer gaps without a reconnect. After the computer wakes up ede asks the
+server at once and waits 10 seconds for an answer. A changed time applies at the
+next login to each server.
+
+#### Sessions on a server after a restart
+
+When you start ede again, the sessions on servers are there with all their tabs, and
+none of them is connected. Their names are dimmed in the **Sessions** pane, and in
+place of a text you see this:
+
+```text
+              Not connected to web1.
+
+                  [Reconnect]
+
+  12 Tabs · 2 with kept edits · folder /srv/site
+```
+
+ede connects nothing by itself. **[Reconnect]**, on this page or on the session's row
+in the **Sessions** pane, connects that one session, and you do this for each session
+that you want to use. A second session on the same server needs no second login. Tabs
+load when you show them. You can rename, close and sort a session and its tabs without
+reconnecting it. New tabs and HTTP(S) tabs of the session wait as well.
+
+#### Edits kept when you quit
+
+When you quit, a file on a server can have unsaved changes while its server is not
+connected. ede then asks for each such file:
+
+```text
+web1 is not connected, so this file cannot be saved now. Keep Edits
+stores your text on this computer until you reconnect the Session.
+ >Keep Edits<  [Discard]  [Cancel]
+```
+
+When the session has more than one such file, the question has **[Keep All]** too. It keeps
+the edits of this file and of all others of the session, without a question for each. When
+one cannot be kept, or the server is back meanwhile, ede asks again.
+
+**[Keep Edits]** stores the text, and the file as ede last read it, in ede's profile on
+this computer, where only you can read them. The undo history is not kept. The tab
+has its `*` after the next start, also while the session is not connected. After a
+crash ede has kept the edits [by itself](#unsaved-edits-after-a-crash), and all of the
+following applies to them too.
+
+When you have reconnected the session and show the tab, your text is back, as unsaved
+changes. Undo leads back to the file as it was. ede compares that with the file on the
+server:
+
+| The file on the server | What happens |
+| --- | --- |
+| has not changed | You go on, and Save works as usual. |
+| already has your text | The tab has nothing to save any more. |
+| has changed | The status line says so, and Save asks you. |
+| is gone, is no longer a file, or cannot be read | The status line says so. Save tells you again, and does not write. |
+
+**When the file has changed meanwhile**, Save writes nothing and shows this:
+
+```text
+app.conf changed on web1 while your edits were kept.
+On web1 now: 1,204 bytes, changed 2026-12-24 11:02.
+Your edits are still in this Tab. Overwrite puts your text over the
+file. The change made meanwhile is lost.
+ >Keep Editing<  [Open Saved Version]  [Save As]  [Overwrite]
+```
+
+**[Open Saved Version]** shows the file on the server in a tab of its own.
+**[Overwrite]** puts your text over exactly the version that the dialog names. When
+the file changes once more before that, nothing is written and the dialog comes again.
+The file keeps the permissions that it has now. When the server is not connected at
+that moment, the file is not overwritten later either: save again when it is back.
+Only edits to a file on a server that were kept over a restart have this button. Every other `Save conflict`,
+on a server and on this computer, has the first three only.
+
+A save of the file that was still waiting for its server is not made after that: the
+kept edits take its place.
+
+**How long they are kept.** Until you save the tab, or save it under another name, or
+discard the edits. Closing the tab or its session asks before that. When ede ends
+before you have saved, the next **[Reconnect]** brings the text back as it was kept
+last.
+
+**Without the server.** **Save Copy to This Computer…** writes kept edits to a new
+file on this computer, also when the server never comes back. It is in the **File**
+menu while the session is not connected, and in the question that comes when you close
+the tab. For a new tab without a file, both offer the same.
+
 ### Command IDs and default shortcuts
 
 The following rows list stable IDs within each context. An em dash indicates
@@ -979,6 +1769,7 @@ that a command starts unbound and is available when its surface permits it.
 | `global` | `close_tabs_to_left` | — |
 | `global` | `close_tabs_to_right` | — |
 | `global` | `collapse_tab_group` | — |
+| `global` | `disconnect_server` | — |
 | `global` | `export_retained` | — |
 | `global` | `find` | Ctrl+F / Cmd+F |
 | `global` | `find_next` | — |
@@ -986,6 +1777,7 @@ that a command starts unbound and is available when its surface permits it.
 | `global` | `focus_folder_panel` | Ctrl+T |
 | `global` | `folder_options` | — |
 | `global` | `follow_file` | — |
+| `global` | `follow_remote_file` | — |
 | `global` | `go_to` | Ctrl+G |
 | `global` | `help` | F1 |
 | `global` | `language` | — |
@@ -998,6 +1790,7 @@ that a command starts unbound and is available when its surface permits it.
 | `global` | `open_url` | — |
 | `global` | `previous_tab` | F7 |
 | `global` | `quit` | Ctrl+Q / Cmd+Q |
+| `global` | `reconnect_server` | — |
 | `global` | `recovery` | — |
 | `global` | `refresh_folder_panel` | — |
 | `global` | `refresh_remote` | — |
@@ -1011,7 +1804,9 @@ that a command starts unbound and is available when its surface permits it.
 | `global` | `retry_highlighting` | — |
 | `global` | `retry_refresh` | — |
 | `global` | `save` | Ctrl+S / Cmd+S |
+| `global` | `save_all` | Shift+F4 / Alt+Cmd+S |
 | `global` | `save_as` | Shift+Cmd+S / F4 |
+| `global` | `save_copy` | — |
 | `global` | `sessions` | — |
 | `global` | `settings` | F5 |
 | `global` | `suspend` | — |
@@ -1320,6 +2115,7 @@ Key Mappings**, with **Send Hex Code** set to `0x13`. See the
 | `picker` | Bounded native directory pages and cancellable background I/O |
 | `editor` / `text` | Ordered storage coordination, clipboard/history positions, chunked Unicode layout |
 | `document` | Paged text, immutable snapshots, edits, undo/redo, guarded saves |
+| `ssh` | Settings for `ssh`, logins and their questions, file transfer (SFTP), commands on a server, reconnecting |
 | `recovery` | Owner locks, immutable scratch objects, atomic catalog, bounded persistence worker |
 | `status` | Bounded notifications |
 
@@ -1331,14 +2127,24 @@ the owner before acknowledgement. Public snapshot leases block compaction;
 internal background readers pin older immutable generations and allow foreground
 compaction. Refresh builds a complete private generation and maps its view before
 a short guarded owner swap. Terminal restoration precedes worker shutdown waits.
-SIGINT/SIGTERM/SIGHUP use best-effort cleanup and exit `128 + signal`; abnormal
-termination retains the last complete scratch checkpoint.
+SIGINT/SIGTERM/SIGHUP restore the terminal, store unsaved work once more within two
+seconds, and exit `128 + signal`; abnormal termination retains the last complete scratch
+checkpoint and the last backup of unsaved edits.
 
 Ratatui/Crossterm provide rendering and mode commands. A dedicated bounded VT
 reader avoids Crossterm's whole-string paste allocation. The Unicode segmentation
-and width dependencies match Ratatui's resolved versions. Temporary files are
-private and removed when their owners exit. The design uses deliberate disk
-storage rather than depending on OS swap.
+and width dependencies match Ratatui's resolved versions.
+
+Each running ede keeps its working files in a folder of its own, in `instances/`
+in the profile directory: the paged text and undo history of open tabs, a paste
+being received, and the list of a search's results. Only your user account can
+read them. They are removed on exit and, after a crash, at the next start. After a crash
+the ones of files with unsaved edits stay until the edits are saved or discarded. For
+that, ede has the disk write the working files every five seconds, and notes in the file
+`backup` beside them which part is which text. The next start reads these notes and puts
+the edits on their tabs.
+`EDE_STATE_DIR` moves them together with the profile. The design uses deliberate
+disk storage rather than depending on OS swap.
 
 ## Development and benchmarks
 
@@ -1384,7 +2190,8 @@ testing larger files within the existing undo budget.
 The full-session benchmark opens 150 tabs, eight of them pinned and a hundred in ten
 groups, and measures how soon the screen answers when you switch tabs, type, scroll
 the strip, open the Tabs pane, check every tab, and pin or ungroup tabs, and how soon a
-second window shows the change. `EDE_BENCH_PLAIN_TABS=64` measures a session of 64
+second window shows the change. `EDE_BENCH_TABS=2000` opens that many instead; CI runs
+both with 256 MiB of memory. `EDE_BENCH_PLAIN_TABS=64` measures a session of 64
 tabs without pins or groups instead, and `EDE_BENCH_EDITOR` names another `ede` binary
 to run, so that you can compare two versions.
 

@@ -1,7 +1,12 @@
 //! Read-only tab capabilities and serialized transfer to scratch ownership at EOF.
 
 use super::*;
-use crate::stream::{self, Phase, Source};
+use crate::{
+    document::StoredCopy,
+    recovery::catalog::{TabKind, registry::TabAuthority},
+    ssh::address::Server,
+    stream::{self, Phase, Source},
+};
 
 /// Phase of a remote tab whose download failed part-way.
 pub(crate) const INCOMPLETE_DOWNLOAD: &str = "Incomplete download";
@@ -15,6 +20,9 @@ pub(crate) struct StreamStatus {
     pub generations: u64,
     pub boundary: Option<&'static str>,
     pub phase: &'static str,
+    /// What stands in the place of the phase while the server of a followed file
+    /// is not connected.
+    pub away: Option<Arc<str>>,
     pub detail: Option<String>,
     pub stopped: bool,
     pub retry: bool,
@@ -25,6 +33,11 @@ pub(crate) struct StreamStatus {
 }
 
 impl StreamStatus {
+    /// What goes on with the source.
+    pub(crate) fn state(&self) -> &str {
+        self.away.as_deref().unwrap_or(self.phase)
+    }
+
     /// Why the source, or the latest check of a remote tab, failed.
     pub(super) fn failure(&self) -> Option<&str> {
         let last = self.poll.as_ref().and_then(|poll| poll.last.as_ref());
@@ -45,6 +58,7 @@ impl Default for StreamStatus {
             generations: 1,
             boundary: None,
             phase: "Opening stream",
+            away: None,
             detail: None,
             stopped: false,
             retry: false,
@@ -105,8 +119,15 @@ pub(super) struct Export {
     /// the copy is published, with its reservations. `None` for Export
     /// Retained Copy.
     replace: Option<super::remote_copy::RemoteCopy>,
+    /// The name of the tab whose text this copies to this computer (see
+    /// [`Coordinator::save_copy`]).
+    copied: Option<Arc<str>>,
+    /// Whether the question about the kept edits of the tab waits for this.
+    answers: bool,
     /// The file being written.
     written: PathBuf,
+    /// The server it is on. `None` for this computer.
+    pub(super) server: Option<Arc<Server>>,
 }
 
 impl Export {
@@ -135,6 +156,39 @@ impl Export {
     }
 }
 
+/// What is said of an export to `server` that had no answer to its last step, or after
+/// which another file is there. Then the tab is all that is sure to have the text.
+pub(super) fn not_known(path: &Path, server: &Server, error: Option<Error>) -> String {
+    format!(
+        "It is not known whether {} is on {}: {}",
+        super::session::path_label(path),
+        server.name,
+        error.unwrap_or(Error::CorruptStorage)
+    )
+}
+
+/// What came of [`Coordinator::save_copy`].
+fn copy_report(name: &str, path: &str, result: thread::Result<document::SaveReport>) -> String {
+    let done = format!("Saved a copy of {name} to {path} on this computer");
+    let Ok(report) = result else {
+        return format!("Save worker stopped; {path} may have been written");
+    };
+    let error = report.error.unwrap_or(Error::CorruptStorage);
+    match report.outcome {
+        SaveOutcome::Saved => done,
+        SaveOutcome::NotCommitted => {
+            let reason = match error {
+                Error::SaveConflict => format!("{path} already exists"),
+                error => error.to_string(),
+            };
+            format!("Could not save a copy of {name}: {reason}")
+        }
+        SaveOutcome::CommittedDurabilityUncertain => {
+            format!("{done}; durability uncertain: {error}")
+        }
+    }
+}
+
 impl Drop for Export {
     fn drop(&mut self) {
         self.cancel.cancel();
@@ -143,7 +197,118 @@ impl Drop for Export {
 
 impl Coordinator {
     pub(super) fn export_retained(&mut self, tab: TabId, path: PathBuf) -> Result<(), Error> {
-        self.start_export(tab, path, None)
+        let state = self.state(tab).ok_or(Error::Closed)?;
+        let stopped = state.screen.stream.as_ref().map(|status| status.stopped);
+        if stopped != Some(true) {
+            return Err(Error::ReadOnly);
+        }
+        self.start_export(tab, path, None, None)
+    }
+
+    /// Write the text of `tab` as it stands to a new file on this computer. The
+    /// tab stays what it is: this is for tabs of a session on a server.
+    pub(super) fn save_copy(&mut self, tab: TabId, path: PathBuf) -> Result<(), Error> {
+        // Its text can be on this computer although its server is away.
+        if self.is_stored_only(tab) {
+            return self.copy_stored(tab, path, false);
+        }
+        self.need_newest(tab)?;
+        let path = absolute(&self.launch_directory, &path);
+        let state = self.state(tab).ok_or(Error::Closed)?;
+        let is_here = state.live.as_ref().map(|live| live.snapshot.is_some());
+        let refusal = if !is_here.unwrap_or_else(|| !self.settling(tab)) {
+            if self.gets_edits_back(tab) {
+                return Err(self.opened_again(tab));
+            }
+            Some(super::remote_copy::WAIT_FOR_DOWNLOAD)
+        } else if self.reserved(None, &path) {
+            Some(super::remote_copy::DESTINATION_BUSY)
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            self.event(Event::Exported(refusal.into()));
+            return Ok(());
+        }
+        let name = self.tabs.with_id(tab).ok_or(Error::Closed)?.label.clone();
+        self.start_export(tab, path, None, Some(name))
+    }
+
+    /// Whether the text of tab `id` is in the profile and can only come from
+    /// there: its server is not connected.
+    fn is_stored_only(&self, id: TabId) -> bool {
+        let state = self.state(id);
+        let is_loaded =
+            state.is_none_or(|state| state.screen.document.is_some() || state.live.is_some());
+        if is_loaded || self.is_unconnected(id).is_none() {
+            return false;
+        }
+        let row = self.tabs.with_id(id).and_then(|tab| tab.shared.as_ref());
+        row.is_some_and(|tab| match &tab.row().kind {
+            TabKind::Named { kept, .. } => kept.is_some(),
+            TabKind::Scratch { .. } => true,
+            TabKind::Stream { .. } => false,
+        })
+    }
+
+    /// Write the kept edits of tab `id` to a new file on this computer. The
+    /// question about them waits for that.
+    pub(super) fn save_kept_copy(&mut self, id: TabId, path: PathBuf) -> Result<(), Error> {
+        if let Err(error) = self.copy_stored(id, path, true) {
+            self.event(Event::KeptCopied(id, error.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Write the text that the profile has for tab `id` to a new file at `path`
+    /// on this computer.
+    fn copy_stored(&mut self, id: TabId, path: PathBuf, answers: bool) -> Result<(), Error> {
+        if self.export.is_some() {
+            return Err(Error::Busy);
+        }
+        let path = absolute(&self.launch_directory, &path);
+        if self.reserved(None, &path) {
+            return Err(Error::Server(super::remote_copy::DESTINATION_BUSY.into()));
+        }
+        if self.deleting(None, &path) {
+            return Err(Error::being_deleted());
+        }
+        let text = self.stored_copy(id)?;
+        let name = self.tabs.with_id(id).ok_or(Error::Closed)?.label.clone();
+        let cancel = Cancellation::default();
+        let mut running = self.view_cancel.export.lock();
+        let running = running.as_mut().map_err(|_| Error::CorruptStorage)?;
+        **running = Some(cancel.clone());
+        let (token, captures) = (cancel.clone(), self.service.captures());
+        let written = path.clone();
+        let worker = thread::Builder::new()
+            .name("ede-export".into())
+            .spawn(move || captures.copy_stored(text, path, &token))?;
+        self.export = Some(Export {
+            tab: id,
+            worker: Some(worker),
+            cancel,
+            deferred: None,
+            replace: None,
+            copied: Some(name),
+            answers,
+            written,
+            server: None,
+        });
+        Ok(())
+    }
+
+    fn stored_copy(&self, id: TabId) -> Result<StoredCopy, Error> {
+        let row = self.tabs.with_id(id).and_then(|tab| tab.shared.as_ref());
+        let row = row.ok_or(Error::Closed)?.row();
+        let at = TabAuthority::from(row);
+        let profile = self.shared.as_ref().ok_or(Error::Closed)?.profile();
+        if let TabKind::Scratch { content, .. } = row.kind {
+            let (file, _) = profile.call(move |registry| registry.pin_scratch(at, content))?;
+            return Ok(StoredCopy::Scratch(file));
+        }
+        let pinned = profile.call(move |registry| registry.pin_kept(at))?;
+        Ok(StoredCopy::Kept(pinned.texts?, pinned.kept.format))
     }
 
     /// Copy a stopped source's retained bytes to a new `path` on a worker.
@@ -155,28 +320,41 @@ impl Coordinator {
         tab: TabId,
         path: PathBuf,
         replace: Option<super::remote_copy::RemoteCopy>,
+        copied: Option<Arc<str>>,
     ) -> Result<(), Error> {
         if self.export.is_some() {
             return Err(Error::Busy);
         }
+        let tab_server = self.tabs.with_id(tab).and_then(|tab| tab.server.clone());
+        // Only a copy that the user wants here leaves the server.
+        let server = tab_server.filter(|_| copied.is_none());
         // A copy into a folder that is being deleted could be removed right
         // after it reports success.
-        if self.deleting(&path) {
+        if self.deleting(server.as_deref(), &path) {
             if let Some(copy) = replace {
                 self.abandon_remote_copy(copy);
             }
-            return Err(shared::wait_for_delete());
+            return Err(Error::being_deleted());
         }
         let written = path.clone();
-        match self.spawn_export(tab, path) {
+        match self.spawn_export(tab, path, server.as_deref()) {
             Ok((worker, cancel)) => {
+                if let Some(server) = &server
+                    && let Some(away) = self.servers.away(server)
+                {
+                    let name = super::session::path_label(&written);
+                    self.event(Event::Exported(away.holds_up(&name, &server.name)));
+                }
                 self.export = Some(Export {
                     tab,
                     worker: Some(worker),
                     cancel,
                     deferred: None,
                     replace,
+                    copied,
+                    answers: false,
                     written,
+                    server,
                 });
                 Ok(())
             }
@@ -189,33 +367,35 @@ impl Coordinator {
         }
     }
 
-    /// Start the worker that publishes tab `tab`'s retained bytes at `path`.
+    /// Start the worker that publishes the text of tab `tab` at `path`, on
+    /// `server` or on this computer: of a source, what has been retained.
     fn spawn_export(
         &mut self,
         tab: TabId,
         path: PathBuf,
+        server: Option<&Server>,
     ) -> Result<(JoinHandle<document::SaveReport>, Cancellation), Error> {
-        let state = self
-            .state(tab)
-            .filter(|state| {
-                state
-                    .screen
-                    .stream
-                    .as_ref()
-                    .is_some_and(|status| status.stopped)
-            })
-            .ok_or(Error::ReadOnly)?;
-        let source = state.screen.path.clone();
-        let protected_path = state
-            .live
-            .as_ref()
-            .and_then(|live| live.protected_path.clone());
-        let snapshot = state
-            .live
-            .as_ref()
-            .and_then(|live| live.snapshot.as_ref())
-            .ok_or(Error::Busy)?
-            .duplicate_live()?;
+        let state = self.state(tab).ok_or(Error::Closed)?;
+        let live = state.live.as_ref();
+        // Its own file, when the copy goes to the same computer.
+        let tab_server = self.tabs.with_id(tab).and_then(|tab| tab.server.as_deref());
+        let is_there = tab_server == server;
+        let source = state.screen.path.clone().filter(|_| is_there);
+        let protected_path = live.and_then(|live| live.protected_path.clone());
+        let protected_path = protected_path.filter(|_| is_there);
+        let snapshot = match (live, state.screen.document) {
+            (Some(live), _) => live
+                .snapshot
+                .as_ref()
+                .ok_or(Error::Busy)?
+                .duplicate_live()?,
+            (None, Some(document)) => self.snapshot_of(document)?,
+            (None, None) => return Err(Error::Closed),
+        };
+        let hold = server.map(|server| self.log_in(server)).transpose()?;
+        if let Some(hold) = &hold {
+            hold.restart(Cause::Save);
+        }
         let path = absolute(&self.launch_directory, &path);
         let cancel = Cancellation::default();
         *self
@@ -227,11 +407,13 @@ impl Coordinator {
         let worker = thread::Builder::new()
             .name("ede-export".into())
             .spawn(move || {
-                snapshot.export_retained(
-                    path,
-                    [source.as_deref(), protected_path.as_deref()],
-                    &token,
-                )
+                let sources = [source.as_deref(), protected_path.as_deref()];
+                let Some(hold) = hold else {
+                    let nothing = document::Earlier::Nothing;
+                    return snapshot.export_retained(path, sources, Ok(None), nothing, &token);
+                };
+                let connect = || super::servers::wait_for_login(&hold, &token);
+                snapshot.export_to_server(&path, sources, connect, &token)
             })?;
         Ok((worker, cancel))
     }
@@ -250,8 +432,12 @@ impl Coordinator {
             cancellation.take();
         }
         let result = export.worker.take().expect("finished export").join();
+        let answers = export.answers;
         let text = if let Some(copy) = export.replace.take() {
-            self.settle_remote_copy(export.tab, copy, result)
+            self.settle_remote_copy(export.tab, copy, export.server.as_deref(), result)
+        } else if let Some(name) = export.copied.take() {
+            let path = crate::text::safe(&export.written.to_string_lossy()).to_string();
+            copy_report(&name, &path, result)
         } else {
             match result {
                 Ok(report) => match report.outcome {
@@ -260,6 +446,11 @@ impl Coordinator {
                         "Export did not publish: {}",
                         report.error.unwrap_or(Error::CorruptStorage)
                     ),
+                    SaveOutcome::CommittedDurabilityUncertain
+                        if let Some(server) = &export.server =>
+                    {
+                        not_known(&export.written, server, report.error)
+                    }
                     SaveOutcome::CommittedDurabilityUncertain => format!(
                         "Export published; durability uncertain: {}",
                         report.error.unwrap_or(Error::CorruptStorage)
@@ -268,7 +459,11 @@ impl Coordinator {
                 Err(_) => "Export worker stopped; publication may have occurred".into(),
             }
         };
-        self.event(Event::Exported(text));
+        self.event(if answers {
+            Event::KeptCopied(export.tab, text)
+        } else {
+            Event::Exported(text)
+        });
         if let Some((action, sequence)) = deferred {
             let current = std::mem::replace(&mut self.active_sequence, sequence);
             let result = self.action(action);
@@ -279,20 +474,36 @@ impl Coordinator {
     }
     /// Source admission uses the same tab budget, with a separate limit on actual readers.
     pub(super) fn add_stream(&mut self, source: Source, focus: bool) -> Result<(), Error> {
+        let (scope, server) = (self.session_scope(), self.session_server());
+        let id = self.add_stream_in(source, scope, server)?;
+        if focus {
+            self.switch_tab(id)?;
+        }
+        Ok(())
+    }
+
+    /// Add a tab for `source` to the session `scope`, which is on `server`.
+    pub(super) fn add_stream_in(
+        &mut self,
+        source: Source,
+        scope: Option<crate::recovery::Id>,
+        server: Option<Arc<Server>>,
+    ) -> Result<TabId, Error> {
         let path = match &source {
             Source::Stdin(_) | Source::Remote(_) => None,
             Source::Follow(path) => Some(absolute(&self.launch_directory, path)),
+            Source::FollowOnServer(_, path) => Some(path.clone()),
             Source::Check(_) | Source::Cached(_) => return Err(Error::InvalidRange),
         };
         let remote = match &source {
             Source::Remote(request) => Some((request.url.clone(), request.env_proxy)),
             _ => None,
         };
-        let source = match path.as_ref() {
-            Some(path) => Source::Follow(path.clone()),
-            None => source,
+        let source = match (source, &path) {
+            (Source::Follow(_), Some(path)) => Source::Follow(path.clone()),
+            (source, _) => source,
         };
-        let id = self.admit_tab(path.clone())?;
+        let id = self.admit_awake_tab(path.clone(), scope, server)?;
         let kind = if let Some((url, _)) = &remote {
             super::shared::NewMembership::Remote(url.label(), url.to_string())
         } else if let Some(path) = path.as_ref() {
@@ -356,10 +567,7 @@ impl Coordinator {
         state.describe_stream();
         state.live = Some(LiveTab::new(reader, poll));
         self.publish_poll(id);
-        if focus {
-            self.switch_tab(id)?;
-        }
-        Ok(())
+        Ok(id)
     }
 
     /// Consume at most the newest prepared revision of each source once per frame interval.
@@ -369,8 +577,7 @@ impl Coordinator {
         }
         let mut changed = false;
         let now = std::time::Instant::now();
-        for index in 0..self.tabs.len() {
-            let id = self.tabs[index].id;
+        for id in self.tabs_in_use() {
             if self.search.holds_stream(id) {
                 continue;
             }
@@ -420,6 +627,13 @@ impl Coordinator {
                 && let Phase::OpenFailed(reason) = phase
             {
                 let startup = self.startup_tab(id);
+                let path = self
+                    .state(id)
+                    .and_then(|state| state.screen.path.as_deref());
+                let server = self.tabs.with_id(id).and_then(|tab| tab.server.as_deref());
+                let there = server.zip(path).map(|(server, path)| {
+                    super::servers::server_error_message(server, path, reason)
+                });
                 let label = self.state(id).map_or_else(
                     || "Stdin".into(),
                     |state| match (&state.screen.path, &state.screen.stream) {
@@ -435,7 +649,8 @@ impl Coordinator {
                 );
                 self.retire_shared_tab(id)?;
                 self.remove_tab(id)?;
-                self.event(Event::OpenFailed(format!("{label}: {reason}")));
+                let text = there.unwrap_or_else(|| format!("{label}: {reason}"));
+                self.event(Event::OpenFailed(text));
                 if startup {
                     self.restore_startup()?;
                 }
@@ -477,6 +692,7 @@ impl Coordinator {
                 downloaded = matches!(phase, Phase::Downloaded);
                 let status = state.screen.stream.as_mut().unwrap();
                 status.detail = None;
+                status.away = None;
                 match phase {
                     Phase::Reading(warning) => {
                         status.phase = if status.remote.is_some() {
@@ -489,6 +705,10 @@ impl Coordinator {
                     Phase::Waiting(warning) => {
                         status.phase = "Waiting for more";
                         status.detail = warning;
+                    }
+                    Phase::Away(text) => {
+                        status.phase = "Waiting for more";
+                        status.away = Some(text.into());
                     }
                     Phase::Finishing => status.phase = "Finishing stdin",
                     Phase::Downloaded => {
@@ -605,6 +825,7 @@ impl Coordinator {
             history_begin: 0,
             compaction_pending: false,
             file_observation: None,
+            changed_meanwhile: false,
         });
         live.snapshot = Some(snapshot);
         if !active
@@ -707,7 +928,7 @@ impl Coordinator {
     pub(super) fn stop_streams(&mut self) {
         self.export = None;
         self.tab.live = None;
-        for tab in &mut self.tabs {
+        for tab in self.tabs.iter_mut() {
             if let Some(state) = &mut tab.state {
                 state.live = None;
             }
@@ -725,6 +946,11 @@ impl Coordinator {
             .and_then(|live| live.snapshot.as_ref())
         {
             return snapshot.duplicate_live();
+        }
+        self.need(id)?;
+        // Another one is loaded in place of a document that is lost.
+        if self.state(id).and_then(|state| state.screen.document) != Some(document) {
+            return Err(Error::WorkingCopyLost);
         }
         match self.call_background(Request::BackgroundSnapshot(document))? {
             Response::Snapshot(snapshot) => Ok(snapshot),
@@ -798,12 +1024,13 @@ impl TabState {
             } else {
                 "Paused"
             };
-            let mut message = if status.phase == "Receiving" {
+            let mut message = if status.state() == "Receiving" {
                 format!("{view} | {} bytes · read-only", status.retained)
             } else {
                 format!(
                     "{view} | {} · {} bytes · read-only",
-                    status.phase, status.retained
+                    status.state(),
+                    status.retained
                 )
             };
             if let Some(detail) = &status.detail {

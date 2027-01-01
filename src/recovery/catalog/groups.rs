@@ -2,8 +2,8 @@
 //! rules for names, colors and display order that every window shares.
 //!
 //! These are plain values and functions. The transactions that change them are
-//! in [`registry::placement`](super::registry), and the audit in
-//! [`audit`](super::audit) holds every published catalog to their invariants.
+//! in [`registry::placement`](super::registry), and [`records`](super::records)
+//! holds every catalog and every change to their rules.
 
 use super::Id;
 use std::{collections::HashMap, error, fmt, io};
@@ -330,7 +330,7 @@ mod tests {
     }
 
     /// C6: a new group never repeats a color while one is free, every free
-    /// color can be drawn, and full sessions stay balanced.
+    /// color can be drawn, and sessions with many groups stay balanced.
     #[test]
     fn colors_are_drawn_from_the_least_used() {
         let mut used = Vec::new();

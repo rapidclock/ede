@@ -13,7 +13,7 @@
 
 use super::*;
 use crate::recovery::{
-    catalog::registry::{ChooseAgain, CloseBatch, CloseSurvey},
+    catalog::registry::{Approved, ChooseAgain, CloseBatch, CloseSurvey, KeptId},
     profile::transact_request,
 };
 
@@ -57,10 +57,15 @@ pub(crate) struct CloseSummary {
     pub(crate) unloadable: usize,
     /// Named files with unsaved edits in this window.
     pub(crate) files: usize,
+    /// Tabs with kept edits, unless these are in the text of one of `files`.
+    pub(crate) kept: usize,
     /// Other windows that will switch to `default`.
     pub(crate) viewers: usize,
     /// Work that must be resolved before the session can close.
     pub(crate) blockers: Vec<String>,
+    /// Nobody has connected the session to its server in this window, so that its
+    /// scratches cannot be saved there one by one.
+    pub(crate) waits: bool,
 }
 
 /// Why a close stopped before it was published.
@@ -174,13 +179,22 @@ impl Coordinator {
             .call(move |registry| registry.close_survey(id))?;
         shared.closing = None;
         let mut blockers = survey.blockers.clone();
+        if self.is_saving_all_in(id) {
+            blockers.push("Save All is still running in it.".into());
+        }
         let mut files = 0;
+        let kept = |row: &CatalogTab| Some((row.id, row.kind.kept()?.id()));
+        let mut kept: HashMap<_, _> = survey.tabs.iter().filter_map(kept).collect();
         for tab in self.tabs.iter().filter(|tab| tab.scope == Some(id)) {
-            let Some(state) = self.state(tab.id) else {
+            let Some(state) = self.state_of(tab) else {
                 continue;
             };
             let label = &tab.label;
-            if self.saving_for(tab.id)
+            let before = files;
+            // It can wait for ever. The user decides, as for unsaved changes.
+            if self.waits_for_server(tab.id) {
+                files += usize::from(state.screen.path.is_some());
+            } else if self.saving_for(tab.id)
                 || self.queued_for(tab.id)
                 || state.uncertain.is_some()
                 || state.pending_shared_save.is_some()
@@ -190,6 +204,17 @@ impl Coordinator {
                 blockers.push(format!("Resolve the conflict in {label} first."));
             } else if state.screen.path.is_some() && state.screen.modified {
                 files += 1;
+            }
+            // Those of this window are in the text that it asks about. Nobody was
+            // asked about those of another one.
+            let is_asked = files != before;
+            let is_told = |kept: &KeptId| {
+                let mut own = state.own_kept.iter();
+                own.any(|own| own.id == *kept && (is_asked || own.is_over))
+            };
+            let row = tab.shared.as_ref().map(|shared| shared.row().id);
+            if let Some(row) = row.filter(|row| kept.get(row).is_some_and(is_told)) {
+                kept.remove(&row);
             }
         }
         let mut scratches = 0;
@@ -207,6 +232,7 @@ impl Coordinator {
                 unloadable += usize::from(*recovery && !diagnostic.is_empty());
             }
         }
+        let waits = self.waits(&survey.session);
         let shared = self.shared.as_mut().ok_or(Error::Closed)?;
         shared.close_counter = shared.close_counter.wrapping_add(1).max(1);
         let plan = shared.close_counter;
@@ -218,8 +244,10 @@ impl Coordinator {
             retained,
             unloadable,
             files,
+            kept: kept.len(),
             viewers: survey.viewers.len(),
             blockers,
+            waits,
         };
         if summary.blockers.is_empty() {
             shared.closing = Some(ClosePlan {
@@ -245,6 +273,11 @@ impl Coordinator {
         // out of reach.
         if let CloseChoice::MoveAll(destination, _) = choice {
             self.check_session_folder(destination)?;
+        }
+        let session = self.close_plan_mut(plan)?.survey.session.clone();
+        // They would not even load, and there is nowhere to save them to.
+        if choice == CloseChoice::SaveIndividually && self.waits(&session) {
+            return Err(io::Error::other("The Session is not connected.").into());
         }
         let current = self.close_plan_mut(plan)?;
         let scratches = current.total;
@@ -281,7 +314,7 @@ impl Coordinator {
                 })
                 .map(|tab| {
                     let revision = self
-                        .state(tab.id)
+                        .state_of(tab)
                         .and_then(|state| state.info.as_ref())
                         .map(|info| info.revision);
                     (tab.id, revision)
@@ -290,6 +323,16 @@ impl Coordinator {
             self.close_plan_mut(plan)?.discard = discard;
         }
         self.advance_close(plan)
+    }
+
+    /// The tabs that the user has decided on in the close under way.
+    pub(in crate::editor) fn approved_in_close(&self) -> HashSet<TabId> {
+        let plan = self
+            .shared
+            .as_ref()
+            .and_then(|shared| shared.closing.as_ref());
+        plan.map(|plan| plan.approved.keys().copied().collect())
+            .unwrap_or_default()
     }
 
     /// Record the revision a guard decision covered, when the decision is made.
@@ -354,8 +397,7 @@ impl Coordinator {
             let converted = offered
                 && self
                     .tabs
-                    .iter()
-                    .find(|entry| entry.id == tab)
+                    .with_id(tab)
                     .and_then(|entry| entry.shared.as_ref())
                     .is_some_and(|shared| !shared.is_scratch());
             let current = self.close_plan_mut(plan)?;
@@ -389,14 +431,16 @@ impl Coordinator {
             .iter()
             .filter(|tab| tab.scope == Some(target) && !approved.contains_key(&tab.id))
             .find(|tab| {
-                self.state(tab.id).is_some_and(|state| {
+                self.state_of(tab).is_some_and(|state| {
                     state
                         .screen
                         .stream
                         .as_ref()
                         .is_some_and(|status| !status.stopped || status.retained > 0)
                         || (state.screen.path.is_some()
-                            && (state.screen.modified || state.uncertain.is_some()))
+                            && (state.screen.modified
+                                || state.uncertain.is_some()
+                                || self.waits_for_server(tab.id)))
                 })
             })
             .map(|tab| tab.id);
@@ -602,6 +646,14 @@ impl Coordinator {
                 .map(|row| (row.id, content_of(row)))
                 .collect()
         };
+        // The user knows of every tab, and of the kept edits that go with it.
+        // Those can have been saved since.
+        let kept = |row: &CatalogTab| row.kind.kept().map(|kept| kept.id());
+        let known: HashMap<Id, _> = observed.iter().map(|row| (row.id, kept(row))).collect();
+        let is_known = |row: &CatalogTab| {
+            let before = known.get(&row.id);
+            before.is_some_and(|before| kept(row).is_none() || kept(row) == *before)
+        };
         let unchanged = match choice {
             CloseChoice::Close | CloseChoice::SaveIndividually => {
                 scratches(&survey.tabs).is_empty()
@@ -609,18 +661,22 @@ impl Coordinator {
             CloseChoice::DiscardAll | CloseChoice::MoveAll(..) => {
                 scratches(&survey.tabs) == scratches(&observed)
             }
-        } && survey
-            .tabs
-            .iter()
-            .all(|row| observed.iter().any(|old| old.id == row.id));
+        } && survey.tabs.iter().all(is_known);
         if !unchanged {
             return Err(io::Error::other("Session changed. Review Close again.").into());
         }
+        // Every text has been decided on, and with it the saves that wait.
+        let tabs = self.tabs.iter().filter(|tab| tab.scope == Some(target));
+        let waiting = tabs.filter(|tab| self.waits_for_server(tab.id));
+        for id in waiting.map(|tab| tab.id).collect::<Vec<_>>() {
+            self.drop_waiting_saves(id)?;
+        }
+        let surveyed: HashMap<Id, Option<u64>> = scratches(&survey.tabs);
         let mut captures = Vec::new();
         let mut pending = Vec::new();
         let shared = self.shared.as_ref().ok_or(Error::Closed)?;
         for tab in self.tabs.iter().filter(|tab| tab.scope == Some(target)) {
-            let state = self.state(tab.id).ok_or(Error::Closed)?;
+            let state = self.state_of(tab).ok_or(Error::Closed)?;
             if self.saving_for(tab.id)
                 || self.queued_for(tab.id)
                 || state.uncertain.is_some()
@@ -674,7 +730,10 @@ impl Coordinator {
                 continue;
             }
             if attached.loaded != Some(attached.authority()) {
-                if state.screen.document.is_some() {
+                // One that is asleep has no text that the catalog does not have.
+                if state.screen.document.is_some()
+                    && state.rest == crate::editor::session::Rest::Awake
+                {
                     return Err(io::Error::other("A scratch is refreshing. Retry Close.").into());
                 }
                 continue;
@@ -687,11 +746,7 @@ impl Coordinator {
                 .is_some_and(|ack| ack.same_content(mark));
             // A parked buffer can predate a peer's checkpoint. Move the peer's
             // newer text; never publish edits made on the replaced revision.
-            let surveyed = survey
-                .tabs
-                .iter()
-                .find(|row| row.id == attached.row.id)
-                .and_then(content_of);
+            let surveyed = surveyed.get(&attached.row.id).copied().flatten();
             if attached.content() != surveyed && !clean {
                 return Err(io::Error::other(
                     "A scratch changed in another window. Open the session to review it, then Close again.",
@@ -710,11 +765,7 @@ impl Coordinator {
             }
             captures.push((id, snapshot, mark.view));
         }
-        let batch_tabs = survey
-            .tabs
-            .iter()
-            .map(|row| (TabAuthority::from(row), content_of(row)))
-            .collect();
+        let batch_tabs = survey.tabs.iter().map(Approved::of).collect();
         let mut batch = CloseBatch {
             session: (target, survey.session.membership),
             viewers: warned,
@@ -726,6 +777,20 @@ impl Coordinator {
             checkpoints: Vec::with_capacity(captures.len()),
         };
         let captured: Vec<Id> = captures.iter().map(|(id, ..)| *id).collect();
+        // All questions are answered. The backups of these tabs are void before
+        // anything goes from the profile.
+        let asked: HashMap<Id, _> = survey.tabs.iter().map(|row| (row.id, kept(row))).collect();
+        let ended = self.tabs.iter().filter_map(|tab| {
+            let row = tab.shared.as_ref()?.row.id;
+            let asked = asked.get(&row).copied()?;
+            Some((tab.id, self.kept_to_close(tab.id, asked)))
+        });
+        let ended: Vec<_> = ended.collect();
+        let closing: Vec<_> = ended.iter().map(|(id, _)| *id).collect();
+        if let Err(error) = self.end_backups(ended) {
+            self.go_on_backing_up(closing);
+            return Err(error.into());
+        }
         self.event(Event::CloseCommitting(plan));
         let stop = self.stop.clone();
         let cancel = self.cancel.clone();
@@ -752,7 +817,9 @@ impl Coordinator {
                 } else {
                     Ok(())
                 };
-                if result.is_ok() || stop.load(Ordering::Acquire) {
+                // The disk may not have kept it either, and then it was not made.
+                let open = registry.pending() == Some(request);
+                if !open || stop.load(Ordering::Acquire) {
                     result?;
                     break;
                 }
@@ -780,11 +847,19 @@ impl Coordinator {
             Ok((moved, note))
         });
         shared.refresh_after_publication();
-        let (moved, note) = result?;
+        let (moved, note) = match result {
+            Ok(closed) => closed,
+            Err(error) => {
+                self.go_on_backing_up(closing);
+                return Err(error.into());
+            }
+        };
+        let shared = self.shared.as_mut().ok_or(Error::Closed)?;
         shared.closing = None;
         shared.sessions_page = None;
         shared.focus.remove(&target);
         shared.groups.remove(&target);
+        self.end_save_all_in(target);
         let mut viewing = self.session_scope() == Some(target);
         if viewing {
             self.shared.as_mut().ok_or(Error::Closed)?.selected = None;
@@ -836,15 +911,13 @@ impl Coordinator {
             .filter(|tab| tab.scope == Some(target))
             .map(|tab| tab.id)
             .collect();
-        for id in local {
+        let moved: HashMap<Id, &CatalogTab> = moved.iter().map(|row| (row.id, row)).collect();
+        let captured: HashSet<&Id> = captured.iter().collect();
+        for id in local.into_iter().rev() {
             let mark = self.shared_mark(id);
-            let entry = self
-                .tabs
-                .iter_mut()
-                .find(|tab| tab.id == id)
-                .ok_or(Error::Closed)?;
+            let entry = self.tabs.with_id_mut(id).ok_or(Error::Closed)?;
             if let Some(attached) = entry.shared.as_mut()
-                && let Some(row) = moved.iter().find(|row| row.id == attached.row.id)
+                && let Some(&row) = moved.get(&attached.row.id)
             {
                 entry.scope = Some(row.session);
                 // An unfinished load answers to the old row and would be refused.
@@ -904,7 +977,7 @@ impl Coordinator {
             .map(|tab| tab.id)
             .collect();
         self.show_nothing();
-        for tab in local {
+        for tab in local.into_iter().rev() {
             self.remove_tab(tab)?;
         }
         self.search.invalidate_documents();
@@ -960,6 +1033,7 @@ impl Coordinator {
 pub(in crate::editor) mod tests {
     use super::*;
     use crate::editor::tests::{contents, coordinator, stream};
+    use crate::test_support::ForgetfulDisk;
     use std::{
         fs,
         sync::mpsc::{Receiver, sync_channel},
@@ -1008,7 +1082,11 @@ pub(in crate::editor) mod tests {
         }
     }
 
-    fn survey(local: &mut Coordinator, inbox: &Receiver<Event>, id: Id) -> Arc<CloseSummary> {
+    pub(in crate::editor::shared) fn survey(
+        local: &mut Coordinator,
+        inbox: &Receiver<Event>,
+        id: Id,
+    ) -> Arc<CloseSummary> {
         local.close_command(CloseCommand::Survey(id));
         wait(local, inbox, |event| match event {
             Event::CloseSurvey(summary) => Some(summary),
@@ -1017,7 +1095,10 @@ pub(in crate::editor) mod tests {
         })
     }
 
-    fn closed(local: &mut Coordinator, inbox: &Receiver<Event>) -> Result<String, String> {
+    pub(in crate::editor::shared) fn closed(
+        local: &mut Coordinator,
+        inbox: &Receiver<Event>,
+    ) -> Result<String, String> {
         wait(local, inbox, |event| match event {
             Event::Closed(_, result) => Some(result.map_err(|error| error.message)),
             _ => None,
@@ -1034,7 +1115,7 @@ pub(in crate::editor) mod tests {
         notices.collect()
     }
 
-    fn sessions(local: &Coordinator) -> Vec<Session> {
+    pub(in crate::editor::shared) fn sessions(local: &Coordinator) -> Vec<Session> {
         let profile = &local.shared.as_ref().unwrap().profile;
         profile.call(|registry| registry.page(None)).unwrap()
     }
@@ -1447,6 +1528,58 @@ pub(in crate::editor) mod tests {
             .unwrap();
         assert_eq!(view.tabs.len(), 2);
         relaunched.poll_background();
+    }
+
+    /// A sleeping scratch that another window has changed does not hold up Move
+    /// All: the newer text moves, and is there when the tab is shown.
+    #[test]
+    fn move_all_takes_a_sleeping_scratch_that_changed() {
+        use crate::editor::{session::Rest, shared::tests::settle};
+        let root = tempfile::tempdir().unwrap();
+        let options = profile(&root);
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("mine".into())).unwrap();
+        let scratch = local.tab.screen.tab.unwrap();
+        local.action(Action::New).unwrap();
+        local.awake_limit = 1;
+        local.shared.as_mut().unwrap().checkpoint_due = Instant::now();
+        let rest = |local: &Coordinator| local.state(scratch).unwrap().rest;
+        settle(&mut local, |local| rest(local) == Rest::Asleep);
+
+        let (mut peer, _peer_inbox) = window(&options, false);
+        peer.attach_session(Some(target)).unwrap();
+        let row = |local: &Coordinator, id| {
+            let tab = local.tabs.with_id(id).unwrap();
+            tab.shared.as_ref().map(|shared| shared.row.id)
+        };
+        let same = peer.tabs.iter().map(|tab| tab.id);
+        let same: Vec<_> = same
+            .filter(|id| row(&peer, *id) == row(&local, scratch))
+            .collect();
+        let same = same[0];
+        peer.switch_tab(same).unwrap();
+        settle(&mut peer, |peer| !peer.tab.screen.loading);
+        peer.action(Action::Command(Command::SelectAll)).unwrap();
+        peer.action(Action::Insert("theirs".into())).unwrap();
+        peer.shared.as_mut().unwrap().checkpoint_due = Instant::now();
+        settle(&mut peer, |peer| !peer.awaits_checkpoint(same));
+        settle(&mut local, |local| local.awaits_refresh(scratch));
+        drop(peer);
+
+        let default = sessions(&local)[0].clone();
+        let summary = survey(&mut local, &inbox, target);
+        local.close_command(CloseCommand::Choose(
+            summary.plan,
+            CloseChoice::MoveAll(default.id, default.membership),
+        ));
+        closed(&mut local, &inbox).unwrap();
+        local.switch_tab(scratch).unwrap();
+        settle(&mut local, |local| {
+            local.tab.info.as_ref().unwrap().len == 6
+        });
+        assert_eq!(contents(&mut local), "theirs");
     }
 
     /// Tabs that Move All brings into the session on the screen are at once where
@@ -1874,12 +2007,12 @@ pub(in crate::editor) mod tests {
     fn falling_back_to_default_retries_after_a_failure() {
         use std::sync::atomic::AtomicBool;
 
-        /// Fail every directory sync while set.
+        /// The disk confirms no change of the catalog while set.
         #[derive(Debug, Default)]
         struct FailSyncs(AtomicBool);
         impl crate::document::FaultInjector for FailSyncs {
             fn check(&self, point: document::IoPoint) -> io::Result<()> {
-                if point == document::IoPoint::DirectorySync && self.0.load(Ordering::Acquire) {
+                if point.confirms_catalog() && self.0.load(Ordering::Acquire) {
                     return Err(io::Error::other("injected directory sync failure"));
                 }
                 Ok(())
@@ -1898,6 +2031,8 @@ pub(in crate::editor) mod tests {
         shared.selected = None;
         shared.fallback = Some("Work was closed. Switched to default.".into());
         fault.0.store(true, Ordering::Release);
+        // Another window's change, which has to be confirmed first.
+        crate::editor::shared::tests::create_elsewhere(&root, "Other");
         // A second failure of the same kind is not told again.
         local.fall_back_to_default().unwrap();
         local.shared.as_mut().unwrap().due = Instant::now();
@@ -1970,13 +2105,13 @@ pub(in crate::editor) mod tests {
         }
     }
 
-    /// Q3. A peer polling between catalog rename and a failing sync keeps its view,
+    /// Q3. A peer polling between a catalog change and a failing sync keeps its view,
     /// then switches exactly once after the sync succeeds.
     #[test]
     fn peer_keeps_its_view_until_a_failing_close_sync_is_confirmed() {
         use std::sync::atomic::{AtomicBool, AtomicUsize};
 
-        /// Fail every directory sync after the armed catalog rename until released.
+        /// Let the disk confirm nothing after the armed catalog change until released.
         #[derive(Debug, Default)]
         struct SyncGate {
             armed: AtomicBool,
@@ -1990,9 +2125,9 @@ pub(in crate::editor) mod tests {
                     document::IoPoint::Publish if self.armed.load(Ordering::Acquire) => {
                         self.renamed.store(true, Ordering::Release);
                     }
-                    document::IoPoint::DirectorySync
-                        if self.renamed.load(Ordering::Acquire)
-                            && !self.release.load(Ordering::Acquire) =>
+                    _ if point.confirms_catalog()
+                        && self.renamed.load(Ordering::Acquire)
+                        && !self.release.load(Ordering::Acquire) =>
                     {
                         self.failures.fetch_add(1, Ordering::AcqRel);
                         return Err(io::Error::other("injected directory sync failure"));
@@ -2091,6 +2226,46 @@ pub(in crate::editor) mod tests {
         assert_eq!(early, 0, "the peer switched before the sync was confirmed");
         assert_eq!(switches, 1);
         assert_eq!(message, "Session 1 was closed. Switched to default.");
+    }
+
+    /// Q3. A close that the disk did not keep was not made: the session is
+    /// there with its text, the user is told, and can close it again.
+    #[test]
+    fn a_close_that_the_disk_did_not_keep_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let disk = Arc::new(ForgetfulDisk::new(profile(&root).root.join("catalog")));
+        let options = Options {
+            faults: Some(disk.clone()),
+            ..profile(&root)
+        };
+        let (mut local, inbox) = window(&options, true);
+        let target = local.session_scope().unwrap();
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("kept".into())).unwrap();
+        let close = |local: &mut Coordinator, fails: bool| {
+            let summary = survey(local, &inbox, target);
+            disk.armed.store(fails, Ordering::Release);
+            local.close_command(CloseCommand::Choose(summary.plan, CloseChoice::DiscardAll));
+            let mut waited = false;
+            let result = wait(local, &inbox, |event| match event {
+                Event::CloseWaiting(..) => {
+                    waited = true;
+                    None
+                }
+                Event::Closed(_, result) => Some(result.map_err(|error| error.message)),
+                _ => None,
+            });
+            assert!(disk.forgot());
+            (result, waited)
+        };
+        let lost = Err("The disk did not keep the change".into());
+        assert_eq!(close(&mut local, true), (lost, true));
+        assert_eq!(sessions(&local).len(), 2);
+        assert_eq!(local.session_scope(), Some(target));
+        assert_eq!(contents(&mut local), "kept");
+        let done = Ok("Closed Session 1".into());
+        assert_eq!(close(&mut local, false), (done, false));
+        assert_eq!(sessions(&local).len(), 1);
     }
 
     /// Q3. Peer edits block the close, and a late checkpoint invalidates Discard All.
@@ -2520,8 +2695,7 @@ pub(in crate::editor) mod tests {
         settle(&mut local, |local| {
             local
                 .tabs
-                .iter()
-                .find(|tab| tab.id == moved)
+                .with_id(moved)
                 .and_then(|tab| tab.shared.as_ref())
                 .is_some_and(|attached| {
                     !attached.pending_load && attached.loaded == Some(attached.authority())
@@ -2638,6 +2812,7 @@ pub(in crate::editor) mod tests {
         let summary = survey(&mut peer, &peer_inbox, target);
         assert!(summary.blockers.is_empty(), "{:?}", summary.blockers);
         // The load starts here and completes only after the close commits.
+        peer.load_wait = Duration::ZERO;
         peer.attach_session(Some(target)).unwrap();
         let moved = peer.tab.screen.tab.unwrap();
         peer.poll_opens().unwrap();
@@ -2645,8 +2820,7 @@ pub(in crate::editor) mod tests {
             peer.tab.screen.loading
                 && peer
                     .tabs
-                    .iter()
-                    .find(|tab| tab.id == moved)
+                    .with_id(moved)
                     .and_then(|tab| tab.shared.as_ref())
                     .is_some_and(|attached| !attached.pending_load),
             "the first load is in flight"
@@ -2656,10 +2830,7 @@ pub(in crate::editor) mod tests {
             CloseChoice::MoveAll(default.id, default.membership),
         ));
         assert!(closed(&mut peer, &peer_inbox).is_ok());
-        assert_eq!(
-            peer.tabs.iter().find(|tab| tab.id == moved).unwrap().scope,
-            Some(default.id)
-        );
+        assert_eq!(peer.tabs.with_id(moved).unwrap().scope, Some(default.id));
         peer.switch_tab(moved).unwrap();
         settle(&mut peer, |peer| {
             !peer.tab.screen.loading && peer.tab.screen.document.is_some()
@@ -2742,15 +2913,13 @@ pub(in crate::editor) mod tests {
         .unwrap();
         settle(&mut peer, |peer| {
             peer.tabs
-                .iter()
-                .find(|tab| tab.id == moving)
+                .with_id(moving)
                 .is_some_and(|tab| tab.scope == Some(default.id))
         });
         settle(&mut local, |local| {
             local
                 .tabs
-                .iter()
-                .find(|entry| entry.id == tab)
+                .with_id(tab)
                 .is_some_and(|entry| entry.scope == Some(default.id))
         });
 
@@ -2779,8 +2948,7 @@ pub(in crate::editor) mod tests {
         settle(&mut local, |local| {
             local
                 .tabs
-                .iter()
-                .find(|entry| entry.id == tab)
+                .with_id(tab)
                 .and_then(|entry| entry.shared.as_ref())
                 .is_some_and(|attached| {
                     attached.content() == published && attached.loaded == Some(attached.authority())
@@ -2931,8 +3099,7 @@ pub(in crate::editor) mod tests {
         let observation = crate::test_support::deadline();
         while local
             .tabs
-            .iter()
-            .find(|entry| entry.id == tab)
+            .with_id(tab)
             .is_none_or(|entry| entry.scope != Some(default.id))
         {
             assert!(Instant::now() < observation, "the move was not observed");
@@ -2978,8 +3145,7 @@ pub(in crate::editor) mod tests {
         let deadline = crate::test_support::deadline();
         while local
             .tabs
-            .iter()
-            .find(|entry| entry.id == tab)
+            .with_id(tab)
             .and_then(|entry| entry.shared.as_ref())
             .is_some_and(|attached| attached.loaded == Some(attached.authority()))
         {

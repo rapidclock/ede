@@ -10,18 +10,17 @@
 //! them to an existing destination.
 
 use super::{
-    Placement, Reader, Record, Registry, ScratchCheckpoint, Session, SessionUpdate, Tab,
-    TabAuthority, TabUpdate, Update, instance_is_live, invalid, placement::session_groups, tabs,
+    KeptId, Placement, Records, Registry, ScratchCheckpoint, Session, Tab, TabAuthority, TabUpdate,
+    Update, instance_is_live, invalid, placement::session_groups, tabs,
 };
-use crate::{
-    document::Cancellation,
-    recovery::{
-        Id, View,
-        catalog::{TabKind, groups::DisplayOrder},
-        lock_file,
-    },
+use crate::recovery::{
+    Id, View,
+    catalog::{TabKind, groups::DisplayOrder},
 };
-use std::{collections::HashMap, error, fmt, io, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    error, fmt, io,
+};
 
 /// A Move All refusal that choosing a destination again can fix.
 ///
@@ -76,8 +75,33 @@ impl fmt::Display for KeptElsewhere {
 
 impl error::Error for KeptElsewhere {}
 
-/// Bound the rows a single close examines in memory, including retained scratches.
-const MAX_CLOSE_ROWS: usize = 4096;
+/// Why a tab stays open although it was to be closed: its row has kept edits that
+/// the user does not know of. They can have come from a window that has just ended.
+///
+/// It is carried inside an [`io::Error`] as [`ChooseAgain`] is, with the row, so
+/// that the user can be asked about them.
+#[derive(Debug)]
+pub(crate) struct OtherKept(Box<Tab>);
+
+impl OtherKept {
+    pub(super) fn error(row: &Tab) -> io::Error {
+        io::Error::new(io::ErrorKind::WouldBlock, Self(Box::new(row.clone())))
+    }
+
+    /// The row, when `error` says this about it.
+    pub(crate) fn row(error: &io::Error) -> Option<&Tab> {
+        let inner = error.get_ref()?.downcast_ref::<Self>()?;
+        Some(&inner.0)
+    }
+}
+
+impl fmt::Display for OtherKept {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("There are other unsaved edits to this file by now. Close the Tab again.")
+    }
+}
+
+impl error::Error for OtherKept {}
 
 /// What the initiating window must show before it asks for consent.
 #[derive(Clone, Debug)]
@@ -98,14 +122,42 @@ pub(super) fn read_elsewhere(label: &str) -> String {
     format!("Another window has the text of {label}. Close it in that window.")
 }
 
+/// A row of the session that the user agreed to close.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Approved {
+    pub(crate) at: TabAuthority,
+    /// The content revision of a scratch.
+    pub(crate) content: Option<u64>,
+    /// The kept edits that go with it.
+    pub(crate) kept: Option<KeptId>,
+}
+
+impl Approved {
+    pub(crate) fn of(row: &Tab) -> Self {
+        Self {
+            at: TabAuthority::from(row),
+            content: scratch_content(row),
+            kept: row.kind.kept().map(|kept| kept.id()),
+        }
+    }
+
+    /// Whether nothing is in `row` that the user did not know of. Kept edits can
+    /// have been saved meanwhile.
+    fn covers(&self, row: &Tab) -> bool {
+        let now = Self::of(row);
+        (self.at, self.content) == (now.at, now.content)
+            && (now.kept.is_none() || now.kept == self.kept)
+    }
+}
+
 /// The exact state the user approved. Any difference at commit refuses the close.
 pub(crate) struct CloseBatch {
     /// Session identity and the membership revision observed by the survey.
     pub(crate) session: (Id, u64),
     /// Peer instances included in the viewer warning.
     pub(crate) viewers: Vec<Id>,
-    /// Every row with its membership authority and, for scratches, content revision.
-    pub(crate) tabs: Vec<(TabAuthority, Option<u64>)>,
+    /// Every row as the user saw it.
+    pub(crate) tabs: Vec<Approved>,
     /// **Move All** destination and its observed membership revision.
     pub(crate) destination: Option<(Id, u64)>,
     /// Newly prepared objects for scratches whose local text was not yet durable.
@@ -115,19 +167,18 @@ pub(crate) struct CloseBatch {
 impl Registry {
     /// Read the target and peer activity without reserving anything.
     pub(crate) fn close_survey(&self, id: Id) -> io::Result<CloseSurvey> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let path = self.path();
-        self.verify(&path)?;
-        let session = tabs::require_session(&path, id)?;
+        let catalog = self.catalog.verify()?;
+        let session = tabs::require_session(catalog.records(), id)?;
         if session.ordinal == 0 {
             return Err(invalid("The default session cannot be closed"));
         }
-        let rows = session_rows(&path, id)?;
+        let rows = session_rows(catalog.records(), id);
         let mut viewers = Vec::new();
         let mut blockers = Vec::new();
         let mut attaching = false;
         let mut dirty = 0usize;
         let mut saving = 0usize;
+        let here: HashSet<Id> = rows.iter().map(|row| row.id).collect();
         self.scan_peers(
             |presence| {
                 if presence.attaching == Some(id) {
@@ -138,7 +189,7 @@ impl Registry {
                 Ok(())
             },
             |_, claim| {
-                if rows.iter().any(|row| row.id == claim.at.id) {
+                if here.contains(&claim.at.id) {
                     dirty += usize::from(claim.dirty);
                     saving += usize::from(claim.transition.is_some());
                 }
@@ -177,34 +228,28 @@ impl Registry {
     /// Revalidate the approved plan and build one generation without the session.
     pub(super) fn prepare_close(
         &self,
-        path: &Path,
+        records: &Records,
         generation: u64,
         batch: CloseBatch,
     ) -> io::Result<Update> {
         let (id, membership) = batch.session;
-        let session = tabs::require_session(path, id)?;
+        let session = tabs::require_session(records, id)?;
         if session.ordinal == 0 {
             return Err(invalid("The default session cannot be closed"));
         }
         if session.membership != membership {
             return Err(changed());
         }
-        let rows = session_rows(path, id)?;
+        let rows = session_rows(records, id);
         // A peer that pins or groups a tab reorders the rows but changes
         // nothing the user approved, so compare them by identity.
-        let approved: HashMap<_, _> = batch
-            .tabs
-            .iter()
-            .map(|(at, content)| (at.id, (*at, *content)))
-            .collect();
-        if rows.len() != batch.tabs.len()
-            || rows.iter().any(|row| {
-                approved.get(&row.id) != Some(&(TabAuthority::from(row), scratch_content(row)))
-            })
-        {
+        let approved: HashMap<_, _> = batch.tabs.iter().map(|row| (row.at.id, row)).collect();
+        let is_approved = |row: &Tab| approved.get(&row.id).is_some_and(|known| known.covers(row));
+        if rows.len() != batch.tabs.len() || !rows.iter().all(is_approved) {
             return Err(changed());
         }
         let instances = self.options.root.join("instances");
+        let peers = self.peers(records)?;
         for row in &rows {
             if self
                 .state
@@ -214,7 +259,7 @@ impl Registry {
             {
                 return Err(io::Error::other("Finish saving before closing the session"));
             }
-            self.check_peer_work(row.id, true)?;
+            peers.check_work(row.id, true)?;
             if let TabKind::Stream { owner, label, .. } = &row.kind
                 && *owner != self.instance
                 && instance_is_live(&instances, *owner)?
@@ -245,22 +290,23 @@ impl Registry {
         )?;
         let mut tabs_update: Vec<TabUpdate> = Vec::with_capacity(rows.len());
         let mut sessions = Vec::new();
-        let mut checkpoints = batch.checkpoints;
+        let checkpoints = batch.checkpoints.into_iter();
+        let mut checkpoints: HashMap<Id, _> = checkpoints
+            .map(|(tab, object, view)| (tab, (object, view)))
+            .collect();
         // Scratches arrive in the order the user saw them in.
         let mut moving: Vec<_> = rows
             .iter()
             .filter(|row| matches!(row.kind, TabKind::Scratch { .. }))
             .collect();
-        let display = DisplayOrder::new(&session_groups(path, id)?);
+        let display = DisplayOrder::new(&session_groups(records, id));
         moving.sort_by_key(|row| display.key(row.placement, row.order));
-        if checkpoints
-            .iter()
-            .any(|(tab, ..)| !moving.iter().any(|row| row.id == *tab))
-        {
+        let scratches: HashSet<Id> = moving.iter().map(|row| row.id).collect();
+        if !checkpoints.keys().all(|tab| scratches.contains(tab)) {
             return Err(invalid("Checkpoint does not belong to a moving scratch"));
         }
         if let Some((destination, expected)) = batch.destination {
-            let mut target = tabs::require_session(path, destination)?;
+            let mut target = tabs::require_session(records, destination)?;
             if target.id == id {
                 return Err(invalid("Choose another session"));
             }
@@ -270,13 +316,11 @@ impl Registry {
                 ));
             }
             let mut order = 0u64;
-            let mut ordinary = 0usize;
             let mut first = None;
-            let display = DisplayOrder::new(&session_groups(path, destination)?);
-            for row in session_rows(path, destination)? {
+            let display = DisplayOrder::new(&session_groups(records, destination));
+            for row in session_rows(records, destination) {
                 order = order.max(tabs::order_after(row.order)?);
                 if !row.kind.is_retained() {
-                    ordinary += 1;
                     let key = display.key(row.placement, row.order);
                     if first.is_none_or(|(first, _)| key < first) {
                         first = Some((key, row.id));
@@ -284,19 +328,9 @@ impl Registry {
                 }
             }
             let mut first = first.map(|(_, id)| id);
-            // Retained scratches also count: they may be restored after the move.
-            if ordinary + moving.len() > crate::TAB_LIMIT {
-                return Err(ChooseAgain::error(format!(
-                    "{} has room for {} more tabs; {} scratches need to move",
-                    target.label(),
-                    crate::TAB_LIMIT.saturating_sub(ordinary),
-                    moving.len()
-                )));
-            }
             for (index, row) in moving.iter().enumerate() {
                 let mut tab = (*row).clone();
-                if let Some(position) = checkpoints.iter().position(|(id, ..)| *id == tab.id) {
-                    let (_, object, view) = checkpoints.swap_remove(position);
+                if let Some((object, view)) = checkpoints.remove(&tab.id) {
                     let TabKind::Scratch {
                         recovery,
                         diagnostic,
@@ -344,20 +378,15 @@ impl Registry {
             }
             target.focus = target.focus.or(first);
             target.membership = generation;
-            sessions.push(SessionUpdate {
-                replaces: Some(target.id),
-                session: target,
-            });
+            sessions.push(target);
         } else if !checkpoints.is_empty() {
             return Err(invalid("Discarded scratches need no checkpoint"));
         }
-        for row in &rows {
-            if !tabs_update
-                .iter()
-                .any(|update| update.replaces == Some(row.id))
-            {
+        let moved: HashSet<_> = tabs_update.iter().map(|update| update.replaces).collect();
+        for row in rows.iter().map(|row| Some(row.id)) {
+            if !moved.contains(&row) {
                 tabs_update.push(TabUpdate {
-                    replaces: Some(row.id),
+                    replaces: row,
                     replacement: None,
                 });
             }
@@ -372,7 +401,7 @@ impl Registry {
 
     /// Drop local claims and presence that named the closed session.
     pub(crate) fn finish_close(&mut self, session: Id) -> io::Result<()> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
+        let _guard = self.catalog.lock()?;
         let mut state = self.state.clone();
         state.claims.retain(|_, claim| claim.at.session != session);
         if state.active == Some(session) {
@@ -385,10 +414,8 @@ impl Registry {
 
     /// A peer that observed the close forgets its presence before attaching `default`.
     pub(crate) fn forget_session(&mut self, session: Id) -> io::Result<()> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let path = self.path();
-        self.verify(&path)?;
-        if tabs::require_session(&path, session).is_ok() {
+        let catalog = self.catalog.verify()?;
+        if catalog.records().session(session).is_some() {
             return Err(invalid("Session still exists"));
         }
         let mut state = self.state.clone();
@@ -405,20 +432,11 @@ impl Registry {
 
 /// Every row of one session, sorted by its catalog order, which changes when
 /// tabs are pinned or grouped.
-fn session_rows(path: &Path, session: Id) -> io::Result<Vec<Tab>> {
-    let mut rows = Vec::new();
-    for row in Reader::open(path)? {
-        if let Record::Tab(tab) = row?
-            && tab.session == session
-        {
-            if rows.len() == MAX_CLOSE_ROWS {
-                return Err(invalid("Session has too many rows to close at once"));
-            }
-            rows.push(tab);
-        }
-    }
+fn session_rows(records: &Records, session: Id) -> Vec<Tab> {
+    let rows = records.tabs().filter(|tab| tab.session == session);
+    let mut rows: Vec<_> = rows.cloned().collect();
     rows.sort_unstable_by_key(|tab| (tab.order, tab.id));
-    Ok(rows)
+    rows
 }
 
 fn scratch_content(tab: &Tab) -> Option<u64> {
@@ -439,15 +457,18 @@ fn plural(count: usize) -> &'static str {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::recovery::{
-        Options,
-        catalog::{
-            publish,
-            registry::{Change, ChangeStatus, NewTab, TabChange, Work},
+    use crate::{
+        document::Cancellation,
+        recovery::{
+            Options,
+            catalog::{
+                Reader, Record, publish,
+                registry::{Change, ChangeStatus, NewTab, TabChange, Work},
+            },
+            profile::{transact, transact_request, transact_tab},
         },
-        profile::{transact, transact_request, transact_tab},
     };
-    use std::fs;
+    use std::{fs, path::Path};
 
     pub(in super::super) fn options(directory: &Path) -> Options {
         Options {
@@ -463,11 +484,12 @@ pub(super) mod tests {
             Change::Create {
                 name: name.into(),
                 folder: None,
+                server: None,
             },
         )
         .unwrap();
         let id = registry.created_at(generation).unwrap();
-        tabs::require_session(&registry.path(), id).unwrap()
+        tabs::require_session(&registry.saved(), id).unwrap()
     }
 
     pub(in super::super) fn scratch(registry: &mut Registry, session: Id, text: &str) -> Tab {
@@ -543,11 +565,7 @@ pub(super) mod tests {
         Change::Close(CloseBatch {
             session: (survey.session.id, survey.session.membership),
             viewers: survey.viewers.clone(),
-            tabs: survey
-                .tabs
-                .iter()
-                .map(|tab| (TabAuthority::from(tab), scratch_content(tab)))
-                .collect(),
+            tabs: survey.tabs.iter().map(Approved::of).collect(),
             destination: destination.map(|session| (session.id, session.membership)),
             checkpoints: Vec::new(),
         })
@@ -696,35 +714,24 @@ pub(super) mod tests {
         named(&mut owner, source.id, &file);
         let retained = scratch(&mut owner, source.id, "three");
         retain(&options, retained.id, "Cannot open scratch object: test");
-        for n in 0..crate::TAB_LIMIT - 2 {
+        let stale = tabs::require_session(&owner.saved(), destination.id).unwrap();
+        for n in 0..160 {
             named(
                 &mut owner,
                 destination.id,
                 &fixture.path().join(format!("d{n}")),
             );
         }
-        let full = tabs::require_session(&owner.path(), destination.id).unwrap();
         let survey = owner.close_survey(source.id).unwrap();
         let before = fs::read(options.root.join("catalog")).unwrap();
-        let error = transact(&mut owner, batch(&survey, Some(&full))).unwrap_err();
-        assert!(error.to_string().contains("room for 2"), "{error}");
-        assert!(ChooseAgain::matches(&error), "a full destination is typed");
+        let error = transact(&mut owner, batch(&survey, Some(&stale))).unwrap_err();
+        assert!(error.to_string().contains("Destination changed"), "{error}");
+        assert!(
+            ChooseAgain::matches(&error),
+            "a changed destination is typed"
+        );
         assert_eq!(fs::read(options.root.join("catalog")).unwrap(), before);
-        let removed = owner
-            .snapshot(Some(destination.id), None)
-            .unwrap()
-            .unwrap()
-            .tabs[0]
-            .clone();
-        transact(
-            &mut owner,
-            Change::Tab(TabChange::Remove {
-                at: TabAuthority::from(&removed),
-                content: None,
-            }),
-        )
-        .unwrap();
-        let roomy = tabs::require_session(&owner.path(), destination.id).unwrap();
+        let target = tabs::require_session(&owner.saved(), destination.id).unwrap();
         // An uncertain acknowledgement resolves to the single published close.
         let mut interrupted = Registry::open(Options {
             faults: Some(std::sync::Arc::new(FailSync::default())),
@@ -734,7 +741,7 @@ pub(super) mod tests {
         let request = Id::fresh().unwrap();
         let survey = interrupted.close_survey(source.id).unwrap();
         let status = interrupted
-            .change(request, batch(&survey, Some(&roomy)))
+            .change(request, batch(&survey, Some(&target)))
             .unwrap();
         assert!(matches!(status, ChangeStatus::Uncertain { .. }));
         drop(interrupted);
@@ -757,7 +764,7 @@ pub(super) mod tests {
             .unwrap();
         assert_eq!(io::read_to_string(file).unwrap(), "one");
         assert!(
-            transact_request(&mut owner, request, batch(&survey, Some(&roomy))).is_err(),
+            transact_request(&mut owner, request, batch(&survey, Some(&target))).is_err(),
             "a stale replay cannot close anything else"
         );
     }
@@ -791,7 +798,7 @@ pub(super) mod tests {
                 color: 1,
             };
             let order = |work: &Fixture| {
-                let rows = session_rows(&work.registry.path(), source).unwrap();
+                let rows = session_rows(&work.registry.saved(), source);
                 rows.iter().map(|row| row.id).collect::<Vec<_>>()
             };
             let survey = work.registry.close_survey(source).unwrap();
@@ -809,7 +816,7 @@ pub(super) mod tests {
             if !target_tabs.is_empty() {
                 work.place("z", PlaceTo::Pinned).unwrap();
             }
-            let target = tabs::require_session(&work.registry.path(), work.session).unwrap();
+            let target = tabs::require_session(&work.registry.saved(), work.session).unwrap();
             assert_eq!(target.focus, None);
             // The survey was taken before the tabs were placed. That reorders
             // the rows but changes nothing the user approved.
@@ -831,7 +838,8 @@ pub(super) mod tests {
         }
     }
 
-    /// Fail only the directory sync that follows a catalog rename.
+    /// Lets the disk confirm no change: neither the block that was appended nor
+    /// the new file that is written when that fails.
     #[derive(Debug, Default)]
     pub(in super::super) struct FailSync(std::sync::atomic::AtomicBool);
 
@@ -840,6 +848,9 @@ pub(super) mod tests {
             use std::sync::atomic::Ordering;
             match point {
                 crate::document::IoPoint::Publish => self.0.store(true, Ordering::Release),
+                crate::document::IoPoint::JournalSync if self.0.load(Ordering::Acquire) => {
+                    return Err(io::Error::other("injected journal sync failure"));
+                }
                 crate::document::IoPoint::DirectorySync if self.0.swap(false, Ordering::AcqRel) => {
                     return Err(io::Error::other("injected directory sync failure"));
                 }

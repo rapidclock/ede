@@ -52,45 +52,65 @@ impl Coordinator {
         for &id in &request.tabs {
             let entry = self
                 .tabs
-                .iter()
-                .find(|t| t.id == id && t.scope == Some(request.source.0))
+                .with_id(id)
+                .filter(|t| t.scope == Some(request.source.0))
                 .ok_or_else(|| self.tab_left(request))?;
             let attached = entry
                 .shared
                 .as_ref()
                 .ok_or_else(|| io::Error::other("Cannot move a private comparison"))?;
             let state = self.state(id).ok_or(Error::StaleRevision)?;
-            if state.live.is_some() || matches!(attached.row.kind, TabKind::Stream { .. }) {
+            let shared = self.shared.as_ref().ok_or(Error::Closed)?;
+            // An address stays with this window, which has its connection.
+            let is_address = matches!(&attached.row.kind,
+                TabKind::Stream { owner, remote: Some(_), .. }
+                    if *owner == shared.profile.instance);
+            let is_stream = matches!(attached.row.kind, TabKind::Stream { .. });
+            if (state.live.is_some() || is_stream) && !is_address {
                 return Err(io::Error::other("Cannot move a live stream").into());
             }
-            let shared = self.shared.as_ref().ok_or(Error::Closed)?;
             if attached.conflicted || state.attention || state.uncertain.is_some() {
                 return Err(io::Error::other("Resolve tab errors before moving").into());
             }
-            if attached.loaded != Some(attached.authority())
-                || attached.pending_load
+            // A tab that rests moves as it is. One that is not loaded has no
+            // text here, and the text of one that is asleep is in the catalog
+            // or in its file, or stays with it as unsaved edits.
+            let resting = state.rest != crate::editor::session::Rest::Awake;
+            // Neither has a text that the catalog could have another one of.
+            let is_loaded = !resting && !is_address;
+            if (is_loaded
+                && (attached.loaded != Some(attached.authority()) || attached.pending_load))
                 || state.pending_edit.is_some()
                 || state.pending_shared_save.is_some()
                 || state.screen.loading
                 || self.saving_for(id)
                 || self.queued_for(id)
+                || self.export.as_ref().is_some_and(|export| export.tab == id)
                 || self.view_cancel.receiving_for(id)
                 || shared.checkpoint.as_ref().is_some_and(|c| c.tab == id)
                 || shared.checkpoint_ack.is_some_and(|c| c.tab == id)
             {
                 return Err(io::Error::other("Tab busy. Retry Move when ready.").into());
             }
-            let mark = self.shared_mark(id).ok_or(Error::Busy)?;
+            let mark = self.shared_mark(id);
+            if mark.is_none() && is_loaded {
+                return Err(Error::Busy);
+            }
             let item = MoveItem {
                 at: TabAuthority::from(&attached.row),
                 base: attached.content(),
                 checkpoint: None,
             };
-            let changed = attached.is_scratch()
-                && !attached
-                    .acknowledged
-                    .is_some_and(|ack| ack.same_content(mark));
-            let snapshot = if changed {
+            // Never the text of a resting scratch: another window may have stored
+            // a newer one, which this would replace.
+            let changed = mark.filter(|mark| {
+                !resting
+                    && attached.is_scratch()
+                    && !attached
+                        .acknowledged
+                        .is_some_and(|ack| ack.same_content(*mark))
+            });
+            let snapshot = if let Some(mark) = changed {
                 let snapshot = self.snapshot_of(mark.document)?;
                 if snapshot.revision() != mark.revision {
                     return Err(Error::StaleRevision);
@@ -133,13 +153,15 @@ impl Coordinator {
             }
             let mut notified = false;
             loop {
-                let result = if registry.pending() == Some(request) {
-                    registry
-                        .resolve(request)
-                        .and_then(|_| registry.finish_move(request))
-                } else {
-                    registry.finish_move(request)
-                };
+                let mut result = Ok(());
+                if registry.pending() == Some(request) {
+                    result = registry.resolve(request).map(drop);
+                    if result.is_err() && registry.pending().is_none() {
+                        // The disk did not keep it: nothing was moved.
+                        return result.map(|()| (Vec::new(), None));
+                    }
+                }
+                let result = result.and_then(|()| registry.finish_move(request));
                 if result.is_ok() || stop.load(Ordering::Acquire) {
                     return result.map(|rows| (rows, registry.moved_group(request).cloned()));
                 }
@@ -166,14 +188,14 @@ impl Coordinator {
             .collect();
         for (&id, row) in request.tabs.iter().zip(rows) {
             let mark = self.shared_mark(id);
-            let entry = self
-                .tabs
-                .iter_mut()
-                .find(|t| t.id == id)
-                .expect("reserved tab");
+            let entry = self.tabs.with_id_mut(id).expect("reserved tab");
             let attached = entry.shared.as_mut().expect("reserved shared row");
             entry.scope = Some(dest);
             attached.row = row;
+            // What was still to be loaded still is.
+            if attached.pending_load {
+                continue;
+            }
             attached.loaded = Some(attached.authority());
             if attached.is_scratch() {
                 attached.acknowledged = mark;
@@ -183,7 +205,8 @@ impl Coordinator {
                 }
             }
         }
-        self.tabs.sort_by_key(|t| request.tabs.contains(&t.id));
+        let moved: HashSet<TabId> = request.tabs.iter().copied().collect();
+        self.tabs.sort_by_key(|t| moved.contains(&t.id));
         self.search.invalidate_documents();
         let visible = self.tabs.iter().filter(|tab| self.visible(tab));
         let visible: Vec<_> = visible.map(|tab| tab.id).collect();
@@ -226,6 +249,8 @@ impl Coordinator {
             .tab
             .and_then(|id| local.iter().position(|t| *t == id && departing.contains(t)));
         if let Some(index) = active {
+            let departing: HashSet<_> = departing.iter().collect();
+            let visible: HashSet<_> = visible.iter().collect();
             let fallback = local
                 .iter()
                 .enumerate()
@@ -270,14 +295,15 @@ mod tests {
         editor::{
             shared::{
                 placement::tests::{
-                    FailSync, Window, collapse, collapsed, group, loaded, new_group, open, options,
-                    place, quit, shown, tab,
+                    FailSync, Window, collapse, collapsed, group, load_all, new_group, open,
+                    options, place, quit, shown, tab,
                 },
                 tests::{settle, window},
             },
             tests::{contents, coordinator, stream},
         },
         recovery::catalog::registry::{PlaceTo, Registry, Section},
+        test_support::ForgetfulDisk,
         ui::Control,
     };
 
@@ -316,6 +342,58 @@ mod tests {
         local.action(Action::Guard(After::Close(id))).unwrap();
         assert!(matches!(events.try_recv(), Ok(Event::CloseSkipped(_, tab)) if tab == id));
         local.action(Action::RemoveTab(id)).unwrap();
+        local.attach_session(Some(sessions[0].id)).unwrap();
+        assert_eq!(contents(&mut local), "kept");
+    }
+
+    /// A move that the disk did not keep was not made: the tab is where it
+    /// was, with its text, and can be moved again.
+    #[test]
+    fn a_move_that_the_disk_did_not_keep_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let disk = Arc::new(ForgetfulDisk::new(root.path().join("state/catalog")));
+        let options = Options {
+            root: root.path().join("state"),
+            faults: Some(disk.clone()),
+            ..Default::default()
+        };
+        let mut local = coordinator(OpenOptions::default());
+        local.shared = Some(Shared::new(options.clone()).unwrap());
+        local.attach_startup(true, None).unwrap();
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("kept".into())).unwrap();
+        let (sender, events) = std::sync::mpsc::sync_channel(16);
+        local.events = sender;
+        let id = local.tab.screen.tab.unwrap();
+        let peer = Registry::open(options).unwrap();
+        let sessions = peer.page(None).unwrap();
+        let tabs = |session: usize| {
+            let view = peer.snapshot(Some(sessions[session].id), None).unwrap();
+            view.unwrap().tabs.len()
+        };
+        let request = MoveRequest {
+            source: (sessions[1].id, sessions[1].membership),
+            destination: (sessions[0].id, sessions[0].membership),
+            tabs: vec![id],
+            group: None,
+            gate: Arc::default(),
+        };
+        disk.armed.store(true, Ordering::Release);
+        let error = local.move_tabs(&request).unwrap_err();
+        assert!(disk.forgot());
+        assert_eq!(error.to_string(), "The disk did not keep the change");
+        assert!(events.try_iter().any(|event| matches!(event,
+            Event::MoveWaiting(_, note) if note == "Retrying move sync: injected disk failure")));
+        assert_eq!((tabs(0), tabs(1)), (0, 1));
+        assert_eq!(local.session_scope(), Some(sessions[1].id));
+        assert_eq!(local.tab.screen.tab, Some(id));
+        assert_eq!(contents(&mut local), "kept");
+        let again = MoveRequest {
+            gate: Arc::default(),
+            ..request
+        };
+        local.move_tabs(&again).unwrap();
+        assert_eq!((tabs(0), tabs(1)), (1, 0));
         local.attach_session(Some(sessions[0].id)).unwrap();
         assert_eq!(contents(&mut local), "kept");
     }
@@ -362,13 +440,12 @@ mod tests {
         local.move_tabs(&request).unwrap();
     }
 
-    /// A peer replaces one of 149 cached tabs before our move. Only live slots count.
+    /// A peer adds a tab to a parked session with many before our move: the
+    /// move is planned again, and then the parked session has all of them.
     #[test]
-    fn move_tabs_rechecks_capacity_and_reconciles_parked_destination() {
-        use crate::recovery::{
-            catalog::registry::NewTab,
-            profile::{transact, transact_tab},
-        };
+    fn move_tabs_reconciles_a_parked_destination_that_changed() {
+        const TABS: usize = 160;
+        use crate::recovery::{catalog::registry::NewTab, profile::transact_tab};
         let root = tempfile::tempdir().unwrap();
         let options = Options {
             root: root.path().join("state"),
@@ -390,8 +467,7 @@ mod tests {
             )
             .unwrap()
         };
-        let first = add(&mut peer, 0);
-        for i in 1..crate::TAB_LIMIT - 1 {
+        for i in 0..TABS - 1 {
             add(&mut peer, i);
         }
         local
@@ -412,7 +488,7 @@ mod tests {
             }
         };
         let old = plan(&peer);
-        let last = add(&mut peer, crate::TAB_LIMIT - 1);
+        let last = add(&mut peer, TABS - 1);
         assert!(
             local
                 .move_tabs(&old)
@@ -420,22 +496,7 @@ mod tests {
                 .to_string()
                 .contains("changed")
         );
-        assert!(
-            local
-                .move_tabs(&plan(&peer))
-                .unwrap_err()
-                .to_string()
-                .contains("Destination exceeds 150 open tabs")
-        );
         assert_eq!(contents(&mut local), "mine");
-        transact(
-            &mut peer,
-            Change::Tab(TabChange::Remove {
-                at: TabAuthority::from(&first),
-                content: None,
-            }),
-        )
-        .unwrap();
         let canceled = plan(&peer);
         assert!(canceled.gate.dismiss());
         assert!(local.move_tabs(&canceled).is_err());
@@ -448,8 +509,8 @@ mod tests {
             .filter(|t| t.scope == Some(dest))
             .map(|t| t.shared.as_ref().unwrap().row.id)
             .collect();
-        assert_eq!(ids.len(), crate::TAB_LIMIT);
-        assert_eq!(ids[crate::TAB_LIMIT - 2], last.id);
+        assert_eq!(ids.len(), TABS + 1);
+        assert_eq!(ids[TABS - 1], last.id);
         local.switch_tab(tab).unwrap();
         assert_eq!(contents(&mut local), "mine");
     }
@@ -551,8 +612,8 @@ mod tests {
         assert!(
             local
                 .tabs
-                .iter()
-                .any(|t| t.id == id && t.scope == Some(dest))
+                .with_id(id)
+                .is_some_and(|t| t.scope == Some(dest))
         );
         let path = root.path().join("copy");
         local
@@ -826,13 +887,13 @@ mod tests {
             new_group(local, names, group);
         }
         local.action(Action::SelectSession(home)).unwrap();
-        settle(local, loaded);
+        load_all(local);
         other
     }
 
     fn select(local: &mut Coordinator, session: Id) {
         local.action(Action::SelectSession(session)).unwrap();
-        settle(local, loaded);
+        load_all(local);
     }
 
     /// Poll until the viewed session has the tabs `expected`.
@@ -941,7 +1002,7 @@ mod tests {
         quit(local);
 
         let mut local = self::window(&options);
-        settle(&mut local, loaded);
+        load_all(&mut local);
         assert_eq!(shown(&mut local), "d e");
         select(&mut local, other);
         assert_eq!(shown(&mut local), moved);
@@ -995,6 +1056,7 @@ mod tests {
         other_session(&mut local, &root, "", "");
         let path = root.path().join("b");
         std::fs::write(&path, "b\n").unwrap();
+        local.load_wait = Duration::ZERO;
         local.action(Action::Open(path)).unwrap();
         let mut window = Window::new(local, "a");
         let b = tab(&window.local, "b");
@@ -1002,7 +1064,7 @@ mod tests {
         move_from_pane(&mut window, "Docs", |_| {});
         assert_eq!(active(&window.local), "b");
         assert!(window.local.tab.screen.loading);
-        settle(&mut window.local, loaded);
+        load_all(&mut window.local);
         window.show();
         assert_eq!(window.app.status.text(), "Moved group Docs to Other");
     }
@@ -1053,7 +1115,7 @@ mod tests {
                 new_group(&mut local, "abc", "Docs");
                 let other = other_session(&mut local, &root, "f", "Text");
                 let mut peer = window(&options);
-                settle(&mut peer, loaded);
+                load_all(&mut peer);
                 let mut window = Window::new(local, "e");
                 move_from_pane(&mut window, "Docs", |local| {
                     change(&mut peer);
@@ -1184,7 +1246,7 @@ mod tests {
         let one = group(&mut there, "One").id;
         collapse(&mut there, one, true);
         let mut here = window(&options);
-        settle(&mut here, loaded);
+        load_all(&mut here);
         here.switch_tab(tab(&here, "d")).unwrap();
         for local in [&mut here, &mut local] {
             local.switch_tab(tab(local, "d")).unwrap();
@@ -1202,7 +1264,7 @@ mod tests {
         // `here` sees only the outcome of both moves.
         select(&mut window.local, other);
         window.show();
-        settle(&mut window.local, loaded);
+        load_all(&mut window.local);
         move_from_pane(&mut window, "Docs", |_| {});
         assert_eq!(window.app.status.text(), "Moved group Docs to default");
         settle(&mut there, |there| collapsed(there).len() == 2);

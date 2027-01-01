@@ -1,29 +1,34 @@
 //! Membership and content transactions for active profile sessions.
 
 use super::{
-    Group, KeptElsewhere, Placement, Reader, Record, Registry, Session, SessionUpdate, Tab,
-    TabUpdate, Update, closing::read_elsewhere, instance_is_live, invalid,
+    Group, KeptElsewhere, OtherKept, Placement, Records, Registry, Session, Tab, TabUpdate, Update,
+    closing::read_elsewhere,
+    instance_is_live, invalid,
+    kept::{KeptCheckpoint, KeptId},
+    placement::session_groups,
 };
 use crate::{
-    document::{ByteOffset, Cancellation, IoPoint, Snapshot},
+    document::{ByteOffset, Cancellation, IoPoint, Snapshot, Unsynced},
     recovery::{
         Id, Options, View,
         catalog::{
-            Binding, REMOTE_CACHE_LIMIT, RemoteCache, RemoteDetails, RemoteRow, SavedView,
-            StreamSource, TabKind, groups::DisplayOrder,
+            Binding, Check, REMOTE_CACHE_LIMIT, Record, RemoteCache, RemoteDetails, RemoteRow,
+            SavedView, StreamSource, TabKind, codec, groups::DisplayOrder,
         },
-        check_cancel, document_error, lock_file, private_open,
+        check_cancel, document_error, private_open,
     },
+    ssh::address::Server,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    ffi::OsString,
     fs::File,
     io::{self, Write},
     path::{Path, PathBuf},
 };
 
 /// Tab identity and the specific membership revision admitted by the editor.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct TabAuthority {
     pub(crate) id: Id,
     pub(crate) session: Id,
@@ -62,9 +67,11 @@ pub(crate) enum NewTab {
 /// A separately synchronized immutable object that can be installed after admission.
 pub(crate) struct ScratchCheckpoint {
     staged: tempfile::NamedTempFile,
-    object: Id,
-    len: u64,
-    format: crate::document::Format,
+    pub(super) object: Id,
+    pub(super) len: u64,
+    pub(super) format: crate::document::Format,
+    /// CRC-32 of the whole file.
+    pub(super) check: u32,
 }
 
 /// Cloneable inputs for bulk preparation on a worker outside the registry lock.
@@ -90,10 +97,14 @@ impl ObjectWriter {
             (snapshot.len(), snapshot.format())
         });
         self.0.reserve(staged.as_file(), len.saturating_add(3))?;
+        let mut check = Check::default();
         if let Some(snapshot) = snapshot {
             if format.bom {
-                staged.write_all(&[0xef, 0xbb, 0xbf])?;
+                let mark = [0xef, 0xbb, 0xbf];
+                staged.write_all(&mark)?;
+                check.add(&mark);
             }
+            let mut unsynced = Unsynced::default();
             let mut offset = 0;
             while offset < len {
                 check_cancel(cancel)?;
@@ -101,8 +112,12 @@ impl ObjectWriter {
                 let window = snapshot
                     .read_window_with_cancel(ByteOffset(offset), 64 << 10, cancel)
                     .map_err(document_error)?;
-                staged.write_all(window.text().as_bytes())?;
-                offset += window.text().len() as u64;
+                let text = window.text().as_bytes();
+                staged.write_all(text)?;
+                check.add(text);
+                offset += text.len() as u64;
+                let faults = self.0.faults.as_deref();
+                unsynced.wrote(text.len() as u64, staged.as_file(), faults)?;
             }
         }
         self.0.check(IoPoint::Sync)?;
@@ -112,6 +127,7 @@ impl ObjectWriter {
             object: Id::fresh()?,
             len,
             format,
+            check: check.value(),
         })
     }
 }
@@ -126,6 +142,8 @@ pub(crate) enum TabChange {
     Remove {
         at: TabAuthority,
         content: Option<u64>,
+        /// The kept edits that may go with it.
+        kept: Vec<KeptId>,
     },
     Reap(TabAuthority, Id),
     Convert {
@@ -148,6 +166,26 @@ pub(crate) enum TabChange {
         object: ScratchCheckpoint,
         details: RemoteDetails,
     },
+    /// Keep edits to a file on a server on the row, in the place of those that
+    /// this Instance has in its `own` text. Its membership is unchanged, as the
+    /// file is.
+    Keep {
+        at: TabAuthority,
+        edits: Box<KeptCheckpoint>,
+        own: Vec<KeptId>,
+    },
+    /// These kept edits are saved or discarded. The row has one of them.
+    EndKept {
+        at: TabAuthority,
+        ended: Vec<KeptId>,
+    },
+}
+
+/// Files to open as tabs of `session`, in this order, each with the ID of its
+/// tab.
+pub(crate) struct FileBatch {
+    pub(crate) session: Id,
+    pub(crate) files: Vec<(Id, PathBuf)>,
 }
 
 /// What a window leaves behind in a session it stops viewing: the tab it
@@ -168,27 +206,25 @@ pub(crate) struct DeadStream {
 
 impl Registry {
     pub(crate) fn retained(&self, at: TabAuthority) -> io::Result<Tab> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let path = self.path();
-        self.verify(&path)?;
-        let tab = require_tab(&path, at)?;
+        let catalog = self.catalog.verify()?;
+        let tab = require_tab(catalog.records(), at)?;
         if !matches!(tab.kind, TabKind::Scratch { recovery: true, .. }) {
             return Err(stale_tab());
         }
-        Ok(tab)
+        Ok(tab.clone())
     }
+
     /// Look for a dead stream lease independently of the generation counter.
     pub(crate) fn dead_stream(&self, session: Id) -> io::Result<Option<DeadStream>> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        for row in Reader::open(&self.path())? {
-            if let Record::Tab(tab) = row?
-                && tab.session == session
+        let catalog = self.catalog.observe()?;
+        for tab in catalog.records().tabs() {
+            if tab.session == session
                 && let TabKind::Stream { owner, remote, .. } = &tab.kind
                 && *owner != self.instance
                 && !instance_is_live(&self.options.root.join("instances"), *owner)?
             {
                 return Ok(Some(DeadStream {
-                    at: TabAuthority::from(&tab),
+                    at: TabAuthority::from(tab),
                     owner: *owner,
                     restorable: remote.as_ref().is_some_and(|remote| remote.cache.is_some()),
                 }));
@@ -203,45 +239,31 @@ impl Registry {
         session: Option<Id>,
         after: Option<u64>,
     ) -> io::Result<Option<CatalogView>> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let path = self.path();
-        if after == Some(Reader::open(&path)?.generation) {
+        let mut catalog = self.catalog.observe()?;
+        let news = after != Some(catalog.generation());
+        if news || !catalog.is_confirmed() {
+            catalog.confirm(&self.options)?;
+        }
+        if !news {
             return Ok(None);
         }
-        let generation = self.verify(&path)?;
-        let mut selected = None;
-        let mut tabs = Vec::with_capacity(crate::TAB_LIMIT);
-        let mut groups = Vec::new();
-        for row in Reader::open(&path)? {
-            match row? {
-                Record::Session(row) if session.map_or(row.ordinal == 0, |id| id == row.id) => {
-                    selected = Some(row)
-                }
-                Record::Tab(row)
-                    if selected
-                        .as_ref()
-                        .is_some_and(|session| session.id == row.session)
-                        && !row.kind.is_retained() =>
-                {
-                    tabs.push(row)
-                }
-                Record::Group(row)
-                    if selected
-                        .as_ref()
-                        .is_some_and(|session| session.id == row.session) =>
-                {
-                    groups.push(row)
-                }
-                _ => {}
-            }
-        }
-        let session = selected
+        let rows = catalog.records();
+        let session = rows
+            .sessions()
+            .find(|row| session.map_or(row.ordinal == 0, |id| id == row.id))
+            .cloned()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Session no longer exists"))?;
+        let tabs = rows.tabs();
+        let mut tabs: Vec<_> = tabs
+            .filter(|tab| tab.session == session.id && !tab.kind.is_retained())
+            .cloned()
+            .collect();
+        let mut groups = session_groups(rows, session.id);
         groups.sort_unstable_by_key(|group| (group.created, group.id));
         let display = DisplayOrder::new(&groups);
         tabs.sort_unstable_by_key(|tab| display.key(tab.placement, tab.order));
         Ok(Some(CatalogView {
-            generation,
+            generation: catalog.generation(),
             session,
             groups,
             tabs,
@@ -250,23 +272,14 @@ impl Registry {
 
     /// Distinguish a peer move from a close without loading every session into memory.
     pub(crate) fn relocated(&self, generation: u64, ids: &[Id]) -> io::Result<Vec<Tab>> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let path = self.path();
-        if Reader::open(&path)?.generation != generation {
+        let catalog = self.catalog.observe()?;
+        if catalog.generation() != generation {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "Session changed during refresh",
             ));
         }
-        let mut rows = Vec::new();
-        for row in Reader::open(&path)? {
-            if let Record::Tab(tab) = row?
-                && ids.contains(&tab.id)
-            {
-                rows.push(tab);
-            }
-        }
-        Ok(rows)
+        Ok(present(catalog.records(), ids))
     }
 
     /// Report which of `sessions` no longer exist, and the current rows of
@@ -278,30 +291,50 @@ impl Registry {
     /// that Move All carried out of a closed session is still returned, with
     /// its new session.
     pub(crate) fn departed(&self, sessions: &[Id], ids: &[Id]) -> io::Result<(Vec<Id>, Vec<Tab>)> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let mut absent = sessions.to_vec();
-        let mut rows = Vec::new();
-        for row in Reader::open(&self.path())? {
-            match row? {
-                Record::Session(session) => absent.retain(|id| *id != session.id),
-                Record::Tab(tab) if ids.contains(&tab.id) => rows.push(tab),
-                _ => {}
+        let catalog = self.catalog.observe()?;
+        let rows = catalog.records();
+        let absent = sessions.iter().copied();
+        let absent = absent.filter(|id| rows.session(*id).is_none()).collect();
+        Ok((absent, present(rows, ids)))
+    }
+
+    /// The sessions that are on a server, with that.
+    pub(crate) fn servers(&self) -> io::Result<Vec<(Id, Server)>> {
+        let catalog = self.catalog.observe()?;
+        let sessions = catalog.records().sessions();
+        let servers = sessions.filter_map(|session| Some((session.id, session.server.clone()?)));
+        Ok(servers.collect())
+    }
+
+    /// The session `id`.
+    pub(crate) fn session(&self, id: Id) -> io::Result<Session> {
+        let catalog = self.catalog.observe()?;
+        let session = catalog.records().session(id).cloned();
+        session.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Session not found"))
+    }
+
+    /// How many tabs with kept edits each of these `sessions` has.
+    pub(crate) fn kept_in(&self, sessions: &[Id]) -> io::Result<Vec<usize>> {
+        let catalog = self.catalog.observe()?;
+        let mut counts = vec![0; sessions.len()];
+        for tab in catalog.records().tabs() {
+            if tab.kind.kept().is_some()
+                && let Some(at) = sessions.iter().position(|id| *id == tab.session)
+            {
+                counts[at] += 1;
             }
         }
-        Ok((absent, rows))
+        Ok(counts)
     }
 
     /// Return the session allocated by this generation, even after a later rename.
     pub(crate) fn created_at(&self, generation: u64) -> io::Result<Id> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        for row in Reader::open(&self.path())? {
-            if let Record::Session(session) = row?
-                && session.created == generation
-            {
-                return Ok(session.id);
-            }
-        }
-        Err(invalid("Created session no longer exists"))
+        let catalog = self.catalog.observe()?;
+        let mut sessions = catalog.records().sessions();
+        sessions
+            .find(|session| session.created == generation)
+            .map(|session| session.id)
+            .ok_or_else(|| invalid("Created session no longer exists"))
     }
 
     pub(crate) fn writer(&self) -> ObjectWriter {
@@ -318,10 +351,30 @@ impl Registry {
         at: TabAuthority,
         revision: u64,
     ) -> io::Result<(File, PathBuf)> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let path = self.path();
-        self.verify(&path)?;
-        let row = require_tab(&path, at)?;
+        let catalog = self.catalog.verify()?;
+        let path = self.scratch_object(catalog.records(), at, revision)?;
+        Ok((private_open(&path, false)?, path))
+    }
+
+    /// Where the stored texts of several scratches are, each at the content
+    /// revision that goes with it, or `None` for one that has changed. The files
+    /// are not pinned: a text that is replaced meanwhile is gone.
+    pub(crate) fn scratch_objects(
+        &self,
+        wanted: &[(TabAuthority, u64)],
+    ) -> io::Result<Vec<Option<PathBuf>>> {
+        let catalog = self.catalog.verify()?;
+        let path = |(at, revision): &_| self.scratch_object(catalog.records(), *at, *revision).ok();
+        Ok(wanted.iter().map(path).collect())
+    }
+
+    fn scratch_object(
+        &self,
+        records: &Records,
+        at: TabAuthority,
+        revision: u64,
+    ) -> io::Result<PathBuf> {
+        let row = require_tab(records, at)?;
         let TabKind::Scratch {
             content,
             creator,
@@ -334,8 +387,7 @@ impl Registry {
         if content != revision {
             return Err(stale_content());
         }
-        let path = self.options.object_path(creator, object);
-        Ok((private_open(&path, false)?, path))
+        Ok(self.options.object_path(creator, object))
     }
 
     /// Page retained overflow from the selected session without loading its objects.
@@ -345,52 +397,36 @@ impl Registry {
         cursor: Option<(u64, Id)>,
         previous: bool,
     ) -> io::Result<Vec<Tab>> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let path = self.path();
-        self.verify(&path)?;
-        let mut page = Vec::with_capacity(crate::recovery::PAGE_ENTRIES);
+        let catalog = self.catalog.verify()?;
         let key = |row: &Tab| (row.order, row.id);
-        for row in Reader::open(&path)? {
-            let Record::Tab(tab) = row? else { continue };
-            if tab.session != session
-                || !matches!(tab.kind, TabKind::Scratch { recovery: true, .. })
-                || cursor.is_some_and(|cursor| {
-                    if previous {
-                        key(&tab) >= cursor
-                    } else {
-                        key(&tab) <= cursor
-                    }
-                })
-            {
-                continue;
-            }
-            let index = page.partition_point(|row| {
-                if previous {
-                    key(row) > key(&tab)
-                } else {
-                    key(row) < key(&tab)
-                }
-            });
-            if index < crate::recovery::PAGE_ENTRIES {
-                if page.len() == crate::recovery::PAGE_ENTRIES {
-                    page.pop();
-                }
-                page.insert(index, tab);
-            }
-        }
-        if previous {
-            page.reverse();
-        }
-        Ok(page)
+        let rows = catalog.records().tabs();
+        let mut page: Vec<_> = rows
+            .filter(|tab| {
+                tab.session == session
+                    && tab.kind.is_retained()
+                    && cursor.is_none_or(|cursor| {
+                        if previous {
+                            key(tab) < cursor
+                        } else {
+                            key(tab) > cursor
+                        }
+                    })
+            })
+            .collect();
+        page.sort_unstable_by_key(|tab| key(tab));
+        // Of the ones before the cursor, those next to it.
+        let skipped = page.len().saturating_sub(crate::recovery::PAGE_ENTRIES);
+        let page = page.into_iter().skip(if previous { skipped } else { 0 });
+        Ok(page.take(crate::recovery::PAGE_ENTRIES).cloned().collect())
     }
 
     /// Save the views of a session's tabs and its focus in one publication, so
-    /// leaving a full session costs one catalog write instead of one per tab.
+    /// leaving a session with many tabs costs one catalog write instead of one per tab.
     ///
     /// The focus and views are hints: a row that has moved, closed or changed
     /// content since the window saw it keeps what the catalog has.
-    pub(super) fn prepare_views(path: &Path, batch: ViewBatch) -> io::Result<Update> {
-        let mut session = require_session(path, batch.session)?;
+    pub(super) fn prepare_views(rows: &Records, batch: ViewBatch) -> io::Result<Update> {
+        let mut session = require_session(rows, batch.session)?;
         session.focus = None;
         let mut views: HashMap<_, _> = batch
             .views
@@ -398,8 +434,7 @@ impl Registry {
             .map(|(at, view)| (at.id, (at, view)))
             .collect();
         let mut tabs = Vec::with_capacity(views.len());
-        for row in Reader::open(path)? {
-            let Record::Tab(mut tab) = row? else { continue };
+        for tab in rows.tabs() {
             if batch.focus == Some(tab.id) && tab.session == session.id {
                 session.focus = batch.focus;
             }
@@ -413,37 +448,95 @@ impl Registry {
                 (TabKind::Named { .. }, Binding::Named(_)) => true,
                 _ => false,
             };
-            if current && TabAuthority::from(&tab) == at {
-                tab.view = Some(view);
+            if current && TabAuthority::from(tab) == at {
                 tabs.push(TabUpdate {
                     replaces: Some(tab.id),
-                    replacement: Some(tab),
+                    replacement: Some(Tab {
+                        view: Some(view),
+                        ..tab.clone()
+                    }),
                 });
             }
         }
         Ok(Update {
-            sessions: vec![SessionUpdate {
-                replaces: Some(session.id),
-                session,
-            }],
+            sessions: vec![session],
             tabs,
             ..Update::default()
         })
     }
 
+    /// Add a tab for each file, or leave a file out for the reasons for which
+    /// [`TabChange::Add`] fails. It does not keep the others out.
+    pub(super) fn prepare_files(
+        &self,
+        rows: &Records,
+        generation: u64,
+        batch: FileBatch,
+    ) -> io::Result<Update> {
+        let mut session = require_session(rows, batch.session)?;
+        let peers = self.peers(rows)?;
+        let mut open: HashSet<OsString> = rows
+            .tabs()
+            .filter(|tab| tab.session == session.id)
+            .filter_map(|tab| match &tab.kind {
+                TabKind::Named { path, .. } => Some(path.clone().into_os_string()),
+                _ => None,
+            })
+            .collect();
+        let mut order = next_order(rows, session.id)?;
+        let mut update = Update::default();
+        for (id, path) in batch.files {
+            let tab = Tab {
+                id,
+                session: session.id,
+                order,
+                membership: generation,
+                placement: Placement::Ungrouped,
+                kind: TabKind::named(path.clone()),
+                view: None,
+            };
+            let fits = || {
+                if rows.is_taken(id) {
+                    return Err(taken());
+                }
+                peers.check_path(session.server.as_ref(), &path)?;
+                if open.contains(path.as_os_str()) {
+                    return Err(duplicate());
+                }
+                codec::write_record(&mut io::sink(), Record::Tab(tab.clone()))
+            };
+            if let Err(error) = fits() {
+                update.refused_files.push((id, error));
+                continue;
+            }
+            open.insert(path.into_os_string());
+            order = order_after(order)?;
+            update.tabs.push(TabUpdate {
+                replaces: None,
+                replacement: Some(tab),
+            });
+        }
+        if !update.tabs.is_empty() {
+            session.membership = generation;
+            update.sessions.push(session);
+        }
+        Ok(update)
+    }
+
     pub(super) fn prepare_tab(
         &self,
-        path: &Path,
+        rows: &Records,
         generation: u64,
         change: TabChange,
     ) -> io::Result<Update> {
         let (session, tab) = match change {
             TabChange::Add { session, id, kind } => {
-                let mut session = require_session(path, session)?;
+                let mut session = require_session(rows, session)?;
                 if let NewTab::Named(destination) = &kind {
-                    self.check_peer_path(destination)?;
+                    self.peers(rows)?
+                        .check_path(session.server.as_ref(), destination)?;
                 }
-                let order = new_order(path, session.id, id, &kind)?;
+                let order = new_order(rows, session.id, id, &kind)?;
                 let (kind, view) = self.install_kind(kind, generation)?;
                 let tab = Tab {
                     id,
@@ -464,7 +557,7 @@ impl Registry {
                 )
             }
             TabChange::Remove { at, .. } | TabChange::Reap(at, _) => {
-                let old = require_tab(path, at)?;
+                let old = require_tab(rows, at)?;
                 if let TabChange::Remove { content, .. } = change
                     && content
                         != match &old.kind {
@@ -491,8 +584,14 @@ impl Registry {
                 {
                     return Err(KeptElsewhere::error(read_elsewhere(label)));
                 }
-                self.check_peer_work(at.id, true)?;
-                let mut session = require_session(path, at.session)?;
+                self.peers(rows)?.check_work(at.id, true)?;
+                if let TabChange::Remove { kept, .. } = &change
+                    && let Some(there) = old.kind.kept()
+                    && !kept.contains(&there.id())
+                {
+                    return Err(OtherKept::error(old));
+                }
+                let mut session = require_session(rows, at.session)?;
                 session.focus = session.focus.filter(|id| *id != at.id);
                 session.membership = generation;
                 (
@@ -504,13 +603,21 @@ impl Registry {
                 )
             }
             TabChange::Convert { at, kind } => {
-                let mut tab = require_tab(path, at)?;
-                self.check_peer_work(at.id, true)?;
+                let mut tab = require_tab(rows, at)?.clone();
+                let peers = self.peers(rows)?;
+                peers.check_work(at.id, true)?;
                 if let NewTab::Named(destination) = &kind {
-                    self.check_peer_path(destination)?;
-                    check_path_duplicate(path, at.session, at.id, destination)?;
+                    peers.check_path(rows.server(at.session), destination)?;
+                    check_path_duplicate(rows, at.session, at.id, destination)?;
                 }
-                let (kind, view) = self.install_kind(kind, generation)?;
+                let (mut kind, view) = self.install_kind(kind, generation)?;
+                // Kept edits end when the window that has them says so. This
+                // one can be another, which has saved its own text.
+                if let (TabKind::Named { kept, .. }, Some(old)) = (&mut kind, tab.kind.kept()) {
+                    let mut old = Box::new(old.clone());
+                    old.noted.moved = true;
+                    *kept = Some(old);
+                }
                 tab.membership = generation;
                 tab.kind = kind;
                 tab.view = view;
@@ -528,8 +635,8 @@ impl Registry {
                 object,
                 view,
             } => {
-                let mut tab = require_tab(path, at)?;
-                self.check_peer_work(at.id, false)?;
+                let mut tab = require_tab(rows, at)?.clone();
+                self.peers(rows)?.check_work(at.id, false)?;
                 let TabKind::Scratch { content, .. } = tab.kind else {
                     return Err(stale_tab());
                 };
@@ -556,7 +663,7 @@ impl Registry {
                 )
             }
             TabChange::Adopt(at, owner) => {
-                let mut tab = require_tab(path, at)?;
+                let mut tab = require_tab(rows, at)?.clone();
                 let TabKind::Stream {
                     owner: actual,
                     remote: Some(remote),
@@ -574,7 +681,7 @@ impl Registry {
                 *actual = self.instance;
                 // Peers see a new membership and drop their "another window" view.
                 tab.membership = generation;
-                let mut session = require_session(path, at.session)?;
+                let mut session = require_session(rows, at.session)?;
                 session.membership = generation;
                 (
                     Some(session),
@@ -589,7 +696,7 @@ impl Registry {
                 object,
                 details,
             } => {
-                let mut tab = require_tab(path, at)?;
+                let mut tab = require_tab(rows, at)?.clone();
                 let TabKind::Stream {
                     owner,
                     remote: Some(remote),
@@ -601,16 +708,9 @@ impl Registry {
                 if *owner != self.instance || object.len > REMOTE_CACHE_LIMIT {
                     return Err(stale_tab());
                 }
-                let ScratchCheckpoint {
-                    staged,
-                    object,
-                    len,
-                    ..
-                } = object;
-                staged
-                    .persist_noclobber(self.options.object_path(self.instance, object))
-                    .map_err(|error| error.error)?;
-                File::open(self.options.root.join("objects"))?.sync_all()?;
+                let len = object.len;
+                let object = self.persist(object)?;
+                self.sync_objects()?;
                 remote.cache = Some(RemoteCache {
                     creator: self.instance,
                     object,
@@ -625,10 +725,29 @@ impl Registry {
                     }),
                 )
             }
+            TabChange::Keep { at, edits, own } => {
+                let tab = self.with_kept(rows, at, *edits, &own)?;
+                (
+                    None,
+                    Some(TabUpdate {
+                        replaces: Some(at.id),
+                        replacement: Some(tab),
+                    }),
+                )
+            }
+            TabChange::EndKept { at, ended } => {
+                let tab = Self::without_kept(rows, at, &ended)?;
+                (
+                    None,
+                    Some(TabUpdate {
+                        replaces: Some(at.id),
+                        replacement: Some(tab),
+                    }),
+                )
+            }
             TabChange::RestoreRetained(at) => {
-                let mut tab = require_tab(path, at)?;
-                self.check_peer_work(at.id, true)?;
-                check_capacity(path, at.session)?;
+                let mut tab = require_tab(rows, at)?.clone();
+                self.peers(rows)?.check_work(at.id, true)?;
                 let TabKind::Scratch { recovery, .. } = &mut tab.kind else {
                     return Err(stale_tab());
                 };
@@ -638,9 +757,9 @@ impl Registry {
                 *recovery = false;
                 // It arrives as the last tab, not where it stood before the
                 // upgrade that retained it.
-                tab.order = next_order(path, at.session)?;
+                tab.order = next_order(rows, at.session)?;
                 tab.membership = generation;
-                let mut session = require_session(path, at.session)?;
+                let mut session = require_session(rows, at.session)?;
                 session.membership = generation;
                 (
                     Some(session),
@@ -652,16 +771,26 @@ impl Registry {
             }
         };
         Ok(Update {
-            sessions: session
-                .into_iter()
-                .map(|session| SessionUpdate {
-                    replaces: Some(session.id),
-                    session,
-                })
-                .collect(),
+            sessions: session.into_iter().collect(),
             tabs: tab.into_iter().collect(),
             ..Update::default()
         })
+    }
+
+    /// Give a prepared text its name in the recovery store.
+    pub(super) fn persist(&self, checkpoint: ScratchCheckpoint) -> io::Result<Id> {
+        let ScratchCheckpoint { staged, object, .. } = checkpoint;
+        staged
+            .persist_noclobber(self.options.object_path(self.instance, object))
+            .map_err(|error| error.error)?;
+        Ok(object)
+    }
+
+    /// Make sure that the names in the recovery store survive a crash.
+    pub(super) fn sync_objects(&self) -> io::Result<()> {
+        self.options
+            .check(crate::document::IoPoint::DirectorySync)?;
+        File::open(self.options.root.join("objects"))?.sync_all()
     }
 
     pub(super) fn install_kind(
@@ -670,13 +799,7 @@ impl Registry {
         generation: u64,
     ) -> io::Result<(TabKind, Option<SavedView>)> {
         Ok(match kind {
-            NewTab::Named(path) => (
-                TabKind::Named {
-                    path,
-                    diagnostic: String::new(),
-                },
-                None,
-            ),
+            NewTab::Named(path) => (TabKind::named(path), None),
             NewTab::Stream(source, label) => (
                 TabKind::Stream {
                     owner: self.instance,
@@ -696,17 +819,9 @@ impl Registry {
                 None,
             ),
             NewTab::Scratch(checkpoint, view) => {
-                let ScratchCheckpoint {
-                    staged,
-                    object,
-                    len,
-                    format,
-                } = checkpoint;
-                let destination = self.options.object_path(self.instance, object);
-                staged
-                    .persist_noclobber(destination)
-                    .map_err(|error| error.error)?;
-                File::open(self.options.root.join("objects"))?.sync_all()?;
+                let (len, format) = (checkpoint.len, checkpoint.format);
+                let object = self.persist(checkpoint)?;
+                self.sync_objects()?;
                 (
                     TabKind::Scratch {
                         content: generation,
@@ -727,63 +842,45 @@ impl Registry {
     }
 }
 
-pub(super) fn require_session(path: &Path, id: Id) -> io::Result<Session> {
-    for row in Reader::open(path)? {
-        if let Record::Session(row) = row?
-            && row.id == id
-        {
-            return Ok(row);
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "Session no longer exists",
-    ))
+pub(super) fn require_session(rows: &Records, id: Id) -> io::Result<Session> {
+    rows.session(id)
+        .cloned()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Session no longer exists"))
 }
 
-pub(super) fn require_tab(path: &Path, at: TabAuthority) -> io::Result<Tab> {
-    find_tab(path, at.id)?
-        .filter(|tab| TabAuthority::from(tab) == at)
+pub(super) fn require_tab(rows: &Records, at: TabAuthority) -> io::Result<&Tab> {
+    rows.tab(at.id)
+        .filter(|tab| TabAuthority::from(*tab) == at)
         .ok_or_else(stale_tab)
 }
 
-pub(super) fn find_tab(path: &Path, id: Id) -> io::Result<Option<Tab>> {
-    for row in Reader::open(path)? {
-        if let Record::Tab(tab) = row?
-            && tab.id == id
-        {
-            return Ok(Some(tab));
-        }
-    }
-    Ok(None)
+/// The rows of those of `ids` that the catalog has, in its order.
+fn present(rows: &Records, ids: &[Id]) -> Vec<Tab> {
+    let ids: HashSet<_> = ids.iter().collect();
+    let tabs = rows.tabs().filter(|tab| ids.contains(&tab.id));
+    tabs.cloned().collect()
 }
 
-fn new_order(path: &Path, session: Id, id: Id, kind: &NewTab) -> io::Result<u64> {
-    let mut order = 0;
-    let mut ordinary = 0;
-    for row in Reader::open(path)? {
-        match row? {
-            Record::Session(row) if row.id == id => {
-                return Err(invalid("Tab identity already exists"));
-            }
-            Record::Tab(row) if row.id == id => return Err(invalid("Tab identity already exists")),
-            Record::Group(row) if row.id == id => {
-                return Err(invalid("Tab identity already exists"));
-            }
-            Record::Tab(row) if row.session == session => {
-                order = order.max(order_after(row.order)?);
-                ordinary += usize::from(!row.kind.is_retained());
-            }
-            _ => {}
-        }
+fn new_order(rows: &Records, session: Id, id: Id, kind: &NewTab) -> io::Result<u64> {
+    if rows.is_taken(id) {
+        return Err(taken());
     }
-    if ordinary == crate::TAB_LIMIT {
-        return Err(io::Error::other(crate::OPEN_TAB_LIMIT.as_str()));
-    }
+    let order = next_order(rows, session)?;
     if let NewTab::Named(destination) = kind {
-        check_path_duplicate(path, session, id, destination)?;
+        check_path_duplicate(rows, session, id, destination)?;
     }
     Ok(order)
+}
+
+fn taken() -> io::Error {
+    invalid("Tab identity already exists")
+}
+
+fn duplicate() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "This path already has a Tab in the Session",
+    )
 }
 
 /// The order value after `order`.
@@ -795,57 +892,29 @@ pub(super) fn order_after(order: u64) -> io::Result<u64> {
 
 /// The first order value above every row of the session, retained scratches
 /// included.
-fn next_order(path: &Path, session: Id) -> io::Result<u64> {
-    let mut order = 0;
-    for row in Reader::open(path)? {
-        if let Record::Tab(row) = row?
-            && row.session == session
-        {
-            order = order.max(order_after(row.order)?);
-        }
-    }
-    Ok(order)
-}
-
-fn check_capacity(path: &Path, session: Id) -> io::Result<()> {
-    let mut ordinary = 0;
-    for row in Reader::open(path)? {
-        if let Record::Tab(row) = row?
-            && row.session == session
-            && !matches!(row.kind, TabKind::Scratch { recovery: true, .. })
-        {
-            ordinary += 1;
-        }
-    }
-    if ordinary >= crate::TAB_LIMIT {
-        Err(io::Error::other(crate::OPEN_TAB_LIMIT.as_str()))
-    } else {
-        Ok(())
-    }
+fn next_order(rows: &Records, session: Id) -> io::Result<u64> {
+    let tabs = rows.tabs().filter(|tab| tab.session == session);
+    let last = tabs.map(|tab| tab.order).max();
+    last.map_or(Ok(0), order_after)
 }
 
 pub(super) fn check_path_duplicate(
-    path: &Path,
+    rows: &Records,
     session: Id,
     id: Id,
     destination: &Path,
 ) -> io::Result<()> {
-    for row in Reader::open(path)? {
-        if let Record::Tab(row) = row?
-            && row.session == session
-            && row.id != id
-            && matches!(row.kind, TabKind::Named { path, .. } if path.as_os_str() == destination.as_os_str())
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "This path already has a tab in the session",
-            ));
-        }
+    let mut tabs = rows
+        .tabs()
+        .filter(|tab| tab.session == session && tab.id != id);
+    if tabs.any(|tab| matches!(&tab.kind, TabKind::Named { path, .. } if path.as_os_str() == destination.as_os_str()))
+    {
+        return Err(duplicate());
     }
     Ok(())
 }
 
-fn stale_tab() -> io::Error {
+pub(super) fn stale_tab() -> io::Error {
     io::Error::new(
         io::ErrorKind::NotFound,
         "Tab membership changed in another window",
@@ -855,7 +924,7 @@ fn stale_tab() -> io::Error {
 fn stale_content() -> io::Error {
     io::Error::new(
         io::ErrorKind::AlreadyExists,
-        "Scratch changed in another window. Your edits are still in this tab.",
+        "Scratch changed in another window. Your edits are still in this Tab.",
     )
 }
 
@@ -871,8 +940,92 @@ mod tests {
                 placement::tests::Fixture,
             },
         },
-        profile::{transact, transact_tab},
+        profile::{transact, transact_files, transact_tab},
     };
+    #[cfg(target_os = "linux")]
+    use crate::{
+        document::{Document, FaultInjector},
+        test_support::unsynced,
+    };
+    #[cfg(target_os = "linux")]
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    /// Looks before each write how much of the object that is being written waits
+    /// for the disk, and counts the syncs. Fails the sync it is told to.
+    #[cfg(target_os = "linux")]
+    #[derive(Debug, Default)]
+    struct Watched {
+        objects: PathBuf,
+        most: AtomicU64,
+        syncs: AtomicU64,
+        fails: AtomicU64,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Watched {
+        fn look(&self) -> u64 {
+            let staged = std::fs::read_dir(&self.objects).into_iter().flatten();
+            let waits = staged
+                .flatten()
+                .filter_map(|file| unsynced(&File::open(file.path()).ok()?))
+                .sum();
+            self.most.fetch_max(waits, Ordering::AcqRel);
+            waits
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl FaultInjector for Watched {
+        fn check(&self, point: IoPoint) -> io::Result<()> {
+            self.look();
+            if point == IoPoint::Sync
+                && self.syncs.fetch_add(1, Ordering::AcqRel) + 1
+                    == self.fails.load(Ordering::Acquire)
+            {
+                return Err(io::Error::from_raw_os_error(nix::libc::EIO));
+            }
+            Ok(())
+        }
+    }
+
+    /// Linux counts what waits for the disk as memory of ede, and kills it when
+    /// a limit is reached before the disk has taken enough. The copy of an
+    /// unnamed tab for the next start can have any size.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn little_of_a_copy_waits_for_the_disk() {
+        let fixture = tempfile::tempdir().unwrap();
+        let mut options = options(fixture.path());
+        let disk = Arc::new(Watched {
+            objects: options.root.join("objects"),
+            ..Watched::default()
+        });
+        options.faults = Some(disk.clone());
+        let registry = Registry::open(options).unwrap();
+        let text = "line of 16 bytes".repeat(30 << 16);
+        let path = fixture.path().join("large");
+        std::fs::write(&path, &text).unwrap();
+        let cancel = Cancellation::default();
+        let document = Document::open(&path, Default::default(), &cancel, |_| {}).unwrap();
+        let snapshot = document.snapshot().unwrap();
+        disk.syncs.store(0, Ordering::Release);
+        let object = registry.writer().prepare(Some(&snapshot), &cancel).unwrap();
+        // 30 MiB: three times on the way, and at the end.
+        assert_eq!(disk.syncs.load(Ordering::Acquire), 4);
+        let most = disk.most.load(Ordering::Acquire);
+        // One piece more, because it is written before it is counted.
+        assert!(most <= (8 << 20) + (64 << 10), "{most} bytes wait");
+        assert_eq!(std::fs::read_to_string(object.staged.path()).unwrap(), text);
+
+        // What the disk did not take reads as zeros later, so nothing is stored.
+        disk.syncs.store(0, Ordering::Release);
+        disk.fails.store(2, Ordering::Release);
+        let failed = registry.writer().prepare(Some(&snapshot), &cancel);
+        assert_eq!(failed.err().unwrap().raw_os_error(), Some(nix::libc::EIO));
+    }
 
     /// What a stream has read is only in the window that reads it, so only that
     /// window can remove its row, until it is gone.
@@ -889,7 +1042,13 @@ mod tests {
                 kind: NewTab::Stream(StreamSource::Stdin, "Stdin".into()),
             };
             let at = TabAuthority::from(&transact_tab(owner, add).unwrap());
-            move || Change::Tab(TabChange::Remove { at, content: None })
+            move || {
+                Change::Tab(TabChange::Remove {
+                    at,
+                    content: None,
+                    kept: Vec::new(),
+                })
+            }
         };
         let (first, second) = (stream(&mut owner), stream(&mut owner));
         let refused = transact(&mut peer, first()).unwrap_err();
@@ -925,6 +1084,7 @@ mod tests {
             Change::Tab(TabChange::Remove {
                 at: TabAuthority::from(&closed),
                 content: None,
+                kept: Vec::new(),
             }),
         )
         .unwrap();
@@ -1009,7 +1169,7 @@ mod tests {
             work.change(Change::Place(place)).unwrap();
         }
         work.grouped("b", "Docs");
-        let row = |registry: &Registry, id: Id| find_tab(&registry.path(), id).unwrap().unwrap();
+        let row = |registry: &Registry, id: Id| registry.saved().tab(id).unwrap().clone();
         // Runs a change on the row and returns it, still where it was.
         let kept = |registry: &mut Registry, id: Id, change: Change| {
             let before = row(registry, id);
@@ -1084,6 +1244,7 @@ mod tests {
         let grouped = work.row("b").id;
         let retarget = Change::RetargetPaths {
             spellings: vec![("/b".into(), "/c".into())],
+            server: None,
         };
         kept(&mut work.registry, grouped, retarget);
         assert_eq!(work.shown(), "*saved *page Docs:c a");
@@ -1106,5 +1267,64 @@ mod tests {
         let restored = transact_tab(&mut work.registry, restore).unwrap();
         assert_eq!(restored.order, highest + 1);
         assert_eq!(work.shown(), "Docs:b a scratch");
+    }
+
+    /// Stage 04, C1: files are added together, in their order and in one
+    /// change. One that cannot have a tab does not keep the others out.
+    #[test]
+    fn several_files_are_added_in_one_change() {
+        let mut work = Fixture::new("a");
+        let session = work.session;
+        let mut peer = Registry::open(work.options.clone()).unwrap();
+        let of_peer = scratch(&mut peer, session, "of the peer");
+        peer.reserve_save_as(
+            TabAuthority::from(&of_peer),
+            work_content(&of_peer),
+            Id::fresh().unwrap(),
+            "/reserved".into(),
+        )
+        .unwrap();
+        let before = work
+            .registry
+            .snapshot(Some(session), None)
+            .unwrap()
+            .unwrap();
+
+        let long = format!("/{}", "x".repeat(64 << 10));
+        let names = ["/b", "/a", "/c", "/reserved", "/b", &long, "/d"];
+        let files: Vec<_> = names
+            .iter()
+            .map(|name| (Id::fresh().unwrap(), PathBuf::from(name)))
+            .collect();
+        let batch = FileBatch {
+            session,
+            files: files.clone(),
+        };
+        let (opened, unconfirmed) = transact_files(&mut work.registry, batch).unwrap();
+        assert!(unconfirmed.is_none());
+        let id = |n: usize| files[n].0;
+        let added: Vec<_> = opened.tabs.iter().map(|tab| tab.id).collect();
+        assert_eq!(added, [id(0), id(2), id(6)]);
+        let refused: Vec<_> = opened.refused.iter().map(|(id, _)| *id).collect();
+        assert_eq!(refused, [id(1), id(3), id(4), id(5)]);
+        let reason = |n: usize| opened.refused[n].1.to_string();
+        assert_eq!(reason(0), "This path already has a Tab in the Session");
+        assert_eq!(reason(1), "Another window reserved this Save As path");
+        assert_eq!(reason(2), reason(0));
+
+        let after = work
+            .registry
+            .snapshot(Some(session), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.generation, before.generation + 1);
+        assert_eq!(work.shown(), "a scratch b c d");
+    }
+
+    fn work_content(tab: &Tab) -> Option<u64> {
+        match tab.kind {
+            TabKind::Scratch { content, .. } => Some(content),
+            _ => None,
+        }
     }
 }

@@ -115,6 +115,9 @@ impl FaultInjector for InterruptPublication {
             }
             self.renamed.store(true, Ordering::Release);
         }
+        if point == IoPoint::JournalSync && self.renamed.load(Ordering::Acquire) {
+            return Err(io::Error::other("the block is not confirmed"));
+        }
         if point == IoPoint::DirectorySync && self.renamed.swap(false, Ordering::AcqRel) {
             return Err(io::Error::other("stopped after catalog rename"));
         }
@@ -167,13 +170,14 @@ fn interrupted_upgrade_restores_exactly_once() {
     );
 }
 
-/// Imported pages preserve view metadata, ordinary capacity, and failed-object references.
+/// Imported pages preserve view metadata and failed-object references. All
+/// entries become ordinary tabs, however many there are.
 #[test]
-fn migration_keeps_overflow_and_missing_objects_in_the_owning_session() {
+fn migration_keeps_every_tab_and_missing_objects_in_the_owning_session() {
     let fixture = tempfile::tempdir().unwrap();
     let options = options(fixture.path());
     let mut old = Store::open(options.clone()).unwrap();
-    let count = crate::TAB_LIMIT + 5;
+    let count = 160;
     let document = Document::new(OpenOptions::default()).unwrap();
     let cancel = Cancellation::default();
     let mut ids = Vec::new();
@@ -222,7 +226,7 @@ fn migration_keeps_overflow_and_missing_objects_in_the_owning_session() {
         else {
             panic!("legacy tab was converted");
         };
-        assert_eq!(recovery, order == 0 || order > crate::TAB_LIMIT);
+        assert_eq!(recovery, order == 0);
         assert_eq!(diagnostic.is_empty(), order != 0);
     }
     assert!(rows.next().is_none());
@@ -245,10 +249,7 @@ fn catalog_round_trips_native_path_and_view_binding() {
         order: 0,
         membership: 2,
         placement: Placement::Ungrouped,
-        kind: TabKind::Named {
-            path: std::ffi::OsString::from_vec(b"/tmp/file-\xff".to_vec()).into(),
-            diagnostic: String::new(),
-        },
+        kind: TabKind::named(std::ffi::OsString::from_vec(b"/tmp/file-\xff".to_vec()).into()),
         view: Some(SavedView {
             binding: Binding::Named(NamedVersion {
                 device: 1,
@@ -278,10 +279,10 @@ fn catalog_round_trips_native_path_and_view_binding() {
     assert_eq!(Reader::open(&path).unwrap().nth(1).unwrap().unwrap(), named);
 }
 
-/// C5: the audit accepts a session with exactly the tab limit, however many
-/// more scratches Recovery retains, and never publishes one tab more.
+/// The audit accepts a session with any number of tabs, and of scratches that
+/// Recovery retains.
 #[test]
-fn audit_accepts_a_full_session_and_rejects_one_tab_more() {
+fn audit_accepts_a_session_with_thousands_of_tabs() {
     let fixture = tempfile::tempdir().unwrap();
     let options = options(fixture.path());
     upgrade(&options).unwrap();
@@ -298,10 +299,7 @@ fn audit_accepts_a_full_session_and_rejects_one_tab_more() {
                 membership: 1,
                 placement: Placement::Ungrouped,
                 kind: if order < ordinary {
-                    TabKind::Named {
-                        path: format!("/tmp/file-{order}").into(),
-                        diagnostic: String::new(),
-                    }
+                    TabKind::named(format!("/tmp/file-{order}").into())
                 } else {
                     TabKind::Scratch {
                         content: 1,
@@ -319,15 +317,10 @@ fn audit_accepts_a_full_session_and_rejects_one_tab_more() {
         let records = std::iter::once(Record::Session(default.clone())).chain(tabs);
         publish(&options, generation, records.map(Ok))
     };
-    publish_tabs(2, crate::TAB_LIMIT)
-        .unwrap()
-        .confirmed()
-        .unwrap();
-    assert_eq!(audit::validate(&path).unwrap(), 2);
-    let full = fs::read(&path).unwrap();
-    let error = publish_tabs(3, crate::TAB_LIMIT + 1).err().unwrap();
-    assert_eq!(error.to_string(), "Session has too many ordinary tabs");
-    assert_eq!(fs::read(&path).unwrap(), full);
+    for (generation, tabs) in [(2, 150), (3, 2_000)] {
+        publish_tabs(generation, tabs).unwrap().confirmed().unwrap();
+        assert_eq!(audit::validate(&path).unwrap(), generation);
+    }
 }
 
 #[test]
@@ -367,6 +360,7 @@ fn overlapping_allocations_use_distinct_ids_and_current_maximum() {
                             Change::Create {
                                 name: String::new(),
                                 folder: None,
+                                server: None,
                             },
                         )
                         .unwrap()
@@ -397,6 +391,7 @@ fn names_are_trimmed_reserved_and_unique_and_renames_keep_ordinals() {
     let make = |name: &str| Change::Create {
         name: name.into(),
         folder: None,
+        server: None,
     };
     registry
         .change(Id::fresh().unwrap(), make("  Straße  "))
@@ -447,7 +442,7 @@ fn uncertain_receipt_survives_a_peer_commit_and_completes_once() {
             if point == IoPoint::Publish {
                 self.0.store(true, Ordering::Release);
             }
-            if point == IoPoint::DirectorySync && self.0.load(Ordering::Acquire) {
+            if point.confirms_catalog() && self.0.load(Ordering::Acquire) {
                 return Err(io::Error::other("directory sync blocked"));
             }
             Ok(())
@@ -467,6 +462,7 @@ fn uncertain_receipt_survives_a_peer_commit_and_completes_once() {
     let make = || Change::Create {
         name: String::new(),
         folder: None,
+        server: None,
     };
     for _ in 0..2 {
         let result = owner.change(request, make()).unwrap();
@@ -626,6 +622,7 @@ fn ordinal_overflow_preserves_the_catalog() {
         membership: 2,
         focus: None,
         folder: None,
+        server: None,
     };
     publish(
         &options,
@@ -635,6 +632,7 @@ fn ordinal_overflow_preserves_the_catalog() {
     .unwrap()
     .confirmed()
     .unwrap();
+    registry.page(None).unwrap();
     let path = options.root.join("catalog");
     let before = fs::read(&path).unwrap();
     let result = registry.change(
@@ -642,6 +640,7 @@ fn ordinal_overflow_preserves_the_catalog() {
         Change::Create {
             name: String::new(),
             folder: None,
+            server: None,
         },
     );
     assert!(result.unwrap_err().to_string().contains("ordinal overflow"));
@@ -663,6 +662,7 @@ fn move_batch_rechecks_peer_and_checkpoint_before_publication() {
         Change::Create {
             name: String::new(),
             folder: None,
+            server: None,
         },
     )
     .unwrap();
@@ -813,6 +813,7 @@ fn create_folder(registry: &mut Registry, root: &Path) -> Session {
                 Change::Create {
                     name: String::new(),
                     folder: Some(root.into()),
+                    server: None,
                 },
             )
             .unwrap(),
@@ -855,6 +856,7 @@ fn folder_sessions_take_unique_folder_names_and_persist() {
                 Change::Create {
                     name: String::new(),
                     folder: Some("relative".into()),
+                    server: None,
                 },
             )
             .is_err()
@@ -970,6 +972,7 @@ fn in_place_save_claim_blocks_retarget_until_released() {
         Change::Create {
             name: String::new(),
             folder: None,
+            server: None,
         },
     )
     .unwrap();
@@ -1142,7 +1145,7 @@ fn future_or_torn_catalog_is_refused_and_retained() {
         error.to_string()
     };
     let mut future = bytes.clone();
-    future[..8].copy_from_slice(b"EDECAT03");
+    future[..8].copy_from_slice(b"EDECAT04");
     assert_eq!(
         refused(&future),
         "Unsupported recovery catalog; existing data retained"
@@ -1169,6 +1172,7 @@ fn every_kind(options: &Options) -> Vec<u8> {
         panic!("missing default session");
     };
     let folder = Session {
+        server: None,
         id: Id(0x51),
         ordinal: 1,
         created: 2,
@@ -1205,10 +1209,7 @@ fn every_kind(options: &Options) -> Vec<u8> {
         tab(
             0x61,
             0,
-            TabKind::Named {
-                path: "/tmp/file.txt".into(),
-                diagnostic: String::new(),
-            },
+            TabKind::named("/tmp/file.txt".into()),
             Some(SavedView {
                 binding: Binding::Named(NamedVersion {
                     device: 1,
@@ -1262,15 +1263,7 @@ fn every_kind(options: &Options) -> Vec<u8> {
             },
             None,
         ),
-        tab(
-            0x64,
-            3,
-            TabKind::Named {
-                path: "/tmp/pinned.txt".into(),
-                diagnostic: String::new(),
-            },
-            None,
-        ),
+        tab(0x64, 3, TabKind::named("/tmp/pinned.txt".into()), None),
         tab(
             0x65,
             4,
@@ -1304,8 +1297,9 @@ fn every_kind(options: &Options) -> Vec<u8> {
 }
 
 /// F10: every truncation and every single-byte change of a catalog with
-/// each record kind is either refused or read; nothing panics, and opening
-/// the profile never rewrites the catalog.
+/// each record kind is either refused or read; nothing panics. A catalog that
+/// is refused stays as it is. One that is read has the same rows after a start
+/// and a quit, except for the receipt of an Instance that no longer runs.
 #[test]
 fn catalog_corruption_sweep_never_panics_or_rewrites() {
     let fixture = tempfile::tempdir().unwrap();
@@ -1321,8 +1315,22 @@ fn catalog_corruption_sweep_never_panics_or_rewrites() {
             let _ = audit::validate(&path);
         });
         assert!(read.is_ok(), "reading panicked for {case}");
-        let _ = Registry::open(options.clone());
-        assert_eq!(fs::read(&path).unwrap(), contents, "{case} was rewritten");
+        let rows = || {
+            let rows = Reader::open(&path).unwrap();
+            let generation = rows.generation;
+            let rows = rows.map(Result::unwrap);
+            let rows = rows.filter(|row| !matches!(row, Record::Receipt(_)));
+            (generation, rows.collect::<Vec<_>>())
+        };
+        match Registry::open(options.clone()) {
+            Err(_) => assert!(fs::read(&path).unwrap() == contents, "{case} was rewritten"),
+            Ok(registry) => {
+                drop(registry);
+                let after = rows();
+                fs::write(&path, contents).unwrap();
+                assert_eq!(after, rows(), "{case} was changed");
+            }
+        }
     };
     for cut in 0..bytes.len() {
         let case = format!("a cut at {cut}");
@@ -1575,7 +1583,10 @@ fn profile_crash_checkpoint_child() {
         "write" => IoPoint::Write,
         "sync" => IoPoint::Sync,
         "publish" => IoPoint::Publish,
-        "directory" => IoPoint::DirectorySync,
+        "journal" => IoPoint::JournalSync,
+        // The catalog is put to rest, before and after it is replaced.
+        "stage" => IoPoint::Publish,
+        "quit" => IoPoint::DirectorySync,
         _ => panic!("invalid test-only crash point"),
     };
     let gate = Arc::new(ProfileCrashGate {
@@ -1607,7 +1618,11 @@ fn profile_crash_checkpoint_child() {
     registry
         .claim(at, Some(content), registry::Work::Dirty)
         .unwrap();
-    gate.armed.store(true, std::sync::atomic::Ordering::Release);
+    let arm = || gate.armed.store(true, std::sync::atomic::Ordering::Release);
+    let quit = std::env::var("EDE_PROFILE_CRASH_POINT").unwrap() == "stage";
+    if !quit {
+        arm();
+    }
     let object = scratch_object(&registry, "complete B");
     crate::recovery::profile::transact_tab(
         &mut registry,
@@ -1619,6 +1634,10 @@ fn profile_crash_checkpoint_child() {
         },
     )
     .unwrap();
+    if quit {
+        arm();
+    }
+    drop(registry);
     panic!("the parent must terminate the blocked checkpoint");
 }
 
@@ -1637,7 +1656,7 @@ impl Drop for KillOnDrop {
 /// object exists, and the next open removes every stage the crash left.
 #[test]
 fn profile_process_death_during_checkpoint_keeps_a_complete_catalog() {
-    for point in ["write", "sync", "publish", "directory"] {
+    for point in ["write", "sync", "publish", "journal", "stage", "quit"] {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path();
         // The killed child cannot remove its document working directories,
@@ -1685,7 +1704,7 @@ fn profile_process_death_during_checkpoint_keeps_a_complete_catalog() {
             .unwrap();
         let mut text = String::new();
         file.read_to_string(&mut text).unwrap();
-        let expected = if point == "directory" {
+        let expected = if matches!(point, "journal" | "stage" | "quit") {
             "complete B"
         } else {
             "complete A"
@@ -1715,4 +1734,320 @@ fn profile_process_death_during_checkpoint_keeps_a_complete_catalog() {
             "{point}"
         );
     }
+}
+
+/// Holds every thread that reaches one point until the test lets go of it.
+#[derive(Debug)]
+struct Held {
+    point: IoPoint,
+    reached: std::sync::mpsc::SyncSender<()>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Held {
+    /// The fault to give a registry, what tells that `point` was reached,
+    /// and what to drop to let the thread go on.
+    fn at(
+        point: IoPoint,
+    ) -> (
+        std::sync::Arc<Self>,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (reached, observed) = std::sync::mpsc::sync_channel(1);
+        let (hold, release) = std::sync::mpsc::channel();
+        let held = Self {
+            point,
+            reached,
+            release: std::sync::Mutex::new(release),
+        };
+        (std::sync::Arc::new(held), observed, hold)
+    }
+}
+
+impl crate::document::FaultInjector for Held {
+    fn check(&self, point: IoPoint) -> io::Result<()> {
+        if point == self.point {
+            let _ = self.reached.try_send(());
+            // An error means that the test let go. A test that failed before
+            // it could must not hang on a registry it drops.
+            let wait = crate::test_support::timeout() * 2;
+            let _ = self.release.lock().unwrap().recv_timeout(wait);
+        }
+        Ok(())
+    }
+}
+
+/// Refuses one operation.
+#[derive(Debug)]
+struct Refused(IoPoint);
+
+impl crate::document::FaultInjector for Refused {
+    fn check(&self, point: IoPoint) -> io::Result<()> {
+        if point == self.0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+}
+
+/// Run `work` on another thread and fail when it does not end in time, so
+/// that a lock held by mistake shows as a failure instead of a hang.
+fn in_time<T: Send + 'static>(what: &str, work: impl FnOnce() -> T + Send + 'static) -> T {
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(work());
+    });
+    result
+        .recv_timeout(crate::test_support::timeout())
+        .unwrap_or_else(|_| panic!("{what} had to wait"))
+}
+
+/// Wait until `folder` is gone.
+fn expect_removed(folder: &Path) {
+    let deadline = crate::test_support::deadline();
+    while folder.symlink_metadata().is_ok() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} stayed",
+            folder.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// The folder of an Instance that was killed with two documents open, one of
+/// them with a file that has another name than ede's.
+fn dead_instance(options: &Options) -> PathBuf {
+    let folder = options
+        .root
+        .join("instances")
+        .join(format!("{:032x}", Id::fresh().unwrap().0));
+    for document in ["ede-aaaaaa", "ede-bbbbbb/deeper"] {
+        let document = folder.join("work").join(document);
+        fs::create_dir_all(&document).unwrap();
+        fs::write(document.join("text"), "left behind").unwrap();
+    }
+    for name in ["lease", "state"] {
+        private_open(&folder.join(name), true).unwrap();
+    }
+    folder
+}
+
+/// An Instance gets a folder for its working files that only the user can
+/// enter. It takes the folder and everything in it along when it ends.
+#[test]
+fn an_instance_has_a_private_work_folder_until_it_ends() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    let registry = Registry::open(options.clone()).unwrap();
+    let work = registry.work();
+    let instances = options.root.join("instances");
+    assert_eq!(work.file_name().unwrap(), "work");
+    assert_eq!(work.parent().unwrap().parent().unwrap(), instances);
+    let mode = fs::metadata(&work).unwrap().permissions().mode();
+    assert_eq!(mode & 0o7777, 0o700);
+    fs::create_dir(work.join("ede-aaaaaa")).unwrap();
+    fs::write(work.join("ede-aaaaaa/text"), "open").unwrap();
+    drop(registry);
+    assert_eq!(fs::read_dir(&instances).unwrap().count(), 0);
+}
+
+/// A start removes the folders of dead Instances, also one whose removal was
+/// interrupted after its lease was gone. It leaves a running Instance's alone.
+#[test]
+fn a_start_removes_the_work_folders_of_dead_instances_only() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    let running = Registry::open(options.clone()).unwrap();
+    let text = running.work().join("text");
+    fs::write(&text, "in use").unwrap();
+    let dead = dead_instance(&options);
+    let interrupted = dead_instance(&options);
+    fs::remove_file(interrupted.join("state")).unwrap();
+    fs::remove_file(interrupted.join("lease")).unwrap();
+    let next = Registry::open(options.clone()).unwrap();
+    expect_removed(&dead);
+    expect_removed(&interrupted);
+    assert_eq!(fs::read(&text).unwrap(), b"in use");
+    drop(next);
+    assert_eq!(fs::read(&text).unwrap(), b"in use");
+    let mut left = fs::read_dir(options.root.join("instances")).unwrap();
+    assert_eq!(
+        left.next().unwrap().unwrap().path(),
+        running.work().parent().unwrap()
+    );
+    assert!(left.next().is_none());
+}
+
+/// A link in a dead Instance's folder is removed, and what it leads to stays.
+#[test]
+fn removing_a_work_folder_does_not_follow_links() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    drop(Registry::open(options.clone()).unwrap());
+    let outside = fixture.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("precious"), "keep").unwrap();
+    let inner = dead_instance(&options);
+    std::os::unix::fs::symlink(&outside, inner.join("work/ede-aaaaaa/link")).unwrap();
+    std::os::unix::fs::symlink(outside.join("precious"), inner.join("work/file")).unwrap();
+    let whole = dead_instance(&options);
+    fs::remove_dir_all(whole.join("work")).unwrap();
+    std::os::unix::fs::symlink(&outside, whole.join("work")).unwrap();
+    let next = Registry::open(options.clone()).unwrap();
+    expect_removed(&inner);
+    expect_removed(&whole);
+    std::os::unix::fs::symlink(&outside, next.work().join("link")).unwrap();
+    let own = next.work();
+    drop(next);
+    assert!(!own.exists());
+    assert_eq!(fs::read(outside.join("precious")).unwrap(), b"keep");
+}
+
+/// Removing what a dead Instance left can take long. Meanwhile the start that
+/// does it goes on, and other Instances can change the catalog.
+#[test]
+fn removing_a_dead_work_folder_holds_nobody_up() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    let mut running = Registry::open(options.clone()).unwrap();
+    let dead = dead_instance(&options);
+    let (held, reached, hold) = Held::at(IoPoint::WorkRemoval);
+    let faults = Options {
+        faults: Some(held),
+        ..options.clone()
+    };
+    let mut starting = in_time("a start", move || Registry::open(faults).unwrap());
+    reached
+        .recv_timeout(crate::test_support::timeout())
+        .expect("the dead Instance's folder is removed in the background");
+    assert!(dead.join("work").exists());
+    let created = |registry: &mut Registry, name: &str| {
+        crate::recovery::profile::create_session(registry, name.into(), None, None).unwrap()
+    };
+    in_time("the started Instance", move || {
+        created(&mut starting, "from the start");
+        // Its own exit removes its own folder, which the test holds as well.
+        std::mem::forget(starting);
+    });
+    in_time("another Instance", move || {
+        created(&mut running, "from another");
+    });
+    assert!(dead.join("work").exists());
+    drop(hold);
+    expect_removed(&dead);
+}
+
+/// An Instance with much to remove at its end does not hold others up.
+#[test]
+fn an_ending_instance_removes_its_work_without_the_registry() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    let mut running = Registry::open(options.clone()).unwrap();
+    let (held, reached, hold) = Held::at(IoPoint::WorkRemoval);
+    let ending = Registry::open(Options {
+        faults: Some(held),
+        ..options.clone()
+    })
+    .unwrap();
+    let folder = ending.work().parent().unwrap().to_owned();
+    fs::write(folder.join("work/text"), "large").unwrap();
+    let exit = std::thread::spawn(move || drop(ending));
+    reached
+        .recv_timeout(crate::test_support::timeout())
+        .expect("an ending Instance removes its folder");
+    // It still counts as running, so nobody else touches its folder.
+    let started = {
+        let options = options.clone();
+        in_time("a start", move || Registry::open(options).unwrap())
+    };
+    in_time("another Instance", move || {
+        crate::recovery::profile::create_session(&mut running, "from another".into(), None, None)
+            .unwrap();
+    });
+    assert_eq!(fs::read(folder.join("work/text")).unwrap(), b"large");
+    drop(hold);
+    exit.join().unwrap();
+    assert!(!folder.exists());
+    drop(started);
+}
+
+/// The ssh folder of an Instance goes with it, in the profile and outside it:
+/// when it ends, and at the next start when it was killed, whether or not it
+/// left working files as well.
+#[test]
+fn an_ssh_folder_goes_with_its_instance() {
+    use crate::{ssh::folder::Folder, working_folder::WorkingFolder};
+    let fixture = tempfile::Builder::new()
+        .prefix("e")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let outside = fixture.path().join("out");
+    fs::create_dir(&outside).unwrap();
+    // In this profile the ssh folder has a short path, in the next a long one.
+    for (profile, inside) in [("p", true), ("a-profile-with-a-long-path", false)] {
+        let options = options(&fixture.path().join(profile));
+        let used = |work: PathBuf| {
+            let folder = Folder::within(WorkingFolder::at(work), None, &outside);
+            fs::write(folder.ready().unwrap().join("socket"), "").unwrap();
+            assert_eq!(fs::read_dir(&outside).unwrap().count() == 0, inside);
+        };
+        let registry = Registry::open(options.clone()).unwrap();
+        used(registry.work());
+        drop(registry);
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+
+        let dead = dead_instance(&options);
+        used(dead.join("work"));
+        let _next = Registry::open(options.clone()).unwrap();
+        expect_removed(&dead);
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+
+        let dead = dead_instance(&options);
+        used(dead.join("work"));
+        fs::remove_dir_all(dead.join("work")).unwrap();
+        let _next = Registry::open(options).unwrap();
+        assert!(!dead.exists());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    }
+}
+
+/// ede 0.4 removes `state` and `lease` of a dead Instance and then the folder
+/// if it is empty, which it no longer is. The next start removes the rest.
+#[test]
+fn a_start_finishes_what_an_older_ede_left_of_a_dead_instance() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    drop(Registry::open(options.clone()).unwrap());
+    let dead = dead_instance(&options);
+    fs::remove_file(dead.join("state")).unwrap();
+    fs::remove_file(dead.join("lease")).unwrap();
+    assert!(fs::remove_dir(&dead).is_err());
+    let _next = Registry::open(options).unwrap();
+    expect_removed(&dead);
+}
+
+/// Without a folder for its working files ede does not start. The catalog
+/// stays as it was, and the next start removes the half-made Instance.
+#[test]
+fn a_start_without_a_work_folder_is_refused() {
+    let fixture = tempfile::tempdir().unwrap();
+    let options = options(fixture.path());
+    drop(Registry::open(options.clone()).unwrap());
+    let catalog = fs::read(options.root.join("catalog")).unwrap();
+    let refused = Registry::open(Options {
+        faults: Some(std::sync::Arc::new(Refused(IoPoint::WorkFolder))),
+        ..options.clone()
+    });
+    assert_eq!(
+        refused.err().expect("the start is refused").kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(fs::read(options.root.join("catalog")).unwrap(), catalog);
+    let instances = options.root.join("instances");
+    let half_made = fs::read_dir(&instances).unwrap().next().unwrap().unwrap();
+    let _next = Registry::open(options).unwrap();
+    expect_removed(&half_made.path());
 }

@@ -10,15 +10,17 @@ use crate::{
         OpenProgress, Request, Response, SaveOutcome, SaveTarget, Snapshot, StorageService,
         TextRange,
     },
-    recovery::catalog::registry::KeptElsewhere,
+    recovery::catalog::registry::{KeptElsewhere, OtherKept},
     spool::Spool,
+    ssh::{address::Server, connections::Hold, schedule::Cause},
     syntax,
     text::{
         self, Checkpoints, MAX_SELECTIONS, Position, Reveal, Selections, Text, View, ViewRequest,
     },
+    working_folder::WorkingFolder,
 };
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -28,20 +30,28 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+mod backup;
 mod carets;
 mod clipboard;
+mod kept;
 pub(crate) mod polling;
+mod recovered;
 mod recovery;
 mod refresh;
 pub(crate) mod remote_copy;
 use refresh::{Monitor, Watch};
+mod save_all;
+pub(crate) use save_all::{Buttons, NotSaved, SaveAllProgress, SaveAllReport, Unsaved};
 pub(crate) mod search;
+mod servers;
+pub(crate) use servers::{Unconnected, noted, refused_without_connection};
 mod session;
 pub(crate) mod shared;
 mod streams;
 pub(crate) use streams::{INCOMPLETE_DOWNLOAD, StreamStatus};
 #[path = "editor/syntax.rs"]
 mod syntax_state;
+pub(crate) use kept::{ShortWarning, warning_lines};
 pub(crate) use recovery::RecoveryPage;
 #[cfg(test)]
 pub(crate) use recovery::RecoveryRow;
@@ -49,8 +59,8 @@ use recovery::{RetainedScratch, Retention};
 #[cfg(test)]
 pub(crate) use session::DocumentCounts;
 pub(crate) use session::absolute;
-pub(crate) use session::{GroupSummary, LineEndingStatus, TabId, TabSummary};
-use session::{OpenJob, RunningSave, SaveIntent, Tab, TabState, WaitingGuard};
+pub(crate) use session::{GroupSummary, HiddenTab, LineEndingStatus, TabId, TabSummary};
+use session::{OpenJob, SaveIntent, Saving, TabState, Tabs, WaitingGuard};
 /// Tab-local input revokes prepared refreshes while queued intentions retain their charge.
 #[derive(Default)]
 struct InputEpoch {
@@ -58,6 +68,35 @@ struct InputEpoch {
     pending: AtomicUsize,
     read_only: AtomicBool,
 }
+impl InputEpoch {
+    /// Input for the tab enters the queue.
+    fn admit(&self) {
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        self.value.fetch_add(2, Ordering::AcqRel);
+    }
+}
+
+/// The tabs of the window, each with its epoch.
+type Targets = Vec<(TabId, Arc<InputEpoch>)>;
+
+/// The epochs of the tabs that an action is input for. It keeps them as long as
+/// it is queued, and there can be hundreds of actions and thousands of tabs, so
+/// one that is for every tab shares the list of the window.
+enum Epochs {
+    One(Option<Arc<InputEpoch>>),
+    All(Arc<Targets>),
+}
+
+impl Epochs {
+    fn iter(&self) -> impl Iterator<Item = &InputEpoch> {
+        let (one, all) = match self {
+            Self::One(epoch) => (epoch.as_deref(), &[][..]),
+            Self::All(targets) => (None, targets.as_slice()),
+        };
+        one.into_iter().chain(all.iter().map(|(_, epoch)| &**epoch))
+    }
+}
+
 /// Shared tab admission state is small and never holds a lock during filesystem I/O.
 #[derive(Default)]
 struct ViewControl {
@@ -65,13 +104,15 @@ struct ViewControl {
     active: Mutex<Cancellation>,
     layout: Arc<AtomicU64>,
     navigation: Arc<AtomicU64>,
-    targets: Mutex<Vec<(TabId, Arc<InputEpoch>)>>,
+    targets: Mutex<Arc<Targets>>,
     current: Mutex<Option<TabId>>,
     receiving: Mutex<Option<TabId>>,
     search: Mutex<Cancellation>,
     search_navigation: Arc<AtomicU64>,
     search_replacing: AtomicBool,
     streamed: AtomicBool,
+    /// The coordinator has backed up what is unsaved, and goes.
+    has_left: AtomicBool,
     export: Mutex<Option<Cancellation>>,
     clipboard: Mutex<Option<ClipboardTransfer>>,
     /// Serializes successful copies with admission to the terminal clipboard transport.
@@ -132,7 +173,8 @@ impl ViewControl {
         }
     }
 
-    fn admit(&self, action: &Action) -> Vec<Arc<InputEpoch>> {
+    /// The epochs of the Tabs that `action` is input for.
+    fn epochs(&self, action: &Action) -> Epochs {
         let current = *self
             .current
             .lock()
@@ -154,9 +196,13 @@ impl ViewControl {
             | Action::RetryRefresh(tab)
             | Action::RemoveTab(tab)
             | Action::CancelOpen(tab) => Some(*tab),
-            Action::Guard(after) | Action::SaveGuard(after, _) | Action::Discard(after, _) => {
-                after.target().or(current)
-            }
+            Action::Guard(after)
+            | Action::SaveGuard(after, _)
+            | Action::SaveAllGuard(after)
+            | Action::KeepEdits(after)
+            | Action::KeepAllEdits(after)
+            | Action::DiscardKept(after)
+            | Action::Discard(after, _) => after.target().or(current),
             Action::GuardInSection(tab, ..) => Some(*tab),
             Action::RecoveryPage { .. }
             | Action::DiscardRetained { .. }
@@ -166,6 +212,8 @@ impl ViewControl {
             | Action::SyntaxTheme(..)
             | Action::ReloadHighlighting
             | Action::FieldPaste(..)
+            | Action::SaveAll
+            | Action::StopSaveAll
             | Action::CancelGuard => None,
             _ => current,
         };
@@ -173,17 +221,13 @@ impl ViewControl {
             .targets
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let epochs: Vec<_> = targets
-            .iter()
-            .filter(|(tab, _)| all || Some(*tab) == target)
-            .map(|(_, epoch)| epoch.clone())
-            .collect();
-        for epoch in &epochs {
-            epoch.pending.fetch_add(1, Ordering::AcqRel);
-            epoch.value.fetch_add(2, Ordering::AcqRel);
+        if all {
+            return Epochs::All(targets.clone());
         }
-        epochs
+        let mut epochs = targets.iter().filter(|(tab, _)| Some(*tab) == target);
+        Epochs::One(epochs.next().map(|(_, epoch)| epoch.clone()))
     }
+
     fn set_receiving(&self, tab: Option<TabId>) {
         let mut receiving = self
             .receiving
@@ -236,6 +280,9 @@ pub(crate) struct NamedConflict {
     pub(crate) tab: TabId,
     document: DocumentId,
     revision: document::Revision,
+    /// The number of the warning about a file that changed while edits were
+    /// kept, if it is about one. **Overwrite** is for the file of that warning.
+    warning: u64,
 }
 
 #[cfg(test)]
@@ -246,6 +293,7 @@ impl NamedConflict {
             tab,
             document: DocumentId(0),
             revision: document::Revision(0),
+            warning: 0,
         }
     }
 }
@@ -276,7 +324,19 @@ pub(crate) enum Action {
     Paste(Arc<Spool>),
     FieldPaste(Arc<Spool>, u64),
     Open(PathBuf),
+    /// Open a file of a server, whose path leads to the second one there. It
+    /// comes into the session on screen when that is on the same server, and
+    /// otherwise into a new one.
+    OpenOnServer(Hold, PathBuf, PathBuf),
+    /// Open a folder of a server in a new session.
+    OpenFolderOnServer(Hold, PathBuf),
+    /// Connect this session to its server now, whatever ede tries by itself.
+    Reconnect(crate::recovery::Id),
+    /// End the connection to a server, until the user wants it again.
+    Disconnect(Server),
     Follow(PathBuf),
+    /// Follow a file of a server. It comes where one that is opened comes.
+    FollowOnServer(Hold, PathBuf),
     /// Open a read-only remote tab; the request carries the policy in force.
     OpenUrl(Box<crate::remote::Request>),
     ToggleFollow(TabId),
@@ -289,6 +349,12 @@ pub(crate) enum Action {
     /// Save or Save As on a remote tab: write its text to a new file, then
     /// turn the tab into that file.
     SaveRemoteCopy(TabId, PathBuf),
+    /// Write the text of a tab of a server's session to a new file on this
+    /// computer.
+    SaveCopy(TabId, PathBuf),
+    /// The same with the kept edits of the tab, whatever its text is now. The
+    /// question that has asked about them goes on with [`Event::KeptCopied`].
+    SaveKeptCopy(TabId, PathBuf),
     New,
     Switch(TabId),
     CycleTab(bool),
@@ -346,12 +412,27 @@ pub(crate) enum Action {
     },
     ForTab(TabId, Box<Action>),
     OpenSavedVersion(NamedConflict),
+    /// Put the text of the tab over the file that the user was warned about.
+    Overwrite(NamedConflict),
     SaveConflictCopy(NamedConflict, PathBuf),
     KeepSeparateScratch(NamedConflict),
     DiscardScratchEdits(NamedConflict),
     FocusConflictTab(TabId),
     Save(Option<PathBuf>),
+    /// Save every tab of the session on screen that has unsaved changes.
+    SaveAll,
+    /// Save no more of them.
+    StopSaveAll,
     SaveGuard(After, Option<PathBuf>),
+    /// Save the unsaved files of the session that the question is about, and go on.
+    SaveAllGuard(After),
+    /// Store the edits of the tab in the profile, as its server is not
+    /// connected, and go on.
+    KeepEdits(After),
+    /// The same for this file and for all further ones of its session.
+    KeepAllEdits(After),
+    /// Go on, although the tab has kept edits that go with it.
+    DiscardKept(After),
     Guard(After),
     /// Guard the close of a tab that a batch closes because of where it sits.
     /// The tab is skipped when another window has put it elsewhere. The last
@@ -430,6 +511,7 @@ impl Action {
             | Self::SelectSession(_)
             | Self::NewSession(_)
             | Self::OpenFolder(_)
+            | Self::OpenFolderOnServer(..)
             | Self::RenameSession(..)
             | Self::SaveFolderPanel(..)
             | Self::RecoveryPage { .. }
@@ -456,14 +538,18 @@ impl Action {
                             | Self::CollapseGroup { .. }
                             | Self::New
                             | Self::Open(_)
+                            | Self::OpenOnServer(..)
+                            | Self::OpenUrl(_)
                             | Self::OpenSavedVersion(_)
                             | Self::MoveTabs(_)
                             | Self::CloseSession(_)
                             | Self::SelectSession(_)
                             | Self::NewSession(_)
                             | Self::OpenFolder(_)
+                            | Self::OpenFolderOnServer(..)
                             | Self::FocusConflictTab(_)
                             | Self::Follow(_)
+                            | Self::FollowOnServer(..)
                             | Self::CancelActiveOpen(_)
                             | Self::CancelOpen(_)
                             | Self::OpenRetained { .. }
@@ -492,13 +578,17 @@ impl Action {
                 .sum(),
             Self::Open(path)
             | Self::OpenFolder(path)
+            | Self::OpenFolderOnServer(_, path)
+            | Self::FollowOnServer(_, path)
             | Self::Save(Some(path))
             | Self::SaveConflictCopy(_, path)
+            | Self::SaveCopy(_, path)
+            | Self::SaveKeptCopy(_, path)
             | Self::SaveGuard(_, Some(path)) => path.capacity(),
+            Self::OpenOnServer(_, path, leads_to) => path.capacity() + leads_to.capacity(),
             Self::ForTab(_, action) => action.bytes(),
             _ => 0,
         }) + 128
-            + crate::TAB_LIMIT * std::mem::size_of::<Arc<InputEpoch>>()
     }
 }
 /// Whether queued `next` can replace the adjacent, not yet run `current`.
@@ -601,6 +691,14 @@ pub(crate) enum Event {
     Exported(String),
     StreamGuard(u64, After, String),
     Guard(u64, After, bool),
+    /// The question that comes next could settle more files than one.
+    Unsaved(u64, After, Unsaved),
+    /// The tab has kept edits, which closing it discards.
+    KeptGuard(u64, After),
+    /// Why the edits of the tab could not be kept.
+    NotKept(u64, After, String),
+    /// What came of [`Action::SaveKeptCopy`].
+    KeptCopied(TabId, String),
     QuitTabs(u64, Vec<(TabId, Arc<str>)>),
     Proceed(u64, After),
     /// A close target left its original session before the decision completed.
@@ -609,6 +707,9 @@ pub(crate) enum Event {
     NeedGuardSaveAs(u64, After, TabId),
     GuardSaveStopped(u64),
     Saved(TabId, SaveResult, String),
+    /// A Save All is through. The number is that of the question that it was for,
+    /// which does not go on because something is left.
+    SavedAll(Option<u64>, Arc<SaveAllReport>),
     /// A submitted removal failed while closing this tab.
     RemoveFailed(TabId, String),
     /// This tab was to be closed, and another window keeps it.
@@ -617,6 +718,9 @@ pub(crate) enum Event {
         name: String,
         reason: String,
     },
+    /// This tab was to be closed, and has kept edits by now that the user was not
+    /// asked about.
+    AskAgain(TabId),
     /// An approved removal was not made. `true`: the tab is still open.
     RemoveSkipped(TabId, bool),
     /// What became of the window rather than of a tab, for the status row. The
@@ -641,6 +745,13 @@ pub(crate) enum Event {
     /// The answer to [`Action::FolderEntry`] with its request id: the new
     /// entry's absolute path, or why nothing changed.
     FolderEntry(u64, Result<PathBuf, String>),
+    /// The same for an entry of a server.
+    FolderEntryOnServer(shared::ServerAnswer),
+    /// The connection to the server ended before that was known, with the text
+    /// that says so. The answer comes once the server is back.
+    FolderEntryLost(u64, String),
+    /// What became of a change on a server that the user no longer waits for.
+    Outcome(String),
     /// [`Action::SaveFolderPanel`] for this session failed in storage
     /// after the window dispatched it: the window keeps the panel state
     /// unsaved, so Quit or the next change saves it again.
@@ -649,12 +760,15 @@ pub(crate) enum Event {
     FolderDelete(u64, shared::DeleteReply),
 }
 /// Save outcomes that require different handling while a discard is pending.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum SaveResult {
     Saved,
     Cancelled,
     Failed,
     Conflict(NamedConflict),
+    /// The tab has kept edits to a file that has changed since, and the user has
+    /// to say what becomes of that.
+    ChangedMeanwhile(NamedConflict, Arc<document::Warning>),
     Uncertain,
 }
 /// Most recent document state plus prepared immutable viewport.
@@ -677,6 +791,8 @@ pub(crate) struct Screen {
     pub tab: Option<TabId>,
     /// The session's tabs in display order.
     pub tabs: Arc<[TabSummary]>,
+    /// The window's tabs in other sessions.
+    pub hidden: Arc<[HiddenTab]>,
     /// Its groups in display order.
     pub groups: Arc<[GroupSummary]>,
     pub reserved_paths: Arc<[Arc<Path>]>,
@@ -694,6 +810,11 @@ pub(crate) struct Screen {
     /// The hinted occurrence the next Select Next Occurrence would take.
     pub hint_next: Option<std::ops::Range<u64>>,
     pub path: Option<PathBuf>,
+    /// What the session shows in place of a text while its server is not
+    /// connected. The document is `None` then, also when the tab has one.
+    pub(crate) unconnected: Option<Unconnected>,
+    /// How far a Save All is that takes longer than a moment.
+    pub(crate) save_all: Option<SaveAllProgress>,
     pub modified: bool,
     pub loading: bool,
     /// What the status row says for this tab.
@@ -774,6 +895,7 @@ impl Default for Screen {
             search: Arc::default(),
             tab: None,
             tabs: Arc::default(),
+            hidden: Arc::default(),
             groups: Arc::default(),
             reserved_paths: Arc::default(),
             document: None,
@@ -784,6 +906,8 @@ impl Default for Screen {
             hints: Arc::default(),
             hint_next: None,
             path: None,
+            unconnected: None,
+            save_all: None,
             modified: false,
             loading: true,
             message: "Preparing document".into(),
@@ -830,11 +954,11 @@ struct Envelope {
     navigation_epoch: u64,
     paste_slot: Arc<Mutex<Option<Cancellation>>>,
     used: Arc<QueueBudget>,
-    epochs: Vec<Arc<InputEpoch>>,
+    epochs: Epochs,
 }
 impl Drop for Envelope {
     fn drop(&mut self) {
-        for epoch in &self.epochs {
+        for epoch in self.epochs.iter() {
             epoch.pending.fetch_sub(1, Ordering::AcqRel);
         }
         self.used.bytes.fetch_sub(self.charge, Ordering::AcqRel);
@@ -888,12 +1012,17 @@ impl Editor {
         self.view_cancel.syntax.clone()
     }
     /// Start storage and coordinator workers with an optional initial path.
+    ///
+    /// The profile `recovery` names is opened on the editor's own thread.
+    /// `folder` is told where working files go once it is open, or that there
+    /// is no such place when it cannot be opened.
     pub fn new(
         launch_directory: PathBuf,
         startup: crate::stream::Startup,
         recovery: impl Into<crate::recovery::Startup>,
         syntax_program: Option<PathBuf>,
         syntax_config_directory: Option<PathBuf>,
+        folder: WorkingFolder,
     ) -> std::io::Result<Self> {
         Self::with_options(
             launch_directory,
@@ -902,17 +1031,22 @@ impl Editor {
             syntax_program,
             syntax_config_directory,
             OpenOptions::default(),
+            folder,
         )
     }
 
     /// Supply storage policy and fault boundaries while retaining the normal worker loop.
+    ///
+    /// The working directory in `options` is not used: it is always the one
+    /// of the profile (see [`Self::new`]).
     pub(crate) fn with_options(
         launch_directory: PathBuf,
         startup: crate::stream::Startup,
         recovery: impl Into<crate::recovery::Startup>,
         syntax_program: Option<PathBuf>,
         syntax_config_directory: Option<PathBuf>,
-        options: OpenOptions,
+        mut options: OpenOptions,
+        folder: WorkingFolder,
     ) -> std::io::Result<Self> {
         let (sender, receiver) = mpsc::sync_channel(256);
         let (event_sender, events) = mpsc::sync_channel(16);
@@ -932,6 +1066,28 @@ impl Editor {
         let worker = thread::Builder::new()
             .name("ede-editor".into())
             .spawn(move || {
+                // The profile comes first: it has the folder that everything
+                // else puts its working files in.
+                let (work, shared, legacy) = match recovery {
+                    crate::recovery::Startup::Legacy(store) => {
+                        (store.profile_root().to_owned(), None, Some(store))
+                    }
+                    crate::recovery::Startup::Profile(profile) => {
+                        let root = profile.root.clone();
+                        match shared::Shared::new(profile) {
+                            Ok(shared) => (shared.work().to_owned(), Some(shared), None),
+                            Err(error) => {
+                                folder.fail();
+                                let message = shared::unusable(&root, error);
+                                let _ = event_sender.send(Event::ProfileUnavailable(message));
+                                stopping.store(true, Ordering::Release);
+                                return;
+                            }
+                        }
+                    }
+                };
+                options.working_directory = Some(work.clone());
+                folder.set(work);
                 match StorageService::with_stop_flag(options, stopping.clone(), save_profile) {
                     Ok(service) => {
                         let mut coordinator = Coordinator::new(
@@ -943,28 +1099,18 @@ impl Editor {
                             active,
                             view_cancellation,
                         );
-                        match recovery {
-                            crate::recovery::Startup::Legacy(store) => {
-                                coordinator = coordinator.with_retention(store);
-                            }
-                            crate::recovery::Startup::Profile(options) => {
-                                let root = options.root.clone();
-                                match shared::Shared::new(options) {
-                                    Ok(shared) => coordinator.shared = Some(shared),
-                                    Err(error) => {
-                                        coordinator.event(Event::ProfileUnavailable(
-                                            shared::unusable(&root, error),
-                                        ));
-                                        coordinator.stop.store(true, Ordering::Release);
-                                        return;
-                                    }
-                                }
-                                if let Err(error) = coordinator.start_file_monitor() {
-                                    coordinator.event(Event::ProfileUnavailable(error.to_string()));
-                                    coordinator.stop.store(true, Ordering::Release);
-                                    return;
-                                }
-                            }
+                        if let Some(store) = legacy {
+                            coordinator = coordinator.with_retention(store);
+                        }
+                        coordinator.shared = shared;
+                        coordinator.servers = servers::Servers::new(startup.connections.clone());
+                        if coordinator.shared.is_some()
+                            && let Err(error) = coordinator.start_file_monitor()
+                        {
+                            coordinator.event(Event::ProfileUnavailable(error.to_string()));
+                            coordinator.stop.store(true, Ordering::Release);
+                            coordinator.close();
+                            return;
                         }
                         coordinator.syntax = syntax_state::State::new(syntax_config_directory);
                         coordinator.run(launch_directory, startup);
@@ -976,6 +1122,9 @@ impl Editor {
                                 message: error.to_string(),
                                 ..Screen::default()
                             });
+                        }
+                        if let Some(shared) = shared {
+                            shared.shutdown();
                         }
                     }
                 }
@@ -1007,6 +1156,7 @@ impl Editor {
 
     /// Admit an ordered operation or visibly reject it without changing the document.
     pub fn submit(&mut self, mut action: Action) -> bool {
+        let epochs = self.view_cancel.epochs(&action);
         let charge = action.bytes();
         if self
             .used
@@ -1119,7 +1269,9 @@ impl Editor {
         };
         let reject_read_only =
             matches!(inner, Action::Save(_) | Action::SaveGuard(..)) || search::mutates(inner);
-        let epochs = self.view_cancel.admit(&action);
+        for epoch in epochs.iter() {
+            epoch.admit();
+        }
         let reject_read_only = reject_read_only
             && epochs
                 .iter()
@@ -1232,13 +1384,44 @@ impl Editor {
         acknowledged < self.sequence
     }
     /// Stop new work and hand orderly joining to the caller after terminal restoration.
+    /// Unsaved edits are left as they are in their latest backup.
     pub fn shutdown(mut self) -> Option<JoinHandle<()>> {
         self.stop.store(true, Ordering::Release);
         self.cancel();
         self.sender.take();
         self.worker.take()
     }
+
+    /// Accept no more actions and listen to nothing. What was accepted is done, all
+    /// that is unsaved is backed up, and then the editor ends by itself.
+    pub(crate) fn leave(mut self) -> Leaving {
+        self.sender.take();
+        self.events = mpsc::sync_channel(1).1;
+        Leaving(self)
+    }
 }
+
+/// An editor that is about to end.
+pub(crate) struct Leaving(Editor);
+
+impl Leaving {
+    /// Wait for the last backup, and end the editor without it when that takes longer
+    /// than `limit`. The second value says whether it was done, or had not to be.
+    pub(crate) fn wait(self, limit: Duration) -> (Option<JoinHandle<()>>, bool) {
+        let Self(editor) = self;
+        let until = Instant::now() + limit;
+        let has_left = || {
+            editor.view_cancel.has_left.load(Ordering::Acquire)
+                || editor.worker.as_ref().is_none_or(JoinHandle::is_finished)
+        };
+        while !has_left() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(2));
+        }
+        let is_done = has_left();
+        (editor.shutdown(), is_done)
+    }
+}
+
 impl Drop for Editor {
     /// Panic/error paths request cancellation without waiting in raw terminal mode.
     fn drop(&mut self) {
@@ -1259,26 +1442,65 @@ struct Coordinator {
     view_cancel: Arc<ViewControl>,
     cancel: Cancellation,
     tab: TabState,
-    tabs: Vec<Tab>,
+    tabs: Tabs,
+    /// The tabs that are awake, the one used last at the end.
+    awake: Vec<TabId>,
+    /// Those of them that only a search has woken or loaded.
+    borrowed: session::Borrowed,
+    /// How many tabs stay awake while the window is idle.
+    awake_limit: usize,
+    /// How long showing a tab waits for its file (see `session::LOAD_WAIT`).
+    load_wait: Duration,
+    /// When to look again at tabs that could not be put to sleep.
+    rest_due: Option<Instant>,
+    /// When to try again to have the content of the tab on screen.
+    show_due: Option<Instant>,
     next_tab: u64,
     next_untitled: u64,
     launch_directory: PathBuf,
     opening: Option<OpenJob>,
-    saving: Option<RunningSave>,
+    saving: Saving,
     saves: VecDeque<SaveIntent>,
     /// The next save waits for the profile's file-save lock: when to try
     /// admitting it again (see [`Coordinator::poll_save_retry`]).
     save_retry: Option<Instant>,
     completed_open: Option<document::Completion>,
-    completed_save: Option<document::Completion>,
+    completed_saves: VecDeque<document::Completion>,
+    servers: servers::Servers,
     waiting_guard: Option<WaitingGuard>,
+    /// Every Save All under way, at most one for each session.
+    save_all: Vec<save_all::SaveAll>,
+    /// Tabs whose edits the user has given up or kept since Quit began.
+    quit_decided: HashSet<TabId>,
+    /// Those of them whose edits were given up.
+    quit_discarded: HashSet<TabId>,
+    /// What the questions of this quit have in common, and those of the close of a
+    /// session.
+    quit_buttons: Buttons,
+    close_buttons: Buttons,
+    /// The session of which all edits are to be kept in this quit.
+    keep_all: Option<Option<crate::recovery::Id>>,
+    /// Edits that are being stored in the profile so that ede can be quit.
+    keeping: Option<kept::Keeping>,
+    /// Tabs whose kept edits are over and still on their rows, and when to take
+    /// them off.
+    ending_kept: Vec<(TabId, Instant)>,
+    /// Tabs whose rows have other kept edits than their texts, to look at.
+    following: HashSet<TabId>,
+    /// Unsaved edits that came back, to be told once the tab on screen has its.
+    untold: Option<recovered::Untold>,
+    /// The unsaved edits that would survive a crash now.
+    backups: backup::Backups,
     acknowledged: u64,
     active_open_admission: Option<(TabId, u64)>,
     summaries: Arc<[TabSummary]>,
+    hidden: Arc<[HiddenTab]>,
     parked_action: bool,
     retention: Option<Retention>,
     shared: Option<shared::Shared>,
     monitor: Option<Monitor>,
+    /// The same for the file of a server that is on screen.
+    server_monitor: Option<Monitor>,
     /// Folder-panel deletions running on their own threads.
     deletions: Vec<shared::Deletion>,
     clipboard: Option<Arc<Spool>>,
@@ -1332,14 +1554,19 @@ enum Replacement<'a> {
 
 impl Coordinator {
     fn start_file_monitor(&mut self) -> Result<(), Error> {
-        let monitor = self
-            .service
-            .reserve_interaction(1 << 20)
-            .and_then(|permit| Ok(Monitor::new(permit)?))
-            .map_err(|error| {
-                std::io::Error::other(format!("Cannot start the file monitor: {error}"))
-            })?;
+        let start = |on_server| {
+            let permit = self.service.reserve_interaction(1 << 20)?;
+            Ok::<_, Error>(Monitor::new(permit, on_server)?)
+        };
+        let started = start(false).and_then(|monitor| {
+            let on_server = self.servers.are_there().then(|| start(true)).transpose()?;
+            Ok((monitor, on_server))
+        });
+        let (monitor, on_server) = started.map_err(|error| {
+            std::io::Error::other(format!("Cannot start the file monitor: {error}"))
+        })?;
         self.monitor = Some(monitor);
+        self.server_monitor = on_server;
         Ok(())
     }
 
@@ -1353,6 +1580,7 @@ impl Coordinator {
         activity: Arc<Mutex<Cancellation>>,
         view_cancel: Arc<ViewControl>,
     ) -> Self {
+        let awake_limit = service.awake_tabs();
         Self {
             syntax: syntax_state::State::default(),
             search: search::State::default(),
@@ -1365,24 +1593,44 @@ impl Coordinator {
             view_cancel,
             cancel: Cancellation::default(),
             tab: TabState::default(),
-            tabs: Vec::new(),
+            tabs: Tabs::default(),
+            awake: Vec::new(),
+            borrowed: session::Borrowed::default(),
+            awake_limit,
+            load_wait: session::LOAD_WAIT,
+            rest_due: None,
+            show_due: None,
             next_tab: 0,
             next_untitled: 0,
             launch_directory: PathBuf::new(),
             opening: None,
-            saving: None,
+            saving: Saving::default(),
             saves: VecDeque::new(),
             save_retry: None,
             completed_open: None,
-            completed_save: None,
+            completed_saves: VecDeque::new(),
+            servers: servers::Servers::default(),
             waiting_guard: None,
+            save_all: Vec::new(),
+            quit_decided: HashSet::new(),
+            quit_discarded: HashSet::new(),
+            quit_buttons: Buttons::default(),
+            close_buttons: Buttons::default(),
+            keep_all: None,
+            keeping: None,
+            ending_kept: Vec::new(),
+            following: HashSet::new(),
+            untold: None,
+            backups: backup::Backups::default(),
             acknowledged: 0,
             active_open_admission: None,
             summaries: Arc::default(),
+            hidden: Arc::default(),
             parked_action: false,
             retention: None,
             shared: None,
             monitor: None,
+            server_monitor: None,
             deletions: Vec::new(),
             clipboard: None,
             cut_clipboard: None,
@@ -1414,22 +1662,30 @@ impl Coordinator {
         }
     }
     /// Process lifecycle commands and asynchronous results in admission order.
-    fn run(mut self, launch_directory: PathBuf, startup: crate::stream::Startup) {
+    /// Show what ede was started with, in a session of the profile.
+    fn start_with(
+        &mut self,
+        launch_directory: PathBuf,
+        mut startup: crate::stream::Startup,
+    ) -> Result<(), Error> {
         self.launch_directory = launch_directory.clone();
-        if let Err(error) = self.attach_startup(
-            startup.source.is_some() || !startup.paths.is_empty() || !startup.urls.is_empty(),
-            startup.folder.clone(),
-        ) {
-            self.event(Event::ProfileUnavailable(error.to_string()));
-            self.stop.store(true, Ordering::Release);
-            return;
-        }
+        let elsewhere = self.attach_for(&mut startup)?;
         if let Some(source) = startup.source
             && let Err(error) = self.add_stream(source, false)
         {
             self.event(Event::OpenFailed(error.to_string()));
         }
         self.start(launch_directory, startup.paths);
+        self.tell_at_start(elsewhere);
+        Ok(())
+    }
+    fn run(mut self, launch_directory: PathBuf, startup: crate::stream::Startup) {
+        if let Err(error) = self.start_with(launch_directory, startup) {
+            self.event(Event::ProfileUnavailable(error.to_string()));
+            self.stop.store(true, Ordering::Release);
+            self.close();
+            return;
+        }
         self.syntax.reload();
         self.publish();
         let mut pending = None;
@@ -1437,10 +1693,14 @@ impl Coordinator {
             if !self.poll_background() {
                 break;
             }
+            // A search or Save All goes through the tabs in many short steps, and each poll
+            // takes at most one.
+            let is_busy = self.search.busy() || self.is_saving_all();
+            let wait = Duration::from_millis(if is_busy { 1 } else { 5 });
             match pending
                 .take()
                 .map(Ok)
-                .unwrap_or_else(|| self.inbox.recv_timeout(Duration::from_millis(5)))
+                .unwrap_or_else(|| self.inbox.recv_timeout(wait))
             {
                 Ok(mut envelope) => {
                     // Coalesce only adjacent disposable view requests. Text, mutations,
@@ -1478,6 +1738,27 @@ impl Coordinator {
                 Err(_) => break,
             }
         }
+        self.back_up_and_leave();
+        self.close();
+    }
+    /// ede ends. When the user has not decided about something, that is stored now, as
+    /// in the backups before.
+    fn back_up_and_leave(&mut self) {
+        if !self.stop.load(Ordering::Acquire) {
+            self.last_backup();
+        }
+        self.view_cancel.has_left.store(true, Ordering::Release);
+        self.stop.store(true, Ordering::Release);
+        for cancel in [&self.activity, &self.view_cancel.active] {
+            if let Ok(cancel) = cancel.lock() {
+                cancel.cancel();
+            }
+        }
+    }
+    /// End every worker, in an order that lets each hand its working files
+    /// to the next, and close the profile last. Closing it removes the
+    /// Instance's folder with all that is left in it.
+    fn close(mut self) {
         self.stop_streams();
         // Cancelled capture threads retire their working files to the
         // storage reclaimer as they end, so the storage shutdown below can
@@ -1486,10 +1767,12 @@ impl Coordinator {
         // the bound abandons.
         self.capture_threads
             .wait(std::time::Instant::now() + CAPTURE_EXIT_WAIT);
+        std::mem::take(&mut self.servers).shutdown();
         let shutdown = self.service.shutdown();
         self.syntax.shutdown(&self.view_cancel.syntax);
         self.search.shutdown();
-        if let Some(monitor) = self.monitor.take() {
+        let monitors = [self.monitor.take(), self.server_monitor.take()];
+        for monitor in monitors.into_iter().flatten() {
             monitor.shutdown();
         }
         if let Some(retention) = self.retention.take()
@@ -1535,8 +1818,22 @@ impl Coordinator {
         self.tab.screen.exporting = self.export.is_some();
         self.tab.screen.search = Arc::new(self.search.status.clone());
         self.summarize();
+        let mut screen = self.tab.screen.clone();
+        screen.unconnected = self.unconnected();
+        screen.save_all = self.save_all_progress();
+        if let Some(page) = &screen.unconnected {
+            // Nothing works on a text that nobody sees.
+            if screen.is_routine() {
+                screen.report_routine(format!("Not connected to {}", page.server));
+            }
+            screen.stream = None;
+            screen.document = None;
+            screen.view = None;
+            screen.preview = None;
+            screen.loading = false;
+        }
         if let Ok(mut slot) = self.output.lock() {
-            *slot = Some(self.tab.screen.clone());
+            *slot = Some(screen);
         }
     }
     /// Tell why an action failed, in the status row and in an alert.
@@ -1550,6 +1847,11 @@ impl Coordinator {
                 name: self.shared_name(tab),
                 reason: message,
             });
+        }
+        if let Subject::Closing(tab) = subject
+            && matches!(error, Error::Io(error) if OtherKept::row(error).is_some())
+        {
+            return self.event(Event::AskAgain(tab));
         }
         if subject == Subject::Tab {
             if self.tab.pending_edit.is_some() {
@@ -1604,7 +1906,7 @@ impl Coordinator {
     ) -> Result<Response, Error> {
         let opening = matches!(
             request,
-            Request::Open(_) | Request::Restore { .. } | Request::New
+            Request::Open(_) | Request::OpenFetched(_) | Request::Restore { .. } | Request::New
         );
         let cancellable = !matches!(request, Request::Info(_) | Request::Snapshot(_));
         self.counter += 1;
@@ -1665,11 +1967,38 @@ impl Coordinator {
     }
 
     /// Capture a bounded immutable lease for background navigation/layout/staging.
+    ///
+    /// Everything that reads the text of a tab gets it here or from
+    /// [`Self::background_snapshot`], which wake a tab that is asleep.
     fn snapshot_of(&mut self, document: DocumentId) -> Result<Snapshot, Error> {
+        self.need_document(document)?;
         match self.call(Request::Snapshot(document))? {
             Response::Snapshot(snapshot) => Ok(snapshot),
             _ => Err(Error::CorruptStorage),
         }
+    }
+
+    /// Where files that the editor creates for its own use go. The documents'
+    /// go in the same folder. There is no other place to fall back to.
+    fn working_folder(&self) -> std::io::Result<&Path> {
+        self.service
+            .working_directory()
+            .ok_or_else(|| std::io::Error::other("No folder for working files"))
+    }
+
+    /// Leave one caret at the character where it was, or at the end of a text
+    /// that has become shorter, when nothing says where it belongs.
+    fn keep_caret_in_text(&mut self) -> Result<(), Error> {
+        let len = self.tab.info.as_ref().ok_or(Error::Busy)?.len;
+        let caret = ByteOffset(self.tab.screen.position.caret.min(len));
+        let snapshot = self.snapshot()?;
+        let caret = snapshot.floor_scalar(caret)?.0;
+        let caret = Text::new(&snapshot, &self.cancel).ceil(caret)?;
+        self.tab.screen.position = Position {
+            caret,
+            anchor: caret,
+        };
+        Ok(())
     }
 
     fn snapshot(&mut self) -> Result<Snapshot, Error> {
@@ -1686,6 +2015,10 @@ impl Coordinator {
 
     /// Resolve a caret after a parked edit or when navigation superseded its layout.
     fn cursor_without_view(&mut self) -> Option<(u64, u64)> {
+        if self.tab.rest != session::Rest::Awake {
+            // It could not be woken, so nothing moved the caret either.
+            return self.tab.parked_cursor;
+        }
         if self.tab.pending_edit.is_some() || self.cancel.is_cancelled() {
             return None;
         }
@@ -1717,7 +2050,8 @@ impl Coordinator {
 
     fn prepare_layout(&mut self, reveal: Reveal, match_end: Option<u64>) -> Result<(), Error> {
         self.tab.screen.view = None;
-        if self.parked_action {
+        // A tab that could not be woken is drawn once it is (`poll_shown`).
+        if self.parked_action || self.tab.rest != session::Rest::Awake {
             return Ok(());
         }
         // Drop an unconsumed replacement before building another: the UI's current
@@ -1929,12 +2263,21 @@ impl Coordinator {
                 | self.poll_streams()?
                 | self.poll_remote()?
                 | self.poll_export()?
+                | self.poll_keeping()
+                | self.poll_following()
+                | self.poll_servers()?
                 | self.poll_opens()?
                 | self.poll_retention()?
                 | self.poll_refreshes()?
                 | self.poll_deletions()
                 | self.poll_search()?
-                | self.settle_shown()?;
+                | self.poll_save_all()?
+                | self.settle_shown()?
+                | self.poll_shown()
+                | self.poll_backups()?;
+            self.rest_unused();
+            #[cfg(test)]
+            self.check_awake();
             let mut syntax = std::mem::take(&mut self.syntax);
             let syntax_changed = syntax.poll(self);
             self.syntax = syntax;
@@ -2387,6 +2730,13 @@ impl Coordinator {
             self.folder_delete(request);
             return Ok(());
         }
+        if let Action::Reconnect(session) = action {
+            return self.reconnect(session);
+        }
+        if let Action::Disconnect(server) = &action {
+            self.servers.disconnect(server);
+            return Ok(());
+        }
         if let Some(export) = &mut self.export {
             match &action {
                 Action::Guard(after) | Action::Discard(after, _)
@@ -2406,7 +2756,32 @@ impl Coordinator {
         if self.tab.capability == crate::search::Capability::ReadOnly && search::mutates(&action) {
             return Err(Error::ReadOnly);
         }
+        if search::mutates(&action) {
+            // A tab that was moved there can have its text.
+            if self.waiting_server().is_some() {
+                return Ok(());
+            }
+            self.is_back(Cause::Typing);
+        }
         if self.search.defer_lifecycle(&action, self.active_sequence) {
+            return Ok(());
+        }
+        // An edit or a movement starts from the carets, which a sleeping tab
+        // has not got. When it cannot be woken, nothing below may have changed.
+        if matches!(
+            action,
+            Action::Insert(_)
+                | Action::Paste(_)
+                | Action::Clipboard { .. }
+                | Action::Command(_)
+                | Action::NativeCopy { .. }
+                | Action::NativePaste { .. }
+                | Action::GoTo(_)
+                | Action::Scroll(..)
+                | Action::ClearSelection
+                | Action::Hit { .. }
+        ) && !self.need_shown()?
+        {
             return Ok(());
         }
         if search::clears_anchor(&action) {
@@ -2436,7 +2811,13 @@ impl Coordinator {
                 | Action::GuardInSection(..)
                 | Action::Discard(..)
                 | Action::Save(_)
+                | Action::SaveAll
+                | Action::StopSaveAll
                 | Action::SaveGuard(..)
+                | Action::SaveAllGuard(_)
+                | Action::KeepEdits(_)
+                | Action::KeepAllEdits(_)
+                | Action::DiscardKept(_)
                 | Action::New
                 | Action::Open(_)
                 | Action::FieldPaste(..)
@@ -2527,9 +2908,13 @@ impl Coordinator {
             Action::SelectSession(id) => self.select_session(id)?,
             Action::NewSession(name) => self.create_session(name)?,
             Action::OpenFolder(path) => self.open_folder(&path)?,
+            Action::OpenFolderOnServer(hold, path) => self.open_folder_there(hold, path)?,
             Action::RenameSession(id, expected, name) => self.rename_session(id, expected, name)?,
             Action::SaveFolderPanel(id, panel) => self.save_folder_panel(id, panel)?,
-            Action::FolderEntry(_) | Action::FolderDelete(_) => {
+            Action::FolderEntry(_)
+            | Action::FolderDelete(_)
+            | Action::Reconnect(_)
+            | Action::Disconnect(_) => {
                 unreachable!("handled before tab dispatch")
             }
             Action::OpenRetained {
@@ -2581,13 +2966,12 @@ impl Coordinator {
                 return Err(Error::Cancelled);
             }
             Action::New => self.add_new()?,
-            Action::Open(path) => {
-                self.add_named(&path, true)?;
-                if self.tab.screen.loading
-                    && let Some(tab) = self.tab.screen.tab
-                {
-                    self.active_open_admission = Some((tab, self.active_sequence));
-                }
+            Action::Open(path) if self.session_server().is_some() => {
+                self.open_in_local_session(&path)?;
+            }
+            Action::Open(path) => self.open_and_show(&path)?,
+            Action::OpenOnServer(hold, path, leads_to) => {
+                self.open_there(hold, path, leads_to)?;
             }
             Action::OpenSavedVersion(conflict) => self.open_saved_version(conflict)?,
             Action::SaveConflictCopy(conflict, path) => self.save_conflict_copy(conflict, path)?,
@@ -2598,7 +2982,8 @@ impl Coordinator {
                 self.resolve_scratch_copy(conflict.tab, authority)?;
             }
             Action::FocusConflictTab(tab) => self.focus_conflict_tab(tab)?,
-            Action::Follow(path) => self.add_stream(crate::stream::Source::Follow(path), true)?,
+            Action::Follow(path) => self.follow(&path)?,
+            Action::FollowOnServer(hold, path) => self.follow_there(hold, &path)?,
             Action::OpenUrl(request) => {
                 self.add_stream(crate::stream::Source::Remote(request), true)?
             }
@@ -2607,6 +2992,7 @@ impl Coordinator {
             Action::RefreshRemote(tab) => self.refresh_remote(tab),
             Action::ExportRetained(tab, path) => self.export_retained(tab, path)?,
             Action::SaveRemoteCopy(tab, path) => self.save_remote_copy(tab, path)?,
+            Action::SaveCopy(tab, path) => self.save_copy(tab, path)?,
             Action::ToggleFollow(tab) => {
                 let active = self.tab.screen.tab == Some(tab);
                 if let Some(state) = self.state_mut(tab)
@@ -2645,7 +3031,7 @@ impl Coordinator {
                 self.remove_guarded_tab(tab)?;
             }
             Action::RemoveTab(id) => {
-                let open = self.tabs.iter().any(|tab| tab.id == id);
+                let open = self.tabs.with_id(id).is_some();
                 self.event(Event::RemoveSkipped(id, open));
             }
             Action::CancelOpen(tab) => self.cancel_open(tab)?,
@@ -2654,11 +3040,15 @@ impl Coordinator {
                 self.quit_ready = false;
                 self.stream_guard = None;
                 self.waiting_guard = None;
+                self.drop_save_all_guards(|_| true);
+                self.keep_all = None;
+                self.stop_keeping();
                 self.cancel_shared_quit();
                 self.capture_shared_close(None)?;
                 self.cancel_retained_close()?;
             }
             Action::FinishQuit => {
+                self.end_save_all();
                 if self.shared.is_some() {
                     self.begin_shared_quit(self.active_sequence);
                 } else if self.retention.is_some() {
@@ -2679,6 +3069,14 @@ impl Coordinator {
                 self.guard_in_section(tab, section, beside)?;
             }
             Action::SaveGuard(after, path) => self.save_for_guard(after, path)?,
+            Action::SaveAll => self.save_all(),
+            Action::StopSaveAll => self.stop_save_all(),
+            Action::SaveAllGuard(after) => self.save_all_for_guard(after)?,
+            Action::KeepEdits(after) => self.keep_edits(after, self.active_sequence)?,
+            Action::KeepAllEdits(after) => self.keep_all_edits(after)?,
+            Action::DiscardKept(after) => self.discard_kept(after),
+            Action::Overwrite(conflict) => self.overwrite(conflict)?,
+            Action::SaveKeptCopy(tab, path) => self.save_kept_copy(tab, path)?,
             Action::Discard(after, acknowledged) => self.discard(after, acknowledged),
             Action::ForTab(tab, action) => self.tab_action(tab, *action)?,
             Action::Insert(text) => self.replace_selections(Replacement::Text(text))?,
@@ -2937,6 +3335,7 @@ impl Coordinator {
                     } else {
                         Request::Redo { document, expected }
                     })?;
+                    let mut unrecorded = false;
                     if matches!(response, Response::Changed {revision, ..} if revision != expected)
                     {
                         self.tab.screen.view = None;
@@ -2949,12 +3348,16 @@ impl Coordinator {
                         } else {
                             views.redo()
                         };
-                        if let Some(selections) = selections {
-                            self.tab.set_selections(selections);
+                        match selections {
+                            Some(selections) => self.tab.set_selections(selections),
+                            None => unrecorded = true,
                         }
                         self.tab.whole_word = false;
                     }
                     self.refresh()?;
+                    if unrecorded {
+                        self.keep_caret_in_text()?;
+                    }
                     self.tab.preferred = None;
                     self.tab.preferred_all.clear();
                     self.layout(true)?;
@@ -3025,9 +3428,21 @@ mod tests {
         options: OpenOptions,
         profile: Option<&std::path::Path>,
     ) -> Coordinator {
+        let mut worker = empty_coordinator(options, profile);
+        worker.add_new().unwrap();
+        worker
+    }
+    /// One without a tab, as the program has it before it starts.
+    pub(super) fn empty_coordinator(
+        mut options: OpenOptions,
+        profile: Option<&std::path::Path>,
+    ) -> Coordinator {
         crate::provide_descriptor_headroom();
         let (_, inbox) = mpsc::sync_channel(256);
         let (events, _) = mpsc::sync_channel(16);
+        options
+            .working_directory
+            .get_or_insert_with(std::env::temp_dir);
         let service = StorageService::with_stop_flag(
             options,
             Arc::new(AtomicBool::new(false)),
@@ -3044,7 +3459,6 @@ mod tests {
             Arc::new(ViewControl::default()),
         );
         worker.begin();
-        worker.add_new().unwrap();
         worker
     }
     /// Read small test contents with the same bounded snapshot interface as production.
@@ -3069,7 +3483,7 @@ mod tests {
         let (events, inbox) = mpsc::sync_channel(16);
         worker.events = events;
         let paste = |worker: &mut Coordinator, bytes: &[u8], generation| {
-            let mut spool = crate::spool::Spool::new().unwrap();
+            let mut spool = crate::spool::Spool::temporary();
             spool.append(bytes).unwrap();
             worker
                 .action(Action::FieldPaste(Arc::new(spool), generation))
@@ -3241,7 +3655,7 @@ mod tests {
             epoch: 0,
             cut: false,
             sequence: 1,
-            spool: Arc::new(Spool::new().unwrap()),
+            spool: Arc::new(Spool::temporary()),
             settings: crate::settings::Values::default(),
             generation: 1,
             authority: authority.clone(),
@@ -3273,7 +3687,7 @@ mod tests {
     /// Pump an independent save to its acknowledged completion, with a finite deadline.
     pub(super) fn saved(worker: &mut Coordinator) {
         let deadline = crate::test_support::deadline();
-        while worker.saving.is_some() || worker.completed_save.is_some() {
+        while worker.saving.is_some() || !worker.completed_saves.is_empty() {
             worker.receive().unwrap();
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(1));
@@ -3584,7 +3998,7 @@ mod tests {
     #[test]
     fn large_paste_and_invalid_payload_are_atomic() {
         let mut worker = coordinator(OpenOptions::default());
-        let mut paste = Spool::new().unwrap();
+        let mut paste = Spool::temporary();
         let block = "界\r\n".repeat(16_385);
         for _ in 0..16 {
             paste.append(block.as_bytes()).unwrap();
@@ -3604,7 +4018,7 @@ mod tests {
         worker.action(Action::Command(Command::Paste)).unwrap();
         assert_eq!(worker.snapshot().unwrap().len(), length * 2);
         let position = worker.tab.screen.position;
-        let mut invalid = Spool::new().unwrap();
+        let mut invalid = Spool::temporary();
         invalid.append(b"valid\xffinvalid").unwrap();
         assert!(worker.action(Action::Paste(Arc::new(invalid))).is_err());
         assert_eq!(worker.tab.screen.position, position);
@@ -3682,6 +4096,66 @@ mod tests {
             Ok(Event::Proceed(77, After::Quit))
         ));
     }
+    /// Without room on the profile's disk, opening a file and editing fail
+    /// with the reason, and only those: open Tabs stay as they are and can be
+    /// read, and everything works again once there is room.
+    #[test]
+    fn a_full_disk_refuses_only_what_needs_a_working_file() {
+        /// While set, no disk space is left for working files.
+        #[derive(Debug, Default)]
+        struct Full(AtomicBool);
+        impl document::FaultInjector for Full {
+            fn check(&self, point: document::IoPoint) -> std::io::Result<()> {
+                if point == document::IoPoint::Reserve && self.0.load(Ordering::Acquire) {
+                    return Err(std::io::ErrorKind::StorageFull.into());
+                }
+                Ok(())
+            }
+        }
+        const REASON: &str = "insufficient working disk space";
+        let directory = tempfile::tempdir().unwrap();
+        let path = |name: &str| directory.path().join(name);
+        std::fs::write(path("one.txt"), "first").unwrap();
+        std::fs::write(path("two.txt"), "second").unwrap();
+        let full = Arc::new(Full::default());
+        let mut worker = coordinator(OpenOptions {
+            faults: Some(full.clone()),
+            ..OpenOptions::default()
+        });
+        worker.open_and_switch(&path("one.txt")).unwrap();
+        let one = worker.tab.screen.tab.unwrap();
+
+        full.0.store(true, Ordering::Release);
+        let (events, seen) = mpsc::sync_channel(16);
+        worker.events = events;
+        assert!(worker.open_and_switch(&path("two.txt")).is_err());
+        let failed: Vec<_> = seen
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::OpenFailed(message) => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            matches!(failed.as_slice(), [message] if message.contains("two.txt") && message.contains(REASON)),
+            "{failed:?}"
+        );
+        worker.switch_tab(one).unwrap();
+        assert_eq!(contents(&mut worker), "first");
+        let refused = worker.action(Action::Insert("!".into())).unwrap_err();
+        assert!(refused.to_string().contains(REASON), "{refused}");
+        assert_eq!(contents(&mut worker), "first");
+
+        full.0.store(false, Ordering::Release);
+        worker.action(Action::Insert("!".into())).unwrap();
+        assert_eq!(contents(&mut worker), "!first");
+        worker.action(Action::Save(None)).unwrap();
+        saved(&mut worker);
+        assert_eq!(std::fs::read(path("one.txt")).unwrap(), b"!first");
+        worker.open_and_switch(&path("two.txt")).unwrap();
+        assert_eq!(contents(&mut worker), "second");
+    }
+
     /// Block publication or directory sync until the test has issued cancellation.
     #[derive(Debug)]
     pub(super) struct SaveGate {
@@ -4115,10 +4589,8 @@ mod tests {
             Editor::with_options(
                 directory.path().to_path_buf(),
                 crate::stream::Startup {
-                    folder: None,
-                    urls: Vec::new(),
                     paths: vec![path.clone()],
-                    source: None,
+                    ..Default::default()
                 },
                 crate::recovery::Store::open(crate::recovery::Options {
                     root: profile.clone(),
@@ -4131,6 +4603,7 @@ mod tests {
                     faults,
                     ..Default::default()
                 },
+                WorkingFolder::default(),
             )
             .unwrap()
         };
@@ -5221,6 +5694,25 @@ mod ordering_tests {
             inbox,
         )
     }
+    /// The queue holds as many tab switches with thousands of tabs as with one,
+    /// and each is input for every tab.
+    #[test]
+    fn the_queue_has_room_for_as_many_switches_with_thousands_of_tabs() {
+        let (mut editor, inbox) = bridge();
+        let targets = (0..10_000).map(|n| (TabId(n), Arc::default()));
+        *editor.view_cancel.targets.lock().unwrap() = Arc::new(targets.collect());
+        for _ in 0..256 {
+            assert!(editor.submit(Action::CycleTab(false)));
+        }
+        let pending = |n: usize| {
+            let targets = editor.view_cancel.targets.lock().unwrap();
+            targets[n].1.pending.load(Ordering::Acquire)
+        };
+        assert_eq!((pending(0), pending(9_999)), (256, 256));
+        while inbox.try_recv().is_ok() {}
+        assert_eq!((pending(0), pending(9_999)), (0, 0));
+    }
+
     /// All admitted interactions remain owned on overload; cancellation reaches a queued paste.
     #[test]
     fn queue_overload_and_queued_paste_cancellation() {
@@ -5241,7 +5733,7 @@ mod ordering_tests {
         assert_eq!(editor.used.bytes.load(Ordering::Acquire), 1 << 20);
         assert!(!editor.submit(Action::ClearSelection));
         drop(inbox.recv().unwrap());
-        let mut spool = Spool::new().unwrap();
+        let mut spool = Spool::temporary();
         spool.append(b"cancel this").unwrap();
         assert!(editor.submit(Action::Paste(Arc::new(spool))));
         editor.cancel();
@@ -5686,6 +6178,7 @@ mod ordering_tests {
         let fault = Arc::new(Fault::default());
         let options = OpenOptions {
             faults: Some(fault.clone()),
+            working_directory: Some(std::env::temp_dir()),
             ..OpenOptions::default()
         };
         let (_, receiver) = mpsc::sync_channel(256);
@@ -6403,11 +6896,12 @@ mod search_tests {
         }
     }
 
-    /// Maximum session membership retains bounded reports and survives repeated cancellation.
+    /// A search over many tabs has bounded reports and survives repeated cancellation.
     #[test]
-    fn a_full_session_and_repeated_cancellation_stay_within_shared_budget() {
+    fn many_tabs_and_repeated_cancellation_stay_within_shared_budget() {
+        const TABS: usize = 150;
         let mut worker = super::tests::coordinator(OpenOptions::default());
-        for index in 0..crate::TAB_LIMIT {
+        for index in 0..TABS {
             if index != 0 {
                 worker.add_new().unwrap();
             }
@@ -6418,10 +6912,10 @@ mod search_tests {
         request.browse = true;
         worker.action(Action::Search(request.clone())).unwrap();
         settle(&mut worker);
-        assert_eq!(worker.search.status.processed, crate::TAB_LIMIT as u64);
-        assert_eq!(worker.search.status.changed, crate::TAB_LIMIT);
-        assert_eq!(worker.search.status.outcomes.len(), crate::TAB_LIMIT);
-        assert_eq!(worker.search.status.rows.count, crate::TAB_LIMIT as u64);
+        assert_eq!(worker.search.status.processed, TABS as u64);
+        assert_eq!(worker.search.status.changed, TABS);
+        assert_eq!(worker.search.status.outcomes.len(), TABS);
+        assert_eq!(worker.search.status.rows.count, TABS as u64);
         assert!(!worker.search.status.rows.feedback_incomplete);
         worker.summarize();
         let active = worker.tab.screen.tab.unwrap();
@@ -6439,12 +6933,12 @@ mod search_tests {
             worker.action(Action::CancelSearch).unwrap();
             settle(&mut worker);
             assert!(!worker.search.status.busy);
-            assert!(worker.search.status.outcomes.len() <= crate::TAB_LIMIT);
+            assert!(worker.search.status.outcomes.len() <= TABS);
         }
         worker.action(Action::Search(request)).unwrap();
         settle(&mut worker);
-        assert_eq!(worker.search.status.total(), crate::TAB_LIMIT as u64);
-        assert_eq!(worker.search.status.rows.live, crate::TAB_LIMIT as u64);
+        assert_eq!(worker.search.status.total(), TABS as u64);
+        assert_eq!(worker.search.status.rows.live, TABS as u64);
         let document = worker.document().unwrap();
         let Response::Stats { usage, .. } = worker.call(Request::Stats(document)).unwrap() else {
             panic!("expected storage usage");

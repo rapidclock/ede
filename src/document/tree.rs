@@ -6,6 +6,7 @@
 use super::{
     Cancellation, Error, IoPoint,
     cache::{Cache, Key},
+    platform::{self, Unsynced},
     source::Source,
 };
 use std::{
@@ -71,10 +72,70 @@ pub(super) struct Tree {
     capacity: usize,
     generation: u64,
     cache: Arc<Mutex<Cache>>,
+    /// A worker's own copy, or a reader beside the owner. It leaves the shared
+    /// cache alone, and waits for the disk while it writes.
     pub(super) uncached: bool,
+    /// What was written while it was [`Self::uncached`].
+    unsynced: Unsynced,
     pub(super) stream_reader: bool,
 }
+/// A [`Tree`] whose file is closed.
+#[derive(Clone, Copy)]
+pub(super) struct ClosedTree {
+    pub(super) pages: u64,
+    generation: u64,
+    uncached: bool,
+    stream_reader: bool,
+}
+impl ClosedTree {
+    /// The shortest that the file can be.
+    pub(super) fn length(&self, page_size: usize) -> u64 {
+        self.pages * page_size as u64
+    }
+    /// The tree again, with its file opened by name.
+    pub(super) fn open(&self, file: File, page_size: usize, cache: Arc<Mutex<Cache>>) -> Tree {
+        Tree {
+            pages: self.pages,
+            uncached: self.uncached,
+            stream_reader: self.stream_reader,
+            ..Tree::new(file, page_size, self.generation, cache)
+        }
+    }
+}
 impl Tree {
+    /// What is needed besides the file to have this tree again.
+    pub(super) fn closed(&self) -> ClosedTree {
+        ClosedTree {
+            pages: self.pages,
+            generation: self.generation,
+            uncached: self.uncached,
+            stream_reader: self.stream_reader,
+        }
+    }
+    /// What a worker has written that the disk may not have yet.
+    pub(super) fn unsynced(&self) -> u64 {
+        self.unsynced.bytes()
+    }
+    /// Wait for the disk.
+    pub(super) fn sync(&mut self, source: &Source) -> Result<(), Error> {
+        let synced = source.check(IoPoint::Sync);
+        let synced = synced.and_then(|()| Ok(self.file.sync_data()?));
+        source.doubt.note(synced)?;
+        self.unsynced = Unsynced::default();
+        Ok(())
+    }
+    /// The file with the pages.
+    pub(super) fn file(&self) -> &File {
+        &self.file
+    }
+    /// Forget the pages of this tree that are in the shared cache.
+    pub(super) fn discard_cached(&self) -> Result<(), Error> {
+        self.cache
+            .lock()
+            .map_err(|_| Error::CorruptStorage)?
+            .discard_generation(self.generation);
+        Ok(())
+    }
     /// Create an empty arena; each page contains a header and 24-byte entries.
     pub fn new(file: File, page_size: usize, generation: u64, cache: Arc<Mutex<Cache>>) -> Self {
         let capacity = ((page_size - 32) / 24) & !1;
@@ -86,6 +147,7 @@ impl Tree {
             generation,
             cache,
             uncached: false,
+            unsynced: Unsynced::default(),
             stream_reader: false,
         }
     }
@@ -99,6 +161,7 @@ impl Tree {
             generation: self.generation,
             cache: self.cache.clone(),
             uncached: self.uncached,
+            unsynced: Unsynced::default(),
             stream_reader: self.stream_reader,
         })
     }
@@ -121,7 +184,7 @@ impl Tree {
             .acquire(source.limits.text_page_bytes)?;
         source.reserve(self.disk_bytes())?;
         let mut bytes = vec![0; source.limits.text_page_bytes];
-        super::platform::copy_prefix(
+        let unsynced = platform::copy_prefix(
             &self.file,
             &file,
             self.disk_bytes(),
@@ -137,6 +200,7 @@ impl Tree {
         );
         tree.pages = self.pages;
         tree.uncached = true;
+        tree.unsynced = unsynced;
         Ok(tree)
     }
     /// Allocated disk bytes, including not-yet-reclaimed old versions.
@@ -239,6 +303,14 @@ impl Tree {
             .pages
             .checked_add(1)
             .ok_or(Error::ResourceLimit("tree page IDs"))?;
+        // Someone who types with many carets writes as much for each letter, and
+        // must not wait for it.
+        if self.uncached {
+            let bytes = self.page_size as u64;
+            let faults = source.faults.as_deref();
+            let synced = self.unsynced.wrote(bytes, &self.file, faults);
+            source.doubt.note(synced)?;
+        }
         Ok(Root {
             entry,
             height: node.height,

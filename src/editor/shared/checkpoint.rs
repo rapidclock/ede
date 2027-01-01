@@ -25,12 +25,7 @@ pub(super) struct PendingAcknowledgement {
 impl Coordinator {
     /// The first mutation must agree with current catalog authority, even before a poll.
     pub(in crate::editor) fn admit_shared_edit(&mut self, id: TabId) -> Result<(), Error> {
-        let Some(attached) = self
-            .tabs
-            .iter()
-            .find(|tab| tab.id == id)
-            .and_then(|tab| tab.shared.as_ref())
-        else {
+        let Some(attached) = self.tabs.with_id(id).and_then(|tab| tab.shared.as_ref()) else {
             return Ok(());
         };
         if attached.claim {
@@ -63,8 +58,7 @@ impl Coordinator {
         }
         if let Some(tab) = self
             .tabs
-            .iter_mut()
-            .find(|tab| tab.id == id)
+            .with_id_mut(id)
             .and_then(|tab| tab.shared.as_mut())
         {
             tab.claim = true;
@@ -72,19 +66,18 @@ impl Coordinator {
         Ok(())
     }
 
-    fn release_clean_claims(&mut self) -> Result<(), Error> {
-        if self.shared.is_none() {
-            return Ok(());
-        }
-        let released: Vec<_> = self
-            .tabs
+    /// Give back the claims of those `tabs` that hold no text of their own any
+    /// more.
+    fn release_clean_claims(&mut self, tabs: &[TabId]) -> Result<(), Error> {
+        let released: Vec<_> = tabs
             .iter()
+            .filter_map(|id| self.tabs.with_id(*id))
             .filter_map(|tab| {
                 let attached = tab
                     .shared
                     .as_ref()
                     .filter(|attached| attached.claim && !attached.conflicted)?;
-                let state = self.state(tab.id)?;
+                let state = self.state_of(tab)?;
                 if state.pending_edit.is_some()
                     || state.uncertain.is_some()
                     || self.saving_for(tab.id)
@@ -115,17 +108,33 @@ impl Coordinator {
     /// Whether the catalog has the text that this scratch has now. The claim can
     /// stay on for all that: a Save As that nobody has confirmed holds it, and so
     /// does an edit that waits for its caret.
-    fn is_stored(&self, id: TabId) -> bool {
+    pub(in crate::editor) fn is_stored(&self, id: TabId) -> bool {
         let stored = self
             .tabs
-            .iter()
-            .find(|tab| tab.id == id)
+            .with_id(id)
             .and_then(|tab| tab.shared.as_ref()?.acknowledged);
         self.state(id)
             .is_some_and(|state| state.pending_edit.as_ref().is_none_or(|edit| edit.known))
             && stored
                 .zip(self.shared_mark(id))
                 .is_some_and(|(stored, now)| stored.same_content(now))
+    }
+
+    /// Whether tab `id` is a scratch whose text the catalog does not have yet,
+    /// or is just getting.
+    pub(in crate::editor) fn awaits_checkpoint(&self, id: TabId) -> bool {
+        let Some(shared) = &self.shared else {
+            return self
+                .state(id)
+                .is_some_and(|state| self.retention.is_some() && state.scratch.is_some());
+        };
+        self.shared_scratch(id)
+            && (!self.is_stored(id)
+                || shared
+                    .checkpoint
+                    .as_ref()
+                    .is_some_and(|work| work.tab == id)
+                || shared.checkpoint_ack.is_some_and(|work| work.tab == id))
     }
 
     pub(super) fn release_shared_dirty(
@@ -140,8 +149,7 @@ impl Coordinator {
         let mut scratch = false;
         if let Some(tab) = self
             .tabs
-            .iter_mut()
-            .find(|tab| tab.id == id)
+            .with_id_mut(id)
             .and_then(|tab| tab.shared.as_mut())
         {
             tab.claim = false;
@@ -155,8 +163,7 @@ impl Coordinator {
 
     pub(in crate::editor) fn shared_scratch(&self, id: TabId) -> bool {
         self.tabs
-            .iter()
-            .find(|tab| tab.id == id)
+            .with_id(id)
             .and_then(|tab| tab.shared.as_ref())
             .is_some_and(AttachedTab::is_scratch)
     }
@@ -173,6 +180,7 @@ impl Coordinator {
         if let Some(shared) = &mut self.shared {
             shared.quitting = None;
         }
+        self.go_on_after_quit();
     }
 
     pub(in crate::editor) fn set_shared_interval(&mut self, interval: Duration) {
@@ -181,6 +189,35 @@ impl Coordinator {
         {
             shared.checkpoint_due = shared.checkpoint_due - shared.checkpoint_interval + interval;
             shared.checkpoint_interval = interval;
+            self.backups.hurry();
+        }
+    }
+
+    /// Store the scratches that have changed now and not when their time comes:
+    /// a search waits for them to sleep. After a failure the time stays.
+    pub(in crate::editor) fn hasten_checkpoints(&mut self) {
+        if let Some(shared) = &mut self.shared
+            && shared.checkpoint_ack.is_none()
+            && !shared.checkpoint_waits
+        {
+            shared.checkpoint_due = Instant::now();
+        }
+    }
+
+    /// Store all scratches that have changed, and wait for that. ede ends then.
+    pub(in crate::editor) fn last_checkpoints(&mut self) {
+        self.hasten_checkpoints();
+        while !self.stop.load(Ordering::Acquire) {
+            let Ok(has_changed) = self.poll_checkpoints() else {
+                return;
+            };
+            let is_done = self.shared.as_ref().is_none_or(|shared| {
+                shared.checkpoint.is_none() && Instant::now() < shared.checkpoint_due
+            });
+            if is_done && !has_changed {
+                return;
+            }
+            thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -204,15 +241,20 @@ impl Coordinator {
                 return Ok(false);
             }
             let request = acknowledgement.request;
-            match shared.profile.call(move |registry| {
-                registry.resolve(request)?;
-                registry.published_tab(request)
-            }) {
-                Ok(row) => {
-                    shared.checkpoint_ack = None;
-                    self.apply_checkpoint(acknowledgement, row)?;
-                }
-                Err(error) => self.checkpoint_failed(acknowledgement, error, true),
+            let result = shared.profile.call(move |registry| {
+                let row = registry
+                    .resolve(request)
+                    .and_then(|_| registry.published_tab(request));
+                Ok((row, registry.pending() == Some(request)))
+            });
+            let (row, uncertain) = result.unwrap_or_else(|error| (Err(error), true));
+            if !uncertain {
+                shared.checkpoint_ack = None;
+            }
+            match row {
+                Ok(row) => self.apply_checkpoint(acknowledgement, row)?,
+                // When the disk did not keep it, the text is still to be stored.
+                Err(error) => self.checkpoint_failed(acknowledgement, error, uncertain),
             }
             return Ok(true);
         }
@@ -225,19 +267,23 @@ impl Coordinator {
             self.finish_checkpoint(checkpoint)?;
             return Ok(true);
         }
-        self.release_clean_claims()?;
+        let in_use = self.tabs_in_use();
+        self.release_clean_claims(&in_use)?;
         let shared = self.shared.as_ref().expect("shared profile");
         if shared.checkpoint.is_none()
-            && let Some(id) = self.tabs.iter().find_map(|tab| {
-                let state = self.state(tab.id)?;
-                let live = state.live.as_ref()?;
-                (live.adoption.is_some()
+            && let Some(id) = in_use.into_iter().find(|id| {
+                let state = self.state(*id);
+                let Some((state, live)) =
+                    state.and_then(|state| Some((state, state.live.as_ref()?)))
+                else {
+                    return false;
+                };
+                live.adoption.is_some()
                     && state
                         .screen
                         .stream
                         .as_ref()
-                        .is_some_and(|stream| !stream.retry))
-                .then_some(tab.id)
+                        .is_some_and(|stream| !stream.retry)
             })
         {
             self.finish_stream(id)?;
@@ -247,22 +293,31 @@ impl Coordinator {
             return Ok(false);
         }
         let quitting = shared.quitting;
-        if let Some(id) = self
-            .tabs
-            .iter()
-            .find(|tab| {
-                tab.shared
-                    .as_ref()
-                    .is_some_and(|attached| attached.conflicted)
-            })
-            .map(|tab| tab.id)
-            && quitting.is_some()
+        if let Some(shared) = &mut self.shared {
+            shared.checkpoint_waits = false;
+        }
+        // From here on every tab is looked at, which is not done on every turn.
+        // One that is no longer in use can have a claim: its text was lost.
+        let all: Vec<_> = self.tabs.iter().map(|tab| tab.id).collect();
+        self.release_clean_claims(&all)?;
+        let conflicted = |tab: &crate::editor::session::Tab| {
+            tab.shared.as_ref().is_some_and(|tab| tab.conflicted)
+        };
+        if quitting.is_some()
+            && let Some(id) = self
+                .tabs
+                .iter()
+                .find(|tab| conflicted(tab))
+                .map(|tab| tab.id)
         {
             self.scratch_conflict(id);
             return Ok(true);
         }
-        let last = shared.checkpoint_turn;
-        let last = self.tabs.iter().position(|tab| Some(tab.id) == last);
+        let last = self
+            .shared
+            .as_ref()
+            .and_then(|shared| shared.checkpoint_turn);
+        let last = last.and_then(|last| self.tabs.place(last));
         let (before, after) = self.tabs.split_at(last.map_or(0, |index| index + 1));
         if let Some(id) = after
             .iter()
@@ -274,10 +329,10 @@ impl Coordinator {
                         && !attached.conflicted
                         && !self.is_stored(tab.id)
                         && self
-                            .state(tab.id)
+                            .state_of(tab)
                             .is_some_and(|state| !state.screen.loading)
-                        && !self.saving_for(tab.id)
-                        && !self.queued_for(tab.id)
+                        // A save can wait for its server for ever.
+                        && (!self.queued_for(tab.id) || self.waits_for_server(tab.id))
                 })
             })
             .map(|tab| tab.id)
@@ -304,6 +359,13 @@ impl Coordinator {
                 }
                 return Ok(false);
             }
+            // The same for a rename on a server: the tabs have to follow it.
+            if let Some(what) = self.servers.unfinished() {
+                let message = format!("Waiting for {what} to finish before quitting");
+                let is_new = self.tab.screen.message != message;
+                self.tab.screen.message = message;
+                return Ok(is_new);
+            }
             self.finish_shared_quit(sequence)?;
             return Ok(true);
         }
@@ -321,8 +383,7 @@ impl Coordinator {
         let mark = self.shared_mark(id).ok_or(Error::Busy)?;
         let tab = self
             .tabs
-            .iter()
-            .find(|tab| tab.id == id)
+            .with_id(id)
             .and_then(|tab| tab.shared.as_ref())
             .ok_or(Error::StaleRevision)?;
         let authority = TabAuthority::from(&tab.row);
@@ -366,8 +427,7 @@ impl Coordinator {
         };
         let is_stream = self
             .tabs
-            .iter()
-            .find(|tab| tab.id == id)
+            .with_id(id)
             .and_then(|tab| tab.shared.as_ref())
             .is_some_and(|attached| matches!(attached.row.kind, TabKind::Stream { .. }));
         if is_stream && shared.checkpoint.is_none() {
@@ -394,8 +454,7 @@ impl Coordinator {
         }
         let at = self
             .tabs
-            .iter()
-            .find(|entry| entry.id == tab)
+            .with_id(tab)
             .and_then(|entry| entry.shared.as_ref())
             .map(|attached| TabAuthority::from(&attached.row));
         if at != Some(authority) {
@@ -463,6 +522,7 @@ impl Coordinator {
     ) {
         let shared = self.shared.as_mut().expect("shared profile");
         shared.checkpoint_due = Instant::now() + shared.checkpoint_interval;
+        shared.checkpoint_waits = true;
         let quitting = shared.quitting.take();
         let message = if uncertain {
             format!("Scratch checkpoint acknowledgement pending: {error}")
@@ -524,23 +584,27 @@ impl Coordinator {
                 }
             }
         }
+        // That a save waits is told only once, and one that runs says so.
+        let is_told = self.waits_for_server(tab) || self.saving_for(tab);
         if let Some(state) = self.state_mut(tab) {
             state.attention = false;
-            state.screen.report_routine("Scratch checkpoint retained");
+            if !is_told {
+                state.screen.report_routine("Scratch checkpoint retained");
+            }
         }
         let shared = self.shared.as_mut().expect("shared profile");
         shared.refresh_after_publication();
         if matches!(kind, CheckpointKind::Promote) {
             self.finish_stream(tab)?;
         }
-        self.release_clean_claims()?;
+        self.release_clean_claims(&[tab])?;
         Ok(())
     }
 
     fn scratch_conflict(&mut self, id: TabId) {
         self.show_scratch_conflict(
             id,
-            "Scratch changed in another window. Your edits are still in this tab.",
+            "Scratch changed in another window. Your edits are still in this Tab.",
         );
     }
 
@@ -550,8 +614,7 @@ impl Coordinator {
         }
         if let Some(attached) = self
             .tabs
-            .iter_mut()
-            .find(|tab| tab.id == id)
+            .with_id_mut(id)
             .and_then(|tab| tab.shared.as_mut())
         {
             attached.conflicted = true;
@@ -566,6 +629,7 @@ impl Coordinator {
                     tab: id,
                     document: mark.document,
                     revision: mark.revision,
+                    warning: 0,
                 },
                 message.into(),
             ));
@@ -589,8 +653,7 @@ impl Coordinator {
         self.release_shared_dirty(tab, at)?;
         if let Some(attached) = self
             .tabs
-            .iter_mut()
-            .find(|entry| entry.id == tab)
+            .with_id_mut(tab)
             .and_then(|entry| entry.shared.as_mut())
         {
             attached.conflicted = false;
@@ -610,8 +673,7 @@ impl Coordinator {
             return Err(Error::StaleRevision);
         }
         self.tabs
-            .iter()
-            .find(|tab| tab.id == conflict.tab)
+            .with_id(conflict.tab)
             .and_then(|entry| entry.shared.as_ref())
             .filter(|attached| attached.conflicted && attached.is_scratch())
             .map(|attached| TabAuthority::from(&attached.row))
@@ -619,12 +681,7 @@ impl Coordinator {
     }
 
     pub(in crate::editor) fn shared_conflict_target(&self, tab: TabId) -> Option<NamedConflict> {
-        let attached = self
-            .tabs
-            .iter()
-            .find(|entry| entry.id == tab)?
-            .shared
-            .as_ref()?;
+        let attached = self.tabs.with_id(tab)?.shared.as_ref()?;
         if !attached.conflicted {
             return None;
         }
@@ -633,10 +690,11 @@ impl Coordinator {
             tab,
             document: mark.document,
             revision: mark.revision,
+            warning: 0,
         })
     }
 
-    fn finish_shared_quit(&mut self, sequence: u64) -> Result<(), Error> {
+    pub(in crate::editor) fn finish_shared_quit(&mut self, sequence: u64) -> Result<(), Error> {
         let Some(session) = self.session_scope() else {
             return Err(Error::Closed);
         };
@@ -673,6 +731,8 @@ impl Coordinator {
             .profile
             .call(move |registry| registry.presence(None, None))?;
         shared.quitting = None;
+        // Nothing can fail any more, so all that was discarded goes now.
+        self.end_edits_at_quit();
         self.quit_ready = true;
         self.event(Event::QuitReady(sequence));
         Ok(())
@@ -685,6 +745,7 @@ mod tests {
     use crate::document::{FaultInjector, IoPoint};
     use crate::editor::shared::closing::tests::{profile, window};
     use crate::editor::tests::contents;
+    use crate::test_support::ForgetfulDisk;
     use std::sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize},
@@ -730,8 +791,7 @@ mod tests {
     fn attached(local: &Coordinator, tab: TabId) -> &AttachedTab {
         local
             .tabs
-            .iter()
-            .find(|entry| entry.id == tab)
+            .with_id(tab)
             .and_then(|entry| entry.shared.as_ref())
             .expect("an attached tab")
     }
@@ -762,7 +822,7 @@ mod tests {
         local.action(Action::New).unwrap();
         local.action(Action::Insert("discarded".into())).unwrap();
         let closed = local.tab.screen.tab.unwrap();
-        let entry = local.tabs.iter().find(|entry| entry.id == closed);
+        let entry = local.tabs.with_id(closed);
         let label = entry.unwrap().label.clone();
         inbox.try_iter().count();
         fail.arm();
@@ -999,9 +1059,15 @@ mod tests {
         fail.arm();
         local.action(Action::Save(Some(path.clone()))).unwrap();
         local.action(Action::Insert(" and more".into())).unwrap();
-        pump(&mut local, |local| {
-            local.saving.is_none() && local.completed_save.is_none()
-        });
+        // What was typed is not stored before that is through: the disk would refuse it, and
+        // not the tab of the new file.
+        local.shared.as_mut().unwrap().checkpoint_due = Instant::now() + Duration::from_secs(3600);
+        let until = crate::test_support::deadline();
+        while local.saving.is_some() || !local.completed_saves.is_empty() {
+            assert!(Instant::now() < until, "{}", local.tab.screen.message);
+            local.poll_background();
+            thread::sleep(Duration::from_millis(1));
+        }
         assert!(fail.is_over());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "text");
         assert_eq!(contents(&mut local), "text and more");
@@ -1032,7 +1098,7 @@ mod tests {
 
     impl FaultInjector for BlockState {
         fn check(&self, point: IoPoint) -> io::Result<()> {
-            if point == IoPoint::DirectorySync && self.armed.swap(false, Ordering::AcqRel) {
+            if point == IoPoint::JournalSync && self.armed.swap(false, Ordering::AcqRel) {
                 let state = self.state.get().unwrap();
                 std::fs::rename(state, state.with_extension("kept"))?;
                 std::fs::create_dir(state)?;
@@ -1103,7 +1169,14 @@ mod tests {
         let profile = &local.shared.as_ref().unwrap().profile;
         profile
             .call(move |registry| {
-                transact(registry, Change::Tab(TabChange::Remove { at, content }))
+                transact(
+                    registry,
+                    Change::Tab(TabChange::Remove {
+                        at,
+                        content,
+                        kept: Vec::new(),
+                    }),
+                )
             })
             .unwrap();
         checkpointed(&mut local, kept);
@@ -1119,6 +1192,11 @@ mod tests {
                 message(local).starts_with("Scratch checkpoint failed: ")
             });
         }
+        // A search that waits for it has it tried again no sooner.
+        let due = |local: &Coordinator| local.shared.as_ref().unwrap().checkpoint_due;
+        let next = due(&local);
+        local.hasten_checkpoints();
+        assert_eq!(due(&local), next);
     }
 
     /// Hold scratch checkpoints far in the future so the test decides when they run.
@@ -1236,7 +1314,7 @@ mod tests {
         }
     }
 
-    /// Fails every directory sync after an armed catalog rename until
+    /// Lets the disk confirm nothing after an armed catalog change until
     /// released, so the publication is in place but unconfirmed.
     #[derive(Debug, Default)]
     struct UnconfirmedSync {
@@ -1251,9 +1329,9 @@ mod tests {
                 IoPoint::Publish if self.armed.load(Ordering::Acquire) => {
                     self.renamed.store(true, Ordering::Release);
                 }
-                IoPoint::DirectorySync
-                    if self.renamed.load(Ordering::Acquire)
-                        && !self.release.load(Ordering::Acquire) =>
+                _ if point.confirms_catalog()
+                    && self.renamed.load(Ordering::Acquire)
+                    && !self.release.load(Ordering::Acquire) =>
                 {
                     return Err(io::Error::other("injected directory sync failure"));
                 }
@@ -1369,6 +1447,81 @@ mod tests {
             fresh.tab.screen.document.is_some() && !fresh.tab.screen.loading
         });
         assert_eq!(contents(&mut fresh), "uncertain");
+    }
+
+    /// A tab that was opened goes again when the disk did not keep that, and
+    /// one that was closed comes back. The user is told why.
+    #[test]
+    fn a_tab_that_the_disk_did_not_keep_goes_with_a_notice() {
+        let root = tempfile::tempdir().unwrap();
+        let disk = Arc::new(ForgetfulDisk::new(profile(&root).root.join("catalog")));
+        let options = with_faults(&root, disk.clone());
+        let (mut local, inbox) = window(&options, false);
+        for opens in [true, false] {
+            let before = local.tabs.len();
+            disk.armed.store(true, Ordering::Release);
+            let done = if opens {
+                local.action(Action::New).unwrap();
+                assert_eq!(local.tabs.len(), before + 1);
+                "Opened a tab".into()
+            } else {
+                let tab = local.tab.screen.tab.unwrap();
+                let name = local.shared_name(tab);
+                local.action(Action::RemoveTab(tab)).unwrap();
+                assert_eq!(local.tabs.len(), before - 1);
+                format!("Closed {name}")
+            };
+            pump(&mut local, |local| {
+                disk.forgot() && local.tabs.len() == before
+            });
+            let notices = inbox.try_iter().filter_map(|event| match event {
+                Event::Notice(text) => Some(text),
+                _ => None,
+            });
+            assert_eq!(
+                notices.collect::<Vec<_>>(),
+                [
+                    &format!("{done}. Not confirmed on disk yet: injected disk failure"),
+                    "The disk did not keep the last change to Tabs or Sessions",
+                ]
+            );
+            local.action(Action::New).unwrap();
+            assert_eq!(local.tabs.len(), before + 1);
+        }
+    }
+
+    /// A checkpoint that the disk did not keep was not made: the tab says so,
+    /// keeps its text, and stores it with the next one.
+    #[test]
+    fn a_checkpoint_that_the_disk_did_not_keep_is_made_again() {
+        let root = tempfile::tempdir().unwrap();
+        let disk = Arc::new(ForgetfulDisk::new(profile(&root).root.join("catalog")));
+        let options = with_faults(&root, disk.clone());
+        let (mut local, _inbox) = window(&options, false);
+        local.action(Action::New).unwrap();
+        local.action(Action::Insert("kept".into())).unwrap();
+        let tab = local.tab.screen.tab.unwrap();
+        disk.armed.store(true, Ordering::Release);
+        pump(&mut local, |local| {
+            local.shared.as_ref().unwrap().checkpoint_ack.is_some()
+        });
+        pump(&mut local, |local| {
+            local.shared.as_ref().unwrap().checkpoint_ack.is_none()
+        });
+        assert!(disk.forgot());
+        let state = local.state(tab).unwrap();
+        assert_eq!(
+            state.screen.message,
+            "Scratch checkpoint failed: The disk did not keep the change"
+        );
+        assert!(state.attention);
+        assert_eq!(contents(&mut local), "kept");
+        pump(&mut local, |local| !local.state(tab).unwrap().attention);
+        let (mut fresh, _) = window(&options, false);
+        pump(&mut fresh, |fresh| {
+            fresh.tab.screen.document.is_some() && !fresh.tab.screen.loading
+        });
+        assert_eq!(contents(&mut fresh), "kept");
     }
 
     /// Stage 02 of tab grouping: the row an old publication returns once it is
@@ -1676,7 +1829,7 @@ mod tests {
             .unwrap()?;
         view.tabs
             .iter()
-            .find(|row| row.id == id)
+            .find(|tab| tab.id == id)
             .and_then(|row| match row.kind {
                 TabKind::Scratch { content, .. } => Some(content),
                 _ => None,

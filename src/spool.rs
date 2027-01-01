@@ -4,6 +4,7 @@ use std::{
     fs::File,
     io::{self, BufRead, BufReader, Read, Seek, Write},
     os::unix::fs::FileExt,
+    path::Path,
 };
 
 /// Free space a spool leaves for the rest of the system: an append that
@@ -33,10 +34,11 @@ pub(crate) struct Spool {
     pub len: u64,
 }
 impl Spool {
-    /// Create a private, unlinked temporary file. No system clipboard access is implied.
-    pub fn new() -> io::Result<Self> {
+    /// Create a private file without a name in `folder`, the Instance's
+    /// folder for working files. No system clipboard access is implied.
+    pub fn new(folder: &Path) -> io::Result<Self> {
         Ok(Self {
-            file: tempfile::tempfile()?,
+            file: tempfile::tempfile_in(folder)?,
             len: 0,
         })
     }
@@ -141,6 +143,13 @@ pub(crate) mod tests {
         pub(super) static AVAILABLE: Cell<Option<u128>> = const { Cell::new(None) };
     }
 
+    impl Spool {
+        /// A spool for a test, in the system's temporary folder.
+        pub(crate) fn temporary() -> Self {
+            Self::new(&std::env::temp_dir()).unwrap()
+        }
+    }
+
     /// Run `f` with spools on this thread seeing `bytes` of free space.
     pub(crate) fn with_available<T>(bytes: u128, f: impl FnOnce() -> T) -> T {
         /// Clears the override even if `f` panics.
@@ -160,7 +169,7 @@ pub(crate) mod tests {
     /// fixed answer: it does not shrink as the spool grows.)
     #[test]
     fn append_keeps_the_disk_reserve() {
-        let mut spool = Spool::new().unwrap();
+        let mut spool = Spool::temporary();
         with_available(RESERVE + 4, || {
             spool.append(b"abcd").unwrap();
             let error = spool.append(b"abcde").unwrap_err();

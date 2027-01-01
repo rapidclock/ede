@@ -198,6 +198,12 @@ pub enum Error {
     ResourceLimit(&'static str),
     /// Destination contents, identity, link or metadata changed.
     SaveConflict,
+    /// The document has kept edits to a file of a server that has changed since,
+    /// so that nothing was saved. The user has to know what is there now.
+    ChangedMeanwhile(Box<super::Warning>),
+    /// The text of a save that was cut off at its last step is not in the file, and
+    /// this try was only to find that out.
+    DidNotArrive,
     /// This destination cannot safely be replaced under the current policy.
     SaveAsRequired(&'static str),
     /// A save worker panicked; publication may have occurred and needs explicit user attention.
@@ -208,8 +214,32 @@ pub enum Error {
     CorruptStorage,
     /// The document was closed or belongs to another service.
     Closed,
+    /// The document's files are closed, and the request needs them. Its caller
+    /// has to wake the document first, so this is a fault of the program.
+    Asleep,
+    /// A working file of a sleeping document is gone or was cut short.
+    WorkingCopyLost,
+    /// The same, and the tab is opened again from a backup that does not have what the
+    /// user did last.
+    NewestEditsLost,
+    /// Why a file on a server can not be read or saved, in words for the user.
+    Server(String),
+    /// The connection to the server ended, or there is none.
+    Disconnected,
     /// Underlying filesystem failure.
     Io(io::Error),
+}
+/// What the user has to know when a tab was opened again from an older backup.
+pub(crate) const NEWER_EDITS_LOST: &str = "Edits made after its last backup are lost.";
+
+impl Error {
+    /// The refusal of a save or copy into a folder that is being deleted.
+    pub(crate) fn being_deleted() -> Self {
+        Self::Io(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "Wait for the delete to finish.",
+        ))
+    }
 }
 impl fmt::Display for Error {
     /// Render a concise diagnostic; preserve OS detail on I/O failures.
@@ -226,7 +256,10 @@ impl fmt::Display for Error {
             Self::ReadOnly => f.write_str("Document is read-only"),
             Self::Cancelled => f.write_str("Operation cancelled"),
             Self::ResourceLimit(reason) => write!(f, "Storage resource limit: {reason}"),
-            Self::SaveConflict => f.write_str("Destination changed; save conflict"),
+            Self::SaveConflict | Self::ChangedMeanwhile(_) => {
+                f.write_str("Destination changed; save conflict")
+            }
+            Self::DidNotArrive => f.write_str("The file was not replaced"),
             Self::SaveAsRequired(reason) => write!(f, "Save As required: {reason}"),
             Self::SaveWorkerPanicked => {
                 f.write_str("Save worker stopped; destination may have changed")
@@ -234,6 +267,16 @@ impl fmt::Display for Error {
             Self::Busy => f.write_str("Storage busy; retry after releasing work"),
             Self::CorruptStorage => f.write_str("Invalid private storage page"),
             Self::Closed => f.write_str("Document closed"),
+            Self::Asleep => f.write_str("Document asleep"),
+            Self::WorkingCopyLost => f.write_str(
+                "ede's working copy is missing or damaged. Edits that were not saved are lost.",
+            ),
+            Self::NewestEditsLost => write!(
+                f,
+                "ede's working copy is missing or damaged. {NEWER_EDITS_LOST}"
+            ),
+            Self::Server(reason) => f.write_str(reason),
+            Self::Disconnected => f.write_str("The connection to the server ended"),
             Self::Io(error) => error.fmt(f),
         }
     }
@@ -277,11 +320,69 @@ pub enum IoPoint {
     Cleanup,
     /// Observe atomic edit publication before acknowledgement; errors are ignored.
     EditCommitted,
+    /// Wait for the disk to have the working files of a backup of unsaved edits.
+    BackupFiles,
+    /// Write in the list of the backups; an error comes after a part of it.
+    BackupWrite,
+    /// Wait for the disk to have what was written in the list.
+    BackupSync,
+    /// Wait for the disk to have the name of a new list.
+    BackupNames,
+    /// Remove the list.
+    BackupRemoval,
     /// Tests only: install a finished capture as a document, before its
     /// buffer permit is acquired.
     #[cfg(test)]
     Adopt,
+    /// Tests only: move a file that a compaction keeps into the folder of the
+    /// new generation; an error leaves the file without a name.
+    #[cfg(test)]
+    KeepName,
+    /// Tests only: give a file that a compaction keeps a second name; an error is
+    /// what a file system without hard links answers.
+    #[cfg(test)]
+    LinkName,
+    /// Tests only: an error here makes the check of the free disk space see
+    /// none left.
+    #[cfg(test)]
+    Reserve,
+    /// Tests only: create an Instance's folder for working files.
+    #[cfg(test)]
+    WorkFolder,
+    /// Tests only: remove an Instance's folder for working files; an error
+    /// leaves it for the next start.
+    #[cfg(test)]
+    WorkRemoval,
+    /// Tests only: append a change to the session catalog; an error comes
+    /// after a part of it was written.
+    #[cfg(test)]
+    JournalWrite,
+    /// Tests only: sync the session catalog's contents after an append, a cut
+    /// or before what another Instance appended is used.
+    #[cfg(test)]
+    JournalSync,
+    /// Tests only: cut a change off the session catalog again that could not
+    /// be synced.
+    #[cfg(test)]
+    JournalCut,
+    /// Tests only: something is about to be done with what the session catalog
+    /// has. The checks for changes that find none do not come here.
+    #[cfg(test)]
+    CatalogLook,
 }
+
+#[cfg(test)]
+impl IoPoint {
+    /// Whether the disk is asked here to keep a change of the Session catalog.
+    ///
+    /// That is the sync of the block that was appended. When it fails, the
+    /// catalog is written anew, which ends with the sync of its folder. So a
+    /// test that wants a change to stay unconfirmed has to let both fail.
+    pub(crate) fn confirms_catalog(self) -> bool {
+        matches!(self, Self::JournalSync | Self::DirectorySync)
+    }
+}
+
 /// Optional failure/interleaving seam for deterministic filesystem tests.
 pub trait FaultInjector: Send + Sync + fmt::Debug {
     /// Called at the named boundary. Returning an error stops pre-commit work.
@@ -315,6 +416,10 @@ pub struct StorageLimits {
     pub queue_entries: usize,
     /// Free disk space required beyond planned allocation.
     pub disk_reserve_bytes: u64,
+    /// How many tabs an editor keeps open at most while it is idle. The other
+    /// documents sleep (see [`Request::Sleep`](super::Request::Sleep)). The
+    /// storage API itself does not use it.
+    pub awake_tabs: usize,
 }
 impl Default for StorageLimits {
     /// Initial Stage 02 budgets; none impose a document-size cutoff.
@@ -323,7 +428,7 @@ impl Default for StorageLimits {
             text_cache_bytes: 64 << 20,
             node_cache_bytes: 32 << 20,
             buffer_bytes: 32 << 20,
-            tab_bytes: 48 << 20,
+            tab_bytes: 96 << 20,
             text_page_bytes: 64 << 10,
             node_page_bytes: 16 << 10,
             undo_transactions: 1000,
@@ -331,6 +436,7 @@ impl Default for StorageLimits {
             leases: 8,
             queue_entries: 16,
             disk_reserve_bytes: 512 << 20,
+            awake_tabs: 12,
         }
     }
 }
@@ -346,6 +452,7 @@ impl StorageLimits {
             || self.buffer_bytes < self.text_page_bytes * 8 + self.node_page_bytes * 8 + (256 << 10)
             || self.undo_transactions == 0
             || self.leases == 0
+            || self.awake_tabs == 0
             || self.queue_entries == 0
             || self.queue_entries > 1024
             || self.leases > 1024

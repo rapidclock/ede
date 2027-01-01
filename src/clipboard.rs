@@ -196,7 +196,9 @@ impl Backend {
         }
     }
 
-    pub fn read(&self, cancel: &Cancellation) -> Result<Spool, &'static str> {
+    /// Read the desktop's text into a new spool in `folder`, the Instance's
+    /// folder for working files.
+    pub fn read(&self, folder: &Path, cancel: &Cancellation) -> Result<Spool, &'static str> {
         if cancel.is_cancelled() {
             return Err("Desktop paste cancelled");
         }
@@ -210,15 +212,17 @@ impl Backend {
         if let Self::Test(backend) = self {
             return backend.read(cancel);
         }
-        read_helper(&mut self.command(false), cancel, Instant::now() + TIMEOUT)
+        let deadline = Instant::now() + TIMEOUT;
+        read_helper(&mut self.command(false), folder, cancel, deadline)
     }
 }
 
-/// Run a paste helper and stage what it prints, until it exits, `cancel` is
-/// set or `deadline` passes. Exit code 3 means the clipboard holds no plain
+/// Run a paste helper and stage what it prints in `folder`, until it exits,
+/// `cancel` is set or `deadline` passes. Exit code 3 means the clipboard holds no plain
 /// text. On any failure the helper is killed and reaped.
 fn read_helper(
     command: &mut Command,
+    folder: &Path,
     cancel: &Cancellation,
     deadline: Instant,
 ) -> Result<Spool, &'static str> {
@@ -232,7 +236,7 @@ fn read_helper(
         let mut stdout = child.stdout.take().expect("piped clipboard");
         fcntl(&stdout, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))
             .map_err(|_| "Desktop clipboard read failed")?;
-        let mut spool = Spool::new().map_err(|_| "Could not stage desktop text")?;
+        let mut spool = Spool::new(folder).map_err(|_| "Could not stage desktop text")?;
         let mut buffer = [0; 64 << 10];
         loop {
             if cancel.is_cancelled() {
@@ -513,6 +517,31 @@ mod tests {
             pid_from(&pid);
             cancel.cancel();
         })
+    }
+
+    /// Run a paste helper that stages in the system's temporary folder.
+    fn read_helper(
+        command: &mut Command,
+        cancel: &Cancellation,
+        deadline: Instant,
+    ) -> Result<Spool, &'static str> {
+        super::read_helper(command, &env::temp_dir(), cancel, deadline)
+    }
+
+    /// A paste helper's output goes in the folder that is given, and nowhere
+    /// else: without that folder the paste is refused.
+    #[test]
+    fn paste_helper_output_is_staged_in_the_given_folder() {
+        let directory = tempfile::tempdir().unwrap();
+        let cancel = Cancellation::default();
+        let read = |folder: &Path| {
+            super::read_helper(&mut helper("printf text"), folder, &cancel, later())
+        };
+        assert_eq!(read(directory.path()).unwrap().len, 4);
+        assert_eq!(
+            read(&directory.path().join("missing")).err(),
+            Some("Could not stage desktop text")
+        );
     }
 
     /// A paste helper's output is staged whole, past one 64 KiB read; exit 3,

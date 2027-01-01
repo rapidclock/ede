@@ -6,9 +6,11 @@ use super::{
 };
 #[cfg(test)]
 use crate::document::Cancellation;
-use crate::document::{Format, IoPoint};
-use codec::{MAGIC, Reader, truncated};
+use crate::document::{Format, IoPoint, LeftTexts, Noted};
+use crate::ssh::address::Server;
+use codec::{MAGIC, truncated};
 pub(crate) use groups::{Group, Placement};
+pub(crate) use journal::Check;
 use std::{
     fs::{self, File},
     io::{self, BufWriter, Read, Seek, SeekFrom, Write},
@@ -17,9 +19,13 @@ use std::{
 use unicase::UniCase;
 
 mod audit;
+pub(crate) mod backup;
 mod codec;
 pub(crate) mod folder;
 pub(crate) mod groups;
+mod image;
+mod journal;
+mod records;
 pub(crate) mod registry;
 
 /// Session identity and revisions are shared; focus is the initial value for a new attachment.
@@ -33,6 +39,9 @@ pub(crate) struct Session {
     pub(crate) focus: Option<Id>,
     /// The folder this session was opened for, or `None` for an ordinary session.
     pub(crate) folder: Option<Folder>,
+    /// The server that this session is tied to. Its named tabs are files there.
+    /// `None` when they are on this computer.
+    pub(crate) server: Option<Server>,
 }
 
 /// The directory a folder session is bound to.
@@ -136,6 +145,8 @@ pub(crate) enum TabKind {
     Named {
         path: PathBuf,
         diagnostic: String,
+        /// Unsaved edits that ede had when it ended.
+        kept: Option<Box<Kept>>,
     },
     Scratch {
         content: u64,
@@ -156,7 +167,95 @@ pub(crate) enum TabKind {
     },
 }
 
+/// Edits to a file that were not saved when ede ended. They are in the profile
+/// until they are saved or discarded.
+///
+/// There are always the file as ede had read or saved it last, and the text with
+/// the edits. When a save was under way of which nobody knew yet what had become
+/// of it, there is also what that wrote.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Kept {
+    pub(crate) texts: KeptIn,
+    /// Of all of them.
+    pub(crate) format: Format,
+    /// What was known about the file.
+    pub(crate) noted: Noted,
+}
+
+/// Where the texts of kept edits are.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum KeptIn {
+    /// Whole in the recovery store. The user had them kept at Quit, because the
+    /// server could not be reached.
+    Stored {
+        base: Stored,
+        text: Stored,
+        cut: Option<Stored>,
+    },
+    /// In the working files of an Instance that ended without a Quit.
+    Left(Left),
+}
+
+/// Edits in the working files of an Instance that has ended (see [`backup`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Left {
+    /// The number that they had in the backup list.
+    pub(crate) id: Id,
+    pub(crate) instance: Id,
+    pub(crate) texts: LeftTexts,
+    /// When they were backed up, in milliseconds since 1970.
+    pub(crate) time: u64,
+}
+
+/// A complete text in the recovery store, stored as a scratch's is, and how to
+/// tell that it still is what was written.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Stored {
+    pub(crate) creator: Id,
+    pub(crate) object: Id,
+    /// Text bytes, excluding a stored byte-order mark.
+    pub(crate) len: u64,
+    /// CRC-32 of the whole file.
+    pub(crate) check: u32,
+}
+
+impl Kept {
+    /// The two or three texts that are in the recovery store.
+    pub(crate) fn stored(&self) -> impl Iterator<Item = Stored> {
+        let texts = match self.texts {
+            KeptIn::Stored { base, text, cut } => [Some(base), Some(text), cut],
+            KeptIn::Left(_) => [None; 3],
+        };
+        texts.into_iter().flatten()
+    }
+
+    /// Where the edits are when an Instance has left them behind.
+    pub(crate) fn left(&self) -> Option<&Left> {
+        match &self.texts {
+            KeptIn::Left(left) => Some(left),
+            KeptIn::Stored { .. } => None,
+        }
+    }
+}
+
 impl TabKind {
+    /// A tab of the file `path`, without kept edits.
+    pub(crate) fn named(path: PathBuf) -> Self {
+        Self::Named {
+            path,
+            diagnostic: String::new(),
+            kept: None,
+        }
+    }
+
+    /// The edits that were kept for this tab.
+    pub(crate) fn kept(&self) -> Option<&Kept> {
+        match self {
+            Self::Named { kept, .. } => kept.as_deref(),
+            _ => None,
+        }
+    }
+
     /// Whether this is a Recovery scratch the legacy upgrade kept aside. It is
     /// not shown as a tab until the user restores it.
     pub(crate) fn is_retained(&self) -> bool {
@@ -276,7 +375,8 @@ fn read_magic(path: &Path) -> io::Result<Option<[u8; 8]>> {
 fn upgrade(options: &Options) -> io::Result<()> {
     let registry = open_registry(options)?;
     let _guard = lock_file(&registry, &Cancellation::default())?;
-    upgrade_locked(options)
+    upgrade_locked(options)?;
+    audit::validate(&options.root.join("catalog")).map(drop)
 }
 
 fn open_registry(options: &Options) -> io::Result<File> {
@@ -289,13 +389,13 @@ fn open_registry(options: &Options) -> io::Result<File> {
     private_open(&options.root.join("registry.lock"), true)
 }
 
+/// Make sure that there is a session catalog: a new one, or the one that a
+/// legacy catalog becomes. Whether one that was there can be read is not
+/// checked.
 fn upgrade_locked(options: &Options) -> io::Result<()> {
     let path = options.root.join("catalog");
     match read_magic(&path)?.as_ref() {
-        Some(MAGIC) => {
-            audit::validate(&path)?;
-            synchronize(options)
-        }
+        Some(MAGIC | journal::MAGIC) => Ok(()),
         Some(LEGACY_MAGIC) => {
             exclude_legacy_writers(&options.root)?;
             migrate(options, &path)
@@ -346,6 +446,7 @@ fn default_session(id: Id, focus: Option<Id>, generation: u64) -> Session {
         membership: generation,
         focus,
         folder: None,
+        server: None,
     }
 }
 
@@ -362,27 +463,20 @@ fn migrate(options: &Options, path: &Path) -> io::Result<()> {
     // The legacy format chooses the newest group, then ascending order/ID.
     // Keep the newest eligible focus; attachment falls back when none survives.
     let mut focus = None;
-    let mut eligible = 0;
     for entry in LegacyOrder::new(path) {
         let entry = entry?;
-        if eligible == crate::TAB_LIMIT {
-            break;
-        }
         if !legacy_diagnostic(options, &entry).is_empty() {
             continue;
         }
-        eligible += 1;
         if entry.view.active {
             focus = Some(entry.id);
             break;
         }
     }
-    let mut ordinary = 0;
     let records = LegacyOrder::new(path).zip(0u64..).map(|(entry, order)| {
         let entry = entry?;
         let diagnostic = legacy_diagnostic(options, &entry);
-        let recovery = ordinary == crate::TAB_LIMIT || !diagnostic.is_empty();
-        ordinary += usize::from(!recovery);
+        let recovery = !diagnostic.is_empty();
         Ok(Record::Tab(Tab {
             id: entry.id,
             session: id,
@@ -550,39 +644,86 @@ impl Iterator for LegacyOrder<'_> {
     }
 }
 
-/// Publish one complete validated generation. Only the rename changes visibility.
+/// How a catalog file is written.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Form {
+    /// As ede 0.2 to 0.4 read and write it, for the time that no ede runs.
+    AtRest,
+    /// With room for changes at the end, for the time that one does. Older
+    /// versions refuse it.
+    Journal,
+}
+
+/// A catalog that was just written.
+struct Written {
+    file: File,
+    length: u64,
+    publication: Publication,
+}
+
+/// Publish a complete catalog at rest, when no Instance has a copy of the one
+/// it replaces.
 fn publish(
     options: &Options,
     generation: u64,
     records: impl IntoIterator<Item = io::Result<Record>>,
 ) -> io::Result<Publication> {
+    options.reserve(&File::open(&options.root)?, 128 << 10)?;
+    let written = write_catalog(options, Form::AtRest, generation, records)?;
+    Ok(written.publication)
+}
+
+/// Write one complete validated generation. Only the rename changes visibility.
+fn write_catalog(
+    options: &Options,
+    form: Form,
+    generation: u64,
+    records: impl IntoIterator<Item = io::Result<Record>>,
+) -> io::Result<Written> {
     let mut staging = tempfile::Builder::new()
         .prefix("sessions-catalog-stage-")
         .tempfile_in(&options.root)?;
-    let mut count = 0u64;
-    {
-        let mut output = BufWriter::with_capacity(64 << 10, staging.as_file_mut());
-        codec::write_header(&mut output, generation)?;
-        for record in records {
-            options.reserve(output.get_ref(), 128 << 10)?;
-            codec::write_record(&mut output, record?)?;
-            count = count
-                .checked_add(1)
-                .ok_or_else(|| invalid("Session catalog count overflow"))?;
-        }
-        output.flush()?;
+    let mut output = BufWriter::with_capacity(64 << 10, staging.as_file_mut());
+    match form {
+        Form::AtRest => codec::write_header(&mut output, generation)?,
+        Form::Journal => output.write_all(&[0; journal::HEADER_BYTES])?,
     }
-    staging.as_file_mut().seek(SeekFrom::Start(16))?;
-    staging.write_all(&count.to_le_bytes())?;
+    let mut count = 0u64;
+    for record in records {
+        codec::write_record(&mut output, record?)?;
+        count = count
+            .checked_add(1)
+            .ok_or_else(|| invalid("Session catalog count overflow"))?;
+    }
+    let length = output.stream_position()?;
+    output.flush()?;
+    drop(output);
+    // The header is complete only now that everything has been written.
+    match form {
+        Form::AtRest => {
+            staging.as_file_mut().seek(SeekFrom::Start(16))?;
+            staging.write_all(&count.to_le_bytes())?;
+        }
+        Form::Journal => {
+            let bytes = length - journal::HEADER_BYTES as u64;
+            staging.as_file_mut().seek(SeekFrom::Start(0))?;
+            staging.write_all(&journal::header(generation, count, bytes))?;
+        }
+    }
     audit::validate(staging.path())?;
     staging.as_file().sync_all()?;
     options.check(IoPoint::Publish)?;
-    staging
+    let file = staging
         .persist(options.root.join("catalog"))
         .map_err(|error| error.error)?;
-    Ok(match synchronize(options) {
+    let publication = match synchronize(options) {
         Ok(()) => Publication::Confirmed,
         Err(error) => Publication::Uncertain(error),
+    };
+    Ok(Written {
+        file,
+        length,
+        publication,
     })
 }
 
@@ -604,6 +745,35 @@ impl Publication {
         }
     }
 }
+
+/// The records in a catalog file, whichever form it has, for tests.
+#[cfg(test)]
+struct Reader {
+    generation: u64,
+    rows: std::vec::IntoIter<Record>,
+}
+
+#[cfg(test)]
+impl Reader {
+    fn open(path: &Path) -> io::Result<Self> {
+        let image = image::Image::read(path)?;
+        let rows: Vec<_> = image.records().iter().cloned().collect();
+        Ok(Self {
+            generation: image.generation(),
+            rows: rows.into_iter(),
+        })
+    }
+}
+
+#[cfg(test)]
+impl Iterator for Reader {
+    type Item = io::Result<Record>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.rows.next().map(Ok)
+    }
+}
+
 /// Place a scratch in Recovery, as an overflow or unloadable row would be.
 #[cfg(test)]
 pub(crate) fn retain_for_test(options: &Options, id: Id, diagnostic: &str) {

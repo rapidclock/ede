@@ -30,8 +30,10 @@ pub(super) fn is_deliberate(input: &Input) -> bool {
                 | MouseEventKind::Drag(_)
                 | MouseEventKind::Moved
         ),
-        Input::Command(_) | Input::Text(_) | Input::PasteStarted(_) => true,
-        Input::Paste(_)
+        Input::Command(_) | Input::Text(_) | Input::PasteStarted(_) | Input::Secret(_) => true,
+        // `AppState::for_open_question` has made something else of it by then.
+        Input::ForQuestion(..)
+        | Input::Paste(_)
         | Input::PasteRejected(_)
         | Input::Notice(_)
         | Input::KeyboardSupported
@@ -47,11 +49,22 @@ pub(super) struct Notices {
     /// Holds the row until the user's next deliberate input, news from the
     /// editor or another notice.
     notice: Option<StatusMessage>,
+    /// The notice says what became of something on a server. News of the
+    /// connection does not take its place: a connection that has dropped is back
+    /// after a moment, and nobody would have read it.
+    is_outcome: bool,
+    /// The notice is news of a connection.
+    is_connection: bool,
+    /// The last news of a connection that came meanwhile. The user reads it
+    /// after that.
+    waiting: Option<String>,
     /// What the editor said last, until a frame has shown it or, once another
     /// message has taken its place, until the user goes on from it.
     news: Option<News>,
     /// The last news of the shown tab. Saying it again is no news.
     told: String,
+    /// The shown tab said its message since the user last did something.
+    is_new: bool,
     /// What an event told, which the message of the shown tab can tell too. That
     /// is no news either.
     heard: String,
@@ -78,6 +91,11 @@ impl Notices {
         self.notice.as_ref().or(news.map(|news| &news.status))
     }
 
+    /// Whether the user has gone on since the shown tab said what it says.
+    pub(super) fn is_read(&self) -> bool {
+        !self.is_new
+    }
+
     /// Take note of `next`, which is about to replace the screen `last`. News
     /// ends the notice, unless it says the same.
     ///
@@ -88,6 +106,7 @@ impl Notices {
         let status = StatusMessage::new(Severity::Info, &next.message);
         if last.tab != next.tab {
             self.news = None;
+            self.is_new = false;
             self.told.clone_from(&next.message);
             self.heard.clear();
             return;
@@ -107,6 +126,7 @@ impl Notices {
         if news {
             self.heard.clear();
         }
+        self.is_new = news || self.is_new && last.message == next.message;
         if news || !routine {
             self.told.clone_from(&next.message);
         }
@@ -126,13 +146,25 @@ impl Notices {
         self.news
             .take_if(|news| news.shown || news.status.text() == notice.text());
         self.notice = Some(notice);
+        self.is_outcome = false;
+        self.is_connection = false;
     }
 
     /// The user has gone on from what the row showed.
     fn end(&mut self) {
+        self.is_new = false;
         if self.notice.take().is_none() {
             self.news.take_if(|news| news.shown);
         }
+        if let Some(text) = self.waiting.take() {
+            self.show(StatusMessage::new(Severity::Info, &text));
+            self.is_connection = true;
+        }
+    }
+
+    /// Whether the row tells of a connection, or of something on a server.
+    fn is_about_server(&self) -> bool {
+        self.notice.is_some() && (self.is_outcome || self.is_connection)
     }
 
     /// A frame has shown the row, with the editor's `message` last in it.
@@ -160,11 +192,44 @@ impl AppState {
         self.refresh_status();
     }
 
+    /// Show what became of something on a server that the user asked for.
+    pub(super) fn show_outcome(&mut self, notice: StatusMessage) {
+        self.show_notice(notice);
+        self.notices.is_outcome = true;
+    }
+
+    /// Show news of a connection. While the row tells of something that was done
+    /// with it, they wait until the user goes on.
+    pub(super) fn connection_message(&mut self, text: &str) {
+        if self.notices.notice.is_some() && self.notices.is_outcome {
+            self.notices.waiting = Some(text.into());
+        } else {
+            self.notices.waiting = None;
+            self.message(text);
+            self.notices.is_connection = true;
+        }
+    }
+
+    /// Show `text` unless the row tells what happened on a server. That says more.
+    pub(super) fn minor_message(&mut self, text: &str) {
+        if !self.notices.is_about_server() {
+            self.message(text);
+        }
+    }
+
     /// Whether the window's own notice is `text`.
     pub(super) fn is_notice(&self, text: &str) -> bool {
         let text = StatusMessage::new(Severity::Info, text);
         let notice = self.notices.notice.as_ref();
         notice.is_some_and(|notice| notice.text() == text.text())
+    }
+
+    /// Take the window's own notice back if it is `text`, which is over.
+    pub(super) fn withdraw_notice(&mut self, text: &str) {
+        if self.is_notice(text) {
+            self.notices.end();
+            self.refresh_status();
+        }
     }
 
     /// The editor told `message` by an event. A screen that tells it too is no
@@ -278,6 +343,58 @@ mod tests {
         }
         app.input(Input::Text("x".into()), &layout);
         assert_eq!(app.status.text(), "Refreshed from disk");
+    }
+
+    /// While Save All runs, the row tells how far it is. What the tab says then for
+    /// the first time comes before that until the user goes on.
+    #[test]
+    fn news_come_before_save_all() {
+        const NEWS: &str = "a.txt changed on disk";
+        let (mut app, layout) = window("Saved a.txt");
+        let mut screen = app.screen.clone();
+        screen.save_all = Some(crate::editor::SaveAllProgress {
+            saved: 3,
+            total: 10,
+            waits_for: None,
+        });
+        app.input(Input::Text("x".into()), &layout);
+        app.update(screen.clone(), false);
+        assert_eq!(app.status.text(), "Save All: 3 of 10 saved");
+        screen.message = NEWS.into();
+        for _ in 0..2 {
+            app.update(screen.clone(), false);
+            assert_eq!(app.status.text(), NEWS);
+        }
+        app.input(Input::Text("x".into()), &layout);
+        app.update(screen, false);
+        assert_eq!(app.status.text(), "Save All: 3 of 10 saved");
+    }
+
+    /// What became of something on a server stays while the connection drops
+    /// and comes back, until the user goes on.
+    #[test]
+    fn an_outcome_outlasts_news_of_the_connection() {
+        let (mut app, layout) = window("Ready");
+        app.message("Opened site in a new Session on web1");
+        app.connection_message("Connection to web1 lost");
+        assert_eq!(app.status.text(), "Connection to web1 lost");
+        app.show_outcome(StatusMessage::new(Severity::Warning, NOTICE));
+        for text in ["Connection to web1 lost", "Reconnected to web1"] {
+            app.connection_message(text);
+            assert_eq!(app.status.text(), NOTICE);
+        }
+        // The last of them follows, and then nothing.
+        app.input(Input::Text("x".into()), &layout);
+        assert_eq!(app.status.text(), "Reconnected to web1");
+        app.input(Input::Text("x".into()), &layout);
+        assert_eq!(app.status.text(), "Ready");
+        app.connection_message("Reconnected to web1");
+        assert_eq!(app.status.text(), "Reconnected to web1");
+        // Everything else takes its place at once.
+        app.show_outcome(StatusMessage::new(Severity::Warning, NOTICE));
+        app.message("Saved notes.txt to web1");
+        app.connection_message("Reconnected to web1");
+        assert_eq!(app.status.text(), "Reconnected to web1");
     }
 
     /// N1: progress, `Ready` and the state of a live tab leave it.
@@ -463,7 +580,7 @@ mod tests {
                 }
             }
             if cover == "paste" {
-                let spool = crate::spool::Spool::new().unwrap();
+                let spool = crate::spool::Spool::temporary();
                 app.input(Input::Paste(spool.into()), &layout);
             }
             app.guard_request = None;
@@ -711,7 +828,7 @@ mod tests {
         app.input(Input::PasteStarted(Cancellation::default()), &layout);
         app.message(NOTICE);
         assert!(app.receiving_paste_status().is_some());
-        let spool = crate::spool::Spool::new().unwrap();
+        let spool = crate::spool::Spool::temporary();
         app.input(Input::Paste(spool.into()), &layout);
         assert!(app.receiving_paste_status().is_none());
         assert_eq!(app.status.text(), NOTICE);

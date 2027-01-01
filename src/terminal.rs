@@ -862,7 +862,7 @@ mod tests {
         use base64::{Engine, engine::general_purpose::STANDARD};
 
         let chunk = "界🙂abc\n".repeat(1_501);
-        let mut spool = crate::spool::Spool::new().unwrap();
+        let mut spool = crate::spool::Spool::temporary();
         for _ in 0..32 {
             spool.append(chunk.as_bytes()).unwrap();
         }

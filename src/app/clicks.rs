@@ -22,8 +22,9 @@ pub(super) struct LastPress {
     /// When the button last went down there, or up.
     pub(super) at: Instant,
     /// Whether the Find window was shown, and which dialog. Help hides Find, and
-    /// no other window has its buttons.
-    open: (bool, Option<Discriminant<Modal>>),
+    /// no other window has its buttons. The last is a question of `ssh` over
+    /// all of it.
+    open: (bool, Option<Discriminant<Modal>>, Option<u64>),
     /// The open dialog, menu or Find window, if the press was beside it.
     beside: Option<Rect>,
     /// What was in the nine cells around the pointer, by row. A context menu
@@ -47,7 +48,7 @@ impl LastPress {
         // A click beside a window closes it. Only Find, which is open without a
         // dialog, can still be there then: it stays while its search cannot be
         // told to stop.
-        let find = |press: &Self| press.beside.is_some() && press.open == (true, None);
+        let find = |press: &Self| press.beside.is_some() && press.open == (true, None, None);
         let stays = find(self) && find(press);
         if let Some(window) = self.beside.filter(|_| self.clicked && !stays) {
             // The text and the folder panel were on the screen all along, but
@@ -93,11 +94,13 @@ impl AppState {
             // The wheel or another button.
             _ => {
                 self.last_press = None;
+                self.folder_forget_first_press();
                 return false;
             }
         }
         let mut press = self.press(mouse, layout, now);
         let row = self.tabs_second_click(mouse);
+        let row = row.or_else(|| self.folder_second_click(mouse, layout));
         if row.is_some() {
             press.around[1][1] = row;
         }
@@ -127,6 +130,7 @@ impl AppState {
             open: (
                 layout.search_bounds().is_some(),
                 self.modal.as_ref().map(std::mem::discriminant),
+                self.question().map(|dialog| dialog.id),
             ),
             beside,
             around: std::array::from_fn(|row| std::array::from_fn(|column| hit(row, column))),
@@ -146,6 +150,7 @@ impl AppState {
         };
         if !by_itself {
             self.last_press = None;
+            self.folder_forget_first_press();
         }
     }
 
@@ -219,11 +224,29 @@ pub(crate) mod tests {
         };
         let changed: Ask = |app, tab| {
             let conflict = NamedConflict::sample(TabId(tab));
-            app.modal = Some(Modal::SaveConflict(conflict, "changed".into()));
+            app.modal = Some(Modal::SaveConflict(conflict, "changed".into(), None));
         };
         let scratch: Ask = |app, tab| {
             let conflict = NamedConflict::sample(TabId(tab));
             app.modal = Some(Modal::ScratchConflict(conflict, "changed".into()));
+        };
+        let changed_meanwhile: Ask = |app, tab| {
+            let conflict = NamedConflict::sample(TabId(tab));
+            let found = crate::document::Found::File {
+                len: 1,
+                modified: 0,
+            };
+            let warning = crate::document::Warning {
+                number: 1,
+                again: false,
+                found,
+            };
+            let short = crate::editor::ShortWarning::new(&warning, "changed", "web1");
+            app.modal = Some(Modal::SaveConflict(conflict, "changed".into(), short));
+        };
+        let kept: Ask = |app, tab| {
+            app.expect_guard_for(tab, After::Close(TabId(tab)));
+            app.event(Event::KeptGuard(tab, After::Close(TabId(tab))));
         };
         // Closing failed, as the recovery files could not be written.
         let failed: Ask = |app, tab| {
@@ -240,6 +263,9 @@ pub(crate) mod tests {
             (Control::DiscardScratchEdits, scratch),
             (Control::KeepSeparateScratch, scratch),
             (Control::KeepEditing, scratch),
+            (Control::Overwrite, changed_meanwhile),
+            (Control::KeepEditing, changed_meanwhile),
+            (Control::ConfirmDiscard, kept),
         ] {
             let mut app = session("a b c", "a");
             ask(&mut app, 1);
@@ -249,10 +275,12 @@ pub(crate) mod tests {
                 Some(Intent::Editor(
                     Action::Guard(After::Close(tab))
                     | Action::SaveGuard(After::Close(tab), None)
-                    | Action::Discard(After::Close(tab), None),
+                    | Action::Discard(After::Close(tab), None)
+                    | Action::DiscardKept(After::Close(tab)),
                 )) => tab.0,
                 Some(Intent::Editor(
                     Action::OpenSavedVersion(conflict)
+                    | Action::Overwrite(conflict)
                     | Action::DiscardScratchEdits(conflict)
                     | Action::KeepSeparateScratch(conflict),
                 )) => conflict.tab.0,
@@ -662,7 +690,7 @@ pub(crate) mod tests {
             (key(unbound, KeyEventKind::Repeat), true),
             (key(unbound, KeyEventKind::Release), false),
             (Input::Text("a".into()), true),
-            (Input::Paste(Arc::new(Spool::new().unwrap())), true),
+            (Input::Paste(Arc::new(Spool::temporary())), true),
             (Input::Command(Command::Copy), true),
             (Input::FocusLost, false),
             (Input::FocusGained, false),

@@ -6,7 +6,7 @@ use super::{
     bitmap::Bitmap,
     history::{History, State},
     model::Document,
-    source::{Store, private_file},
+    source::{HISTORY, LINES, Store, TEXT, private_file},
     tree::Remapping,
 };
 use std::{
@@ -73,6 +73,9 @@ impl Document {
         if let Some(saved) = &self.baseline {
             mark(saved.state)?;
         }
+        for (_, state) in self.kept.iter() {
+            mark(*state)?;
+        }
         let nodes = tempfile::tempfile_in(fresh.directory.path())?;
         nodes.set_len(
             old.tree
@@ -80,11 +83,25 @@ impl Document {
                 .checked_mul(8)
                 .ok_or(Error::ResourceLimit("node remapping overflow"))?,
         )?;
-        let text = if text_count == blocks {
-            // No text holes: retain immutable prefixes through duplicated handles. The old
-            // directory can be unlinked after the swap; these live handles own the bytes.
-            // This also avoids copying a GiB of live text just to collect dead tree pages.
+        // No text holes: keep the text and its index through duplicated handles, and move
+        // their names into the new folder at the end. This avoids copying a GiB of live
+        // text just to collect dead tree pages. Files that have lost their names are
+        // copied, which gives them names again, and so are those of which the disk may
+        // lack something: only new files can have all of it.
+        let is_held = old.is_held();
+        let keep_text = text_count == blocks
+            && old.source.is_named_in(old.directory.path())
+            && !old.source.doubt.is_there()
+            && (!is_held || link_names(&old, &fresh).is_ok());
+        let text = if keep_text {
             fresh.source = old.source.reader()?;
+            fresh.source.dirty_bytes = old.source.dirty_bytes;
+            // A wait for the disk can fail in the old folder from now on, and says
+            // nothing in this one then.
+            fresh.source.doubt = old.source.doubt.clone();
+            Arc::get_mut(&mut fresh.directory)
+                .ok_or(Error::CorruptStorage)?
+                .share_doubt(&old.source.doubt);
             None
         } else {
             let mapping = tempfile::tempfile_in(fresh.directory.path())?;
@@ -109,10 +126,8 @@ impl Document {
             self.history.read(self.history.begin)?,
             cancel,
         )?;
-        let mut history = History::new(
-            private_file(&fresh.directory.path().join("history"))?,
-            first,
-        )?;
+        let mut history =
+            History::new(private_file(&fresh.directory.path().join(HISTORY))?, first)?;
         let mut old_index = self.history.begin;
         let mut cursor = if old_index == self.history.cursor {
             Some(0)
@@ -142,13 +157,64 @@ impl Document {
         if let Some(saved) = &mut baseline {
             saved.state = copy_state(&old, &mut fresh, &maps, saved.state, cancel)?;
         }
+        let mut kept = self.kept.clone();
+        for (_, state) in kept.iter_mut() {
+            *state = copy_state(&old, &mut fresh, &maps, *state, cancel)?;
+        }
         cancel.check()?;
+        if keep_text {
+            // The last step, so that a compaction that fails leaves the old generation its
+            // names. The new generation has the bytes through its handles in any case: when
+            // a name cannot be moved, the document only does not sleep (see `super::sleep`).
+            let _ = keep_names(&old, &fresh, is_held);
+        }
         self.store = Arc::new(Mutex::new(fresh));
         self.current = current;
         self.baseline = baseline;
+        self.kept = kept;
         self.history = history;
         Ok(())
     }
+}
+/// What a second name in the new folder has at its end until it is the only one
+/// that counts there.
+const LINKED: &str = ".linked";
+
+/// Give the text and the line index of `old`, which are to stay where they are, a
+/// second name in the folder of `fresh`. It has none of them after an error.
+fn link_names(old: &Store, fresh: &Store) -> std::io::Result<()> {
+    let linked = |name: &str| fresh.directory.path().join(format!("{name}{LINKED}"));
+    let result = [TEXT, LINES].into_iter().try_for_each(|name| {
+        #[cfg(test)]
+        if let Some(faults) = &old.source.faults {
+            faults.check(super::IoPoint::LinkName)?;
+        }
+        std::fs::hard_link(old.directory.path().join(name), linked(name))
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(linked(TEXT));
+    }
+    result
+}
+
+/// Move the text and the line index that `fresh` took over from `old` into its
+/// own folder, over the empty files that it was made with. They come from the old
+/// folder, or from the second names that they have in the new one already.
+fn keep_names(old: &Store, fresh: &Store, is_held: bool) -> std::io::Result<()> {
+    for name in [TEXT, LINES] {
+        #[cfg(test)]
+        if let Some(faults) = &old.source.faults {
+            faults.check(super::IoPoint::KeepName)?;
+        }
+        let new = fresh.directory.path();
+        let from = if is_held {
+            new.join(format!("{name}{LINKED}"))
+        } else {
+            old.directory.path().join(name)
+        };
+        std::fs::rename(from, new.join(name))?;
+    }
+    Ok(())
 }
 /// Pack marked source blocks in their original physical order. A piece's full block
 /// interval is marked live, so it remains physically contiguous after remapping.
@@ -170,6 +236,7 @@ fn pack_text(
         let count = (old.source.len() - start).min(page) as usize;
         buffer.fill(0);
         old.source.read(start, &mut buffer[..count])?;
+        old.source.check_lines(block, &buffer[..count])?;
         let offset = fresh
             .source
             .len()

@@ -233,6 +233,12 @@ const OCCURRENCE_DEFAULTS: [(Command, Chord); 3] = [
 /// **Tab Context Menu** in the `dialog` context, for the Tabs pane.
 const TAB_MENU_DEFAULT: Chord = Chord(K::F(10), M::SHIFT);
 
+/// Default keys of Save All, which came in 0.5.0.
+const SAVE_ALL_DEFAULTS: [Chord; 2] = [
+    Chord(K::F(4), M::SHIFT),
+    Chord(K::Char('s'), M::SUPER.union(M::ALT)),
+];
+
 impl Default for Keymap {
     fn default() -> Self {
         let mut map = Self {
@@ -270,13 +276,17 @@ impl Default for Keymap {
             C::ReplaceAll,
             C::CancelSearch,
             C::OpenUrl,
+            C::SaveCopy,
             C::FollowFile,
+            C::FollowRemoteFile,
             C::ToggleFollow,
             C::TogglePoll,
             C::RefreshRemote,
             C::RetryFinish,
             C::ExportRetained,
             C::Sessions,
+            C::DisconnectServer,
+            C::ReconnectServer,
             C::Tabs,
             C::TabDetails,
             C::TogglePinTab,
@@ -536,6 +546,7 @@ impl Keymap {
         self.apply_folder_defaults();
         self.apply_occurrence_defaults();
         self.apply_tab_menu_default();
+        self.apply_save_all_defaults();
         let mut dispatch = HashMap::new();
         for row in &self.rows {
             if row.keys().len() > 8 {
@@ -686,6 +697,23 @@ impl Keymap {
         } else {
             vec![TAB_MENU_DEFAULT]
         };
+    }
+
+    /// The keys of Save All yield to shortcuts that a configuration already
+    /// assigned, for the same reason as [`Self::apply_folder_defaults`].
+    fn apply_save_all_defaults(&mut self) {
+        let save_all = |row: &Row| row.context == X::Global && row.command == C::SaveAll;
+        let others = self
+            .rows
+            .iter()
+            .filter(|row| (row.context == X::Global || row.context.has_global()) && !save_all(row));
+        let taken: Vec<_> = others
+            .filter_map(|row| row.override_keys.as_ref())
+            .collect();
+        let is_free = |chord: &Chord| !taken.iter().any(|keys| keys.contains(chord));
+        let free = SAVE_ALL_DEFAULTS.into_iter().filter(is_free).collect();
+        let row = self.rows.iter_mut().find(|row| save_all(row));
+        row.expect("Save All row").defaults = free;
     }
 
     /// The folder panel's defaults (added in 0.3.0) yield to shortcuts a
@@ -1150,6 +1178,28 @@ mod tests {
         // Select next and Skip repeat while held; Select all does not.
         assert!(C::SelectNextOccurrence.repeatable() && C::SkipOccurrence.repeatable());
         assert!(!C::SelectAllOccurrences.repeatable());
+    }
+
+    /// A shortcut from before Save All goes on working, and Save All keeps the key
+    /// that is left.
+    #[test]
+    fn the_keys_of_save_all_yield_to_older_shortcuts() {
+        let map = configured(&[]).unwrap();
+        for chord in ["Shift+F4", "Alt+Cmd+S"] {
+            assert_eq!(map.command(X::Editor, press(chord)), Some(C::SaveAll));
+        }
+        for (taken, left) in [("Shift+F4", "Alt+Cmd+S"), ("Alt+Cmd+S", "Shift+F4")] {
+            for (context, command, does) in
+                [(X::Global, "find", C::Find), (X::Editor, "undo", C::Undo)]
+            {
+                let map = configured(&[(context, command, taken)]).unwrap();
+                assert_eq!(map.command(X::Editor, press(taken)), Some(does), "{taken}");
+                assert_eq!(map.command(X::Editor, press(left)), Some(C::SaveAll));
+            }
+        }
+        // One that was chosen for Save All itself is a conflict.
+        let twice = [(X::Global, "find", "F6"), (X::Global, "save_all", "F6")];
+        assert!(configured(&twice).is_err());
     }
 
     /// The Tabs pane's menu key is only bound in dialogs. A configuration

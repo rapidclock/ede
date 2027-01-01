@@ -30,6 +30,8 @@ pub(crate) enum Stage {
 pub(crate) struct Dialog {
     pub(crate) session: Id,
     pub(crate) label: String,
+    /// The name of its server, if it is on one.
+    pub(crate) server: Option<String>,
     pub(crate) summary: Option<Arc<CloseSummary>>,
     pub(crate) stage: Stage,
     /// Progress shown while working, such as a sync that is being retried.
@@ -74,6 +76,18 @@ impl Dialog {
                         count(summary.files, "unsaved file", "unsaved files")
                     ));
                 }
+                // The dialog is about one session, so one server has them all.
+                if summary.kept > 0 {
+                    let have = if summary.kept == 1 { "has" } else { "have" };
+                    let place = match &self.server {
+                        Some(server) => format!("on {server}"),
+                        None => "saved".into(),
+                    };
+                    text.push_str(&format!(
+                        "{} {have} kept edits that are not {place}. Closing discards them. ",
+                        count(summary.kept, "Tab", "Tabs"),
+                    ));
+                }
                 let mut details = Vec::new();
                 if summary.retained > 0 {
                     details.push(format!("{} in Recovery", summary.retained));
@@ -86,6 +100,13 @@ impl Dialog {
                     text.push_str(&format!(" ({})", details.join(", ")));
                 }
                 text.push('.');
+                if summary.waits
+                    && summary.scratches > 0
+                    && let Some(server) = &self.server
+                {
+                    let them = if summary.scratches == 1 { "it" } else { "them" };
+                    text.push_str(&format!(" Reconnect to {server} to save {them} there."));
+                }
                 text
             }
         }
@@ -103,6 +124,11 @@ impl Dialog {
             Stage::Review if summary.scratches == 0 => {
                 &[Control::CloseConfirm, Control::CloseCancel]
             }
+            Stage::Review if summary.waits => &[
+                Control::CloseDiscardAll,
+                Control::CloseMoveAll,
+                Control::CloseCancel,
+            ],
             Stage::Review => &[
                 Control::CloseDiscardAll,
                 Control::CloseMoveAll,
@@ -126,6 +152,7 @@ impl AppState {
         self.modal = Some(Modal::CloseSession(Box::new(Dialog {
             session: row.id,
             label: row.label.clone(),
+            server: row.server.as_ref().map(|server| server.name.clone()),
             summary: None,
             stage: Stage::Loading,
             note: None,
@@ -411,6 +438,9 @@ mod tests {
             default,
             folder: None,
             folder_error: None,
+            server: None,
+            waits: false,
+            kept: 0,
             panel: None,
         }
     }
@@ -433,8 +463,10 @@ mod tests {
             retained: 1,
             unloadable: 1,
             files: 0,
+            kept: 0,
             viewers,
             blockers: Vec::new(),
+            waits: false,
         })
     }
 
@@ -584,6 +616,36 @@ mod tests {
             .join(" ")
     }
 
+    /// The scratches of a session on a server that nobody has connected can not be
+    /// saved one by one, which is said instead of a button that does nothing.
+    #[test]
+    fn a_session_that_is_not_connected_offers_no_save_individually() {
+        let session = Id::fresh().unwrap();
+        for (waits, scratches) in [(false, 2), (true, 2), (true, 1), (true, 0)] {
+            let mut summary = Arc::unwrap_or_clone(summary(session, scratches, 0));
+            summary.waits = waits;
+            let mut app = AppState::new();
+            app.modal = Some(Modal::CloseSession(Box::new(Dialog {
+                session,
+                label: "Work @ web1".into(),
+                server: Some("web1".into()),
+                summary: Some(Arc::new(summary)),
+                stage: Stage::Review,
+                note: None,
+                committing: false,
+            })));
+            let layout = LayoutSnapshot::for_app(COMPACT, &app, 1);
+            let has = |control| layout.contains(control);
+            assert_eq!(has(Control::CloseSaveEach), !waits);
+            assert_eq!(has(Control::CloseMoveAll), scratches > 0);
+            assert!(has(Control::CloseCancel));
+            let them = if scratches == 1 { "it" } else { "them" };
+            let hint = format!("Reconnect to web1 to save {them} there.");
+            let says = rendered(&mut app).contains(&hint);
+            assert_eq!(says, waits && scratches > 0);
+        }
+    }
+
     /// U3. Cancel sits at the left; the choices are right-aligned with Discard
     /// All at the edge, wrapping above Cancel at 40×8.
     #[test]
@@ -593,6 +655,7 @@ mod tests {
         app.modal = Some(Modal::CloseSession(Box::new(Dialog {
             session,
             label: "Work".into(),
+            server: None,
             summary: Some(summary(session, 2, 0)),
             stage: Stage::Review,
             note: None,
@@ -665,6 +728,7 @@ mod tests {
             app.modal = Some(Modal::CloseSession(Box::new(Dialog {
                 session,
                 label: "Work".into(),
+                server: None,
                 summary: Some(summary),
                 stage,
                 note: None,
@@ -765,6 +829,7 @@ mod tests {
         app.modal = Some(Modal::CloseSession(Box::new(Dialog {
             session,
             label: "Quarterly planning".into(),
+            server: None,
             summary: Some(Arc::new(CloseSummary {
                 plan: 9,
                 session,
@@ -773,8 +838,10 @@ mod tests {
                 retained: 1,
                 unloadable: 1,
                 files: 1,
+                kept: 0,
                 viewers: 2,
                 blockers: Vec::new(),
+                waits: false,
             })),
             stage: Stage::Review,
             note: None,
@@ -1005,5 +1072,23 @@ mod tests {
             assert_eq!(app.focus, Some(Control::DetailsClose));
             assert!(app.close_plan.is_none());
         }
+    }
+    /// A save that has to wait for its server ends the close, and the editor
+    /// hears of that.
+    #[test]
+    fn a_save_that_stops_the_close_gives_up_its_plan() {
+        let mut app = sessions_app(vec![row("default", true)]);
+        app.modal = None;
+        app.guard_request = Some(10);
+        app.close_plan = Some(9);
+        assert!(app.event(Event::GuardSaveStopped(8)).is_none());
+        assert_eq!(app.close_plan, Some(9), "that is another question");
+        assert!(matches!(
+            app.event(Event::GuardSaveStopped(10)),
+            Some(Intent::Editor(Action::CloseSession(CloseCommand::Cancel(
+                9
+            ))))
+        ));
+        assert!(app.close_plan.is_none() && app.guard_request.is_none());
     }
 }

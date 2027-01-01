@@ -20,10 +20,13 @@ use crate::{
     status::{Severity, StatusInbox, StatusMessage},
     terminal::{ClipboardWrite, Signals, TerminalOutput, TerminalSession, UnixTerminal},
     ui::{self, LayoutSnapshot},
+    working_folder::WorkingFolder,
 };
 
 /// Routine frames are limited to approximately 60 Hz; idle input waits never exceed 20 ms.
 const FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
+/// How long ede waits for the last backup of what is unsaved.
+const LAST_BACKUP: Duration = Duration::from_secs(2);
 /// Upper bound on signal latency caused by waiting for a terminal event.
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
@@ -166,7 +169,19 @@ pub(crate) fn run(
         },
     )?;
     let picker = crate::picker::Picker::new()?;
-    let ingress = Ingress::new(session.driver().input()?, (width, height))?;
+    // Input is read before the editor has opened the profile, so the two
+    // share the folder for working files, which is known only then.
+    let folder = WorkingFolder::default();
+    let ssh = crate::ssh::Ssh::new(
+        crate::ssh::folder::Folder::new(folder.clone()),
+        launch.syntax_program.clone(),
+    );
+    let ingress = Ingress::new(
+        session.driver().input()?,
+        (width, height),
+        folder.clone(),
+        ssh.vault().clone(),
+    )?;
     let mut host = TerminalHost {
         terminal,
         session,
@@ -175,15 +190,21 @@ pub(crate) fn run(
         ingress,
     };
     let urls = launch.documents.urls.clone();
+    let connections = crate::ssh::connections::Connections::new(ssh.clone());
+    let documents = crate::stream::Startup {
+        connections: Some(connections.clone()),
+        ..launch.documents
+    };
     let mut editor = Editor::new(
         launch.directory.clone(),
-        launch.documents,
+        documents,
         launch.recovery,
         launch.syntax_program,
         launch
             .config
             .user_directory()
             .map(std::path::Path::to_owned),
+        folder.clone(),
     )?;
     let highlighting = editor.highlighting_process();
     let mut app = AppState::new();
@@ -191,6 +212,9 @@ pub(crate) fn run(
     app.set_launch_directory(launch.directory);
     app.desktop_clipboard = launch.desktop_clipboard;
     app.config_location = launch.config;
+    app.ssh = Some(ssh.clone());
+    app.connections = Some(connections);
+    app.working_folder = Some(folder);
     app.settings.startup(&app.config_location);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         event_loop_impl(&mut host, inbox, Some(&mut editor), Some(&picker), &mut app)
@@ -198,13 +222,19 @@ pub(crate) fn run(
     app.revoke_clipboard();
     let settings_exit = app.settings.exit(&app.config_location);
     host.ingress.stop();
+    // Before the editor gives up the profile, in which the ssh folder is.
+    ssh.close();
     let streamed = editor.streamed();
-    let worker = editor.shutdown();
+    // After a Quit the user has decided about everything. The end can also come from
+    // outside. Then what was typed last is backed up, once the user has the terminal
+    // back.
+    let editor = editor.leave();
     let picker_worker = picker.shutdown();
     let restoration = host.session.restore();
     let output_lost = host.session.output_lost();
-    let bounded_cleanup = streamed || output_lost;
     highlighting.pause();
+    let (worker, is_backed_up) = editor.wait(LAST_BACKUP);
+    let bounded_cleanup = streamed || output_lost || !is_backed_up;
     if !bounded_cleanup {
         host.ingress.join();
     }
@@ -270,6 +300,8 @@ fn event_loop_impl(
                 ));
             }
             if let Some(screen) = bridge.screen() {
+                // What the editor says of a save that waits comes after the drop.
+                app.hear_connections();
                 let pending = bridge.pending(screen.acknowledged);
                 app.update(screen, pending);
                 if drag_scroll && !pending {
@@ -509,7 +541,7 @@ fn deliver_clipboard(
 }
 
 /// Keep displayed controls and focus consistent after asynchronous or timer-driven transitions.
-fn reconcile_layout(area: Rect, app: &mut AppState, layout: &mut LayoutSnapshot) {
+pub(crate) fn reconcile_layout(area: Rect, app: &mut AppState, layout: &mut LayoutSnapshot) {
     if layout.area != area || layout.signature != LayoutSnapshot::signature(app) {
         let mut next = LayoutSnapshot::for_app(area, app, layout.generation.wrapping_add(1));
         next.keep_document(layout);
@@ -635,7 +667,11 @@ fn effect(
                 let guard = match action {
                     Action::Guard(after)
                     | Action::Discard(after, _)
-                    | Action::SaveGuard(after, _) => Some(after),
+                    | Action::SaveGuard(after, _)
+                    | Action::SaveAllGuard(after)
+                    | Action::KeepEdits(after)
+                    | Action::KeepAllEdits(after)
+                    | Action::DiscardKept(after) => Some(after),
                     Action::GuardInSection(tab, ..) => Some(After::Close(tab)),
                     _ => None,
                 };
@@ -643,10 +679,13 @@ fn effect(
                     action,
                     Action::New
                         | Action::Open(_)
+                        | Action::OpenOnServer(..)
                         | Action::SelectSession(_)
                         | Action::NewSession(_)
                         | Action::OpenFolder(_)
+                        | Action::OpenFolderOnServer(..)
                         | Action::Follow(_)
+                        | Action::FollowOnServer(..)
                         | Action::OpenUrl(_)
                         | Action::Switch(_)
                         | Action::CycleTab(_)
@@ -858,6 +897,9 @@ fn editor_geometry(layout: &LayoutSnapshot) -> (u16, u16, u64, u16, bool) {
 }
 
 #[cfg(test)]
+mod server_files;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{command::Command, status};
@@ -943,15 +985,11 @@ mod tests {
         .unwrap();
         let mut editor = Editor::new(
             root.path().to_owned(),
-            crate::stream::Startup {
-                folder: None,
-                urls: Vec::new(),
-                paths: Vec::new(),
-                source: None,
-            },
+            crate::stream::Startup::default(),
             store,
             None,
             None,
+            WorkingFolder::default(),
         )
         .unwrap();
         let mut host = Fake::new(Vec::new());
@@ -992,15 +1030,11 @@ mod tests {
         .unwrap();
         Editor::new(
             root.to_owned(),
-            crate::stream::Startup {
-                folder: None,
-                urls: Vec::new(),
-                paths: Vec::new(),
-                source: None,
-            },
+            crate::stream::Startup::default(),
             store,
             None,
             None,
+            WorkingFolder::default(),
         )
         .unwrap()
     }
@@ -1027,6 +1061,9 @@ mod tests {
             default: false,
             folder: Some(folder),
             folder_error: None,
+            server: None,
+            waits: false,
+            kept: 0,
             panel: Some(Default::default()),
         });
         app.folder_tick(Duration::ZERO);
@@ -1074,6 +1111,9 @@ mod tests {
             default: false,
             folder: None,
             folder_error: None,
+            server: None,
+            waits: false,
+            kept: 0,
             panel: None,
         });
         app.screen.tab = Some(TabId(1));
@@ -1449,12 +1489,7 @@ mod tests {
             .unwrap();
             let mut editor = Editor::with_options(
                 root.path().to_owned(),
-                crate::stream::Startup {
-                    folder: None,
-                    urls: Vec::new(),
-                    paths: Vec::new(),
-                    source: None,
-                },
+                crate::stream::Startup::default(),
                 store,
                 None,
                 None,
@@ -1462,6 +1497,7 @@ mod tests {
                     faults: Some(gate.clone()),
                     ..Default::default()
                 },
+                WorkingFolder::default(),
             )
             .unwrap();
             let mut app = AppState::new();
@@ -1563,15 +1599,11 @@ mod tests {
         .unwrap();
         let mut editor = Editor::new(
             root.path().to_owned(),
-            crate::stream::Startup {
-                folder: None,
-                urls: Vec::new(),
-                paths: Vec::new(),
-                source: None,
-            },
+            crate::stream::Startup::default(),
             store,
             None,
             None,
+            WorkingFolder::default(),
         )
         .unwrap();
         let ack = |editor: &Editor| {
@@ -1814,7 +1846,7 @@ mod tests {
             Some(Intent::Picker(_))
         ));
         reconcile_layout(area, &mut app, &mut layout);
-        let mut spool = Spool::new().unwrap();
+        let mut spool = Spool::temporary();
         spool.append(b"destination").unwrap();
         let Some(Intent::Editor(Action::FieldPaste(_, generation))) =
             app.input(Input::Paste(Arc::new(spool)), &layout)
@@ -2258,7 +2290,7 @@ mod tests {
 
     /// Stage test bytes through the same disk-backed interface as the editor.
     fn test_spool(bytes: &[u8]) -> std::sync::Arc<crate::spool::Spool> {
-        let mut spool = crate::spool::Spool::new().unwrap();
+        let mut spool = crate::spool::Spool::temporary();
         spool.append(bytes).unwrap();
         std::sync::Arc::new(spool)
     }
@@ -2474,8 +2506,6 @@ mod tests {
         let mut bridge = Editor::with_options(
             root.path().into(),
             crate::stream::Startup {
-                folder: None,
-                urls: Vec::new(),
                 paths: vec![path, other],
                 ..Default::default()
             },
@@ -2491,6 +2521,7 @@ mod tests {
                 faults: Some(faults.clone()),
                 ..OpenOptions::default()
             },
+            WorkingFolder::default(),
         )
         .unwrap();
         let mut app = AppState::new();

@@ -4,8 +4,9 @@ use crate::{
     command::{Command, Movement},
     document::{Cancellation, JobId},
     editor::{
-        Action, After, COPIED_INTERNALLY, CUT_INTERNALLY, ClickSelection, Event, LineEndingStatus,
-        NamedConflict, PointerGesture, SaveResult, Screen, TabId, TabSummary,
+        Action, After, COPIED_INTERNALLY, CUT_INTERNALLY, ClickSelection, Event, HiddenTab,
+        LineEndingStatus, NamedConflict, PointerGesture, SaveResult, Screen, ShortWarning, TabId,
+        TabSummary,
         shared::{NEEDS_SESSION, PlacementRequest},
     },
     input::{CLICK_INTERVAL, Input, QUICK_CLICK},
@@ -21,8 +22,9 @@ use crossterm::event::{
 };
 use std::{
     collections::VecDeque,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    thread,
     time::{Duration, Instant},
 };
 pub(crate) mod clicks;
@@ -30,11 +32,17 @@ pub(crate) mod closing;
 mod dialogs;
 pub(crate) mod folder;
 pub(crate) mod groups;
+pub(crate) mod kept;
 mod line_numbers;
 pub(crate) mod menu;
 mod notice;
+pub(crate) mod open_remote;
+pub(crate) mod question;
 pub(crate) mod recovery;
+pub(crate) mod save_all;
 pub(crate) mod search;
+mod servers;
+pub(crate) use servers::Absence;
 pub(crate) mod sessions;
 pub(crate) mod settings_ui;
 pub(crate) mod tab_menu;
@@ -50,6 +58,10 @@ pub(crate) mod tabs;
 /// retry. Deferring the input instead would replay it against a view that
 /// replaced the one it was aimed at.
 pub(crate) const INPUT_WHILE_LOADING: &str = "Input ignored until Ready";
+
+/// How many failures to open a Tab wait to be shown, one at a time. Those of a
+/// launch with thousands of missing files are not all worth a key press.
+const OPEN_ERROR_LIMIT: usize = 150;
 
 /// Scroll a text view one line, or to its top for Home and document start.
 fn scroll_text(scroll: u16, movement: Movement) -> u16 {
@@ -211,10 +223,13 @@ fn kept_text(kept: &[(TabId, String)]) -> Option<String> {
         (0, _) => return None,
         (1, _) => format!("Another window keeps {named} open. Save or close it in that window."),
         (count, 0) => format!(
-            "Another window keeps {count} tabs open: {named}. Save or close them in that window."
+            "Another window keeps {} tabs open: {named}. Save or close them in that window.",
+            crate::text::grouped(count as u64)
         ),
         (count, more) => format!(
-            "Another window keeps {count} tabs open: {named} and {more} more. Save or close them in that window."
+            "Another window keeps {} tabs open: {named} and {} more. Save or close them in that window.",
+            crate::text::grouped(count as u64),
+            crate::text::grouped(more as u64)
         ),
     })
 }
@@ -244,6 +259,10 @@ pub(crate) struct TabStrip {
     /// Where the strip starts.
     start: StripStart,
 }
+/// What Save Copy to This Computer says in a session of this computer.
+const NOT_ON_SERVER: &str =
+    "Save Copy to This Computer is for Sessions on a server. Use Save As here.";
+
 /// Only one overlay owns keyboard and pointer interaction at a time.
 #[derive(Clone, Debug)]
 pub(crate) enum Modal {
@@ -259,8 +278,8 @@ pub(crate) enum Modal {
         row: usize,
     },
     GoTo(String),
-    /// The Open Remote File… field.
-    OpenUrl(String),
+    /// Step 1 of Open Remote. Step 2 is [`Self::Open`].
+    OpenRemote(Box<open_remote::Dialog>),
     Open(Box<picker::Dialog>),
     Tabs(tabs::Pane),
     GroupChooser(Box<groups::Chooser>),
@@ -292,7 +311,14 @@ pub(crate) enum Modal {
     Details(String, Option<TabId>),
     SearchDetails(crate::editor::search::Summary),
     SaveError(String),
-    SaveConflict(NamedConflict, String),
+    /// A save that would have replaced a file which is not the one that the tab
+    /// was read from, and what to say about it. When **Overwrite** is offered,
+    /// also what to say where the whole of that has no room.
+    SaveConflict(NamedConflict, String, Option<ShortWarning>),
+    /// The tabs that Save All could not save.
+    NotSaved(Box<save_all::Dialog>),
+    /// Whether to discard the kept edits of a tab that is to close.
+    DiscardKept(Box<kept::Dialog>),
     ScratchConflict(NamedConflict, String),
     PersistenceError(String),
     Recovery(Box<recovery::Dialog>),
@@ -453,10 +479,26 @@ pub(crate) struct AppState {
     pub(crate) startup_urls: Vec<String>,
     pub dirty: bool,
     pub screen: Screen,
+    /// The widths of `screen`'s tab labels.
+    pub(crate) strip_keys: crate::ui::StripKeys,
     pub(crate) syntax_epoch: u64,
     pub(crate) config_location: crate::settings::Location,
     pub(crate) settings: settings::Service,
     pub(crate) settings_ui: Option<Box<settings_ui::Draft>>,
+    /// Runs the system's `ssh`. `None` in tests that have none: nothing about
+    /// SSH is asked or checked then.
+    pub(crate) ssh: Option<crate::ssh::Ssh>,
+    /// The connections to servers, shared with the editor. `None` in tests that
+    /// use no servers.
+    pub(crate) connections: Option<crate::ssh::connections::Connections>,
+    /// Where a long list of what a server has goes, once the profile is open.
+    pub(crate) working_folder: Option<crate::working_folder::WorkingFolder>,
+    /// The settings that the connections have, by their generation.
+    configured: Option<u64>,
+    /// The last change of the connections that was drawn.
+    connections_seen: u64,
+    /// What the open Sessions pane says of servers that are away.
+    rows_away: Vec<String>,
     pub(crate) settings_generation: u64,
     clipboard_epoch: u64,
     pub(crate) desktop_clipboard: Option<Arc<Backend>>,
@@ -538,6 +580,14 @@ pub(crate) struct AppState {
     /// focus when its group's first tab is shown.
     chip_used: Option<crate::recovery::Id>,
     guarded_path: Option<After>,
+    /// Why the edits that the question at Quit is about could not be kept.
+    pub(crate) keep_failed: Option<String>,
+    /// The files that the open question about unsaved changes could settle at once.
+    unsaved: Option<(After, crate::editor::Unsaved)>,
+    /// The same for the next question.
+    unsaved_next: Option<(After, crate::editor::Unsaved)>,
+    /// The question that the choice of a file on screen goes back to.
+    kept_question: Option<Box<kept::Dialog>>,
     discarding: bool,
     guard_after: Option<After>,
     save_dialog: Option<u64>,
@@ -561,6 +611,8 @@ pub(crate) struct AppState {
     pub(crate) folder_saves: folder::PartingSaves,
     /// The last panel request id used by a panel this window has left.
     pub(crate) folder_requests: u64,
+    /// What `ssh` asks, above everything else on the screen.
+    questions: question::Questions,
 }
 impl AppState {
     /// Begin with text focus and a visible asynchronous preparation state.
@@ -577,10 +629,17 @@ impl AppState {
             startup_urls: Vec::new(),
             dirty: true,
             screen: Screen::default(),
+            strip_keys: crate::ui::StripKeys::default(),
             syntax_epoch: 0,
             config_location: crate::settings::Location::default(),
             settings: settings::Service::default(),
             settings_ui: None,
+            ssh: None,
+            connections: None,
+            working_folder: None,
+            configured: None,
+            connections_seen: 0,
+            rows_away: Vec::new(),
             settings_generation: 0,
             clipboard_epoch: 0,
             desktop_clipboard: None,
@@ -634,6 +693,10 @@ impl AppState {
             switching: None,
             chip_used: None,
             guarded_path: None,
+            keep_failed: None,
+            unsaved: None,
+            unsaved_next: None,
+            kept_question: None,
             discarding: false,
             guard_after: None,
             save_dialog: None,
@@ -650,6 +713,7 @@ impl AppState {
             folder_attached: None,
             folder_saves: folder::PartingSaves::default(),
             folder_requests: 0,
+            questions: question::Questions::new(),
         }
     }
     /// Keep relative picker paths independent of the process's later environment.
@@ -728,6 +792,8 @@ impl AppState {
         } else {
             summary.and_then(|tab| tab.parked_cursor)
         };
+        // A page is in the place of the text.
+        let summary = summary.filter(|_| !active || self.screen.unconnected.is_none());
         let counts = summary.and_then(|tab| tab.counts);
         let document_ready = if active {
             self.screen.document.is_some()
@@ -790,6 +856,16 @@ impl AppState {
                 .unwrap_or_else(|| self.tab_label(id))
                 .to_owned()
         };
+        // A tab without a file, or with one from an address, is not on the server.
+        let has_file = if active {
+            self.screen.path.is_some()
+        } else {
+            self.tab_path_hint(id)
+                .is_some_and(|hint| hint.starts_with('/'))
+        };
+        if let Some(server) = self.tab_server(id).filter(|_| has_file) {
+            label.push_str(&format!(" on {}", crate::text::safe(&server.name)));
+        }
         if let Some(Modal::TabDetails {
             resolved: Some(resolved),
             ..
@@ -849,7 +925,9 @@ impl AppState {
             };
             label.push_str(&format!(
                 "\nRead-only retained history — {} bytes; {following}\n{}; generation {}",
-                stream.retained, stream.phase, stream.generations
+                stream.retained,
+                stream.state(),
+                stream.generations
             ));
             if let Some(boundary) = stream.boundary {
                 label.push_str(&format!("\nLatest boundary: {boundary}"));
@@ -912,11 +990,12 @@ impl AppState {
             self.modal,
             Some(
                 Modal::GoTo(_)
-                    | Modal::OpenUrl(_)
+                    | Modal::OpenRemote(_)
                     | Modal::Open(_)
                     | Modal::SessionName { .. }
                     | Modal::GroupChooser(_)
                     | Modal::RenameGroup(_)
+                    | Modal::Tabs(_)
             )
         ) || self.search_field_focused()
             || self.folder_naming()
@@ -965,6 +1044,9 @@ impl AppState {
         if let Some(Modal::Open(picker)) = &mut self.modal {
             picker.top = picker.list_start(layout.list_rows());
         }
+        if let Some(Modal::OpenRemote(dialog)) = &mut self.modal {
+            dialog.top = dialog.list_start(layout.list_rows());
+        }
         if let Some(Modal::Tabs(pane)) = &mut self.modal
             && layout.overlay.is_some()
         {
@@ -972,6 +1054,10 @@ impl AppState {
         }
         if let Some(Control::Search(index @ (0 | 1))) = self.focus {
             self.search.field = index;
+        }
+        if self.question().is_some() {
+            self.sync_question(layout);
+            return;
         }
         if layout.next(None, false).is_none() {
             self.capture = None;
@@ -994,6 +1080,11 @@ impl AppState {
                     !geometry.collapsed && panel.edit_in_view(usize::from(geometry.tree.height))
                 })
             });
+        if self.focus != Some(Control::FolderTree)
+            && let Some(panel) = &mut self.folder
+        {
+            panel.name_is_gone = false;
+        }
         if !naming && !self.focus.is_some_and(|focus| layout.contains(focus)) {
             if layout.search_bounds().is_some()
                 && matches!(
@@ -1002,12 +1093,24 @@ impl AppState {
                 )
             {
                 self.search_focus(0);
+            } else if self.focus == Some(Control::FolderName)
+                && layout.contains(Control::FolderTree)
+                && let Some(panel) = &mut self.folder
+            {
+                // The name field is gone: what it was for is, or a dialog closed
+                // it. The rest of the name may not go into the document.
+                panel.name_is_gone = true;
+                self.focus = Some(Control::FolderTree);
             } else {
                 self.focus = if layout.contains(Control::Content) {
                     Some(Control::Content)
                 } else if matches!(self.modal, Some(Modal::Tabs(_))) {
                     // The button that had it does not apply to the target.
                     Some(Control::TabList)
+                } else if matches!(self.modal, Some(Modal::Confirm(..))) {
+                    // Save goes away with the connection to its server. What
+                    // the user presses next must not be Discard.
+                    Some(Control::ConfirmCancel)
                 } else {
                     layout.next(None, false)
                 };
@@ -1026,6 +1129,9 @@ impl AppState {
     /// The press on a control survives only while it keeps its exact cells and
     /// the press point still hits it. The text never moves for such a change. A
     /// menu can, but its release shows whether that is still outside.
+    ///
+    /// In the files of a server also when a listing comes, which can take a
+    /// while there. Cancel and Change have nothing to do with it.
     pub(crate) fn preserve_unchanged_press(
         &mut self,
         previous: &LayoutSnapshot,
@@ -1033,7 +1139,10 @@ impl AppState {
     ) {
         if let Some(capture) = &mut self.capture
             && capture.generation == previous.generation
-            && previous.only_background_changed(next)
+            && (previous.only_background_changed(next)
+                || matches!(capture.control, Control::PathCancel | Control::PickerChange)
+                    && previous.contains(Control::PickerChange)
+                    && next.contains(Control::PickerChange))
             && match capture.control {
                 Control::Content | Control::PaneOutside => true,
                 control => {
@@ -1130,8 +1239,12 @@ impl AppState {
             );
         let chip_used =
             matches!(self.focus, Some(Control::TabGroup(id)) if self.chip_used == Some(id));
-        if self.screen.tab.is_none()
-            && screen.tab.is_some()
+        // So does the page of a session that is not connected and has no tab:
+        // Enter is its button.
+        let session = |screen: &Screen| screen.session.as_ref().map(|session| session.id);
+        let has_page = screen.unconnected.is_some() && session(&self.screen) != session(&screen);
+        let has_first_tab = self.screen.tab.is_none() && screen.tab.is_some();
+        if (has_first_tab || (has_page && screen.tab.is_none()))
             && self.modal.is_none()
             && !self.help
             && !searching
@@ -1186,6 +1299,7 @@ impl AppState {
         self.follow_groups();
         self.follow_rename();
         self.follow_move();
+        self.follow_shown_session();
         self.settle_tab_strip(Some(acknowledged));
         self.sync_find_focus();
         self.pending = pending;
@@ -1193,12 +1307,15 @@ impl AppState {
     }
     /// Consume asynchronous guard/save events without allowing a stale save to close work.
     pub fn event(&mut self, event: Event) -> Option<Intent> {
-        if matches!(&event, Event::StreamGuard(sequence,..)|Event::Guard(sequence,..)|Event::QuitTabs(sequence,..)|Event::Proceed(sequence,..)|Event::CloseSkipped(sequence,..)|Event::Uncertain(sequence,..)|Event::QuitReady(sequence) if self.guard_request!=Some(*sequence))
+        if matches!(&event, Event::StreamGuard(sequence,..)|Event::Guard(sequence,..)|Event::KeptGuard(sequence,..)|Event::NotKept(sequence,..)|Event::Unsaved(sequence,..)|Event::QuitTabs(sequence,..)|Event::Proceed(sequence,..)|Event::CloseSkipped(sequence,..)|Event::Uncertain(sequence,..)|Event::QuitReady(sequence) if self.guard_request!=Some(*sequence))
         {
             return None;
         }
         match event {
             Event::ProfileUnavailable(message) | Event::Notice(message) => self.message(&message),
+            Event::Outcome(message) => {
+                self.show_outcome(StatusMessage::new(Severity::Info, &message));
+            }
             Event::MoveWaiting(gate, error) => {
                 if let Some(Modal::Sessions(dialog)) = &mut self.modal
                     && dialog
@@ -1221,6 +1338,8 @@ impl AppState {
             Event::Closed(plan, result) => self.close_reply(plan, result),
             Event::Sessions(rows, next) => return self.sessions_reply(rows, next),
             Event::FolderEntry(id, result) => return self.folder_entry_done(id, result),
+            Event::FolderEntryOnServer(answer) => return self.folder_server_answer(answer),
+            Event::FolderEntryLost(id, message) => self.folder_entry_lost(id, &message),
             Event::FolderDelete(id, reply) => self.folder_delete_reply(id, reply),
             Event::FolderPanelUnsaved(id) => self.folder_unsaved(id),
             Event::ScratchConflict(conflict, message) => {
@@ -1302,6 +1421,34 @@ impl AppState {
                     self.finish_tab_close();
                 }
             }
+            Event::AskAgain(tab) => {
+                let batch = self.tab_close.take_if(|batch| batch.closed.contains(&tab));
+                let Some(mut batch) = batch else {
+                    // What the user does by now goes first. The tab stays.
+                    if self.has_moved_on() {
+                        let entry = self.screen.tabs.iter().find(|entry| entry.id == tab);
+                        if let Some(label) = entry.map(|entry| entry.label.clone()) {
+                            self.message(&format!(
+                                "{label} is still open: other unsaved edits to it have come back"
+                            ));
+                        }
+                        return None;
+                    }
+                    return self.close_tab(tab);
+                };
+                batch.closed.retain(|closed| *closed != tab);
+                let is_last = batch.removing == Some(tab);
+                if !is_last {
+                    batch.remaining.push_front(tab);
+                    self.tab_close = Some(batch);
+                    return None;
+                }
+                batch.removing = None;
+                self.guard_return = batch.surface(tab);
+                let guard = Intent::Editor(batch.guard(tab));
+                self.tab_close = Some(batch);
+                return Some(guard);
+            }
             Event::RemoveSkipped(tab, open) => {
                 if let Some(batch) = &mut self.tab_close {
                     // A stream tab is gone as soon as its prompt is answered.
@@ -1340,13 +1487,13 @@ impl AppState {
                 }
             }
             Event::OpenFailed(message) => {
-                if self.open_errors.len() < crate::TAB_LIMIT {
+                if self.open_errors.len() < OPEN_ERROR_LIMIT {
                     self.open_errors.push_back((message, None));
                 }
                 self.show_open_error();
             }
             Event::TabOpenFailed(tab, message) => {
-                if self.open_errors.len() < crate::TAB_LIMIT {
+                if self.open_errors.len() < OPEN_ERROR_LIMIT {
                     self.open_errors.push_back((message, Some(tab)));
                 }
                 self.show_open_error();
@@ -1356,6 +1503,10 @@ impl AppState {
                 self.quit_remaining = Some(tabs.into());
                 return self.next_quit_tab();
             }
+            Event::Guard(_, after, true) if self.is_kept_untitled(after) => {
+                self.unsaved = self.unsaved_next.take();
+                self.ask_about_kept(after);
+            }
             Event::Guard(_, after, true) | Event::StreamGuard(_, after, _) => {
                 self.stream_confirmation = match event {
                     Event::StreamGuard(_, _, message) => Some(message),
@@ -1364,12 +1515,19 @@ impl AppState {
                 self.guard_busy = false;
                 self.discarding = false;
                 self.guard_after = Some(after);
+                self.unsaved = self.unsaved_next.take();
+                self.keep_failed = None;
                 self.help = false;
                 self.modal = Some(Modal::Confirm(after, None));
-                self.focus = Some(Control::ConfirmCancel);
+                self.focus = Some(self.first_answer(after));
                 self.capture = None;
                 self.dirty = true;
             }
+            Event::Unsaved(_, after, unsaved) => self.unsaved_next = Some((after, unsaved)),
+            Event::SavedAll(sequence, report) => return self.saved_all(sequence, &report),
+            Event::NotKept(_, after, reason) => self.show_not_kept(after, reason),
+            Event::KeptGuard(_, after) => self.ask_about_kept(after),
+            Event::KeptCopied(tab, text) => self.kept_copied(tab, text),
             Event::Guard(_, after, false) | Event::Proceed(_, after) => return self.proceed(after),
             Event::CloseSkipped(_, tab) => return self.advance_tab_close(tab, false),
             Event::Uncertain(_, after, job) => {
@@ -1393,8 +1551,14 @@ impl AppState {
             }
             Event::GuardSaveStopped(sequence) => {
                 if self.guard_request == Some(sequence) {
+                    let plan = self.close_plan;
                     self.restore_guard_surface();
                     self.dirty = true;
+                    return plan.map(|plan| {
+                        Intent::Editor(Action::CloseSession(
+                            crate::editor::shared::CloseCommand::Cancel(plan),
+                        ))
+                    });
                 }
             }
             Event::Saved(tab, result, message) => {
@@ -1409,7 +1573,10 @@ impl AppState {
                 }
                 if matches!(
                     result,
-                    SaveResult::Failed | SaveResult::Conflict(_) | SaveResult::Uncertain
+                    SaveResult::Failed
+                        | SaveResult::Conflict(_)
+                        | SaveResult::ChangedMeanwhile(..)
+                        | SaveResult::Uncertain
                 ) && !(self.discarding && guarded && result == SaveResult::Uncertain)
                     && (guarded || (self.guard_request.is_none() && self.modal.is_none()))
                 {
@@ -1420,7 +1587,12 @@ impl AppState {
                     self.help = false;
                     (self.modal, self.focus) = match result {
                         SaveResult::Conflict(conflict) => (
-                            Some(Modal::SaveConflict(conflict, message)),
+                            Some(Modal::SaveConflict(conflict, message, None)),
+                            Some(Control::KeepEditing),
+                        ),
+                        // Never on Overwrite: the user has not read it yet.
+                        SaveResult::ChangedMeanwhile(conflict, warning) => (
+                            Some(self.changed_meanwhile(conflict, &warning)),
                             Some(Control::KeepEditing),
                         ),
                         _ => (Some(Modal::SaveError(message)), Some(Control::PathCancel)),
@@ -1600,7 +1772,10 @@ impl AppState {
             0 => {}
             _ if batch.beside.is_none() => {}
             1 => self.message("Closed 1 tab"),
-            closed => self.message(&format!("Closed {closed} tabs")),
+            closed => self.message(&format!(
+                "Closed {} tabs",
+                crate::text::grouped(closed as u64)
+            )),
         }
         let kept = std::mem::take(&mut batch.kept);
         if self.has_moved_on() {
@@ -1662,6 +1837,10 @@ impl AppState {
     }
     fn abort_guard(&mut self) {
         self.stream_confirmation = None;
+        self.keep_failed = None;
+        self.unsaved = None;
+        self.unsaved_next = None;
+        self.kept_question = None;
         self.guard_request = None;
         self.guarded_path = None;
         self.save_dialog = None;
@@ -1902,15 +2081,6 @@ impl AppState {
         self.dirty = true;
     }
 
-    fn open_url_field(&mut self) {
-        if self.modal.is_none() {
-            self.opener = self.focus;
-        }
-        self.reset_path_field();
-        self.modal = Some(Modal::OpenUrl(String::new()));
-        self.focus = Some(Control::PathField);
-    }
-
     /// Open command-line URLs once settings are applied, in argument order.
     ///
     /// A URL the editor queue cannot take yet stays pending for the next poll.
@@ -1928,7 +2098,7 @@ impl AppState {
                 }
                 Err(error) => {
                     let message = format!("{}: {error}", crate::text::safe(text));
-                    if self.open_errors.len() < crate::TAB_LIMIT {
+                    if self.open_errors.len() < OPEN_ERROR_LIMIT {
                         self.open_errors.push_back((message, None));
                     }
                 }
@@ -2046,11 +2216,25 @@ impl AppState {
 
     /// Look up the guarded tab's label even when it is inactive.
     pub fn tab_label(&self, tab: Option<TabId>) -> &str {
-        self.screen
-            .tabs
-            .iter()
-            .find(|t| Some(t.id) == tab)
-            .map_or("Untitled", |t| &t.label)
+        let mut tabs = self.screen.tabs.iter();
+        let shown = tabs.find(|t| Some(t.id) == tab).map(|t| &t.label);
+        let hidden = || self.hidden_tab(tab).map(|t| &t.label);
+        shown.or_else(hidden).map_or("Untitled", |label| label)
+    }
+
+    /// A tab of the window in another session than the one on screen.
+    fn hidden_tab(&self, tab: Option<TabId>) -> Option<&HiddenTab> {
+        let mut hidden = self.screen.hidden.iter();
+        hidden.find(|hidden| Some(hidden.id) == tab)
+    }
+
+    /// The server that the session of `tab` is on, or the session on screen
+    /// when there is no tab.
+    pub(crate) fn tab_server(&self, tab: Option<TabId>) -> Option<&crate::ssh::address::Server> {
+        match self.hidden_tab(tab) {
+            Some(hidden) => hidden.server.as_deref(),
+            None => self.session_server(),
+        }
     }
 
     /// Keep a guarded Save As dialog tied to its original tab even when parked.
@@ -2061,6 +2245,15 @@ impl AppState {
             .map(|tab| self.tab_label(Some(tab)))
     }
 
+    /// Whether `tab` is known to have no file yet.
+    pub(crate) fn is_untitled(&self, tab: Option<TabId>) -> bool {
+        let shown = self.screen.tabs.iter().find(|shown| Some(shown.id) == tab);
+        let shown = shown.map(|shown| &shown.path_hint);
+        shown
+            .or_else(|| Some(&self.hidden_tab(tab)?.path_hint))
+            .is_some_and(Option::is_none)
+    }
+
     /// Provide enough native path context to distinguish matching basenames.
     pub fn tab_path_hint(&self, tab: Option<TabId>) -> Option<&str> {
         self.screen
@@ -2068,6 +2261,7 @@ impl AppState {
             .iter()
             .find(|summary| Some(summary.id) == tab)
             .and_then(|summary| summary.path_hint.as_deref())
+            .or_else(|| self.hidden_tab(tab)?.path_hint.as_deref())
             .or_else(|| {
                 self.quit_target
                     .as_ref()
@@ -2085,7 +2279,7 @@ impl AppState {
     /// Route one input to the owning modal, control, or text surface.
     pub fn input(&mut self, input: Input, layout: &LayoutSnapshot) -> Option<Intent> {
         self.click_interval = CLICK_INTERVAL;
-        let input = match input {
+        let input = match self.for_open_question(input)? {
             Input::MissedPress(press, at) => {
                 // It was not meant for what came up under the pointer since.
                 if self.target_changed.is_some_and(|changed| changed > at) {
@@ -2100,6 +2294,9 @@ impl AppState {
             self.pointer_cell = (mouse.column, mouse.row);
         }
         let focused = self.editor_focused();
+        if self.is_typed_before(&input) || self.is_typed_below(&input) {
+            return None;
+        }
         if notice::is_deliberate(&input) {
             self.end_notice();
         }
@@ -2107,7 +2304,15 @@ impl AppState {
             self.revoke_clipboard_target();
             self.folder_end_drag();
         }
-        let intent = self.input_inner(input, layout);
+        let input = if self.question().is_some() {
+            self.question_input(input, layout)
+        } else {
+            Err(input)
+        };
+        let intent = match input {
+            Ok(()) => None,
+            Err(input) => self.input_inner(input, layout),
+        };
         if focused && !self.editor_focused() {
             self.revoke_clipboard_target();
         }
@@ -2173,11 +2378,18 @@ impl AppState {
                     self.edit_field(FieldEdit::Picker(picker::FieldEdit::Text(text)));
                     return None;
                 }
+                if layout.overlay.is_some() && matches!(self.modal, Some(Modal::Tabs(_))) {
+                    if text == " " && !self.tabs_filter_focused() {
+                        self.tabs_space();
+                    } else if self.focus_tabs_filter() {
+                        self.edit_field(FieldEdit::Text(text));
+                    }
+                    return None;
+                }
                 if text == " "
-                    && layout.overlay.is_some()
-                    && matches!(self.modal, Some(Modal::Tabs(_)))
+                    && self.focus == Some(Control::FolderTree)
+                    && self.folder.as_ref().is_some_and(|panel| panel.name_is_gone)
                 {
-                    self.tabs_space();
                     return None;
                 }
                 // Space activates a focused workspace control, like Enter.
@@ -2209,12 +2421,18 @@ impl AppState {
                 {
                     return self.command(Command::Activate, layout);
                 }
-                if text == " " && matches!(self.modal, Some(Modal::FolderOptions)) {
+                let presses = matches!(self.modal, Some(Modal::FolderOptions))
+                    || self.focus == Some(Control::Overwrite) && layout.overlay.is_some();
+                if text == " " && presses {
                     return self.command(Command::Activate, layout);
                 }
                 if self.search_field_focused() {
                     self.edit_field(FieldEdit::Text(text));
                     return Some(self.search_field_changed());
+                }
+                if layout.overlay.is_some() && self.focus_address() {
+                    self.edit_field(FieldEdit::Text(text));
+                    return None;
                 }
                 if layout.overlay.is_some()
                     && matches!(self.modal, Some(Modal::Open(_)))
@@ -2244,6 +2462,8 @@ impl AppState {
                 self.dirty = true;
                 if self.paste.is_none() {
                     self.focus_picker_paste(layout);
+                    self.focus_tabs_filter();
+                    self.focus_address();
                 }
                 let target = match self.paste.take() {
                     Some((cancel, _)) if cancel.is_cancelled() => {
@@ -2305,6 +2525,8 @@ impl AppState {
             }
             Input::PasteStarted(cancel) => {
                 let picker = self.focus_picker_paste(layout);
+                self.focus_tabs_filter();
+                self.focus_address();
                 self.paste = Some((cancel, self.paste_target()));
                 self.dirty = true;
                 picker.then_some(Intent::CancelPicker)
@@ -2315,6 +2537,8 @@ impl AppState {
                 self.dirty = true;
                 None
             }
+            // Nothing that is for a question comes here, see `for_open_question`.
+            Input::Secret(_) | Input::ForQuestion(..) => None,
             Input::PasteRejected(message) => {
                 self.paste = None;
                 // A quick worker update must not erase rejection before it is drawn.
@@ -2340,6 +2564,9 @@ impl AppState {
 
     /// Determine the owning surface after decoding, just before command dispatch.
     pub(crate) fn key_context(&self) -> Context {
+        if self.question().is_some() {
+            return Context::Dialog;
+        }
         match self.modal {
             Some(Modal::Open(_)) => Context::Picker,
             Some(Modal::Settings) => Context::Settings,
@@ -2372,10 +2599,16 @@ impl AppState {
         } else {
             map.command(context, key).or_else(|| {
                 // Dialogs have no keys for these two edits of a field.
-                map.command(Context::Picker, key).filter(|command| {
-                    matches!(command, Command::Delete | Command::SelectAll)
-                        && self.rename_field_focused()
-                })
+                let edits = self.rename_field_focused()
+                    || self.tabs_filter_focused()
+                    || self.address_focused();
+                let edit = map.command(Context::Picker, key).filter(|command| {
+                    edits && matches!(command, Command::Delete | Command::SelectAll)
+                });
+                // The key that finds text in the editor goes to the filter.
+                let filters = matches!(self.modal, Some(Modal::Tabs(_)));
+                let find = map.command(Context::Editor, key);
+                edit.or(find.filter(|command| filters && *command == Command::Find))
             })
         };
         if context == Context::Settings {
@@ -2430,6 +2663,9 @@ impl AppState {
             self.line_numbers_settled(update, old_clipboard);
             self.dirty = true;
         }
+        self.poll_ssh();
+        self.poll_servers();
+        self.poll_questions();
         self.save_line_numbers();
         let save_state = self.settings.save_state();
         if self.settings_save_state != save_state {
@@ -2601,9 +2837,10 @@ impl AppState {
         {
             let target = match (&self.modal, command) {
                 (Some(Modal::Confirm(..)), Command::DialogSave) => Control::ConfirmSave,
-                (Some(Modal::Confirm(..) | Modal::DiscardRecovery(..)), Command::DialogDiscard) => {
-                    Control::ConfirmDiscard
-                }
+                (
+                    Some(Modal::Confirm(..) | Modal::DiscardRecovery(..) | Modal::DiscardKept(_)),
+                    Command::DialogDiscard,
+                ) => Control::ConfirmDiscard,
                 (Some(Modal::PersistenceError(_)), Command::DialogRetry) => {
                     Control::RecoveryErrorRetry
                 }
@@ -2647,6 +2884,12 @@ impl AppState {
             if matches!(&self.modal,Some(Modal::Sessions(d)) if d.closing.is_some()) {
                 return self.close_chooser_back();
             }
+            if self.clear_tabs_filter() {
+                return None;
+            }
+            if self.cancel_login() {
+                return Some(Intent::CancelPicker);
+            }
             if matches!(self.modal, Some(Modal::GroupChooser(_))) {
                 self.cancel_group_chooser();
                 return None;
@@ -2664,10 +2907,13 @@ impl AppState {
                 }
                 return self.cancel_working_close();
             }
-            if self.return_to_parent() {
+            if self.back_to_kept_question() {
+                return Some(Intent::CancelPicker);
+            }
+            if self.return_to_parent() || self.close_not_saved() {
                 return None;
             }
-            if let Some(Modal::SaveConflict(conflict, _) | Modal::ScratchConflict(conflict, _)) =
+            if let Some(Modal::SaveConflict(conflict, ..) | Modal::ScratchConflict(conflict, _)) =
                 self.modal
             {
                 self.modal = None;
@@ -2731,6 +2977,9 @@ impl AppState {
                 });
             }
             self.capture = None;
+            if let Some(stop) = self.stop_save_all() {
+                return Some(stop);
+            }
             return self
                 .ready()
                 .then_some(Intent::Editor(Action::ClearSelection));
@@ -2768,6 +3017,9 @@ impl AppState {
         ) {
             return self.recovery_command(command, layout);
         }
+        if matches!(self.modal, Some(Modal::NotSaved(_))) {
+            return self.not_saved_command(command, layout);
+        }
         if self.help && matches!(command, Command::Move(..)) {
             if let Command::Move(movement, _) = command {
                 self.help_scroll = scroll_text(self.help_scroll, movement).min(2048);
@@ -2775,42 +3027,11 @@ impl AppState {
             self.dirty = true;
             return None;
         }
-        if matches!(self.modal, Some(Modal::GoTo(_) | Modal::OpenUrl(_)))
-            && command == Command::Backspace
-        {
-            self.edit_field(FieldEdit::Backspace);
-            return None;
+        if matches!(self.modal, Some(Modal::OpenRemote(_))) {
+            return self.open_remote_command(command, layout);
         }
-        if let Some(Modal::OpenUrl(field)) = &self.modal {
-            match command {
-                Command::Newline | Command::Activate if layout.overlay.is_some() => {
-                    if self.focus == Some(Control::PathCancel) {
-                        return self.command(Command::Cancel, layout);
-                    }
-                    if let Some(pending) = &mut self.field_paste {
-                        pending.submit = true;
-                        return None;
-                    }
-                    if field.trim().is_empty() {
-                        self.field_message("Enter an http:// or https:// URL");
-                        return None;
-                    }
-                    match self.remote_request(field) {
-                        Ok(request) => {
-                            self.modal = None;
-                            self.focus = Some(Control::Content);
-                            self.dirty = true;
-                            return Some(Intent::Editor(Action::OpenUrl(Box::new(request))));
-                        }
-                        Err(error) => self.field_message(&error),
-                    }
-                }
-                Command::Tab | Command::FocusNext | Command::FocusPrevious => {
-                    self.focus = layout.next(self.focus, command == Command::FocusPrevious);
-                    self.dirty = true;
-                }
-                _ => {}
-            }
+        if matches!(self.modal, Some(Modal::GoTo(_))) && command == Command::Backspace {
+            self.edit_field(FieldEdit::Backspace);
             return None;
         }
         if let Some(Modal::GoTo(field)) = &self.modal {
@@ -2883,6 +3104,15 @@ impl AppState {
                 && layout.area.height >= 8
             {
                 match self.focus {
+                    Some(Control::KeepEdits) if self.may_keep(after) => {
+                        if self.guard_busy {
+                            return None;
+                        }
+                        self.guard_busy = true;
+                        self.keep_failed = None;
+                        self.dirty = true;
+                        return Some(Intent::Editor(Action::KeepEdits(after)));
+                    }
                     Some(Control::ConfirmSave) if self.stream_confirmation.is_none() => {
                         if self.guard_busy {
                             return None;
@@ -2890,6 +3120,12 @@ impl AppState {
                         self.guard_busy = true;
                         self.dirty = true;
                         return Some(Intent::Editor(Action::SaveGuard(after, None)));
+                    }
+                    Some(Control::KeepAllEdits) if self.may_keep(after) => {
+                        return self.settle_all(after, true);
+                    }
+                    Some(Control::ConfirmSaveAll) if !self.may_keep(after) => {
+                        return self.settle_all(after, false);
                     }
                     Some(Control::ConfirmDiscard) => {
                         if self.guard_busy {
@@ -2939,7 +3175,10 @@ impl AppState {
             }
             return None;
         }
-        if let Some(Modal::SaveConflict(conflict, _) | Modal::ScratchConflict(conflict, _)) =
+        if matches!(self.modal, Some(Modal::DiscardKept(_))) {
+            return self.kept_command(command, layout);
+        }
+        if let Some(Modal::SaveConflict(conflict, ..) | Modal::ScratchConflict(conflict, _)) =
             self.modal
         {
             match command {
@@ -2956,6 +3195,7 @@ impl AppState {
                     }
                     let action = match self.focus {
                         Some(Control::OpenSavedVersion) => Action::OpenSavedVersion(conflict),
+                        Some(Control::Overwrite) => Action::Overwrite(conflict),
                         Some(Control::KeepSeparateScratch) => Action::KeepSeparateScratch(conflict),
                         Some(Control::DiscardScratchEdits) => Action::DiscardScratchEdits(conflict),
                         _ => Action::FocusConflictTab(conflict.tab),
@@ -3163,9 +3403,11 @@ impl AppState {
                     | Command::Open
                     | Command::OpenUrl
                     | Command::FollowFile
+                    | Command::FollowRemoteFile
                     | Command::Recovery
                     | Command::GoTo
                     | Command::SaveAs
+                    | Command::SaveCopy
                     | Command::ExportRetained
                     | Command::Help
             ) {
@@ -3183,6 +3425,17 @@ impl AppState {
             return None;
         }
         match command {
+            Command::Newline
+                if self.switching.is_none()
+                    && self.focus == Some(Control::Content)
+                    && let Some(page) = &self.screen.unconnected =>
+            {
+                Some(Intent::Editor(Action::Reconnect(page.session)))
+            }
+            _ if self.is_held_up(command) => {
+                self.say_held_up();
+                None
+            }
             Command::Settings => {
                 self.open_settings();
                 None
@@ -3222,6 +3475,9 @@ impl AppState {
                 self.open_picker(mode, None, None)
             }
             Command::Sessions => self.open_sessions(),
+            Command::DisconnectServer | Command::ReconnectServer => {
+                self.server_command(command).map(Intent::Editor)
+            }
             Command::Tabs => {
                 self.open_tabs();
                 None
@@ -3344,13 +3600,24 @@ impl AppState {
                 }
                 Some(Intent::Editor(Action::Save(None)))
             }
+            Command::SaveAll if self.switching.is_none() => Some(Intent::Editor(Action::SaveAll)),
             Command::GoTo if self.ready() => {
                 self.open_go_to();
                 None
             }
-            Command::OpenUrl if self.switching.is_none() => {
-                self.open_url_field();
+            Command::OpenUrl if self.switching.is_none() => self.open_remote(picker::Mode::Open),
+            Command::FollowRemoteFile if self.switching.is_none() => {
+                self.open_remote(picker::Mode::Follow)
+            }
+            Command::SaveCopy if self.session_server().is_none() => {
+                self.message(NOT_ON_SERVER);
                 None
+            }
+            Command::SaveCopy
+                if (self.ready() || self.waits() && self.switching.is_none())
+                    && self.screen.tab.is_some() =>
+            {
+                self.open_picker(picker::Mode::Copy, self.screen.tab, None)
             }
             Command::SaveAs if self.ready() && self.screen.tab.is_some() => {
                 if !self.screen.can_replace {
@@ -3359,7 +3626,12 @@ impl AppState {
                 }
                 self.open_picker(picker::Mode::Save, self.screen.tab, None)
             }
-            Command::Save | Command::GoTo | Command::SaveAs | Command::OpenUrl => None,
+            Command::Save
+            | Command::GoTo
+            | Command::SaveAs
+            | Command::SaveCopy
+            | Command::OpenUrl
+            | Command::FollowRemoteFile => None,
             Command::Suspend => Some(Intent::Suspend),
             Command::ToggleLineNumbers => {
                 self.toggle_line_numbers();
@@ -3452,6 +3724,7 @@ impl AppState {
             {
                 None
             }
+            Command::Paste if self.drops_paste() => None,
             Command::Paste => Some(Intent::Editor(self.desktop_access(true).map_or(
                 Action::Command(Command::Paste),
                 |access| Action::NativePaste {
@@ -3538,7 +3811,9 @@ impl AppState {
         }) {
             Some(Control::PaneOutside)
         } else {
-            self.tabs_second_click(&mouse).or_else(|| {
+            let second = self.tabs_second_click(&mouse);
+            let second = second.or_else(|| self.folder_second_click(&mouse, layout));
+            second.or_else(|| {
                 layout
                     .hit(mouse.column, mouse.row)
                     .filter(|control| !matches!(control, Control::TabDivider | Control::PinDivider))
@@ -3561,6 +3836,14 @@ impl AppState {
                 && (!valid
                     || dialog.click.is_some_and(|(id, line, _)| {
                         hit != Some(Control::SessionRow(id)) || mouse.row != line
+                    }))
+            {
+                dialog.click = None;
+            }
+            if let Some(Modal::NotSaved(dialog)) = &mut self.modal
+                && (!valid
+                    || dialog.click.is_some_and(|(row, line, _)| {
+                        hit != Some(Control::NotSavedRow(row)) || mouse.row != line
                     }))
             {
                 dialog.click = None;
@@ -3753,6 +4036,7 @@ impl AppState {
                             | Control::SettingsFindRowsStep(_)
                             | Control::SettingsUnitButton(_)
                             | Control::SettingsUnit(_)
+                            | Control::SettingsSshCell
                     )
                 }) {
                     if let Control::Search(index @ (0 | 1)) = control {
@@ -3808,8 +4092,10 @@ impl AppState {
                     matches!(
                         capture.control,
                         Control::PickerRow(_)
+                            | Control::ServerRow(_)
                             | Control::TabsRow(_)
                             | Control::SessionRow(_)
+                            | Control::NotSavedRow(_)
                             | Control::GroupRow(_)
                             | Control::GroupNew
                             | Control::MenuItem(_)
@@ -3920,6 +4206,15 @@ impl AppState {
                         if let Control::TabsRow(row) = capture.control {
                             return self.tabs_click(row, &mouse);
                         }
+                        if capture.control == Control::TabsFilter
+                            && let Some(area) = layout.target_area(Control::TabsFilter)
+                        {
+                            self.tabs_filter_click(mouse.column.saturating_sub(area.x), area);
+                            return None;
+                        }
+                        if capture.control == Control::TabListBack {
+                            return self.close_tabs(layout);
+                        }
                         if capture.control == Control::PathField
                             && let Some(area) = layout.target_area(Control::PathField)
                             && matches!(self.modal, Some(Modal::RenameGroup(_)))
@@ -3927,11 +4222,27 @@ impl AppState {
                             self.rename_field_click(mouse.column.saturating_sub(area.x), area);
                             return None;
                         }
+                        if capture.control == Control::PathField
+                            && let Some(area) = layout.target_area(Control::PathField)
+                            && matches!(self.modal, Some(Modal::OpenRemote(_)))
+                        {
+                            self.address_click(mouse.column.saturating_sub(area.x), area.width);
+                            return None;
+                        }
+                        if let Control::ServerRow(row) = capture.control {
+                            return self.server_click(row, mouse.row);
+                        }
                         if self.dialog_click(capture.control) {
                             return None;
                         }
                         if let Control::SessionRow(id) = capture.control {
                             return self.session_click(id, mouse.row);
+                        }
+                        if let Control::NotSavedRow(row) = capture.control {
+                            return self.not_saved_click(row, mouse.row, layout);
+                        }
+                        if capture.control == Control::NotSavedList {
+                            return None;
                         }
                         if capture.control == Control::SessionList {
                             // Below the last row there is no session to choose.
@@ -3972,6 +4283,12 @@ impl AppState {
                         | Control::SettingsDomainRow(_)) = capture.control
                         {
                             self.settings_domain(control, layout);
+                        } else if let control @ (Control::SettingsSsh(_)
+                        | Control::SettingsSshRemove(_)) = capture.control
+                        {
+                            self.settings_ssh(control, layout);
+                        } else if capture.control == Control::SettingsSshCell {
+                            self.settings_ssh_cell();
                         } else if let Control::SettingsRow(row) = capture.control {
                             self.settings_row(row, layout);
                         } else if let Control::SettingsUnitButton(row) = capture.control {
@@ -4084,7 +4401,7 @@ impl AppState {
                 | Modal::Open(_)
                 | Modal::Recovery(_)
                 | Modal::GoTo(_)
-                | Modal::OpenUrl(_)
+                | Modal::OpenRemote(_)
                 | Modal::Details(..)
                 | Modal::SearchDetails(_)
                 | Modal::TabDetails { .. }
@@ -4093,12 +4410,7 @@ impl AppState {
                 | Modal::FolderOptions
                 | Modal::FolderMenu(_),
             ) => layout.overlay,
-            // A confirmed delete being checked waits for its answer.
-            Some(Modal::FolderDelete(dialog))
-                if dialog.stage != folder::delete::Stage::Checking =>
-            {
-                layout.overlay
-            }
+            Some(Modal::FolderDelete(dialog)) if dialog.can_cancel() => layout.overlay,
             Some(Modal::Settings)
                 if layout.contains(Control::SettingsButton(settings_ui::Button::Exit)) =>
             {
@@ -4119,8 +4431,10 @@ impl AppState {
             None
         } else if self.modal.is_none() && !self.help && self.search.open {
             Some(Intent::DismissSearch)
+        } else if self.folder_delete_give_up() {
+            None
         } else {
-            self.command(Command::Cancel, layout)
+            self.close_tabs(layout)
         }
     }
     /// Hit only the exact displayed revision/geometry; stale input is visibly rejected.
@@ -4208,6 +4522,10 @@ impl AppState {
     }
     /// Timer-driven drag autoscroll does not depend on another motion event.
     pub fn tick(&mut self, now: Duration, layout: &LayoutSnapshot) -> Option<Intent> {
+        if self.question().is_some() {
+            // What waits for its turn needs the controls under the dialog.
+            return None;
+        }
         self.show_open_error();
         if self.go_to_waiting && !self.pending {
             if matches!(self.modal, Some(Modal::GoTo(_))) {
@@ -4342,7 +4660,13 @@ impl AppState {
             .map_or(screen.message.as_str(), |feedback| {
                 feedback.message.as_str()
             });
-        self.input_status(message)
+        // What a tab says by itself is no news beside that, nor is what it said
+        // before the user asked for it.
+        let is_read = screen.is_routine() || self.notices.is_read();
+        match screen.save_all_status().filter(|_| is_read) {
+            Some(progress) => self.input_status(&progress),
+            None => self.input_status(message),
+        }
     }
     /// Short feedback escapes through StatusMessage's safe bounded representation.
     /// The status row for the published `message`, prefixed with
@@ -4414,6 +4738,12 @@ impl AppState {
         if target.is_none() && matches!(self.modal, Some(Modal::RenameGroup(_))) {
             return self.rename_edit(edit.with_caret());
         }
+        if target.is_none() && matches!(self.modal, Some(Modal::Tabs(_))) {
+            return self.tabs_filter_edit(edit.with_caret());
+        }
+        if target.is_none() && matches!(self.modal, Some(Modal::OpenRemote(_))) {
+            return self.address_edit(edit.with_caret());
+        }
         if target.is_none()
             && let Some(Modal::Open(dialog)) = &mut self.modal
         {
@@ -4446,11 +4776,7 @@ impl AppState {
             }
         } else {
             match &mut self.modal {
-                Some(
-                    Modal::GoTo(field)
-                    | Modal::OpenUrl(field)
-                    | Modal::SessionName { text: field, .. },
-                ) => field,
+                Some(Modal::GoTo(field) | Modal::SessionName { text: field, .. }) => field,
                 Some(Modal::GroupChooser(dialog)) => &mut dialog.name,
                 Some(Modal::Settings) => match &mut self.settings_ui {
                     Some(draft) if draft.editing() => &mut draft.field,
@@ -4824,6 +5150,9 @@ pub(crate) mod tests {
             default: true,
             folder: None,
             folder_error: None,
+            server: None,
+            waits: false,
+            kept: 0,
             panel: None,
         });
         let toggles = |intent: Option<Intent>| {
@@ -4902,6 +5231,31 @@ pub(crate) mod tests {
             );
             app.input(Input::Command(Command::Cancel), &layout);
         }
+    }
+
+    /// Only a file is on the server of its session. A scratch is not, and neither is
+    /// what came from a web address.
+    #[test]
+    fn tab_details_name_the_server_of_a_file() {
+        let mut app = groups::tests::session("a.txt b.txt", "a.txt");
+        let web1 = crate::ssh::address::Server::picked("web1", crate::ssh::address::Kind::Target);
+        app.screen.session.as_mut().unwrap().server = Some(web1);
+        let mut first = |tab: usize, path: Option<&str>| {
+            let mut tabs = app.screen.tabs.to_vec();
+            tabs[tab].path_hint = path.map(Arc::from);
+            let id = tabs[tab].id;
+            app.screen.tabs = tabs.into();
+            if app.screen.tab == Some(id) {
+                app.screen.path = path.map(PathBuf::from);
+            }
+            app.open_tab_details(Some(id), None);
+            app.tab_details().lines().next().unwrap().to_owned()
+        };
+        assert_eq!(first(0, Some("/srv/a.txt")), "/srv/a.txt on web1");
+        assert_eq!(first(0, None), "a.txt");
+        assert_eq!(first(1, Some("/srv/b.txt")), "/srv/b.txt on web1");
+        assert_eq!(first(1, None), "b.txt");
+        assert_eq!(first(1, Some("https://e.com/b")), "https://e.com/b");
     }
 
     /// Save and Save As on a remote tab open the file browser with an empty
@@ -5001,7 +5355,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Open Remote File… validates against Remote settings before reaching the editor,
+    /// Open Remote… validates against Remote settings before reaching the editor,
     /// and Tab Details describes a remote tab.
     #[test]
     fn open_url_checks_settings_and_details_describe_remote_tabs() {
@@ -5011,7 +5365,7 @@ pub(crate) mod tests {
         let area = Rect::new(0, 0, 80, 24);
         let layout = LayoutSnapshot::for_app(area, &app, 1);
         app.input(Input::Command(Command::OpenUrl), &layout);
-        assert!(matches!(app.modal, Some(Modal::OpenUrl(_))));
+        assert!(matches!(app.modal, Some(Modal::OpenRemote(_))));
         let layout = LayoutSnapshot::for_app(area, &app, 2);
         app.input(Input::Text("https://example.com/a.rs".into()), &layout);
         assert!(
@@ -5193,7 +5547,7 @@ pub(crate) mod tests {
         let mut app = AppState::new();
         app.open_picker(picker::Mode::Save, None, None);
         let layout = LayoutSnapshot::for_app(Rect::new(0, 0, 40, 8), &app, 1);
-        let mut spool = crate::spool::Spool::new().unwrap();
+        let mut spool = crate::spool::Spool::temporary();
         spool.append(b"destination").unwrap();
         let paste = Arc::new(spool);
         assert!(matches!(
@@ -5681,7 +6035,7 @@ mod coverage_tests {
     }
 
     fn spool(text: &str) -> Arc<crate::spool::Spool> {
-        let mut spool = crate::spool::Spool::new().unwrap();
+        let mut spool = crate::spool::Spool::temporary();
         spool.append(text.as_bytes()).unwrap();
         Arc::new(spool)
     }
@@ -5689,9 +6043,8 @@ mod coverage_tests {
     /// The text of the open single-line field dialog.
     fn field(app: &AppState) -> String {
         match &app.modal {
-            Some(Modal::GoTo(text) | Modal::OpenUrl(text) | Modal::SessionName { text, .. }) => {
-                text.clone()
-            }
+            Some(Modal::GoTo(text) | Modal::SessionName { text, .. }) => text.clone(),
+            Some(Modal::OpenRemote(dialog)) => dialog.address.text.clone(),
             other => panic!("no field dialog: {other:?}"),
         }
     }
@@ -5816,11 +6169,9 @@ mod coverage_tests {
                         "confirm"
                     }
                     _ => {
-                        app.open_url_field();
-                        if let Some(Modal::OpenUrl(field)) = &mut app.modal {
-                            field.push_str("https://example.com/a");
-                        }
-                        "open url"
+                        app.open_remote(picker::Mode::Open);
+                        app.edit_field(FieldEdit::Text("https://example.com/a".into()));
+                        "open remote"
                     }
                 };
                 let tiny = layout(&mut app, Rect::new(0, 0, 39, 7));
@@ -5872,7 +6223,7 @@ mod coverage_tests {
     #[test]
     fn field_paste_for_a_closed_dialog_is_dropped() {
         let mut app = two_tabs();
-        app.open_url_field();
+        app.open_remote(picker::Mode::Open);
         let wide = layout(&mut app, WIDE);
         app.input(Input::PasteStarted(Cancellation::default()), &wide);
         assert!(matches!(app.paste, Some((_, PasteTarget::Field(_)))));
@@ -6055,7 +6406,7 @@ mod coverage_tests {
         assert_eq!(app.field_error.as_deref(), Some("Enter a line number"));
     }
 
-    /// Backspace in the Go To, Open URL and session-name fields deletes a
+    /// Backspace in the Go To, Open Remote and session-name fields deletes a
     /// whole grapheme, as the search and path fields do. (Settings fields:
     /// `settings_ui::tests::backspace_deletes_a_whole_grapheme_in_a_settings_field`.)
     #[test]
@@ -6064,7 +6415,7 @@ mod coverage_tests {
             let mut app = two_tabs();
             match setup {
                 0 => app.open_go_to(),
-                1 => app.open_url_field(),
+                1 => assert!(app.open_remote(picker::Mode::Open).is_none()),
                 _ => {
                     app.modal = Some(Modal::SessionName {
                         session: None,
@@ -6435,11 +6786,11 @@ mod coverage_tests {
         assert!(app.guard_return.is_none());
     }
 
-    /// Open failures show one at a time and queue at most a tab limit's worth.
+    /// Open failures show one at a time, and only so many wait.
     #[test]
-    fn open_errors_are_capped_at_the_tab_limit() {
+    fn open_errors_are_capped() {
         let mut app = two_tabs();
-        for index in 0..crate::TAB_LIMIT + 5 {
+        for index in 0..OPEN_ERROR_LIMIT + 5 {
             if index % 2 == 0 {
                 app.event(Event::OpenFailed(index.to_string()));
             } else {
@@ -6447,12 +6798,12 @@ mod coverage_tests {
             }
         }
         assert!(matches!(&app.modal, Some(Modal::Details(first, None)) if first == "0"));
-        assert_eq!(app.open_errors.len(), crate::TAB_LIMIT);
+        assert_eq!(app.open_errors.len(), OPEN_ERROR_LIMIT);
         assert_eq!(app.open_errors.front().unwrap().0, "1");
         assert_eq!(app.open_errors.front().unwrap().1, Some(TabId(1)));
         assert_eq!(
             app.open_errors.back().unwrap().0,
-            crate::TAB_LIMIT.to_string()
+            OPEN_ERROR_LIMIT.to_string()
         );
     }
 

@@ -114,7 +114,8 @@ impl AppState {
             Some(base) => {
                 let mut revision = self.settings.applied.clone();
                 revision.values.line_numbers = (!shown).then_some(false);
-                self.settings.save(&self.config_location, base, revision)
+                self.settings
+                    .save(&self.config_location, base, revision, None)
             }
             None => Err("Reload a valid settings file before saving".into()),
         };

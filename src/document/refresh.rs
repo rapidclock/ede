@@ -6,13 +6,14 @@
 use super::{
     ByteOffset, Cancellation, DocumentInfo, Error, OpenOptions, OpenProgress, Revision, Snapshot,
     history::{History, State},
-    model::{Baseline, Document},
+    model::{Baseline, Document, Place, SaveTexts},
     platform::{self, Version},
     resources::Resources,
-    source::{Store, private_file},
+    source::{HISTORY, Store, private_file},
     tree::Entry,
     types::identity,
 };
+use crate::ssh::files::Files;
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -26,38 +27,79 @@ use std::{
 pub struct FileObservation {
     resolved: PathBuf,
     version: Version,
+    /// Whether something in the path was renamed since, on a server. Then the
+    /// file can be somewhere else than `resolved`.
+    moved: bool,
 }
 
 impl FileObservation {
+    /// The file `resolved` in the state `version`.
+    pub(super) fn new(resolved: PathBuf, version: Version) -> Self {
+        Self {
+            resolved,
+            version,
+            moved: false,
+        }
+    }
+    pub(super) fn with_moved(self, moved: bool) -> Self {
+        Self { moved, ..self }
+    }
+    /// Whether this is the same file as `seen`, which was looked at after
+    /// something in its path was renamed.
+    pub(crate) fn has_moved_to(&self, seen: &Self) -> bool {
+        self.moved && self.version == seen.version
+    }
+    /// The file that the path leads to.
+    pub(crate) fn leads_to(&self) -> &Path {
+        &self.resolved
+    }
+    /// Whether `file`, which this was observed of, has not been written to since.
+    pub(crate) fn is_still(&self, file: &std::fs::File) -> bool {
+        file.metadata()
+            .is_ok_and(|metadata| Version::of(&metadata) == self.version)
+    }
     /// Persist only the identity and version needed to bind initial view coordinates.
     pub(crate) fn session_version(&self) -> crate::recovery::catalog::NamedVersion {
-        let version = &self.version;
-        crate::recovery::catalog::NamedVersion {
-            device: version.dev,
-            inode: version.ino,
-            len: version.len,
-            modified: (version.modified.0, version.modified.1 as u32),
-            changed: (version.changed.0, version.changed.1 as u32),
-        }
+        self.version.named()
     }
 }
 
 /// Observe regular-file identity on a background worker without reading contents.
 pub(crate) fn observe(path: &Path) -> Result<FileObservation, Error> {
     let (_, resolved, version) = platform::open(path)?;
-    Ok(FileObservation { resolved, version })
+    Ok(FileObservation::new(resolved, version))
+}
+
+/// The same for a file of a server.
+pub(crate) fn observe_on(
+    files: &Files,
+    path: &Path,
+    cancel: &Cancellation,
+) -> Result<FileObservation, Error> {
+    let (resolved, version) = super::server::observe(files, path, &|| cancel.is_cancelled())?;
+    Ok(FileObservation::new(resolved, version))
+}
+
+/// Open a file to read it, with the observation that a document loaded from it
+/// now would have (see [`DocumentInfo::file_observation`]).
+pub(crate) fn open_observed(path: &Path) -> Result<(std::fs::File, FileObservation), Error> {
+    let (file, resolved, version) = platform::open(path)?;
+    Ok((file, FileObservation::new(resolved, version)))
 }
 
 /// Immutable input captured by the owner; expensive preparation is independent of it.
 pub struct RefreshTask {
     before: Snapshot,
     baseline: Option<Baseline>,
+    kept: SaveTexts,
     history: History,
     info: DocumentInfo,
     options: OpenOptions,
     resources: Arc<Resources>,
     expected: Option<FileObservation>,
     pruned: u64,
+    /// The files of the server where the document's file is.
+    files: Option<Files>,
 }
 
 /// A complete private replacement with exact metadata and original publication guards.
@@ -69,6 +111,7 @@ pub struct PreparedRefresh {
     report: RefreshReport,
     admission: Option<(Arc<AtomicU64>, u64)>,
     verified: bool,
+    files: Option<Files>,
 }
 
 /// Exact owner-acknowledged refresh; metadata needs no fallible postcommit read.
@@ -104,6 +147,12 @@ impl RefreshTask {
         self
     }
 
+    /// Read the file from the server with these files, when there are any.
+    pub(crate) fn on_server(mut self, files: Option<Files>) -> Self {
+        self.files = files;
+        self
+    }
+
     /// Prepare without holding the mutation owner or its store/cache locks during I/O.
     pub fn run(self, cancel: &Cancellation) -> Result<PreparedRefresh, Error> {
         self.run_with_progress(cancel, |_| {})
@@ -117,21 +166,37 @@ impl RefreshTask {
     ) -> Result<PreparedRefresh, Error> {
         cancel.check()?;
         let baseline = self.baseline.as_ref().ok_or(Error::InvalidRange)?;
-        let candidate = Document::open_shared(
-            &baseline.supplied,
-            self.options.clone(),
-            self.resources.clone(),
-            cancel,
-            |update| {
+        let (options, resources) = (self.options.clone(), self.resources.clone());
+        let mut each = |completed: u64, total: u64| {
+            progress(RefreshProgress {
+                importing: false,
+                completed,
+                total,
+            });
+        };
+        let candidate = if baseline.place == Place::Server {
+            let files = self.files.as_ref().ok_or(Error::Disconnected)?;
+            let folder = options
+                .working_directory
+                .as_deref()
+                .ok_or(Error::InvalidRange)?;
+            let headroom = options.limits.disk_reserve_bytes;
+            let fetched = super::fetch(
+                files,
+                &baseline.supplied,
+                folder,
+                headroom,
+                cancel,
+                &mut each,
+            )?;
+            Document::open_fetched(fetched, options, resources, cancel, |_| {})?
+        } else {
+            Document::open_shared(&baseline.supplied, options, resources, cancel, |update| {
                 if let OpenProgress::Preparing { completed, total } = update {
-                    progress(RefreshProgress {
-                        importing: false,
-                        completed,
-                        total,
-                    });
+                    each(completed, total);
                 }
-            },
-        )?;
+            })?
+        };
         let destination = candidate.baseline.clone().ok_or(Error::CorruptStorage)?;
         let observation = candidate.file_observation().ok_or(Error::CorruptStorage)?;
         if self
@@ -202,11 +267,13 @@ impl RefreshTask {
             )?;
             store.original_longest = input
                 .store
+                .as_ref()
+                .ok_or(Error::CorruptStorage)?
                 .lock()
                 .map_err(|_| Error::CorruptStorage)?
                 .original_longest;
             let history = self.history.fork_to(
-                private_file(&store.directory.path().join("history"))?,
+                private_file(&store.directory.path().join(HISTORY))?,
                 &store.source,
                 cancel,
             )?;
@@ -214,12 +281,15 @@ impl RefreshTask {
                 store: Arc::new(Mutex::new(store)),
                 current: *self.before.state,
                 baseline: self.baseline.clone(),
+                kept: self.kept.clone(),
                 attention: false,
+                mark: None,
                 history,
                 id: self.before.document(),
                 revision: self.before.revision(),
                 leases: Arc::new(AtomicUsize::new(0)),
                 blocking_leases: Arc::new(AtomicUsize::new(0)),
+                transactions: Arc::new(AtomicUsize::new(0)),
                 pruned: self.pruned,
             };
             let (reset, pruned) = append_replacement(
@@ -233,6 +303,7 @@ impl RefreshTask {
             if document.requires_compaction()? {
                 document.compact(cancel)?;
             }
+            document.leave(cancel)?;
             let report = RefreshReport {
                 revision: document.revision(),
                 changed: true,
@@ -260,6 +331,7 @@ impl RefreshTask {
             report,
             admission: None,
             verified: false,
+            files: self.files,
         };
         prepared.validate_source(cancel)?;
         prepared.verified = false;
@@ -380,7 +452,13 @@ impl PreparedRefresh {
         cancel.check()?;
         self.before.reader.source.check(super::IoPoint::Verify)?;
         if let Some(destination) = &self.destination {
-            let observed = observe(&destination.supplied)?;
+            let observed = match destination.place {
+                Place::Here => observe(&destination.supplied)?,
+                Place::Server => {
+                    let files = self.files.as_ref().ok_or(Error::Disconnected)?;
+                    observe_on(files, &destination.supplied, cancel)?
+                }
+            };
             if observed.resolved != destination.resolved || observed.version != destination.version
             {
                 return Err(Error::SourceChanged);
@@ -394,7 +472,8 @@ impl PreparedRefresh {
 impl Document {
     /// Capture a clean named state and immutable branch descriptors without copying.
     pub fn prepare_refresh(&self) -> Result<RefreshTask, Error> {
-        if self.is_dirty() {
+        // The user decides what becomes of a marked one, edited or not.
+        if self.is_dirty() || self.is_marked() {
             return Err(Error::SaveConflict);
         }
         let baseline = self.baseline.clone().ok_or(Error::SaveConflict)?;
@@ -428,16 +507,19 @@ impl Document {
             history_begin: self.history.begin,
             compaction_pending: false,
             file_observation: self.file_observation(),
+            changed_meanwhile: self.is_marked(),
         };
         Ok(RefreshTask {
             before,
             baseline,
+            kept: self.kept.clone(),
             history: self.history.reader()?,
             info,
             options,
             resources: store.source.resources.clone(),
             expected: None,
             pruned: self.pruned,
+            files: None,
         })
     }
 
@@ -462,16 +544,23 @@ impl Document {
         if !prepared.verified
             || prepared.before.document() != self.id
             || prepared.before.revision() != self.revision()
-            || !Arc::ptr_eq(&prepared.before.store, &self.store)
+            || !prepared.before.is_of(&self.store)
             || (prepared.baseline.is_some() && self.is_dirty())
+            || self.is_marked()
             || self.baseline != prepared.baseline
         {
             return Err(Error::StaleRevision);
         }
         if let Some(mut replacement) = prepared.replacement.take() {
+            // Texts that saves wait with came or went meanwhile.
+            let revisions = |kept: &SaveTexts| kept.iter().map(|kept| kept.0).collect::<Vec<_>>();
+            if revisions(&replacement.kept) != revisions(&self.kept) {
+                return Err(Error::StaleRevision);
+            }
             // Keep one session-wide lease budget across all still-live generations.
             replacement.leases = self.leases.clone();
             replacement.blocking_leases = self.blocking_leases.clone();
+            replacement.transactions = self.transactions.clone();
             if let Ok(mut store) = replacement.store.lock() {
                 store.source.uncached = false;
                 store.tree.uncached = false;
@@ -499,15 +588,13 @@ impl Document {
             history_begin: self.history.begin,
             compaction_pending: self.requires_compaction()?,
             file_observation: self.file_observation(),
+            changed_meanwhile: self.is_marked(),
         })
     }
 
     /// Last acknowledged target for the monitor's initial comparison.
     pub(super) fn file_observation(&self) -> Option<FileObservation> {
-        self.baseline.as_ref().map(|baseline| FileObservation {
-            resolved: baseline.resolved.clone(),
-            version: baseline.version.clone(),
-        })
+        self.baseline.as_ref().map(Baseline::observation)
     }
 }
 
@@ -910,6 +997,34 @@ mod tests {
             SaveOutcome::NotCommitted
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "external");
+    }
+
+    /// A save can wait with the text of a document without changes. What others
+    /// wrote then comes into the document, and that text stays.
+    #[test]
+    fn a_refresh_leaves_the_text_that_a_save_waits_with() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file");
+        std::fs::write(&path, "old").unwrap();
+        let cancel = Cancellation::default();
+        let mut document = Document::open(&path, OpenOptions::default(), &cancel, |_| {}).unwrap();
+        std::fs::write(&path, "external").unwrap();
+        let prepared = document.prepare_refresh().unwrap().run(&cancel).unwrap();
+        // It came after the refresh had begun.
+        let old = document.keep_text(vec![]);
+        assert!(matches!(
+            document.finish_refresh(prepared, &cancel),
+            Err(Error::StaleRevision)
+        ));
+        let prepared = document.prepare_refresh().unwrap().run(&cancel).unwrap();
+        document.finish_refresh(prepared, &cancel).unwrap();
+        document.compact(&cancel).unwrap();
+        let read = |snapshot: crate::document::Snapshot| {
+            let window = snapshot.read_window(ByteOffset(0), 64).unwrap();
+            window.text().to_owned()
+        };
+        assert_eq!(read(document.snapshot().unwrap()), "external");
+        assert_eq!(read(document.kept_text(old).unwrap()), "old");
     }
 
     /// F03: the explicit old-text cap resets history rather than blocking a valid refresh.

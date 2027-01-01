@@ -516,6 +516,9 @@ pub(crate) mod tests {
             default: true,
             folder: None,
             folder_error: None,
+            server: None,
+            waits: false,
+            kept: 0,
             panel: None,
         });
         app.screen = follow(&app, tabs);
@@ -1523,7 +1526,7 @@ pub(crate) mod tests {
     fn a_paste_fills_the_name() {
         let mut app = session("A:a b", "b");
         app.add_tab_to_group();
-        let mut spool = crate::spool::Spool::new().unwrap();
+        let mut spool = crate::spool::Spool::temporary();
         spool.append(b"Notes").unwrap();
         let spool = Arc::new(spool);
         let paste = |app: &mut AppState| {
@@ -1783,9 +1786,12 @@ pub(crate) mod tests {
             }
 
             let app = close(tabs, kept, |app| {
-                app.modal = Some(Modal::OpenUrl("mine".into()));
+                assert!(app.open_remote(picker::Mode::Open).is_none());
+                app.edit_field(FieldEdit::Text("mine".into()));
             });
-            assert!(matches!(&app.modal, Some(Modal::OpenUrl(text)) if text == "mine"));
+            assert!(
+                matches!(&app.modal, Some(Modal::OpenRemote(dialog)) if dialog.address.text == "mine")
+            );
             assert!(app.tab_close.is_none());
             assert_eq!(app.status.text(), told);
 
@@ -1822,6 +1828,32 @@ pub(crate) mod tests {
         });
         assert!(app.modal.is_none() && app.guard_request.is_none());
         assert_eq!(app.status.text(), ONE);
+    }
+
+    /// Other unsaved edits have come back to a tab that is being closed. The user is
+    /// asked once more, or hears that the tab is still open when they do something else.
+    #[test]
+    fn a_tab_with_other_edits_does_not_stay_open_in_silence() {
+        for is_busy in [false, true] {
+            let mut app = session("a b", "a");
+            app.screen.message = "Ready".into();
+            if is_busy {
+                app.modal = Some(Modal::Details("news".into(), None));
+            }
+            let next = app.event(Event::AskAgain(TabId(2)));
+            if is_busy {
+                assert!(next.is_none());
+                assert_eq!(
+                    app.status.text(),
+                    "b is still open: other unsaved edits to it have come back"
+                );
+            } else {
+                let Some(Intent::Editor(Action::Guard(After::Close(tab)))) = next else {
+                    panic!("not asked");
+                };
+                assert_eq!(tab, TabId(2));
+            }
+        }
     }
 
     /// Close Tab in the Actions menu does nothing while no tab is shown. A later

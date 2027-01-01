@@ -1,9 +1,12 @@
 //! Resolve typed components without normalizing native path traversal.
 
-use super::{Browse, Diagnostic, Entry, Inspect, Mode, Outcome, Page, Segment, Tint, list, scan};
+use super::{
+    At, Browse, Diagnostic, EXISTS, Entry, Inspect, Kind, Mode, NOT_A_FILE, Outcome, Page, Place,
+    Segment, Tint, list, scan,
+};
 use crate::{document::Cancellation, text::safe};
 use std::{
-    env, fs, io,
+    fs, io,
     ops::Range,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -17,15 +20,16 @@ struct Root {
 }
 
 impl Root {
-    fn new(base: &Path, draft: &str) -> io::Result<Self> {
+    /// `home` gives the home folder when the path names it.
+    fn new(
+        base: &Path,
+        draft: &str,
+        home: impl FnOnce() -> io::Result<PathBuf>,
+    ) -> io::Result<Self> {
         let (directory, start) = if draft.starts_with('/') {
             (PathBuf::from("/"), 1)
         } else if draft == "~" || draft.starts_with("~/") {
-            let home = env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .ok_or_else(|| io::Error::other("Home directory is unavailable"))?;
-            (home, draft.len().min(2))
+            (home()?, draft.len().min(2))
         } else {
             (base.to_owned(), 0)
         };
@@ -56,21 +60,30 @@ fn components(draft: &str, start: usize) -> impl Iterator<Item = Range<usize>> {
 
 /// Validate the parent path one component at a time and keep its deepest readable prefix.
 fn readable_prefix(
+    at: &At,
     root: &Root,
     draft: &str,
     end: usize,
-    cancel: &Cancellation,
 ) -> Result<PathBuf, (Option<PathBuf>, Diagnostic)> {
+    let deepest = components(&draft[..end], root.start).last().map_or_else(
+        || root.directory.clone(),
+        |last| root.through(draft, last.end),
+    );
+    // Each look at a server takes a while, and on a server the folders above
+    // one that can be listed need not be listed themselves.
+    if at.is_remote() && at.can_list(&deepest).is_ok() {
+        return Ok(deepest);
+    }
     let mut parent = root.directory.clone();
-    if let Err(error) = fs::read_dir(&parent) {
+    if let Err(error) = at.can_enter(&parent) {
         return Err((None, invalid(draft, 0..root.start, &error.to_string())));
     }
     for component in components(&draft[..end], root.start) {
         let path = root.through(draft, component.end);
-        let result = if cancel.is_cancelled() {
-            Err(io::ErrorKind::Interrupted.into())
+        let result = if path == deepest {
+            at.can_list(&path)
         } else {
-            fs::read_dir(&path)
+            at.can_enter(&path)
         };
         if let Err(error) = result {
             return Err((Some(parent), invalid(draft, component, &error.to_string())));
@@ -167,8 +180,8 @@ pub(crate) fn paint(
 /// The native directory that `draft[..end]` names, resolved like the draft:
 /// against the root, the home directory, or the relative `base`. `None` when
 /// the home directory is unavailable.
-pub(super) fn resolve(base: &Path, draft: &str, end: usize) -> Option<PathBuf> {
-    let root = Root::new(base, draft).ok()?;
+pub(super) fn resolve(place: &Place, base: &Path, draft: &str, end: usize) -> Option<PathBuf> {
+    let root = Root::new(base, draft, || place.known_home()).ok()?;
     Some(if end <= root.start {
         root.directory
     } else {
@@ -176,13 +189,9 @@ pub(super) fn resolve(base: &Path, draft: &str, end: usize) -> Option<PathBuf> {
     })
 }
 
-fn invalid_with_parent(
-    parent: Option<PathBuf>,
-    diagnostic: Diagnostic,
-    cancel: &Cancellation,
-) -> Outcome {
+fn invalid_with_parent(at: &At, parent: Option<PathBuf>, diagnostic: Diagnostic) -> Outcome {
     advisory(
-        parent.and_then(|parent| list(&parent, &Browse::First, None, cancel).ok()),
+        parent.and_then(|parent| list(at, &parent, &Browse::First, None).ok()),
         Some(diagnostic),
     )
 }
@@ -205,7 +214,7 @@ pub(super) fn native_parent(directory: &Path) -> io::Result<PathBuf> {
 }
 
 /// On a case-folding or normalizing filesystem, the input may resolve under another spelling.
-fn equivalent_entry(
+pub(super) fn equivalent_entry(
     parent: &Path,
     path: &Path,
     name: &str,
@@ -241,21 +250,22 @@ fn equivalent_entry(
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Entry disappeared"))
 }
 
-fn usable_match(parent: &Path, entry: &Entry) -> bool {
-    let path = parent.join(&entry.name);
-    fs::metadata(&path)
-        .is_ok_and(|metadata| metadata.is_file() || metadata.is_dir() && fs::read_dir(path).is_ok())
-}
-
 /// Inspect a draft for preview, completion, or final submission.
 pub(super) fn inspect(
+    at: &At,
     base: &Path,
     draft: &str,
     mode: Mode,
     purpose: Inspect,
-    cancel: &Cancellation,
 ) -> io::Result<Outcome> {
-    let root = match Root::new(base, draft) {
+    let home;
+    let base = if base.as_os_str().is_empty() {
+        home = at.home()?;
+        &home
+    } else {
+        base
+    };
+    let root = match Root::new(base, draft, || at.home()) {
         Ok(root) => root,
         Err(error) => {
             return Ok(advisory(
@@ -265,16 +275,11 @@ pub(super) fn inspect(
         }
     };
     if let Inspect::Complete(caret) = purpose {
-        return complete(base, &root, draft, caret, mode, cancel);
+        return complete(at, base, &root, draft, caret, mode);
     }
     let submit = matches!(purpose, Inspect::Submit);
     let Some(last) = components(draft, root.start).last() else {
-        return match list(
-            &root.through(draft, draft.len()),
-            &Browse::First,
-            None,
-            cancel,
-        ) {
+        return match list(at, &root.through(draft, draft.len()), &Browse::First, None) {
             Ok(page) if submit => Ok(Outcome::Page { page, enter: true }),
             Ok(page) => Ok(named(Some(page), None, Some(Tint::Directory))),
             Err(error) => Ok(advisory(
@@ -283,101 +288,99 @@ pub(super) fn inspect(
             )),
         };
     };
-    let parent = match readable_prefix(&root, draft, last.start, cancel) {
-        Ok(parent) => parent,
-        Err((parent, diagnostic)) => return Ok(invalid_with_parent(parent, diagnostic, cancel)),
-    };
     let path = root.through(draft, last.end);
     let trailing_slash = draft.ends_with('/');
-    let failure = match fs::metadata(&path) {
-        Ok(metadata) if metadata.is_dir() => {
-            match list(
-                &root.through(draft, draft.len()),
-                &Browse::First,
-                None,
-                cancel,
-            ) {
+    let kind = at.kind(&path);
+    // A file of a server opens even when the folders above it can not be listed.
+    if at.is_remote()
+        && submit
+        && !trailing_slash
+        && !mode.destination()
+        && matches!(kind, Ok(Kind::File))
+    {
+        return Ok(Outcome::File(path));
+    }
+    let parent = match readable_prefix(at, &root, draft, last.start) {
+        Ok(parent) => parent,
+        Err((parent, diagnostic)) => return Ok(invalid_with_parent(at, parent, diagnostic)),
+    };
+    let failure = match kind {
+        Ok(Kind::Folder) => {
+            match list(at, &root.through(draft, draft.len()), &Browse::First, None) {
                 Ok(page) if submit => return Ok(Outcome::Page { page, enter: true }),
                 Ok(page) => return Ok(named(Some(page), None, Some(Tint::Directory))),
                 Err(error) => error.to_string(),
             }
         }
         Ok(_) if trailing_slash => "Expected a directory".into(),
-        Ok(_) if mode.destination() => "Destination exists. Enter a new name".into(),
-        Ok(metadata) if metadata.is_file() && submit => return Ok(Outcome::File(path)),
-        Ok(metadata) if metadata.is_file() => {
+        Ok(_) if mode.destination() => EXISTS.into(),
+        Ok(Kind::File) if submit => return Ok(Outcome::File(path)),
+        Ok(Kind::File) => {
             let name = &draft[last.clone()];
             let anchor = Entry {
                 file: true,
                 name: name.into(),
             };
-            let page = list(&parent, &Browse::At(anchor), None, cancel).or_else(|error| {
+            let page = list(at, &parent, &Browse::At(anchor), None).or_else(|error| {
                 if error.kind() != io::ErrorKind::NotFound {
                     return Err(error);
                 }
-                let native = equivalent_entry(&parent, &path, name, cancel)?;
-                list(&parent, &Browse::At(native), None, cancel)
+                let native = at.spelling(&parent, &path, name)?;
+                list(at, &parent, &Browse::At(native), None)
             });
             match page {
                 Ok(page) => return Ok(named(Some(page), None, Some(Tint::File))),
                 Err(error) => error.to_string(),
             }
         }
-        Ok(_) => "Choose a regular file or a directory".into(),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            match fs::symlink_metadata(&path) {
-                Ok(_) if mode.destination() => "Destination exists. Enter a new name".into(),
-                Ok(_) => "Broken link or unsupported entry".into(),
-                Err(error) if error.kind() != io::ErrorKind::NotFound => error.to_string(),
-                Err(_) => {
-                    if mode.destination() && !trailing_slash && submit {
-                        return Ok(Outcome::File(path));
-                    }
-                    if !trailing_slash && !submit {
-                        let mut usable = false;
-                        let page = scan(
-                            &parent,
-                            &Browse::First,
-                            Some(&draft[last.clone()]),
-                            cancel,
-                            |entry| {
-                                usable |= !usable && usable_match(&parent, entry);
-                            },
-                        )?;
-                        let error = (!usable && !mode.destination())
-                            .then(|| invalid(draft, last, "Entry does not exist"));
-                        return Ok(advisory(Some(page), error));
-                    }
-                    if trailing_slash {
-                        "Directory does not exist".into()
-                    } else {
-                        "Entry does not exist".into()
-                    }
+        Ok(Kind::Other) => NOT_A_FILE.into(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => match at.find(&path) {
+            Ok(()) if mode.destination() => EXISTS.into(),
+            Ok(()) => "Broken link or unsupported entry".into(),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => error.to_string(),
+            Err(_) => {
+                if mode.destination() && !trailing_slash && submit {
+                    return Ok(Outcome::File(path));
+                }
+                if !trailing_slash && !submit {
+                    let mut usable = false;
+                    let prefix = Some(&draft[last.clone()]);
+                    let page = scan(at, &parent, &Browse::First, prefix, |_, can_open| {
+                        usable |= !usable && can_open();
+                    })?;
+                    let error = (!usable && !mode.destination())
+                        .then(|| invalid(draft, last, "Entry does not exist"));
+                    return Ok(advisory(Some(page), error));
+                }
+                if trailing_slash {
+                    "Directory does not exist".into()
+                } else {
+                    "Entry does not exist".into()
                 }
             }
-        }
+        },
         Err(error) => error.to_string(),
     };
     Ok(invalid_with_parent(
+        at,
         Some(parent),
         invalid(draft, last, &failure),
-        cancel,
     ))
 }
 
 /// Complete just the component at the caret and retain the suffix after it.
 fn complete(
+    at: &At,
     base: &Path,
     root: &Root,
     draft: &str,
     caret: usize,
     mode: Mode,
-    cancel: &Cancellation,
 ) -> io::Result<Outcome> {
     if caret < root.start {
         // Nothing to complete before the root, but the reply still colors the
         // field, so check the draft as a preview would.
-        return inspect(base, draft, mode, Inspect::Preview, cancel);
+        return inspect(at, base, draft, mode, Inspect::Preview);
     }
     let start = draft[..caret]
         .rfind('/')
@@ -386,36 +389,42 @@ fn complete(
     let end = draft[caret..]
         .find('/')
         .map_or(draft.len(), |at| caret + at);
-    let parent = match readable_prefix(root, draft, start, cancel) {
+    let parent = match readable_prefix(at, root, draft, start) {
         Ok(parent) => parent,
-        Err((parent, diagnostic)) => return Ok(invalid_with_parent(parent, diagnostic, cancel)),
+        Err((parent, diagnostic)) => return Ok(invalid_with_parent(at, parent, diagnostic)),
     };
     let prefix = &draft[start..caret];
     let mut first = None;
     let mut shared = String::new();
     let mut multiple = false;
-    let page = scan(&parent, &Browse::First, Some(prefix), cancel, |entry| {
-        if !usable_match(&parent, entry) {
-            return;
-        }
-        let name = entry
-            .name
-            .to_str()
-            .expect("only UTF-8 names match a text prefix");
-        if first.is_none() {
-            shared.push_str(name);
-            first = Some(entry.file);
-        } else {
-            multiple = true;
-            let common = shared
-                .chars()
-                .zip(name.chars())
-                .take_while(|(a, b)| a == b)
-                .map(|(a, _)| a.len_utf8())
-                .sum();
-            shared.truncate(common);
-        }
-    })?;
+    let page = scan(
+        at,
+        &parent,
+        &Browse::First,
+        Some(prefix),
+        |entry, can_open| {
+            if !can_open() {
+                return;
+            }
+            let name = entry
+                .name
+                .to_str()
+                .expect("only UTF-8 names match a text prefix");
+            if first.is_none() {
+                shared.push_str(name);
+                first = Some(entry.file);
+            } else {
+                multiple = true;
+                let common = shared
+                    .chars()
+                    .zip(name.chars())
+                    .take_while(|(a, b)| a == b)
+                    .map(|(a, _)| a.len_utf8())
+                    .sum();
+                shared.truncate(common);
+            }
+        },
+    )?;
     let mut completed = draft.to_owned();
     let completion = first.and_then(|file| {
         if multiple && shared == prefix {
@@ -432,7 +441,7 @@ fn complete(
         diagnostic,
         last,
         ..
-    } = inspect(base, &completed, mode, Inspect::Preview, cancel)?
+    } = inspect(at, base, &completed, mode, Inspect::Preview)?
     else {
         unreachable!("preview is advisory")
     };
@@ -458,7 +467,8 @@ mod tests {
     };
 
     fn checked(base: &Path, draft: &str, mode: Mode, purpose: Inspect) -> Outcome {
-        inspect(base, draft, mode, purpose, &Cancellation::default()).unwrap()
+        let cancel = Cancellation::default();
+        inspect(&At::here(&cancel), base, draft, mode, purpose).unwrap()
     }
 
     fn segments(pairs: &[(Range<usize>, Tint)]) -> Vec<Segment> {
@@ -544,7 +554,7 @@ mod tests {
         }
         // The same holds inside `~/`, whose root ends after byte 2.
         let name = "ede-no-such-component-zz";
-        if let Some(home) = env::var_os("HOME")
+        if let Some(home) = std::env::var_os("HOME")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute() && !path.join(name).exists())
         {
@@ -565,16 +575,34 @@ mod tests {
     #[test]
     fn resolves_a_draft_prefix_to_its_directory() {
         let base = Path::new("/base/dir");
-        assert_eq!(resolve(base, "one/two/x", 3), Some(base.join("one")));
-        assert_eq!(resolve(base, "one/two/x", 7), Some(base.join("one/two")));
-        assert_eq!(resolve(base, "/tmp/x", 4), Some(PathBuf::from("/tmp")));
-        assert_eq!(resolve(base, "/tmp/x", 1), Some(PathBuf::from("/")));
-        if let Some(home) = env::var_os("HOME")
+        assert_eq!(
+            resolve(&Place::Here, base, "one/two/x", 3),
+            Some(base.join("one"))
+        );
+        assert_eq!(
+            resolve(&Place::Here, base, "one/two/x", 7),
+            Some(base.join("one/two"))
+        );
+        assert_eq!(
+            resolve(&Place::Here, base, "/tmp/x", 4),
+            Some(PathBuf::from("/tmp"))
+        );
+        assert_eq!(
+            resolve(&Place::Here, base, "/tmp/x", 1),
+            Some(PathBuf::from("/"))
+        );
+        if let Some(home) = std::env::var_os("HOME")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
         {
-            assert_eq!(resolve(base, "~/src/x", 1), Some(home.clone()));
-            assert_eq!(resolve(base, "~/src/x", 5), Some(home.join("src")));
+            assert_eq!(
+                resolve(&Place::Here, base, "~/src/x", 1),
+                Some(home.clone())
+            );
+            assert_eq!(
+                resolve(&Place::Here, base, "~/src/x", 5),
+                Some(home.join("src"))
+            );
         }
     }
 
@@ -658,13 +686,20 @@ mod tests {
                 base.join("deep/report with spaces").canonicalize().unwrap()
             );
         }
-        if let Some(home) = env::var_os("HOME")
+        if let Some(home) = std::env::var_os("HOME")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
         {
-            assert_eq!(Root::new(base, "~").unwrap().through("~", 1), home);
             assert_eq!(
-                Root::new(base, "~/a").unwrap().through("~/a", 3),
+                Root::new(base, "~", || Place::Here.known_home())
+                    .unwrap()
+                    .through("~", 1),
+                home
+            );
+            assert_eq!(
+                Root::new(base, "~/a", || Place::Here.known_home())
+                    .unwrap()
+                    .through("~/a", 3),
                 home.join("a")
             );
         }

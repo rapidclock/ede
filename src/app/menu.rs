@@ -12,6 +12,8 @@ pub(crate) const GROUPS: &[(&str, &[Command])] = &[
             Command::OpenUrl,
             Command::Save,
             Command::SaveAs,
+            Command::SaveAll,
+            Command::SaveCopy,
             Command::Recovery,
             Command::RetryRefresh,
             Command::Quit,
@@ -61,6 +63,7 @@ pub(crate) const GROUPS: &[(&str, &[Command])] = &[
         "Streams",
         &[
             Command::FollowFile,
+            Command::FollowRemoteFile,
             Command::ToggleFollow,
             Command::TogglePoll,
             Command::RefreshRemote,
@@ -77,7 +80,14 @@ pub(crate) const GROUPS: &[(&str, &[Command])] = &[
             Command::MouseCapture,
         ],
     ),
-    ("Sessions", &[Command::Sessions]),
+    (
+        "Sessions",
+        &[
+            Command::Sessions,
+            Command::DisconnectServer,
+            Command::ReconnectServer,
+        ],
+    ),
     (
         "Folder",
         &[

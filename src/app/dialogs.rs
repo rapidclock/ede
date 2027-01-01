@@ -229,7 +229,12 @@ impl AppState {
             || self.field_open()
                 && (matches!(
                     self.focus,
-                    Some(Control::PathField | Control::SettingsField | Control::FolderName)
+                    Some(
+                        Control::PathField
+                            | Control::SettingsField
+                            | Control::FolderName
+                            | Control::TabsFilter
+                    )
                 ) || self.search_field_focused())
         {
             PasteTarget::Field(self.field_generation)
@@ -271,12 +276,19 @@ impl AppState {
         if self.modal.is_none() && self.guard_request.is_none() {
             self.opener = self.focus;
         }
-        let directory = if matches!(mode, picker::Mode::Save | picker::Mode::SaveRemote)
-            && let Some(root) = self.folder_save_root()
-        {
-            // A folder session saves into its folder; the picker can browse anywhere.
+        // What a session on a server saves goes to that server. The tab can be
+        // in another session than the one on screen, as when ede quits.
+        let saves = matches!(mode, picker::Mode::Save | picker::Mode::SaveRemote);
+        let is_kept_there = saves || mode == picker::Mode::Export;
+        let tab_or_shown = tab.or(self.screen.tab);
+        let place = is_kept_there.then(|| self.place_of(tab_or_shown)).flatten();
+        // A folder session saves into its folder; the picker can browse anywhere.
+        let root = saves.then(|| self.folder_save_root(tab_or_shown)).flatten();
+        let directory = if let Some(root) = root {
             root
-        } else if mode.destination() {
+        } else if place.is_some() {
+            self.remote_folder(tab_or_shown)
+        } else if mode.destination() || self.session_server().is_some() {
             self.launch_directory.clone()
         } else {
             self.screen
@@ -289,7 +301,9 @@ impl AppState {
         self.conflict_copy = None;
         self.path_tab = tab;
         self.guarded_path = after;
-        self.modal = Some(Modal::Open(Box::new(picker::Dialog::new(
+        self.kept_question = None;
+        self.modal = Some(Modal::Open(Box::new(picker::Dialog::on(
+            place.unwrap_or_default(),
             directory.clone(),
             mode,
         ))));
@@ -313,7 +327,7 @@ impl AppState {
         };
         self.picker_generation = self.picker_generation.wrapping_add(1);
         dialog.generation = self.picker_generation;
-        dialog.loading = false;
+        dialog.answered();
         dialog.deferred = None;
         self.capture = None;
         self.dirty = true;
@@ -329,20 +343,33 @@ impl AppState {
             return Some(Intent::CancelPicker);
         }
         let dialog = self.revoke_picker()?;
+        dialog.reading = dialog.remote().is_some() && dialog.leaves(&operation);
         dialog.loading = true;
         let generation = dialog.generation;
+        let place = dialog.place.clone();
         self.field_error = None;
+        if let Some(hold) = place.hold() {
+            // The connection can have ended while the dialog was on screen.
+            hold.login();
+        }
         Some(Intent::Picker(picker::Request {
             generation,
+            place,
             operation,
         }))
     }
 
+    /// Whether a save of a tab is about to make this file. The saves of a
+    /// session go to its own computer.
     fn picker_path_busy(&self, path: &std::path::Path) -> bool {
-        self.screen
-            .reserved_paths
-            .iter()
-            .any(|reserved| reserved.as_os_str() == path.as_os_str())
+        let is_there = matches!(&self.modal, Some(Modal::Open(dialog))
+            if dialog.place.is_of(self.session_server()));
+        is_there
+            && self
+                .screen
+                .reserved_paths
+                .iter()
+                .any(|reserved| reserved.as_os_str() == path.as_os_str())
     }
 
     fn report_busy_picker_path(&mut self, path: &std::path::Path) {
@@ -355,12 +382,13 @@ impl AppState {
     /// Accept a worker reply only when it still belongs to the same input and dialog.
     pub fn picker_reply(&mut self, reply: picker::Reply) {
         let Some(Modal::Open(dialog)) = &mut self.modal else {
+            self.login_reply(reply);
             return;
         };
         if dialog.generation != reply.generation {
             return;
         }
-        dialog.loading = false;
+        dialog.answered();
         dialog.deferred = Some(reply.result);
         self.dirty = true;
     }
@@ -369,9 +397,18 @@ impl AppState {
     pub(super) fn finish_picker(&mut self, layout: &LayoutSnapshot) -> Option<Intent> {
         layout.overlay?;
         let Some(Modal::Open(dialog)) = &mut self.modal else {
-            return None;
+            return self.finish_login();
         };
         let path = match dialog.deferred.take()? {
+            Ok(picker::Outcome::LoggedIn) => return None,
+            Ok(picker::Outcome::Remote(path, leads_to)) => {
+                let (hold, mode) = (dialog.place.hold()?.clone(), dialog.mode);
+                if self.picker_path_busy(&path) {
+                    self.report_busy_picker_path(&path);
+                    return None;
+                }
+                return self.open_on(hold, path, leads_to, mode);
+            }
             Ok(picker::Outcome::Page { page, enter }) => {
                 dialog.accept(page, enter);
                 if !enter {
@@ -412,14 +449,8 @@ impl AppState {
             }
             Ok(picker::Outcome::File(path)) => path,
             Ok(picker::Outcome::Folder(path)) => {
-                self.modal = None;
-                self.field_paste = None;
-                self.field_submit = None;
-                // Opening a folder switches sessions: Find and the paste
-                // target belong to the session being left.
-                self.close_search();
-                self.revoke_clipboard_target();
-                return self.tab_change(Action::OpenFolder(path));
+                let place = dialog.place.clone();
+                return self.open_folder(&place, path);
             }
             Err(error) => {
                 self.field_message(&error);
@@ -450,6 +481,12 @@ impl AppState {
             }
             picker::Mode::Export => Action::ExportRetained(self.path_tab.take()?, path),
             picker::Mode::SaveRemote => Action::SaveRemoteCopy(self.path_tab.take()?, path),
+            picker::Mode::Copy => {
+                if let Some(intent) = self.copy_kept_to(&path) {
+                    return Some(intent);
+                }
+                Action::SaveCopy(self.path_tab.take()?, path)
+            }
         };
         if mode.destination() {
             self.focus = Some(Control::Content);
@@ -473,6 +510,14 @@ impl AppState {
                 return Some(Intent::CancelPicker);
             }
             return None;
+        }
+        if let Some(address) = open_remote::address_in(dialog) {
+            if matches!(purpose, picker::Inspect::Submit) {
+                return self.open_address(address, false);
+            }
+            // Nothing is looked for in the folder.
+            self.revoke_picker();
+            return Some(Intent::CancelPicker);
         }
         if dialog.field.text.is_empty() && matches!(purpose, picker::Inspect::Submit) {
             self.revoke_picker();
@@ -642,10 +687,16 @@ impl AppState {
                         return self.inspect_picker(picker::Inspect::Submit);
                     }
                     Control::PickerOpenFolder => {
+                        if dialog.field_target
+                            && let Some(address) = open_remote::address_in(dialog)
+                        {
+                            return self.open_address(address, true);
+                        }
                         let operation = picker::Operation::Folder(dialog.folder_target());
                         self.revoke_picker_paste();
                         return self.request_picker(operation);
                     }
+                    Control::PickerChange => return self.change_server(),
                     Control::PickerUp => {
                         let operation = picker::Operation::Parent(dialog.directory.clone());
                         self.revoke_picker_paste();
@@ -670,6 +721,15 @@ impl AppState {
     }
 
     pub(super) fn dialog_wheel(&mut self, up: bool, layout: &LayoutSnapshot) -> bool {
+        if matches!(self.modal, Some(Modal::NotSaved(_))) {
+            for _ in 0..3 {
+                self.not_saved_command(
+                    Command::Move(if up { Movement::Up } else { Movement::Down }, false),
+                    layout,
+                );
+            }
+            return true;
+        }
         if matches!(self.modal, Some(Modal::Recovery(_))) {
             for _ in 0..3 {
                 self.recovery_command(
@@ -686,6 +746,10 @@ impl AppState {
                     layout,
                 );
             }
+            return true;
+        }
+        if matches!(self.modal, Some(Modal::OpenRemote(_))) {
+            self.select_server(if up { -3 } else { 3 });
             return true;
         }
         if matches!(self.modal, Some(Modal::GroupChooser(_))) {

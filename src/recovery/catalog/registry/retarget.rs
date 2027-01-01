@@ -5,24 +5,30 @@
 //! renamed entry or lies inside a renamed folder must follow it, so no tab is
 //! left pointing at a path that no longer exists.
 //!
+//! An entry of a server is moved the same way by the tabs of the sessions on
+//! that server, and by no others: a path that reads the same here or on
+//! another server is another file. Nothing here asks a server; what it said
+//! about the paths is handed in (see [`Resolved`]).
+//!
 //! Retargeted rows keep their identity and membership revision. Other
 //! windows' claims (unsaved edits) name a row by that authority, so keeping it
 //! lets those windows keep their edits and save them to the new path. Peers
 //! notice the new path when they next observe the catalog generation.
 
-use super::{Reader, Record, Registry, SessionUpdate, TabUpdate, Update, invalid, lock_file};
+use super::{Change, ChangeStatus, Record, Records, Registry, TabUpdate, Update, invalid};
 use crate::{
-    document::Cancellation,
     recovery::{
         Id,
         catalog::{Folder, Session, TabKind},
     },
+    ssh::address::Server,
 };
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 /// The longest path a retargeted row may hold, matching Save As reservations.
@@ -39,13 +45,54 @@ pub(crate) fn rebase(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
     })
 }
 
-/// Where `path` lies on disk: its longest existing ancestor with links
-/// resolved, joined with the components that do not exist.
-fn resolve_existing(path: &Path) -> Option<PathBuf> {
-    path.ancestors().find_map(|ancestor| {
-        let resolved = fs::canonicalize(ancestor).ok()?;
-        Some(resolved.join(path.strip_prefix(ancestor).ok()?))
-    })
+/// Whether paths of both are paths of one computer: this one, or one server.
+pub(super) fn is_same_computer(one: Option<&Server>, other: Option<&Server>) -> bool {
+    match (one, other) {
+        (Some(one), Some(other)) => one.has_same_login(other),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// The paths of a renamed entry as tabs have them, each with what takes its
+/// place.
+pub(crate) type Spellings = Vec<(PathBuf, PathBuf)>;
+
+/// Where paths lead to, with every link in them followed.
+#[derive(Clone, Debug)]
+pub(crate) enum Resolved {
+    /// Paths of this computer, which is asked each time.
+    Here,
+    /// Paths of a server, with what it said when it was asked. A path that is
+    /// not among them did not exist then, or was not asked about.
+    There(Server, Arc<HashMap<PathBuf, PathBuf>>),
+}
+
+impl Resolved {
+    /// The server that the paths are of. `None` is this computer.
+    pub(crate) fn server(&self) -> Option<&Server> {
+        match self {
+            Self::Here => None,
+            Self::There(server, _) => Some(server),
+        }
+    }
+
+    /// Where `path` leads to, if it exists.
+    pub(crate) fn real(&self, path: &Path) -> Option<PathBuf> {
+        match self {
+            Self::Here => fs::canonicalize(path).ok(),
+            Self::There(_, known) => known.get(path).cloned(),
+        }
+    }
+
+    /// Where `path` lies: its longest existing ancestor with links resolved,
+    /// joined with the components that do not exist.
+    fn real_existing(&self, path: &Path) -> Option<PathBuf> {
+        path.ancestors().find_map(|ancestor| {
+            let resolved = self.real(ancestor)?;
+            Some(resolved.join(path.strip_prefix(ancestor).ok()?))
+        })
+    }
 }
 
 /// An entry about to be renamed, matched by its own path and, for a real
@@ -56,6 +103,7 @@ fn resolve_existing(path: &Path) -> Option<PathBuf> {
 pub(crate) struct Renamed {
     from: PathBuf,
     resolved: Option<PathBuf>,
+    paths: Resolved,
 }
 
 impl Renamed {
@@ -66,7 +114,23 @@ impl Renamed {
         Self {
             from: from.to_path_buf(),
             resolved: (!link).then(|| fs::canonicalize(from).ok()).flatten(),
+            paths: Resolved::Here,
         }
+    }
+
+    /// The entry of a server at `from`, which is a link or not, with where the
+    /// paths that may lead into it lead to.
+    pub(crate) fn on_server(from: &Path, is_link: bool, paths: Resolved) -> Self {
+        Self {
+            from: from.to_path_buf(),
+            resolved: (!is_link).then(|| paths.real(from)).flatten(),
+            paths,
+        }
+    }
+
+    /// The server that the entry is on. `None` is this computer.
+    pub(crate) fn server(&self) -> Option<&Server> {
+        self.paths.server()
     }
 
     /// The renamed entry's path.
@@ -92,7 +156,7 @@ impl Renamed {
         }
         let resolved = self.resolved.as_ref()?;
         path.ancestors()
-            .find(|head| fs::canonicalize(head).is_ok_and(|real| real == *resolved))
+            .find(|head| self.paths.real(head).is_some_and(|real| real == *resolved))
             .map(Path::to_path_buf)
     }
 
@@ -112,7 +176,9 @@ impl Renamed {
         if let Some(prefix) = self.prefix(path) {
             return Some((prefix, to.to_path_buf()));
         }
-        let rest = resolve_existing(path)?
+        let rest = self
+            .paths
+            .real_existing(path)?
             .strip_prefix(self.resolved.as_ref()?)
             .ok()?
             .to_path_buf();
@@ -125,6 +191,23 @@ impl Renamed {
     }
 }
 
+/// The paths of `server`, or of this computer, that the catalog names.
+fn paths_on<'a>(rows: &'a Records, server: Option<&'a Server>) -> impl Iterator<Item = &'a Path> {
+    rows.iter().filter_map(move |row| {
+        let (path, on) = match row {
+            Record::Tab(tab) => match &tab.kind {
+                TabKind::Named { path, .. } => (path, rows.server(tab.session)),
+                _ => return None,
+            },
+            // A folder session opened at or inside a folder that is renamed
+            // follows it.
+            Record::Session(session) => (&session.folder.as_ref()?.root, session.server.as_ref()),
+            _ => return None,
+        };
+        is_same_computer(on, server).then_some(path.as_path())
+    })
+}
+
 impl Registry {
     /// Check, before anything moves on disk, that renaming the entry to `to`
     /// can be followed by every tab: no other window is saving an affected
@@ -133,48 +216,80 @@ impl Registry {
     /// entry that a tab uses with what replaces it (see
     /// [`Renamed::spelling`]), the entry's own path first, for
     /// [`super::Change::RetargetPaths`].
-    pub(crate) fn check_retarget(
-        &self,
-        renamed: &Renamed,
-        to: &Path,
-    ) -> io::Result<Vec<(PathBuf, PathBuf)>> {
-        let _guard = lock_file(&self.lock, &Cancellation::default())?;
-        let path = self.path();
-        self.verify(&path)?;
+    pub(crate) fn check_retarget(&self, renamed: &Renamed, to: &Path) -> io::Result<Spellings> {
+        let catalog = self.catalog.verify()?;
+        let rows = catalog.records();
         let mut spellings = vec![(renamed.from.clone(), to.to_path_buf())];
-        for row in Reader::open(&path)? {
-            let current = match row? {
-                Record::Tab(tab) => match tab.kind {
-                    TabKind::Named { path, .. } => path,
-                    _ => continue,
-                },
-                // A folder session opened at or inside the renamed folder.
-                Record::Session(Session {
-                    folder: Some(Folder { root, .. }),
-                    ..
-                }) => root,
-                _ => continue,
-            };
-            if let Some(spelling) = renamed.spelling(&current, to)
+        for current in paths_on(rows, renamed.server()) {
+            if let Some(spelling) = renamed.spelling(current, to)
                 && !spellings.contains(&spelling)
             {
                 spellings.push(spelling);
             }
         }
-        self.retargeted_rows(&path, &spellings)?;
-        self.check_peer_destinations(renamed)?;
+        self.retargeted_rows(rows, renamed.server(), &spellings)?;
+        self.check_peer_destinations(rows, renamed)?;
         Ok(spellings)
     }
 
-    /// The catalog update for a rename: every row at or inside one of the
-    /// entry's spellings `from`, with its new path.
+    /// Every path of `server` that the catalog names: those of its named tabs,
+    /// and the folders of its folder sessions. A server has to be asked where
+    /// they lead to before [`Self::check_retarget`].
+    pub(crate) fn paths_on(&self, server: &Server) -> io::Result<Vec<PathBuf>> {
+        let catalog = self.catalog.verify()?;
+        let paths = paths_on(catalog.records(), Some(server));
+        Ok(paths.map(Path::to_path_buf).collect())
+    }
+
+    /// Let the rename on disk stand while its change, which had these
+    /// `spellings`, is open. Should the disk not keep the change, it has to be
+    /// made again (see [`Self::repeat_rename`]): the tabs would otherwise
+    /// name a path that no longer exists.
+    pub(crate) fn stand_by_rename(&mut self, spellings: Spellings, server: Option<Server>) {
+        self.renamed = Some((spellings, server));
+    }
+
+    /// Whether a rename stands whose change is open or lost.
+    pub(crate) fn stands_by_rename(&self) -> bool {
+        self.renamed.is_some()
+    }
+
+    /// Make the change again of a rename that stands, after the disk did not
+    /// keep it. Returns whether the tabs follow the rename now. They cannot
+    /// when the entry has been renamed again since, or a tab is in the way.
+    ///
+    /// A server can not be asked here, so there the rename is taken as it was
+    /// made. After an error it is still to be made.
+    pub(crate) fn repeat_rename(&mut self) -> io::Result<bool> {
+        let (mut spellings, server) = self.renamed.clone().unwrap_or_default();
+        spellings.retain(|(from, to)| server.is_some() || (!from.exists() && to.exists()));
+        let made = if spellings.is_empty() {
+            false
+        } else {
+            match self.change(Id::fresh()?, Change::RetargetPaths { spellings, server }) {
+                Ok(ChangeStatus::Committed(_)) => true,
+                Ok(ChangeStatus::Uncertain { error, .. }) => return Err(error),
+                Err(error) => match error.kind() {
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::InvalidData => false,
+                    _ => return Err(error),
+                },
+            }
+        };
+        self.renamed = None;
+        Ok(made)
+    }
+
+    /// The catalog update for a rename on `server`, or on this computer: every
+    /// row there at or inside one of the entry's spellings `from`, with its
+    /// new path.
     pub(super) fn prepare_retarget(
         &self,
-        path: &Path,
+        rows: &Records,
+        server: Option<&Server>,
         spellings: &[(PathBuf, PathBuf)],
     ) -> io::Result<Update> {
         let tabs = self
-            .retargeted_rows(path, spellings)?
+            .retargeted_rows(rows, server, spellings)?
             .into_iter()
             .map(|tab| TabUpdate {
                 replaces: Some(tab.id),
@@ -184,17 +299,17 @@ impl Registry {
         // Folder sessions opened at or inside the renamed folder follow it,
         // keeping their panel state (stored relative to the root).
         let mut sessions = Vec::new();
-        for row in Reader::open(path)? {
-            if let Record::Session(mut session) = row?
-                && let Some(folder) = &mut session.folder
+        for session in rows.sessions() {
+            if let Some(folder) = &session.folder
+                && is_same_computer(session.server.as_ref(), server)
                 && let Some(root) = spellings
                     .iter()
                     .find_map(|(from, to)| rebase(&folder.root, from, to))
             {
-                folder.root = root;
-                sessions.push(SessionUpdate {
-                    replaces: Some(session.id),
-                    session,
+                let panel = folder.panel.clone();
+                sessions.push(Session {
+                    folder: Some(Folder { root, panel }),
+                    ..session.clone()
                 });
             }
         }
@@ -209,7 +324,8 @@ impl Registry {
     /// and per-session path uniqueness.
     fn retargeted_rows(
         &self,
-        path: &Path,
+        rows: &Records,
+        server: Option<&Server>,
         spellings: &[(PathBuf, PathBuf)],
     ) -> io::Result<Vec<super::Tab>> {
         if spellings.is_empty()
@@ -235,13 +351,18 @@ impl Registry {
         // New paths of the moved rows, per session: two spellings of the
         // entry in one session would otherwise become one path twice.
         let mut arriving: HashMap<Id, HashSet<OsString>> = HashMap::new();
-        for row in Reader::open(path)? {
-            let Record::Tab(mut tab) = row? else {
+        for tab in rows.tabs() {
+            let TabKind::Named {
+                path: current,
+                diagnostic,
+                kept,
+            } = &tab.kind
+            else {
                 continue;
             };
-            let TabKind::Named { path: current, .. } = &mut tab.kind else {
+            if !is_same_computer(rows.server(tab.session), server) {
                 continue;
-            };
+            }
             match spellings
                 .iter()
                 .find_map(|(from, to)| rebase(current, from, to))
@@ -260,8 +381,17 @@ impl Registry {
                             "Two tabs open this file through different paths",
                         ));
                     }
-                    *current = rebased;
-                    moved.push(tab);
+                    moved.push(super::Tab {
+                        kind: TabKind::Named {
+                            path: rebased,
+                            diagnostic: diagnostic.clone(),
+                            kept: kept.clone().map(|mut kept| {
+                                kept.noted.retarget(spellings);
+                                kept
+                            }),
+                        },
+                        ..tab.clone()
+                    });
                 }
                 None => {
                     staying
@@ -285,7 +415,7 @@ impl Registry {
         }
         let ids: Vec<Id> = moved.iter().map(|tab| tab.id).collect();
         let from: Vec<PathBuf> = spellings.iter().map(|(from, _)| from.clone()).collect();
-        self.check_peer_retarget(&ids, &from)?;
+        self.check_peer_retarget(rows, server, &ids, &from)?;
         Ok(moved)
     }
 }

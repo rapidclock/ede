@@ -41,8 +41,7 @@ impl Coordinator {
             .flatten();
         let Some(attached) = self
             .tabs
-            .iter()
-            .find(|entry| entry.id == tab)
+            .with_id(tab)
             .and_then(|entry| entry.shared.as_ref())
         else {
             return Ok(Some((None, None)));
@@ -86,8 +85,7 @@ impl Coordinator {
         if reservation.is_none()
             && let Some(attached) = self
                 .tabs
-                .iter_mut()
-                .find(|entry| entry.id == tab)
+                .with_id_mut(tab)
                 .and_then(|entry| entry.shared.as_mut())
         {
             attached.claim = true;
@@ -171,7 +169,8 @@ impl Coordinator {
 
     /// Publish a new named membership after the create-only file has been confirmed.
     /// Returns what is wrong when only the disk's confirmation of it is open:
-    /// the tab has its new row then, as in every other window.
+    /// the tab has its new row then, as in every other window. Should the disk
+    /// not keep the change, it is a scratch again, beside the file.
     pub(in crate::editor) fn confirm_shared_save_as(
         &mut self,
         tab: TabId,
@@ -225,6 +224,8 @@ impl Coordinator {
         if let Some(shared) = &mut self.shared {
             shared.close_guard = guard;
         }
+        // What was typed meanwhile is no longer stored as a tab without a file.
+        self.backups.hurry();
         Ok(unconfirmed)
     }
 }

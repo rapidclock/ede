@@ -4,9 +4,12 @@ use super::{
     Snapshot, StagedTransaction, StorageStats, TextRange,
     history::{History, State},
     index::Validator,
+    kept::Mark,
     platform::{self, Version},
     resources::Resources,
-    source::{Store, private_file},
+    server::Fetched,
+    source::{HISTORY, Original, Store, private_file, replacement_file},
+    transaction::OpenTransaction,
     tree::{Entry, Root},
     types::identity,
 };
@@ -20,6 +23,14 @@ use std::{
     },
 };
 
+/// Where the file of a document is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Place {
+    Here,
+    /// On a server. Which one is for the caller to know.
+    Server,
+}
+
 /// Immutable expected destination content plus observed path/target identity.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Baseline {
@@ -27,18 +38,146 @@ pub(super) struct Baseline {
     pub supplied: PathBuf,
     pub resolved: PathBuf,
     pub version: Version,
+    pub place: Place,
+    /// Whether something in `supplied` was renamed since the server said where
+    /// that leads to, so that `resolved` can be wrong.
+    pub moved: bool,
 }
+impl Baseline {
+    /// Follow a rename of the save destination, or of a folder containing
+    /// it, from `from` to `to`.
+    ///
+    /// The supplied and resolved paths move to the new location. A rename
+    /// updates the file's change time, so when the file at the new path is
+    /// the same object with otherwise unchanged metadata the baseline version
+    /// is refreshed too, and the next Save passes its baseline check. If the
+    /// file changed in the meantime the old version is kept, and Save
+    /// reports the conflict as it would for any external change.
+    ///
+    /// A server can not be asked here. Any folder in `to` can be a link, so
+    /// only the next look at the file tells where it is now, see
+    /// [`Self::moved`].
+    ///
+    /// `false` when it was not in the path.
+    pub(super) fn retarget(&mut self, from: &Path, to: &Path) -> bool {
+        let Some(supplied) = crate::recovery::catalog::registry::rebase(&self.supplied, from, to)
+        else {
+            return false;
+        };
+        if self.place == Place::Server {
+            self.moved = true;
+            if let Some(resolved) =
+                crate::recovery::catalog::registry::rebase(&self.resolved, from, to)
+            {
+                self.resolved = resolved;
+            }
+            self.supplied = supplied;
+            return true;
+        }
+        let observed = fs::canonicalize(&supplied).and_then(|resolved| {
+            let version = super::platform::Version::of(&fs::metadata(&resolved)?);
+            Ok((resolved, version))
+        });
+        match observed {
+            Ok((resolved, version)) if version.unchanged_after_rename(&self.version) => {
+                self.resolved = resolved;
+                self.version = version;
+            }
+            _ => {
+                if let Some(resolved) =
+                    crate::recovery::catalog::registry::rebase(&self.resolved, from, to)
+                {
+                    self.resolved = resolved;
+                }
+            }
+        }
+        self.supplied = supplied;
+        true
+    }
+    /// The target and version that the file monitor compares with first.
+    pub(super) fn observation(&self) -> super::FileObservation {
+        let (resolved, version) = (self.resolved.clone(), self.version.clone());
+        super::FileObservation::new(resolved, version).with_moved(self.moved)
+    }
+    /// The server has said, after a rename, that the file is at `resolved`.
+    pub(super) fn locate(&mut self, resolved: PathBuf) {
+        self.resolved = resolved;
+        self.moved = false;
+    }
+}
+/// Point the parts of a document that know where its file is at the new path of that
+/// file, or of a folder above it.
+pub(super) fn follow_rename(
+    (baseline, mark): (&mut Option<Baseline>, &mut Option<Box<Mark>>),
+    from: &Path,
+    to: &Path,
+) {
+    let is_in_path = baseline
+        .as_mut()
+        .is_some_and(|baseline| baseline.retarget(from, to));
+    if let Some(mark) = mark.as_mut().filter(|_| is_in_path) {
+        mark.retarget(from, to);
+    }
+}
+/// Whether a document needs saving: `current` is not what `baseline` has, there
+/// is none, or a save needs the user's `attention`.
+pub(super) fn is_dirty(current: &State, baseline: Option<&Baseline>, attention: bool) -> bool {
+    attention
+        || baseline.is_none_or(|saved| {
+            saved.state.identity != current.identity || saved.state.format != current.format
+        })
+}
+/// A text of a document, and the revision that had it.
+pub(super) type Kept = (Revision, State);
+
+/// The texts of a document that saves have, besides the one that it has now.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct SaveTexts {
+    /// Those that wait, for as long as it takes.
+    pub(super) waiting: Vec<Kept>,
+    /// What the latest save of the document's own file writes, until it is known
+    /// what became of that.
+    pub(super) writing: Option<Kept>,
+    /// The text that came back from kept edits.
+    pub(super) came_back: Option<CameBack>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct CameBack {
+    /// Which one it is (see [`State::identity`]).
+    pub(super) text: u64,
+    /// The user has undone it. What is typed then does not have these edits.
+    pub(super) is_undone: bool,
+}
+impl SaveTexts {
+    pub(super) fn iter(&self) -> impl Iterator<Item = &Kept> {
+        self.waiting.iter().chain(&self.writing)
+    }
+    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = &mut Kept> {
+        self.waiting.iter_mut().chain(&mut self.writing)
+    }
+    pub(super) fn waiting(&self, revision: Revision) -> Result<Kept, Error> {
+        let kept = self.waiting.iter().find(|kept| kept.0 == revision);
+        kept.copied().ok_or(Error::StaleRevision)
+    }
+}
+
 /// Mutable document owner. All methods performing I/O must run on a storage worker.
 pub struct Document {
     pub(super) store: Arc<Mutex<Store>>,
     pub(super) current: State,
     pub(super) baseline: Option<Baseline>,
+    pub(super) kept: SaveTexts,
     pub(super) attention: bool,
+    /// That the document has kept edits to a file that has changed since.
+    pub(super) mark: Option<Box<Mark>>,
     pub(super) history: History,
     pub(super) id: DocumentId,
     pub(super) revision: Revision,
     pub(super) leases: Arc<AtomicUsize>,
     pub(super) blocking_leases: Arc<AtomicUsize>,
+    /// Staged transactions that are neither committed nor dropped.
+    pub(super) transactions: Arc<AtomicUsize>,
     pub(super) pruned: u64,
 }
 impl Document {
@@ -63,7 +202,7 @@ impl Document {
         cancel.check()?;
         let (original, resolved, version) = platform::open(path)?;
         Self::read_open(
-            original,
+            Original::Copy(original),
             version,
             Some((path, resolved)),
             options,
@@ -83,12 +222,54 @@ impl Document {
     ) -> Result<Self, Error> {
         let version = Version::of(&original.metadata()?);
         Self::read_open(
-            original, version, None, options, resources, cancel, progress,
+            Original::Copy(original),
+            version,
+            None,
+            options,
+            resources,
+            cancel,
+            progress,
         )
     }
 
-    fn read_open(
-        original: File,
+    /// Open a file of a server that was read into the working folder.
+    pub(super) fn open_fetched(
+        fetched: Fetched,
+        options: OpenOptions,
+        resources: Arc<Resources>,
+        cancel: &Cancellation,
+        progress: impl FnMut(OpenProgress),
+    ) -> Result<Self, Error> {
+        let Fetched {
+            file,
+            unsynced,
+            supplied,
+            resolved,
+            version,
+        } = fetched;
+        let private = Version::of(&file.as_file().metadata()?);
+        let mut document = Self::read_open(
+            Original::Take(file, unsynced),
+            private,
+            None,
+            options,
+            resources,
+            cancel,
+            progress,
+        )?;
+        document.baseline = Some(Baseline {
+            state: document.current,
+            supplied,
+            resolved,
+            version,
+            place: Place::Server,
+            moved: false,
+        });
+        Ok(document)
+    }
+
+    pub(super) fn read_open(
+        original: Original,
         version: Version,
         named: Option<(&Path, PathBuf)>,
         options: OpenOptions,
@@ -101,7 +282,8 @@ impl Document {
             .buffers
             .acquire(options.limits.text_page_bytes * 6 + 512)?;
         let mut preview = vec![0; version.len.min(options.limits.text_page_bytes as u64) as usize];
-        original.read_exact_at(&mut preview, 0)?;
+        let file = original.file().try_clone()?;
+        file.read_exact_at(&mut preview, 0)?;
         let mut validator = Validator::new();
         validator.feed(&preview, preview.len() as u64 == version.len)?;
         let skip = if validator.format.bom { 3 } else { 0 };
@@ -116,7 +298,8 @@ impl Document {
             raw_bytes: version.len,
         });
         cancel.check()?;
-        let (mut store, cloned) = Store::empty(&options, resources, Some(&original))?;
+        let (mut store, cloned) = Store::empty(&options, resources, Some(original))?;
+        let original = file;
         store.source.reserve(
             (if cloned { 0 } else { version.len })
                 .saturating_add(version.len / options.limits.text_page_bytes as u64 * 8),
@@ -167,6 +350,7 @@ impl Document {
             lines: store.source.index.total(),
         };
         let root = store.initial(piece)?;
+        store.leave(cancel)?;
         store.original_longest = validator.longest;
         let state = State {
             root,
@@ -179,6 +363,8 @@ impl Document {
                 supplied: absolute(path)?,
                 resolved,
                 version,
+                place: Place::Here,
+                moved: false,
             }),
             None => None,
         };
@@ -206,19 +392,22 @@ impl Document {
     /// Finish publication only after private bytes, tree and initial history exist.
     fn from_store(store: Store, current: State, baseline: Option<Baseline>) -> Result<Self, Error> {
         let history = History::new(
-            private_file(&store.directory.path().join("history"))?,
+            private_file(&store.directory.path().join(HISTORY))?,
             current,
         )?;
         Ok(Self {
             store: Arc::new(Mutex::new(store)),
             current,
             baseline,
+            kept: SaveTexts::default(),
             attention: false,
+            mark: None,
             history,
             id: DocumentId(identity()?),
             revision: Revision(0),
             leases: Arc::new(AtomicUsize::new(0)),
             blocking_leases: Arc::new(AtomicUsize::new(0)),
+            transactions: Arc::new(AtomicUsize::new(0)),
             pruned: 0,
         })
     }
@@ -227,53 +416,34 @@ impl Document {
         if self.current.root.entry.bytes != len || self.current.format.bom != format.bom {
             return Err(Error::CorruptStorage);
         }
+        self.start_with(format)?;
+        self.baseline = None;
+        Ok(())
+    }
+    /// Start the history anew, with this format.
+    pub(super) fn start_with(&mut self, format: Format) -> Result<(), Error> {
         let store = self.store.lock().map_err(|_| Error::CorruptStorage)?;
         let state = State {
             format,
             ..self.current
         };
-        let history = History::new(tempfile::tempfile_in(store.directory.path())?, state)?;
+        self.history = History::new(
+            replacement_file(&store.directory.path().join(HISTORY))?,
+            state,
+        )?;
         self.current = state;
-        self.baseline = None;
-        self.history = history;
         Ok(())
     }
-    /// Follow a rename of the save destination, or of a folder containing
-    /// it, from `from` to `to`.
-    ///
-    /// The supplied and resolved paths move to the new location. A rename
-    /// updates the file's change time, so when the file at the new path is
-    /// the same object with otherwise unchanged metadata the baseline version
-    /// is refreshed too, and the next Save passes its baseline check. If the
-    /// file changed in the meantime the old version is kept, and Save
-    /// reports the conflict as it would for any external change.
+    /// Follow a rename of the save destination, or of a folder containing it
+    /// (see [`Baseline::retarget`]).
     pub(super) fn retarget(&mut self, from: &Path, to: &Path) {
-        let Some(baseline) = &mut self.baseline else {
-            return;
-        };
-        let Some(supplied) =
-            crate::recovery::catalog::registry::rebase(&baseline.supplied, from, to)
-        else {
-            return;
-        };
-        let observed = fs::canonicalize(&supplied).and_then(|resolved| {
-            let version = super::platform::Version::of(&fs::metadata(&resolved)?);
-            Ok((resolved, version))
-        });
-        match observed {
-            Ok((resolved, version)) if version.unchanged_after_rename(&baseline.version) => {
-                baseline.resolved = resolved;
-                baseline.version = version;
-            }
-            _ => {
-                if let Some(resolved) =
-                    crate::recovery::catalog::registry::rebase(&baseline.resolved, from, to)
-                {
-                    baseline.resolved = resolved;
-                }
-            }
+        follow_rename((&mut self.baseline, &mut self.mark), from, to);
+    }
+    /// The file was found again after a rename (see [`Baseline::locate`]).
+    pub(super) fn locate(&mut self, resolved: PathBuf) {
+        if let Some(baseline) = &mut self.baseline {
+            baseline.locate(resolved);
         }
-        baseline.supplied = supplied;
     }
     /// Stable document identity.
     pub fn id(&self) -> DocumentId {
@@ -285,11 +455,7 @@ impl Document {
     }
     /// Whether current content differs from its acknowledged save point.
     pub fn is_dirty(&self) -> bool {
-        self.attention
-            || self.baseline.as_ref().is_none_or(|saved| {
-                saved.state.identity != self.current.identity
-                    || saved.state.format != self.current.format
-            })
+        is_dirty(&self.current, self.baseline.as_ref(), self.attention)
     }
     /// Supplied destination path, retained separately from a resolved symlink target.
     pub fn path(&self) -> Option<&Path> {
@@ -304,6 +470,29 @@ impl Document {
         self.capture_snapshot(false)
     }
     pub(super) fn capture_snapshot(&self, blocking: bool) -> Result<Snapshot, Error> {
+        self.capture((self.revision, self.current), blocking)
+    }
+    /// Keep the text as it is now for a save that has to wait, and forget those
+    /// that are not `beside` it. Each save has one of its own, also when two of
+    /// them have the same text. A [`Snapshot`] would do for a moment. Held for
+    /// longer it keeps the document from compacting, and so from editing.
+    pub(super) fn keep_text(&mut self, mut beside: Vec<Revision>) -> Revision {
+        self.kept.waiting.retain(|(revision, _)| {
+            let wanted = beside.iter().position(|beside| beside == revision);
+            wanted.map(|at| beside.swap_remove(at)).is_some()
+        });
+        self.kept.waiting.push((self.revision, self.current));
+        self.revision
+    }
+    /// The text of `revision`, which was [kept](Self::keep_text).
+    pub(super) fn kept_text(&self, revision: Revision) -> Result<Snapshot, Error> {
+        self.capture(self.kept.waiting(revision)?, true)
+    }
+    pub(super) fn capture(
+        &self,
+        (revision, state): Kept,
+        blocking: bool,
+    ) -> Result<Snapshot, Error> {
         let store = self.store.lock().map_err(|_| Error::CorruptStorage)?;
         let limit = store.source.limits.leases;
         let mut reader = store.reader()?;
@@ -321,11 +510,11 @@ impl Document {
             self.blocking_leases.fetch_add(1, Ordering::AcqRel);
         }
         Ok(Snapshot {
-            store: self.store.clone(),
-            state: Box::new(self.current),
+            store: Some(self.store.clone()),
+            state: Box::new(state),
             reader,
             document: self.id,
-            revision: self.revision,
+            revision,
             leases: self.leases.clone(),
             blocking_leases: blocking.then(|| self.blocking_leases.clone()),
         })
@@ -358,10 +547,13 @@ impl Document {
             count: 0,
             last_end: 0,
             length: 0,
+            unsynced: 0,
+            lost: false,
             max_buffer: store.source.limits.text_page_bytes,
             reserve: store.source.limits.disk_reserve_bytes,
             resources: store.source.resources.clone(),
             _permit: store.source.resources.buffers.acquire(1024)?,
+            _open: OpenTransaction::new(&self.transactions),
             #[cfg(test)]
             faults: store.source.faults.clone(),
         })
@@ -396,6 +588,11 @@ impl Document {
     ) -> Result<Revision, Error> {
         self.apply_staged_with_compaction(transaction, cancel, false)
     }
+    /// End the work of a worker on this document (see [`Store::leave`]).
+    pub(super) fn leave(&self, cancel: &Cancellation) -> Result<(), Error> {
+        let mut store = self.store.lock().map_err(|_| Error::CorruptStorage)?;
+        store.leave(cancel)
+    }
     /// Shared atomic staging path, optionally reclaiming owner-safe generations.
     fn apply_staged_with_compaction(
         &mut self,
@@ -405,6 +602,9 @@ impl Document {
     ) -> Result<Revision, Error> {
         if transaction.document != self.id || transaction.expected != self.revision {
             return Err(Error::StaleRevision);
+        }
+        if transaction.lost {
+            return Err(Error::CorruptStorage);
         }
         cancel.check()?;
         let next_revision = self.next_revision()?;
@@ -482,6 +682,7 @@ impl Document {
                     .as_ref()
                     .map_or(0, |b| b.state.root.entry.bytes),
             )
+            .saturating_add(self.kept.iter().map(|kept| kept.1.root.entry.bytes).sum())
             .saturating_add(store.source.limits.undo_bytes.saturating_mul(2));
         Ok(store.source.length > live_upper.saturating_add(1 << 20)
             || store
@@ -573,9 +774,19 @@ impl Document {
             .tree
             .check_root(state.root)?;
         self.history.cursor = previous;
+        self.step_over_kept(self.current, true);
         self.current = state;
         self.revision = revision;
         Ok(revision)
+    }
+    /// Undo leaves `text`, or Redo comes to it: that decides whether the kept edits
+    /// that came back are in the text if it is theirs.
+    fn step_over_kept(&mut self, text: State, is_undone: bool) {
+        if let Some(came_back) = &mut self.kept.came_back
+            && came_back.text == text.identity
+        {
+            came_back.is_undone = is_undone;
+        }
     }
     /// Redo one retained transaction without assigning an old revision number.
     pub fn redo(&mut self, expected: Revision) -> Result<Revision, Error> {
@@ -594,6 +805,7 @@ impl Document {
             .tree
             .check_root(state.root)?;
         self.history.cursor = next;
+        self.step_over_kept(state, false);
         self.current = state;
         self.revision = revision;
         Ok(revision)

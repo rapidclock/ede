@@ -10,12 +10,54 @@ use std::{
 };
 
 const INTERVAL: Duration = Duration::from_millis(250);
+/// How much of what was read is compared with the file again.
 const WITNESS: usize = 4096;
 
+/// Why text that comes next does not continue the text before it.
+pub(super) const TRUNCATED: &str = "File truncated or rewritten";
+pub(super) const ROTATED: &str = "File rotated";
+pub(super) const GAP: &str = "Rotation with a gap in the old file";
+
+/// What a follower has for the reader. The text is a warning.
+#[derive(Debug, Eq, PartialEq)]
 pub(super) enum Read {
     Bytes(usize, Option<String>),
     Idle(Option<String>),
+    /// The file is on a server that ede is not connected to. The text says so.
+    Away(String),
     Seam(&'static str),
+}
+
+/// The warning when the followed path can not be opened, or leads to nothing.
+pub(super) fn unavailable(error: &dyn std::fmt::Display) -> String {
+    format!("Follow path unavailable: {error}")
+}
+
+/// The last bytes that were read, which tell whether a file is still the same.
+#[derive(Default)]
+pub(super) struct Witness(Vec<u8>);
+
+impl Witness {
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// These bytes were read next.
+    pub(super) fn add(&mut self, bytes: &[u8]) {
+        if bytes.len() >= WITNESS {
+            self.0.clear();
+            self.0.extend_from_slice(&bytes[bytes.len() - WITNESS..]);
+        } else {
+            let remove = (self.0.len() + bytes.len()).saturating_sub(WITNESS);
+            self.0.drain(..remove);
+            self.0.extend_from_slice(bytes);
+        }
+    }
+
+    /// A file is read from its start.
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
 }
 
 struct Generation {
@@ -23,7 +65,7 @@ struct Generation {
     resolved: PathBuf,
     version: FileVersion,
     offset: u64,
-    witness: Vec<u8>,
+    witness: Witness,
 }
 
 impl Generation {
@@ -38,7 +80,7 @@ impl Generation {
             resolved,
             version,
             offset: 0,
-            witness: Vec::with_capacity(WITNESS),
+            witness: Witness::default(),
         })
     }
 
@@ -46,16 +88,17 @@ impl Generation {
         if observed.len < self.offset || observed.len < self.version.len {
             return Ok(true);
         }
-        if self.witness.is_empty() || !observed.content_changed(&self.version) {
+        let witness = self.witness.bytes();
+        if witness.is_empty() || !observed.content_changed(&self.version) {
             return Ok(false);
         }
         let mut bytes = [0; WITNESS];
-        let count = self.witness.len();
+        let count = witness.len();
         match self
             .file
             .read_exact_at(&mut bytes[..count], self.offset - count as u64)
         {
-            Ok(()) => Ok(bytes[..count] != self.witness),
+            Ok(()) => Ok(bytes[..count] != *witness),
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(true),
             Err(e) => Err(e.into()),
         }
@@ -69,15 +112,7 @@ impl Generation {
 
     fn advance(&mut self, bytes: &[u8], version: FileVersion) {
         self.offset += bytes.len() as u64;
-        if bytes.len() >= WITNESS {
-            self.witness.clear();
-            self.witness
-                .extend_from_slice(&bytes[bytes.len() - WITNESS..]);
-        } else {
-            let remove = (self.witness.len() + bytes.len()).saturating_sub(WITNESS);
-            self.witness.drain(..remove);
-            self.witness.extend_from_slice(bytes);
-        }
+        self.witness.add(bytes);
         self.version = version;
     }
 }
@@ -121,17 +156,15 @@ impl Follower {
             }
             Ok::<_, Error>(())
         })();
-        self.warning = checked
-            .err()
-            .map(|error| format!("Follow path unavailable: {error}"));
+        self.warning = checked.err().map(|error| unavailable(&error));
     }
 
     fn restart(&mut self, version: FileVersion) -> Read {
         if self.replacement.is_some() {
-            self.switch("Rotation with a gap in the old file")
+            self.switch(GAP)
         } else {
             self.current.rewind(version);
-            Read::Seam("File truncated or rewritten")
+            Read::Seam(TRUNCATED)
         }
     }
 
@@ -153,7 +186,7 @@ impl Follower {
         let mut end = before.len;
         if let Some((_, cutoff)) = &self.replacement {
             if self.current.offset >= *cutoff {
-                return Ok(self.switch("File rotated"));
+                return Ok(self.switch(ROTATED));
             }
             end = end.min(*cutoff);
         }
@@ -194,7 +227,7 @@ mod tests {
         let mut buffer = [0; 64];
         match follower.read(&mut buffer).unwrap() {
             Read::Bytes(count, _) => (buffer[..count].to_vec(), None),
-            Read::Idle(_) => (Vec::new(), None),
+            Read::Idle(_) | Read::Away(_) => (Vec::new(), None),
             Read::Seam(reason) => (Vec::new(), Some(reason)),
         }
     }

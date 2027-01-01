@@ -619,7 +619,7 @@ mod tests {
     }
 
     fn spool(text: &str) -> Arc<Spool> {
-        let mut spool = Spool::new().unwrap();
+        let mut spool = Spool::temporary();
         spool.append(text.as_bytes()).unwrap();
         Arc::new(spool)
     }
@@ -1256,7 +1256,7 @@ mod tests {
         assert!(
             worker
                 .action(Action::Paste({
-                    let mut invalid = Spool::new().unwrap();
+                    let mut invalid = Spool::temporary();
                     invalid.append(b"ok\n\xff").unwrap();
                     Arc::new(invalid)
                 }))

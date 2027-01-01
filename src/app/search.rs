@@ -201,6 +201,7 @@ impl AppState {
             folder: self.folder.as_ref().map(|panel| Scope {
                 root: panel.root.clone(),
                 show_hidden: panel.tree.show_hidden(),
+                server: panel.server().cloned(),
             }),
             ..self.search.request(operation)
         }
@@ -717,6 +718,10 @@ impl AppState {
             return None;
         }
         if matches!(command, Command::Find | Command::Replace) {
+            if self.is_held_up(command) {
+                self.say_held_up();
+                return Some(None);
+            }
             if self.search.minimized {
                 self.restore_search();
                 return Some(None);
@@ -1090,7 +1095,7 @@ mod tests {
         app.input(Input::PasteStarted(Cancellation::default()), &geometry);
         app.command(Command::Tab, &geometry);
         app.input(Input::Text("replacement".into()), &geometry);
-        let mut spool = crate::spool::Spool::new().unwrap();
+        let mut spool = crate::spool::Spool::temporary();
         spool.append(b"query").unwrap();
         app.input(Input::Paste(Arc::new(spool)), &geometry);
         app.event(Event::FieldPaste(app.field_generation, Ok("query".into())));
