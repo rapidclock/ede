@@ -25,6 +25,7 @@ use std::{
         Arc, Mutex, MutexGuard,
         atomic::{Ordering, compiler_fence},
     },
+    time::Duration,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -37,6 +38,10 @@ const SLOTS: usize = 16;
 const REMEMBERED: usize = 12;
 /// How many typed characters can wait behind the answers.
 const KEYS: usize = BYTES / 4;
+/// How long the user has to pause after a question that closed by itself. Until then
+/// they can be typing the rest of the answer. They may look at the keyboard, and look
+/// for a key there.
+pub(crate) const PAUSE: Duration = Duration::from_secs(1);
 const AREA: NonZeroUsize = NonZeroUsize::new((SLOTS + 1) * BYTES).expect("a size");
 
 /// A target as ede knows it. An ede target and a host of the ssh config can
@@ -74,6 +79,9 @@ struct State {
     /// have been.
     typing: Option<u64>,
     count: u64,
+    /// The last question that closed while the user could be typing the answer, and
+    /// what is left of [`PAUSE`].
+    left: Option<(u64, Duration)>,
     system: System,
 }
 
@@ -251,6 +259,7 @@ impl Vault {
             closed: false,
             typing: None,
             count: 0,
+            left: None,
             system,
         })))
     }
@@ -319,29 +328,47 @@ impl Vault {
         }
     }
 
-    /// Whether what comes from the terminal is for a question. The reader of
-    /// the terminal then keeps a paste out of files.
-    pub(crate) fn is_typing(&self) -> bool {
-        self.question().is_some()
+    /// The number of the question that is open.
+    pub(crate) fn open_question(&self) -> Option<u64> {
+        self.state().typing
     }
 
-    /// The number of the question that what comes from the terminal is for.
+    /// The number of the question that a key or a paste is for which comes from the
+    /// terminal now. After [`Typing::leave`] that is the closed one until the user has
+    /// paused, whatever is open by then. The reader of the terminal keeps what is for a
+    /// question out of files.
     pub(crate) fn question(&self) -> Option<u64> {
-        self.state().typing
+        let state = self.state();
+        let left = state.left.filter(|(_, rest)| !rest.is_zero());
+        left.map(|(question, _)| question).or(state.typing)
+    }
+
+    /// Something has just come from the terminal for this question. The pause after it
+    /// begins again.
+    pub(crate) fn goes_on(&self, question: u64) {
+        if let Some((left, rest)) = &mut self.state().left
+            && *left == question
+        {
+            *rest = PAUSE;
+        }
+    }
+
+    /// Nothing has come from the terminal for this long.
+    pub(crate) fn pauses(&self, time: Duration) {
+        if let Some((_, rest)) = &mut self.state().left {
+            *rest = rest.saturating_sub(time);
+        }
     }
 
     /// Hold a typed character until ede looks at it, because it can be one of a
     /// [`Secret`]: the queue of what comes from the terminal is ordinary memory.
     pub(crate) fn hold_key(&self, ch: char) -> Held {
         let mut state = self.state();
-        let Some(question) = state.typing else {
-            return Held::No(None);
-        };
         if state.closed {
-            return Held::No(Some(question));
+            return Held::No;
         }
         let Some(area) = &mut state.area else {
-            return Held::No(Some(question));
+            return Held::No;
         };
         let (first, waiting) = area.keys;
         if waiting == KEYS {
@@ -350,7 +377,7 @@ impl Vault {
         area.key(first + waiting)
             .copy_from_slice(&u32::from(ch).to_ne_bytes());
         area.keys.1 += 1;
-        Held::Yes(question)
+        Held::Yes
     }
 
     /// Take the oldest character that waits. `None` once everything was wiped.
@@ -458,13 +485,12 @@ impl Vault {
 /// What became of a typed character (see [`Vault::hold_key`]).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Held {
-    /// It waits, and is for the question with this number.
-    Yes(u64),
+    /// It waits.
+    Yes,
     /// ede has to take one first.
     Full,
-    /// It does not wait here. It can be for a question all the same, which has
-    /// nothing to type into.
-    No(Option<u64>),
+    /// It can not wait here. No [`Secret`] was typed yet, or ede ends.
+    No,
 }
 
 /// Exists while a question is open (see [`Vault::typing`]).
@@ -478,6 +504,13 @@ pub(crate) struct Typing {
 impl Typing {
     pub(crate) fn question(&self) -> u64 {
         self.question
+    }
+
+    /// The question closes without the user, who can be typing the answer. What they
+    /// type until they have paused for [`PAUSE`] is for it all the same, and with that
+    /// for nothing else (see [`Vault::question`]).
+    pub(crate) fn leave(self) {
+        self.vault.state().left = Some((self.question, PAUSE));
     }
 }
 
@@ -686,39 +719,72 @@ mod tests {
     }
 
     #[test]
-    fn the_vault_knows_when_the_user_types() {
+    fn the_vault_knows_which_question_is_open() {
         let vault = Vault::for_tests(true);
-        assert!(!vault.is_typing());
+        assert_eq!(vault.question(), None);
         let (one, other) = (vault.typing(), vault.clone().typing());
-        assert!(vault.is_typing());
         assert_ne!(one.question(), other.question());
         assert_eq!(vault.question(), Some(other.question()));
         drop(one);
         assert_eq!(vault.question(), Some(other.question()));
         drop(other);
-        assert!(!vault.is_typing());
+        assert_eq!(vault.question(), None);
         // The number of a closed question does not come back.
         assert_eq!(vault.typing().question(), 3);
     }
 
-    /// Typed characters wait in the area, in their order, and only while a
-    /// secret is typed.
+    /// After a question that closed by itself, what comes is for that one until the
+    /// user has paused.
+    #[test]
+    fn the_vault_knows_how_long_a_question_goes_on() {
+        let vault = Vault::for_tests(true);
+        let most = PAUSE - Duration::from_millis(1);
+        vault.typing().leave();
+        assert_eq!((vault.question(), vault.open_question()), (Some(1), None));
+        vault.pauses(most);
+        assert_eq!(vault.question(), Some(1));
+        vault.goes_on(1);
+        vault.pauses(most);
+        assert_eq!(vault.question(), Some(1));
+        // The pause can come in pieces.
+        vault.pauses(PAUSE - most);
+        assert_eq!(vault.question(), None);
+        // A paste that took its time ends.
+        vault.goes_on(1);
+        assert_eq!(vault.question(), Some(1));
+
+        // The next question waits for that as well.
+        let two = vault.typing();
+        assert_eq!(
+            (vault.question(), vault.open_question()),
+            (Some(1), Some(2))
+        );
+        vault.goes_on(2);
+        vault.pauses(PAUSE);
+        assert_eq!(vault.question(), Some(2));
+        vault.goes_on(2);
+        // It closes by itself as well, or the user answers it.
+        two.leave();
+        vault.pauses(most);
+        vault.goes_on(1);
+        assert_eq!(vault.question(), Some(2));
+        vault.pauses(most);
+        assert_eq!(vault.question(), None);
+        drop(vault.typing());
+        assert_eq!(vault.question(), None);
+    }
+
+    /// Typed characters wait in the area, in their order.
     #[test]
     fn typed_characters_wait_in_the_area() {
         let vault = Vault::for_tests(true);
-        assert_eq!(vault.hold_key('a'), Held::No(None), "no question");
-        // A question that has nothing to type into.
-        let typing = vault.typing();
-        assert_eq!(vault.hold_key('a'), Held::No(Some(1)));
-        drop(typing);
+        assert_eq!(vault.hold_key('a'), Held::No, "nothing to type into");
         let secret = vault.secret().unwrap();
-        assert_eq!(vault.hold_key('a'), Held::No(None), "nobody types");
-        let typing = vault.typing();
         assert_eq!(vault.take_key(), None);
         for round in 0..3 {
             let text: Vec<_> = ('ä'..).take(KEYS - round).collect();
             for ch in &text {
-                assert_eq!(vault.hold_key(*ch), Held::Yes(2));
+                assert_eq!(vault.hold_key(*ch), Held::Yes);
             }
             if round == 0 {
                 assert_eq!(vault.hold_key('b'), Held::Full);
@@ -727,18 +793,11 @@ mod tests {
             assert_eq!(taken, text, "{round}");
             assert!(vault.is_wiped(), "{round}");
         }
-        // What was typed before the question closed waits until ede wipes it.
-        vault.hold_key('x');
-        drop(typing);
-        assert_eq!(vault.hold_key('y'), Held::No(None));
-        assert_eq!(vault.take_key(), Some('x'));
-
-        let _typing = vault.typing();
         vault.hold_key('z');
         vault.close();
         assert!(vault.is_wiped());
         assert_eq!(vault.take_key(), None);
-        assert_eq!(vault.hold_key('z'), Held::No(Some(3)));
+        assert_eq!(vault.hold_key('z'), Held::No);
         drop(secret);
     }
 

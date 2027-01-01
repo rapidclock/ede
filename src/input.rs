@@ -30,16 +30,36 @@ pub(crate) enum Input {
     PasteStarted(Cancellation),
     /// A paste into a question of `ssh`, which never was in a file.
     Secret(Arc<Secret>),
-    /// A key or a paste that came while a question of `ssh` was open. It is for
-    /// the one with this number (see [`Vault::typing`](crate::ssh::secret::Vault::typing)),
-    /// and for nothing else when that has closed.
-    ForQuestion(u64, Box<Self>),
+    /// A key or a paste for the question of `ssh` with this number (see
+    /// [`Vault::question`](crate::ssh::secret::Vault::question)). When that has closed,
+    /// it is for nothing else.
+    ForQuestion(u64, Answering),
     Notice(String),
     PasteRejected(String),
     KeyboardSupported,
     FocusLost,
     FocusGained,
     Resize(u16, u16),
+}
+
+/// What the user answers a question of `ssh` with.
+#[derive(Clone, Debug)]
+pub(crate) enum Answering {
+    Key(KeyEvent),
+    /// See [`Input::Secret`].
+    Paste(Arc<Secret>),
+    /// A paste that can be no answer, with the reason.
+    Rejected(String),
+}
+
+impl From<Answering> for Input {
+    fn from(answering: Answering) -> Self {
+        match answering {
+            Answering::Key(key) => Self::Key(key),
+            Answering::Paste(secret) => Self::Secret(secret),
+            Answering::Rejected(reason) => Self::PasteRejected(reason),
+        }
+    }
 }
 
 /// Unbound printable presses and repeats fall through to ordinary text input.

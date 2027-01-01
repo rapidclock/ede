@@ -31,8 +31,9 @@ pub(super) fn is_deliberate(input: &Input) -> bool {
                 | MouseEventKind::Moved
         ),
         Input::Command(_) | Input::Text(_) | Input::PasteStarted(_) | Input::Secret(_) => true,
-        Input::ForQuestion(_, input) => is_deliberate(input),
-        Input::Paste(_)
+        // `AppState::for_open_question` has made something else of it by then.
+        Input::ForQuestion(..)
+        | Input::Paste(_)
         | Input::PasteRejected(_)
         | Input::Notice(_)
         | Input::KeyboardSupported
@@ -52,6 +53,8 @@ pub(super) struct Notices {
     /// connection does not take its place: a connection that has dropped is back
     /// after a moment, and nobody would have read it.
     is_outcome: bool,
+    /// The notice is news of a connection.
+    is_connection: bool,
     /// The last news of a connection that came meanwhile. The user reads it
     /// after that.
     waiting: Option<String>,
@@ -144,6 +147,7 @@ impl Notices {
             .take_if(|news| news.shown || news.status.text() == notice.text());
         self.notice = Some(notice);
         self.is_outcome = false;
+        self.is_connection = false;
     }
 
     /// The user has gone on from what the row showed.
@@ -154,7 +158,13 @@ impl Notices {
         }
         if let Some(text) = self.waiting.take() {
             self.show(StatusMessage::new(Severity::Info, &text));
+            self.is_connection = true;
         }
+    }
+
+    /// Whether the row tells of a connection, or of something on a server.
+    fn is_about_server(&self) -> bool {
+        self.notice.is_some() && (self.is_outcome || self.is_connection)
     }
 
     /// A frame has shown the row, with the editor's `message` last in it.
@@ -195,6 +205,14 @@ impl AppState {
             self.notices.waiting = Some(text.into());
         } else {
             self.notices.waiting = None;
+            self.message(text);
+            self.notices.is_connection = true;
+        }
+    }
+
+    /// Show `text` unless the row tells what happened on a server. That says more.
+    pub(super) fn minor_message(&mut self, text: &str) {
+        if !self.notices.is_about_server() {
             self.message(text);
         }
     }
