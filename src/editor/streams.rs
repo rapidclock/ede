@@ -156,6 +156,17 @@ impl Export {
     }
 }
 
+/// What is said of an export to `server` that had no answer to its last step, or after
+/// which another file is there. Then the tab is all that is sure to have the text.
+pub(super) fn not_known(path: &Path, server: &Server, error: Option<Error>) -> String {
+    format!(
+        "It is not known whether {} is on {}: {}",
+        super::session::path_label(path),
+        server.name,
+        error.unwrap_or(Error::CorruptStorage)
+    )
+}
+
 /// What came of [`Coordinator::save_copy`].
 fn copy_report(name: &str, path: &str, result: thread::Result<document::SaveReport>) -> String {
     let done = format!("Saved a copy of {name} to {path} on this computer");
@@ -423,7 +434,7 @@ impl Coordinator {
         let result = export.worker.take().expect("finished export").join();
         let answers = export.answers;
         let text = if let Some(copy) = export.replace.take() {
-            self.settle_remote_copy(export.tab, copy, result)
+            self.settle_remote_copy(export.tab, copy, export.server.as_deref(), result)
         } else if let Some(name) = export.copied.take() {
             let path = crate::text::safe(&export.written.to_string_lossy()).to_string();
             copy_report(&name, &path, result)
@@ -435,6 +446,11 @@ impl Coordinator {
                         "Export did not publish: {}",
                         report.error.unwrap_or(Error::CorruptStorage)
                     ),
+                    SaveOutcome::CommittedDurabilityUncertain
+                        if let Some(server) = &export.server =>
+                    {
+                        not_known(&export.written, server, report.error)
+                    }
                     SaveOutcome::CommittedDurabilityUncertain => format!(
                         "Export published; durability uncertain: {}",
                         report.error.unwrap_or(Error::CorruptStorage)

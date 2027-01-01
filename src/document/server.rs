@@ -2281,6 +2281,89 @@ pub(super) mod tests {
         }
     }
 
+    /// The text that a Save As writes is noted until it is known what became of it, and
+    /// its next try finds that out. Without an end, a backup would go on to say that the
+    /// file can have this text.
+    #[test]
+    fn the_next_try_of_a_save_as_ends_its_note() {
+        let Some(mut there) = There::new() else {
+            return;
+        };
+        there.remote.write("file", b"text");
+        let mut document = there.open("file");
+        write(&mut document, "new ");
+        let snapshot = document.snapshot().unwrap();
+        let path = there.remote.path("new");
+        let save = |there: &There, document: &mut Document, was_cut| {
+            let target = SaveTarget::New(path.clone());
+            let task = document.prepare_save(&snapshot, target).unwrap();
+            let files = Some(there.remote.files());
+            let task = task.on_server(files, Earlier::of(was_cut, 0));
+            let task = document.note_save_as(task);
+            document.finish_save(task.run(&Cancellation::default(), None))
+        };
+        let writes = |document: &Document| {
+            let unsaved = document.unsaved().unwrap();
+            unsaved.unwrap().writing.is_some()
+        };
+        let files = there.remote.files();
+        let cut = files.clone();
+        files.at_each_step(move |step| {
+            if step == Step::Swap {
+                cut.cut();
+            }
+            Ok(())
+        });
+        let report = save(&there, &mut document, false);
+        let uncertain = SaveOutcome::CommittedDurabilityUncertain;
+        assert_eq!(report.outcome, uncertain);
+        // Only another text than that of the document is of interest.
+        write(&mut document, "more ");
+        assert!(writes(&document));
+        there.remote.write("new", b"theirs");
+        there.remote.connect_again();
+        let report = save(&there, &mut document, true);
+        assert_eq!(report.outcome, SaveOutcome::NotCommitted);
+        assert!(matches!(report.error, Some(Error::SaveConflict)));
+        assert!(!writes(&document));
+    }
+
+    /// A save finds out where its file is after a rename. By the time that it says so, the
+    /// file can have another name again.
+    #[test]
+    fn a_save_does_not_bring_an_older_name_back() {
+        let Some(there) = There::new() else {
+            return;
+        };
+        fs::create_dir(there.remote.path("real")).unwrap();
+        symlink("real", there.remote.path("link")).unwrap();
+        there.remote.write("real/one", b"text");
+        let mut document = there.open("link/one");
+        write(&mut document, "new ");
+        let path = |name: &str| there.remote.path("link").join(name);
+        let rename = |document: &mut Document, from: &str, to: &str| {
+            fs::rename(path(from), path(to)).unwrap();
+            document.retarget(&path(from), &path(to));
+        };
+        rename(&mut document, "one", "two");
+        let snapshot = document.snapshot().unwrap();
+        let task = document
+            .prepare_save(&snapshot, SaveTarget::Current)
+            .unwrap()
+            .on_server(Some(there.remote.files()), Earlier::Nothing);
+        there.remote.files().at_each_step(|step| match step {
+            Step::Room => Err(files::Error::Refused("no room".into())),
+            _ => Ok(()),
+        });
+        let done = task.run(&Cancellation::default(), None);
+        rename(&mut document, "two", "three");
+        let report = document.finish_save(done);
+        assert_eq!(report.outcome, SaveOutcome::NotCommitted);
+        there.remote.files().at_each_step(|_| Ok(()));
+        saved(&there.save(&mut document));
+        assert_eq!(there.read("real/three"), b"new text");
+    }
+
     /// An export begins again when the network is gone, however often. When the server
     /// does not answer, it has the end of a save.
     #[test]
@@ -2352,6 +2435,52 @@ pub(super) mod tests {
                 assert_eq!(report.outcome, SaveOutcome::NotCommitted, "{ends:?}");
             }
             assert_eq!(there.remote.names(), ["file"], "{ends:?}");
+        }
+    }
+
+    /// An export that had no answer to its last step is given up before ede has looked
+    /// what became of it: while the server is away, or as soon as it is back.
+    #[test]
+    fn an_export_that_is_given_up_can_be_there() {
+        let Some(mut there) = There::new() else {
+            return;
+        };
+        there.remote.write("file", b"text");
+        let snapshot = there.open("file").snapshot().unwrap();
+        let path = there.remote.path("new");
+        for at in [Step::Swap, Step::Confirm] {
+            for is_back in [false, true] {
+                let cancel = Cancellation::default();
+                let mut is_cut = false;
+                let connect = || {
+                    there.remote.connect_again();
+                    let files = there.remote.files();
+                    if is_cut {
+                        cancel.cancel();
+                        return if is_back {
+                            Ok(files)
+                        } else {
+                            Err(Error::Cancelled)
+                        };
+                    }
+                    is_cut = true;
+                    let end = files.clone();
+                    files.at_each_step(move |step| {
+                        if step == at {
+                            end.cut();
+                        }
+                        Ok(())
+                    });
+                    Ok(files)
+                };
+                let report = snapshot.export_to_server(&path, [None, None], connect, &cancel);
+                let case = format!("{at:?}, back {is_back}");
+                let uncertain = SaveOutcome::CommittedDurabilityUncertain;
+                assert_eq!(report.outcome, uncertain, "{case}");
+                assert!(matches!(report.error, Some(Error::Cancelled)), "{case}");
+                assert_eq!(path.exists(), at == Step::Confirm, "{case}");
+                let _ = fs::remove_file(&path);
+            }
         }
     }
 
@@ -2477,6 +2606,48 @@ pub(super) mod tests {
         );
         assert_eq!(there.read("file"), b"text");
         assert_eq!(there.remote.names(), ["file", "other"]);
+    }
+
+    /// Somebody changes the file while the server is asked about its other names, in the
+    /// second of its last change and with the same length. Only the text tells that, and
+    /// for a part that was compared already, the start of the comparison counts.
+    #[test]
+    fn a_change_in_the_same_second_refuses_the_save() {
+        let Some(there) = Remote::with_programs().map(There::on) else {
+            return;
+        };
+        let path = there.remote.path("file");
+        // While this is there, `ls` changes the file once.
+        let armed = there.work.path().join("armed");
+        let time = there.work.path().join("time");
+        let script = format!(
+            "if [ -e '{armed}' ]; then\n rm '{armed}'\n printf tent >'{path}'\n \
+             touch -r '{time}' '{path}'\nfi\nexec /bin/ls \"$@\"",
+            armed = armed.display(),
+            path = path.display(),
+            time = time.display(),
+        );
+        there.remote.program("ls", &script);
+        for takes in [Duration::ZERO, Duration::from_millis(3_500)] {
+            there.remote.write("file", b"text");
+            let written = fs::metadata(&path).unwrap().modified().unwrap();
+            File::create(&time).unwrap().set_modified(written).unwrap();
+            let mut document = there.open("file");
+            write(&mut document, "new ");
+            let is_first = AtomicBool::new(true);
+            let arm = armed.clone();
+            there.remote.files().at_each_step(move |step| {
+                if step == Step::Compare && is_first.swap(false, Ordering::Relaxed) {
+                    fs::write(&arm, "").unwrap();
+                    thread::sleep(takes);
+                }
+                Ok(())
+            });
+            let refusal = there.refused(&mut document);
+            assert!(!armed.exists(), "{takes:?}: the server was not asked");
+            assert_eq!(refusal, "Destination changed; save conflict", "{takes:?}");
+            assert_eq!(there.read("file"), b"tent", "{takes:?}");
+        }
     }
 
     /// A long text is compared once more until each change would show, also when the

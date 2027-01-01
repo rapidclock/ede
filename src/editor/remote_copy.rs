@@ -24,7 +24,8 @@
 //!    open queue, so it is editable like any opened file.
 //!
 //! When the file was written but the tab could not be converted, the remote
-//! tab stays as it was and the status names the copy and the reason. Every
+//! tab stays as it was and the status names the copy and the reason. It stays,
+//! too, when nobody knows whether the file is on its server. Every
 //! outcome, refusals included, is reported with [`Event::Exported`].
 
 use super::{session::is_same_computer, *};
@@ -127,12 +128,13 @@ impl Coordinator {
     }
 
     /// Report a finished remote copy and, when it was published, switch the
-    /// tab to the new file. Always releases the copy's reservations. Returns
-    /// the status text.
+    /// tab to the new file, which is on `server` or on this computer. Always
+    /// releases the copy's reservations. Returns the status text.
     pub(super) fn settle_remote_copy(
         &mut self,
         tab: TabId,
         copy: RemoteCopy,
+        server: Option<&crate::ssh::address::Server>,
         result: std::thread::Result<document::SaveReport>,
     ) -> String {
         let RemoteCopy {
@@ -147,10 +149,12 @@ impl Coordinator {
                     "Save did not publish: {}",
                     report.error.unwrap_or(Error::CorruptStorage)
                 ),
+                SaveOutcome::CommittedDurabilityUncertain if let Some(server) = server => {
+                    super::streams::not_known(&path, server, report.error)
+                }
                 outcome => {
                     let shown = crate::text::safe(&path.to_string_lossy());
-                    let server = self.tabs.with_id(tab).and_then(|tab| tab.server.clone());
-                    let server = server.as_ref().map(|server| &server.name);
+                    let server = server.map(|server| &server.name);
                     let mut text = match self.replace_with_file(tab, path.to_path_buf(), charge) {
                         Ok(name) => server.map_or_else(
                             || format!("Saved local copy as {name}"),
@@ -548,7 +552,7 @@ mod tests {
             path: Arc::from(path.as_path()),
             reservation: None,
         };
-        let text = owner.settle_remote_copy(tab, copy, Ok(report));
+        let text = owner.settle_remote_copy(tab, copy, None, Ok(report));
         assert!(
             text.starts_with("Saved local copy to /tmp/copy.txt; kept the remote tab"),
             "{text}"

@@ -39,6 +39,7 @@ use std::{
 
 mod crashed;
 mod entries;
+mod exports;
 mod kept;
 mod removals;
 mod save_all;
