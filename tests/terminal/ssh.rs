@@ -339,27 +339,34 @@ if (echo "this is on the screen" >/dev/tty) 2>/dev/null; then echo open; else ec
 const TYPED: &str = "q7Vw2xLr9TzK";
 const PASTED: &str = "m4Hc8NbY3sGd";
 
-/// Every file below `folder` whose name or content holds one of the halves.
-fn holds_password(folder: &Path, found: &mut Vec<PathBuf>) {
+fn holds_any(bytes: &[u8], texts: &[&str]) -> bool {
+    let finds = |text: &&str| memchr::memmem::find(bytes, text.as_bytes()).is_some();
+    texts.iter().any(finds)
+}
+
+/// Every file below `folder` whose content holds one of these texts.
+fn files_with(folder: &Path, texts: &[&str]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
     for entry in fs::read_dir(folder).unwrap() {
         let entry = entry.unwrap();
         let path = entry.path();
         let kind = entry.file_type().unwrap();
         if kind.is_dir() {
-            holds_password(&path, found);
-        } else if kind.is_file() {
-            let bytes = fs::read(&path).unwrap();
-            if is_in(&bytes) {
-                found.push(path);
-            }
+            found.extend(files_with(&path, texts));
+        } else if kind.is_file() && holds_any(&fs::read(&path).unwrap(), texts) {
+            found.push(path);
         }
     }
+    found
 }
 
-fn is_in(bytes: &[u8]) -> bool {
-    [TYPED, PASTED]
-        .iter()
-        .any(|half| memchr::memmem::find(bytes, half.as_bytes()).is_some())
+/// None of these texts is on the screen of ede, or in a file that it has made.
+#[track_caller]
+fn assert_nowhere(desk: &Desk, process: &PtyChild, texts: &[&str]) {
+    for folder in [&desk.root, process.temporary.as_ref().unwrap()] {
+        assert_eq!(files_with(folder.path(), texts), Vec::<PathBuf>::new());
+    }
+    assert!(!holds_any(&process.output, texts));
 }
 
 /// Checks C6 and C14: a password that is remembered is in no file, in no
@@ -405,19 +412,13 @@ fn ssh_password_is_in_memory_only() {
     assert_eq!(answers.lines().collect::<Vec<_>>(), [&length, &length]);
     assert!(fs::read_to_string(&seen).unwrap().contains("bin/ssh"));
 
-    let nowhere = |process: &PtyChild| {
-        let mut found = Vec::new();
-        holds_password(desk.root.path(), &mut found);
-        holds_password(process.temporary.as_ref().unwrap().path(), &mut found);
-        assert_eq!(found, Vec::<PathBuf>::new());
-        assert!(!is_in(&process.output));
-    };
+    let nowhere = |process: &PtyChild| assert_nowhere(&desk, process, &[TYPED, PASTED]);
     nowhere(&process);
     let pid = process.editor_pid();
     let list = Command::new("ps")
         .args(["-p", &pid.to_string(), "-o", "args="])
         .output();
-    assert!(!is_in(&list.unwrap().stdout));
+    assert!(!holds_any(&list.unwrap().stdout, &[TYPED, PASTED]));
     if cfg!(target_os = "linux") {
         for name in ["mem", "environ"] {
             let path = format!("/proc/{pid}/{name}");
@@ -1057,8 +1058,7 @@ fn ssh_kept_edits_come_without_a_password() {
     let answers = fs::read_to_string(server.path("answers")).unwrap();
     assert!(answers.matches(TYPED).count() >= 2, "{answers}");
     keep(process);
-    let mut found = Vec::new();
-    holds_password(desk.root.path(), &mut found);
+    let found = files_with(desk.root.path(), &[TYPED, PASTED]);
     assert_eq!(found, Vec::<PathBuf>::new());
     let texts = fs::read_dir(desk.path("state/objects")).unwrap();
     let mut texts: Vec<_> = texts
@@ -1066,4 +1066,174 @@ fn ssh_kept_edits_come_without_a_password() {
         .collect();
     texts.sort();
     assert_eq!(texts, ["mine all one\n", "one\n"]);
+}
+
+/// What a question takes with it as it closes by itself: more than a second without a
+/// key ends that.
+fn pause_after_a_question() {
+    thread::sleep(Duration::from_millis(1_200));
+}
+
+impl Desk {
+    /// From now on a login asks for a password first, when the file `asks` is there. Its
+    /// `ssh` notes its process in `login-NAME`, and the answer in `answer-NAME`.
+    /// Afterwards it goes on as before: the server itself takes the key.
+    fn ask_for_passwords(&self) {
+        let real = fs::read_to_string(self.path("bin/ssh")).unwrap();
+        let script = real.replacen(
+            "exec ",
+            &format!(
+                "cd '{}'\nis_login=yes\n\
+                 for argument; do case $argument in\n\
+                 -G|-V) is_login=;;\nweb1|web2) name=$argument;;\nesac; done\n\
+                 case $* in *' sh') is_login=;; esac\n\
+                 if [ -n \"$is_login\" ] && [ -e asks ]; then\n\
+                 echo $$ >new-$name; mv new-$name login-$name\n\
+                 while [ -e waits ]; do sleep 0.01; done\n\
+                 \"$SSH_ASKPASS\" \"rt@$name's password: \" >answer-$name || exit 255\n\
+                 fi\nexec ",
+                self.root.path().display(),
+            ),
+            1,
+        );
+        make_program(&self.path("bin/ssh"), &script);
+    }
+
+    /// The `ssh` that logs in to this target. It is there once the login has begun.
+    fn login(&self, name: &str) -> Option<Pid> {
+        let pid = fs::read_to_string(self.path(&format!("login-{name}"))).ok()?;
+        Some(Pid::from_raw(pid.trim().parse().unwrap()))
+    }
+
+    /// The `ssh` that logs in to this target ends, whatever it waits for.
+    #[track_caller]
+    fn end_login(&self, name: &str) {
+        kill(self.login(name).unwrap(), Signal::SIGKILL).unwrap();
+        fs::remove_file(self.path(&format!("login-{name}"))).unwrap();
+    }
+}
+
+/// `ssh` ends while its question is open over a text. What the user types or pastes then
+/// can be the rest of the password, or all of it. It is not in the text, and in no file.
+#[test]
+fn ssh_rest_of_a_password_goes_nowhere() {
+    let Some(server) = Server::plain() else {
+        return;
+    };
+    let desk = Desk::real(&server);
+    desk.ask_for_passwords();
+    let (_, mut process) = notes_of(&server, &desk);
+    fs::write(desk.path("asks"), "").unwrap();
+    server.go();
+    process.expect("Connection to web1 lost: ");
+    process.expect("(needs you)");
+    server.come_back();
+    let (begun, rest) = TYPED.split_at(4);
+    let pasted = format!("\x1b[200~{PASTED}\x1b[201~\r");
+    let mut text = "one".to_owned();
+    for (begun, rest) in [(begun, rest), (begun, &pasted), ("", TYPED), ("", &pasted)] {
+        process.click_label("[Menu]", 1);
+        process.click_label_until("Sessions", "Reconnect to Server");
+        process.click_label("Reconnect to Server", 1);
+        process.expect("SSH: web1 · Password");
+        read_the_question();
+        process.send(begun.as_bytes());
+        process.expect(&format!("Password  {}", "*".repeat(begun.len())));
+        desk.end_login("web1");
+        process.expect_absent("SSH: web1 · Password");
+        process.send(rest.as_bytes());
+        pause_after_a_question();
+        // What comes now is for the text again.
+        process.send(b"x");
+        text.insert(0, 'x');
+        process.expect(&format!("1 {text}"));
+        process.expect("(needs you)");
+    }
+    assert_nowhere(&desk, &process, &[&TYPED[4..], PASTED]);
+    let _ = kill(process.editor_pid(), Signal::SIGKILL);
+}
+
+/// Two servers ask for their passwords at once, over a text of this computer. The user
+/// answers the first as its `ssh` ends. The other server does not get the rest, and the
+/// text does not, when that `ssh` ends right after it.
+#[test]
+fn ssh_password_for_a_server_is_not_for_the_next() {
+    let Some(server) = Server::plain() else {
+        return;
+    };
+    let target = format!(
+        "host = \"127.0.0.1\"\nport = {port}\n\n[ssh.targets.options]\n\
+         IdentityFile = \"{key}\"\nIdentitiesOnly = \"yes\"\nIdentityAgent = \"none\"\n\
+         UserKnownHostsFile = \"{known}\"\n",
+        port = server.port(),
+        key = server.key(),
+        known = server.path("known").display(),
+    );
+    let two = format!("{target}\n[[ssh.targets]]\nname = \"web2\"\n{target}");
+    let desk = Desk::with_real_ssh(&two);
+    desk.ask_for_passwords();
+    server.make_known(&server.path("known"), &server.host());
+    let notes = server.path("notes.txt");
+    fs::write(&notes, "one\n").unwrap();
+    let notes = notes.canonicalize().unwrap();
+    for name in ["web1", "web2"] {
+        let mut process = desk.start(&[&format!("ssh://{name}{}", notes.display())]);
+        process.expect("1 one");
+        process.expect(&format!("Opened notes.txt in a new Session on {name}"));
+        process.send(b"\x11");
+        assert!(process.wait().success());
+    }
+
+    let local = desk.path("local.txt");
+    fs::write(&local, "here\n").unwrap();
+    let mut process = desk.start(&[&local.display().to_string()]);
+    process.expect("1 here");
+    // Both logins wait until the user is back in the text.
+    fs::write(desk.path("waits"), "").unwrap();
+    fs::write(desk.path("asks"), "").unwrap();
+    process.click_label_until("[Session 3]", "[Back]");
+    for name in ["web1", "web2"] {
+        process.expect(&format!("@ {name}"));
+        // The first button is that of the first session that does not log in yet.
+        process.click_label("[Reconnect]", 1);
+        wait_until("no login", || {
+            process.drain();
+            desk.login(name).is_some()
+        });
+    }
+    process.send(b"\x1b");
+    process.expect_absent("[Back]");
+    process.click_label("here", 1);
+    process.send(b"x");
+    process.expect("1 xhere");
+    thread::sleep(Duration::from_millis(600));
+    fs::remove_file(desk.path("waits")).unwrap();
+    process.expect("· Password");
+    // Either of them can be the first.
+    let screen = process.parser.screen().contents();
+    let (first, second) = if screen.contains("SSH: web1 · Password") {
+        ("web1", "web2")
+    } else {
+        ("web2", "web1")
+    };
+    read_the_question();
+    let (begun, rest) = TYPED.split_at(4);
+    process.send(begun.as_bytes());
+    process.expect(&format!("Password  {}", "*".repeat(begun.len())));
+    desk.end_login(first);
+    process.expect(&format!("SSH: {second} · Password"));
+    process.send(rest.as_bytes());
+    process.send(format!("\x1b[200~{PASTED}\x1b[201~\r").as_bytes());
+    process.expect("Not taken: ");
+    process.expect(&format!("SSH: {second} · Password"));
+    desk.end_login(second);
+    process.expect_absent("· Password");
+    process.send(format!("{rest}\x1b[200~{PASTED}\x1b[201~\r").as_bytes());
+    pause_after_a_question();
+    process.send(b"y");
+    process.expect("1 xyhere");
+    let answer = fs::read_to_string(desk.path(&format!("answer-{second}"))).unwrap_or_default();
+    assert_eq!(answer, "", "{second} got what was typed for {first}");
+    assert_nowhere(&desk, &process, &[rest, PASTED]);
+    let _ = kill(process.editor_pid(), Signal::SIGKILL);
 }
