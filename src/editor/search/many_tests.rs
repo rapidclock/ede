@@ -1236,6 +1236,40 @@ fn a_counted_file_that_came_is_replaced_once() {
     }
 }
 
+/// Another program moves one counted file over another, and a tab of that path comes. Both
+/// were in the same place then, and it is replaced once. The user is told of the file that
+/// is not there any more.
+#[test]
+fn a_counted_file_that_was_moved_over_another_is_replaced_once() {
+    const TWICE: &str = "needle needle";
+    for scope in [None, Some(true), Some(false)] {
+        let mut many = folder(1, 2);
+        many.search_folder(Operation::List, Some(1), TWICE);
+        let (from, to) = (many.file(2), many.file(1));
+        fs::rename(from, &to).unwrap();
+        many.worker.add_files(vec![to.clone()]);
+        let came = many.worker.session_files()[to.as_os_str()];
+        many.tabs.push(came);
+        // Whether the window knows this tab as the user confirms the replacement.
+        let scope = scope.map(|is_named| {
+            let tabs = many.worker.tabs.iter().map(|tab| tab.id);
+            let tabs = tabs.filter(|tab| is_named || *tab != came);
+            ReplacementScope {
+                current: many.worker.tab.screen.tab,
+                tabs: tabs.map(|tab| (tab, false)).collect(),
+            }
+        });
+        many.replace_folder_in(scope.clone(), TWICE);
+        let case = format!("{scope:?}");
+        let status = &many.worker.search.status;
+        assert_eq!(status.rows.error, None, "{case}");
+        assert_eq!((status.processed, status.changed), (2, 2), "{case}");
+        let said = ["0002.txt was not changed: it could not be opened"];
+        assert_eq!(status.notices, said, "{case}");
+        assert_eq!(many.contents(1), format!("{TWICE} 2\n"), "{case}");
+    }
+}
+
 /// A Replace All that was given up before it began says nothing of its files later.
 #[test]
 fn a_replace_all_that_never_began_says_nothing_later() {

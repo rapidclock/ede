@@ -3563,7 +3563,11 @@ impl State {
         // The rest of those that are open is in tabs that cannot be changed, which
         // the user is told.
         open.retain(|file| !came.iter().any(|(_, came)| Arc::ptr_eq(came, file)));
-        let open = open.into_iter().map(|file| (opened.tab_of(&file), file));
+        // One that was moved over the file of such a tab is not in a place of its own.
+        let is_other = |tab: &TabId| !came.iter().any(|(came, _)| came == tab);
+        let open = open.into_iter();
+        let open = open.map(|file| (opened.tab_of(&file).filter(is_other), file));
+        let open: Vec<_> = open.collect();
         let came = came.into_iter().map(|(tab, file)| (Some(tab), file));
         let expect = came.chain(open).chain(closed).map(|(tab, file)| Expected {
             tab,
@@ -3573,9 +3577,9 @@ impl State {
         let expect: Vec<_> = expect.collect();
         // A request bound to the tabs that existed at dispatch covers these too.
         if let Some(scope) = &mut request.replacement_scope {
-            let bound: HashSet<TabId> = scope.tabs.iter().map(|(tab, _)| *tab).collect();
+            let mut bound: HashSet<TabId> = scope.tabs.iter().map(|(tab, _)| *tab).collect();
             let added = expect.iter().filter_map(|file| file.tab);
-            let added = added.filter(|tab| !bound.contains(tab));
+            let added = added.filter(|tab| bound.insert(*tab));
             scope.tabs.extend(added.map(|tab| (tab, false)));
         }
         Ok(Ok(expect))

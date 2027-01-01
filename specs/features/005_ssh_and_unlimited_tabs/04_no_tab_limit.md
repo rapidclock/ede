@@ -359,8 +359,10 @@ snapshot is held can not sleep (stage 03). From this stage:
   Replace All and has a match, the Tab is skipped with `Skipped: the search
   could not read it; press Find again`, whether it rests, has to be loaded
   for that or is awake by then. This holds for every Replace All until a
-  Find, Previous or Next has read the Tab, or a search for something else
-  begins. One that is canceled before it comes to the Tab does not end it.
+  Find, Previous or Next has read the Tab, or the results are gone from the
+  screen because the user looks for something else, changes an option or
+  closes the pane. A Find, Previous or Next that is canceled before it comes
+  to the Tab does not end it.
   It also holds when the count before the confirmation could not read the Tab.
 - **The user confirms a number** in a folder Session, so what was not
   counted is not replaced. A Tab that Replace All can change and that came
@@ -370,7 +372,8 @@ snapshot is held can not sleep (stage 03). From this stage:
   be now. A file that was counted as not open and is in a Tab by then is
   replaced there. When that Tab cannot be changed, because its file did not
   open or it is a followed one, the Summary says `NAME was not changed:` and
-  the reason.
+  the reason. It says so as well of a file that another program has moved
+  over the one of that Tab: the Tab is replaced once.
 - Nothing shows that the file of a Tab at rest has changed. So Replace All
   compares. When a Find ends, the M matches that it found are kept for
   each Tab that is asleep or not loaded then and that it searched whole.

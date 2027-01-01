@@ -1522,9 +1522,14 @@ last fixes at `c559fb5`.
     dropped, and Ctrl+S, Ctrl+Q, Ctrl+F and F10 as well.
   - **For a paste, the time in another window is no pause.** That is where a password is
     fetched, and the question can close meanwhile. So a paste within one second after
-    the return is for the closed question, however long the user was away. The terminal
-    reports that it has lost the focus and has it again; without these reports the second
-    runs on. It always does for what is typed: who comes back can write at once.
+    the return is for the closed question, however long the user was away, and also when
+    the question closed just before they went. This is so for a paste of the terminal and
+    for ede's own **Paste**, which takes the text from the clipboard of the computer. The
+    terminal reports that it has lost the focus and has it again; without these reports
+    the second runs on.
+  - **For what is typed it is one:** who comes back can go on with the text at once. But
+    while the next question is over the text, nobody writes there, and the password would
+    go to the wrong server. Then what is typed counts as a paste does.
   - Only a question with a field leaves something like this behind, and only one that
     was on screen for 0.3 seconds: nobody types an answer to a question that they have
     not seen, or to one with buttons only. When the user answers or cancels the

@@ -357,20 +357,30 @@ impl Vault {
 
     /// The number of the question that a key is for which comes from the terminal now.
     /// After [`Typing::leave`] that is the closed one until the user has paused, whatever
-    /// is open by then.
+    /// is open by then. With another question over the text nobody goes on with that, so
+    /// the time in another window is no pause then, as for a paste.
     pub(crate) fn question(&self) -> Option<u64> {
-        self.question_while(|left| !left.for_keys.is_zero())
+        self.question_while(|left, is_asked| {
+            if is_asked {
+                left.for_pastes
+            } else {
+                left.for_keys
+            }
+        })
     }
 
     /// The same for a paste. The reader of the terminal keeps one that is for a question
     /// out of files.
     pub(crate) fn question_of_paste(&self) -> Option<u64> {
-        self.question_while(|left| !left.for_pastes.is_zero())
+        self.question_while(|left, _| left.for_pastes)
     }
 
-    fn question_while(&self, goes_on: impl FnOnce(&&Left) -> bool) -> Option<u64> {
+    /// `rest` says how much of the pause is left. It gets whether a question is open.
+    fn question_while(&self, rest: impl FnOnce(&Left, bool) -> Duration) -> Option<u64> {
         let state = self.state();
-        let left = state.left.as_ref().filter(goes_on);
+        let is_asked = state.typing.is_some();
+        let left = state.left.as_ref();
+        let left = left.filter(|left| !rest(left, is_asked).is_zero());
         left.map(|left| left.question).or(state.typing)
     }
 
@@ -397,7 +407,15 @@ impl Vault {
 
     /// The user has gone to another window, or is back.
     pub(crate) fn goes_away(&self, is_away: bool) {
-        self.state().is_away = is_away;
+        let mut state = self.state();
+        state.is_away = is_away;
+        // The pause after the return is a whole one.
+        if is_away
+            && let Some(left) = &mut state.left
+            && !left.for_pastes.is_zero()
+        {
+            left.for_pastes = PAUSE;
+        }
     }
 
     /// Hold a typed character until ede looks at it, because it can be one of a

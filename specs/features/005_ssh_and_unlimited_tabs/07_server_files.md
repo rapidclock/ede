@@ -1035,12 +1035,17 @@ Known, and left:
     still has its turn.
   - An export to the server (**Export Retained Copy**, the Save As of an HTTP(S) Tab)
     has the same end.
+- **A save that was cut off and then given up** can have arrived, and nobody knows. The
+  user gives it up with Discard, and the Tab stays open when they cancel the Quit after
+  that. Its next Save found ede's own text on the server and took it for a change by
+  somebody else. Now it looks for that text first, as after a reconnect, and then saves.
 - **An export whose end nobody knows is not done.** The user can give it up with Escape,
   or by closing the Tab, while the server is away after a cut at the swap or does not
   answer to the last step. The HTTP(S) Tab then became the Tab of a file that was perhaps
   not there, and the text of the page was gone. Now it stays the Tab of the page, and the
   status row says `It is not known whether NAME is on SERVER:` and the reason. It is the
-  same when the new file is another one by the time ede looks.
+  same when another file has that name right after the swap. When ede finds one only after
+  a reconnect, the save is a conflict, and the Tab stays that of the page as well.
 - **A server whose commands see other folders than its file transfer,** as some
   storage devices have it. Every save over a file was refused there.
 - **File flags of a Mac server** were lost without a word.

@@ -3724,6 +3724,7 @@ impl AppState {
             {
                 None
             }
+            Command::Paste if self.drops_paste() => None,
             Command::Paste => Some(Intent::Editor(self.desktop_access(true).map_or(
                 Action::Command(Command::Paste),
                 |access| Action::NativePaste {

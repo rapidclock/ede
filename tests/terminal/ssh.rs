@@ -1105,6 +1105,11 @@ impl Desk {
         Some(Pid::from_raw(pid.trim().parse().unwrap()))
     }
 
+    /// What the last `ssh` that logged in to this target got for its question.
+    fn answer(&self, name: &str) -> String {
+        fs::read_to_string(self.path(&format!("answer-{name}"))).unwrap_or_default()
+    }
+
     /// The `ssh` that logs in to this target ends, whatever it waits for.
     #[track_caller]
     fn end_login(&self, name: &str) {
@@ -1153,14 +1158,9 @@ fn ssh_rest_of_a_password_goes_nowhere() {
     let _ = kill(process.editor_pid(), Signal::SIGKILL);
 }
 
-/// Two servers ask for their passwords at once, over a text of this computer. The user
-/// answers the first as its `ssh` ends. The other server does not get the rest, and the
-/// text does not, when that `ssh` ends right after it.
-#[test]
-fn ssh_password_for_a_server_is_not_for_the_next() {
-    let Some(server) = Server::plain() else {
-        return;
-    };
+/// Two servers ask for their passwords at once, over a text of this computer. These are
+/// their names, first that of the one whose question is on the screen.
+fn two_questions(server: &Server) -> (Desk, PtyChild, [&'static str; 2]) {
     let target = format!(
         "host = \"127.0.0.1\"\nport = {port}\n\n[ssh.targets.options]\n\
          IdentityFile = \"{key}\"\nIdentitiesOnly = \"yes\"\nIdentityAgent = \"none\"\n\
@@ -1211,12 +1211,23 @@ fn ssh_password_for_a_server_is_not_for_the_next() {
     process.expect("· Password");
     // Either of them can be the first.
     let screen = process.parser.screen().contents();
-    let (first, second) = if screen.contains("SSH: web1 · Password") {
-        ("web1", "web2")
+    let names = if screen.contains("SSH: web1 · Password") {
+        ["web1", "web2"]
     } else {
-        ("web2", "web1")
+        ["web2", "web1"]
     };
     read_the_question();
+    (desk, process, names)
+}
+
+/// The user answers the first of two servers as its `ssh` ends. The other server does not
+/// get the rest, and the text does not, when that `ssh` ends right after it.
+#[test]
+fn ssh_password_for_a_server_is_not_for_the_next() {
+    let Some(server) = Server::plain() else {
+        return;
+    };
+    let (desk, mut process, [first, second]) = two_questions(&server);
     let (begun, rest) = TYPED.split_at(4);
     process.send(begun.as_bytes());
     process.expect(&format!("Password  {}", "*".repeat(begun.len())));
@@ -1232,8 +1243,32 @@ fn ssh_password_for_a_server_is_not_for_the_next() {
     pause_after_a_question();
     process.send(b"y");
     process.expect("1 xyhere");
-    let answer = fs::read_to_string(desk.path(&format!("answer-{second}"))).unwrap_or_default();
-    assert_eq!(answer, "", "{second} got what was typed for {first}");
+    assert_eq!(desk.answer(second), "", "typed for {first}");
     assert_nowhere(&desk, &process, &[rest, PASTED]);
+    let _ = kill(process.editor_pid(), Signal::SIGKILL);
+}
+
+/// The user looks for the password of the first of two servers in another window, and its
+/// `ssh` ends meanwhile. The question of the other server is there as they come back. It
+/// does not get what they type at once, and it gets what they type after that.
+#[test]
+fn ssh_password_typed_on_the_return_is_not_for_the_next() {
+    let Some(server) = Server::plain() else {
+        return;
+    };
+    let (desk, mut process, [first, second]) = two_questions(&server);
+    process.send(b"\x1b[O");
+    desk.end_login(first);
+    process.expect(&format!("SSH: {second} · Password"));
+    pause_after_a_question();
+    process.send(format!("\x1b[I{TYPED}\r").as_bytes());
+    process.expect("Not taken: it was for the question before this one.");
+    process.expect(&format!("SSH: {second} · Password"));
+    assert_eq!(desk.answer(second), "", "typed for {first}");
+    pause_after_a_question();
+    process.send(b"its own\r");
+    process.expect_absent("· Password");
+    assert_eq!(desk.answer(second), "its own\n");
+    assert_nowhere(&desk, &process, &[TYPED]);
     let _ = kill(process.editor_pid(), Signal::SIGKILL);
 }

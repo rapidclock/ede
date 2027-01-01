@@ -1489,8 +1489,8 @@ row says when something was not taken. The mouse and Escape work at once. A ques
 also close by itself while you type or paste the answer. The rest of it then goes
 nowhere, not into your text and not into the next question, until you have paused for a
 second. If you were in another window to copy the answer, a paste within a second after
-you are back goes nowhere either. For this your terminal has to tell ede that you were
-away.
+you are back goes nowhere either. Nor does what you type then, when the next question is
+there. For this your terminal has to tell ede that you were away.
 
 **Cancel** and Escape end the login. Only where the question is one of yes or no,
 Escape stands for **No**, and `ssh` goes on. An answer has at most 1,024 bytes. A
