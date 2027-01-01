@@ -1260,27 +1260,36 @@ fn a_replace_all_that_never_began_says_nothing_later() {
     assert_eq!((status.changed, &status.notices), (1, &Vec::new()));
 }
 
-/// Only so many tabs can have unsaved changes. The one that came is among them, and when
-/// they are too many, no file is opened either.
+/// Only so many tabs can have unsaved changes. The one that came is among them, unless it
+/// has some already. When they are too many, no file is opened either.
 #[test]
 fn no_file_is_opened_when_there_is_no_room() {
-    for room in [3, 4] {
-        let mut two = Two::new(folder(1, 3), "files/0001.txt");
-        two.many.search_folder(Operation::List, Some(1), "thread");
-        let mut many = two.brings_over(1);
+    for (room, is_edited, is_enough) in [(3, false, false), (4, false, true), (3, true, true)] {
+        let case = format!("{room} more, edited: {is_edited}");
+        let mut many = folder(1, 3);
+        many.search_folder(Operation::List, Some(1), "thread");
+        let file = many.file(1);
+        many.worker.add_files(vec![file.clone()]);
+        many.tabs
+            .push(many.worker.session_files()[file.as_os_str()]);
+        if is_edited {
+            many.show(1);
+            many.worker.action(Action::Insert("more ".into())).unwrap();
+            many.show(0);
+        }
         let tabs = many.worker.tabs.len();
         many.fill_claims(room);
         many.search_folder(Operation::ReplaceAll, None, "thread");
         // The open tab, the one that came, and two files.
-        let has_room = room == 4;
         let status = &many.worker.search.status;
-        assert_eq!(status.changed, if has_room { 4 } else { 0 });
-        if !has_room {
+        assert_eq!(status.changed, if is_enough { 4 } else { 0 }, "{case}");
+        if !is_enough {
             assert_eq!(status.message, too_many(4, 3));
         }
-        let opened = if has_room { 2 } else { 0 };
-        assert_eq!(many.worker.tabs.len(), tabs + opened);
-        assert_eq!([0, 1].map(|n| many.modified(n)), [has_room; 2]);
+        let opened = if is_enough { 2 } else { 0 };
+        assert_eq!(many.worker.tabs.len(), tabs + opened, "{case}");
+        let modified = [0, 1].map(|n| many.modified(n));
+        assert_eq!(modified, [is_enough, is_enough || is_edited], "{case}");
     }
 }
 
