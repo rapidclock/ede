@@ -309,7 +309,7 @@ longer drop time, and 10 minutes while its disk finishes the file. When the serv
 answering twice during one save, ede does not begin a third time:
 `Save failed: web1 stopped answering twice.` Your changes stay in the tab. Only a save
 that was cut off as it swapped the two files goes on until the server says which of them
-is there.
+is there. With the new one your file is saved. With the old one ede gives up then as well.
 
 A file named `.ede-save-` and 8 more characters on a server is a save that was not
 finished. ede removes its own ones at the next login. When no ede is saving in
@@ -812,6 +812,8 @@ changed: ede reports `Too many files` with how many more can have some, so save 
 or narrow the search first. **Cancel search** or Escape stops between two tabs, and
 those that were already changed stay changed. When the search stopped at its
 100,000-file limit, the confirmation says so: files past the limit are not changed.
+Neither is a tab that the search could not read; **Summary** names it, and the next
+**Find** looks at it again.
 
 Click the blue **`−`** to collapse either window into its title row and return
 to the editor. The editor status bar shows progress or the match count. Click
@@ -1481,11 +1483,12 @@ question, ede shows it in a dialog:
 - Your ssh-agent can ask whether a key may be used, and a security key can ask to
   be touched. ede shows both.
 
-A question can come up while you type. It takes keys only after you have paused for
-half a second, so that what you were writing answers nothing, and the status row says
-when a key was not taken. The mouse and Escape work at once. When a question closes by
-itself while you type the answer, the rest of it goes nowhere: not into your text, and
-not into the next question.
+A question can come up while you type. It takes keys and pasted text only after you have
+paused for half a second, so that what you were writing answers nothing, and the status
+row says when something was not taken. The mouse and Escape work at once. A question can
+also close by itself while you type or paste the answer. The rest of it then goes
+nowhere, not into your text and not into the next question, until you have paused for a
+second.
 
 **Cancel** and Escape end the login. Only where the question is one of yes or no,
 Escape stands for **No**, and `ssh` goes on. An answer has at most 1,024 bytes. A

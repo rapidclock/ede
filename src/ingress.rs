@@ -177,13 +177,10 @@ fn send_input(
     let Some(report) = report else {
         return false;
     };
-    let question = report.question();
-    let is_sent = send(sender, Ok(report), stop);
-    if let Some(question) = question {
-        // Only now, because ede can have been busy. That is no pause of the user.
+    if let Some(question) = report.question() {
         vault.goes_on(question);
     }
-    is_sent
+    send(sender, Ok(report), stop)
 }
 
 /// A key for this question. Its character goes into the vault, because it can be one of
@@ -1297,12 +1294,17 @@ mod tests {
     struct Watched {
         tty: File,
         was_wiped: Arc<AtomicBool>,
+        /// The program is stopped for a while, just before it reads the next time.
+        stops: Arc<AtomicBool>,
     }
 
     impl Read for Watched {
         fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
             if buffer.iter().any(|byte| *byte != 0) {
                 self.was_wiped.store(false, Ordering::Release);
+            }
+            if self.stops.swap(false, Ordering::AcqRel) {
+                thread::sleep(PAUSE * 3 / 2);
             }
             self.tty.read(buffer)
         }
@@ -1342,9 +1344,11 @@ mod tests {
         tcsetattr(&pty.slave, SetArg::TCSANOW, &modes).unwrap();
         let mut keyboard = File::from(pty.master);
         let was_wiped = Arc::new(AtomicBool::new(true));
+        let stops = Arc::new(AtomicBool::new(false));
         let tty = Watched {
             tty: File::from(pty.slave),
             was_wiped: was_wiped.clone(),
+            stops: stops.clone(),
         };
         // A short queue, so that the reader has to wait for ede.
         let (sender, inbox) = mpsc::sync_channel(1);
@@ -1386,6 +1390,10 @@ mod tests {
         for ch in ['c', 'd', 'e', 'f'] {
             assert_eq!(next(), (Some(question), KeyCode::Char(ch)));
         }
+        // ede itself stands still for a while, as after Ctrl+Z.
+        stops.store(true, Ordering::Release);
+        keyboard.write_all(b"g").unwrap();
+        assert_eq!(next(), (Some(question), KeyCode::Char('g')));
         let begin = Instant::now();
         while begin.elapsed() < PAUSE * 3 / 2 {
             keyboard.write_all(b"\x1b[<35;10;5M").unwrap();
@@ -1396,8 +1404,8 @@ mod tests {
                 ));
             }
         }
-        keyboard.write_all(b"g").unwrap();
-        assert_eq!(next(), (None, KeyCode::Char('g')));
+        keyboard.write_all(b"h").unwrap();
+        assert_eq!(next(), (None, KeyCode::Char('h')));
         assert!(was_wiped.load(Ordering::Acquire));
         stop.store(true, Ordering::Release);
         reader.join().unwrap().unwrap();

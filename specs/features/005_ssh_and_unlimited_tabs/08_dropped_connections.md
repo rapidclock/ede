@@ -228,6 +228,11 @@ A save has one step that changes the user's file: the swap (step 8 of
   | The text ede was saving | The save happened: `Saved NAME to web1`. |
   | The text ede noted before the save | The swap did not happen: the save runs again. |
   | Anything else, or gone | Someone else changed it: the conflict dialog of stage 07. |
+  | Another one, because the path is a link, or goes through one, that leads there by now | The same dialog, also when that file has the text that ede was saving. What the file has that the save was for is not known. |
+
+  When the server has stopped answering twice during this save, it does not run again:
+  ede only looks, and gives the save up when its text is not there
+  ([stage 07](07_server_files.md#from-the-final-checks)).
 
 - In no case does ede report a save as done, or as failed, on a guess.
 

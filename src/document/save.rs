@@ -40,7 +40,8 @@ pub enum SaveOutcome {
     /// Complete output and parent-directory synchronization acknowledged.
     Saved,
     /// This operation did not publish a destination name. When it is the next try of
-    /// one that had no answer to its last step, that one did not do it either.
+    /// one that had no answer to its last step, the file does not have the text of that
+    /// one either, or the path leads to another file by now.
     NotCommitted,
     /// The destination name was published, but a subsequent check/sync failed. Or an
     /// earlier try can have done that, and nobody could look yet.

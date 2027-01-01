@@ -317,31 +317,54 @@ changed. These are in no other file:
 ### From the review of the pull request into `main`
 
 The whole change was reviewed once more on its pull request into `main`, at `79923c2`.
-That review had 14 findings. All of them are real, and each is corrected with a test that
+That review had 15 findings. All of them are real, and each is corrected with a test that
 fails without the correction. No approved rule is changed. Four could lose text or take
 one file for another, each in a rare case: a server whose answers come in another order,
 a link that somebody changes during a save, an Undo during a save that a crash follows,
-and a folder that ede said could be deleted. Two could put a part of a password into the
-text.
+and a folder that ede said could be deleted. Two could put a part of a password where it
+does not belong: what was typed into the text, and what was pasted into the question of
+another server.
 
 | Finding | Corrected in | Tests |
 | --- | --- | --- |
 | Names after the end of a listing were dropped | [07](07_server_files.md#from-the-final-checks) | `names_after_the_end_of_a_listing_count` |
-| A link that moved made a cut save look done | [07](07_server_files.md#from-the-final-checks) | `a_link_that_moved_does_not_end_a_save_that_was_cut_off`, `a_link_does_not_end_an_overwrite_that_was_cut_off`, `a_save_that_was_cut_off_is_found_after_a_rename` |
+| A link that moved made a cut save look done | [07](07_server_files.md#from-the-final-checks) | `a_link_that_moved_does_not_end_a_save_that_was_cut_off`, `a_link_does_not_end_an_overwrite_that_was_cut_off`, `a_save_that_was_cut_off_is_found_after_a_rename`, `a_link_that_moved_after_a_rename_does_not_end_a_save` |
 | Save As did not check its folder again | [07](07_server_files.md#from-the-final-checks) | `a_new_file_is_where_the_user_said` |
-| A hard link or an access list that came during the save | [07](07_server_files.md#from-the-final-checks) | `another_name_that_is_made_during_the_save_refuses_it` |
-| A cut save that had not arrived was tried without an end | [07](07_server_files.md#from-the-final-checks) | `a_save_that_did_not_arrive_is_not_tried_for_ever` |
-| Keys and pastes for a question that had closed (2) | [06](06_logging_in.md#from-the-final-checks) | `what_is_typed_for_a_question_is_for_nothing_else` |
+| Save As did not wait for the backup of its text | [11b](11b_unsaved_edits_after_a_crash.md#from-the-final-checks) | `a_save_waits_for_its_backup`, `a_crash_during_a_save_as_is_no_change_by_others` |
+| A hard link or an access list that came during the save | [07](07_server_files.md#from-the-final-checks) | `another_name_that_is_made_during_the_save_refuses_it`, `a_name_that_is_made_while_the_text_is_compared_refuses_the_save` |
+| A cut save that had not arrived was tried without an end | [07](07_server_files.md#from-the-final-checks) | `a_save_that_did_not_arrive_is_not_tried_for_ever`, `a_save_without_an_answer_to_its_last_step_has_an_end` |
+| Keys and pastes for a question that had closed (2) | [06](06_logging_in.md#from-the-final-checks) | `what_is_typed_for_a_question_is_for_nothing_else`, `ssh_rest_of_a_password_goes_nowhere`, `ssh_password_for_a_server_is_not_for_the_next` |
 | An Undo during a save was not backed up | [11b](11b_unsaved_edits_after_a_crash.md#from-the-final-checks) | `an_undo_during_a_save_is_backed_up` |
 | The advice to delete a folder that is still needed | [11b](11b_unsaved_edits_after_a_crash.md#from-the-final-checks) | `a_folder_with_restored_edits_is_not_to_be_deleted`, `a_folder_that_no_tab_needs_can_go` |
 | Too many open files were taken for damage | [11b](11b_unsaved_edits_after_a_crash.md#from-the-final-checks) | `a_process_with_too_many_files_damages_no_edits` |
 | The backup of a copied text ended late | [11b](11b_unsaved_edits_after_a_crash.md#from-the-final-checks) | `edits_saved_as_a_copy_end_with_the_reload` |
-| Replace All changed Tabs that its count had left out | [04](04_no_tab_limit.md#find-and-replace-across-a-session) | `replace_all_leaves_what_was_not_counted` |
+| Replace All changed Tabs that its count had left out | [04](04_no_tab_limit.md#find-and-replace-across-a-session) | `replace_all_leaves_what_was_not_counted`, `replace_all_leaves_out_what_was_not_read_until_the_next_find`, `a_tab_that_comes_after_the_count_is_not_replaced` |
 | Replace All counted what it does not change | [04](04_no_tab_limit.md#find-and-replace) | `replace_all_needs_room_only_for_what_changes` |
 | Two spellings of one path, `file` and `./file`, in one start | below | `a_start_tells_spellings_of_a_path_apart` |
 
 `ede file ./file` opens two Tabs, as before. The list of the open files took them for one,
 and showed the second.
+
+Two separate reviewers then looked at the corrections, one at saves and backups and one at
+questions, Replace All and Tabs. They found that one of the 15 findings had been
+overlooked, the one about Save As and the backup, and about 15 gaps beside what was
+corrected. All of them are corrected with tests, which are named in the files of the
+table. The ones of weight:
+
+- **A save behind a Save As** that was given up went into the old file, which the user had
+  chosen another name to leave alone.
+- **Passwords.** A paste still reached the text or the next question when a question had
+  closed by itself, and so did keys when two questions had closed one after the other, or
+  when the user began to type only as the question closed. Now the thread that reads the
+  terminal decides what each key and each paste is for. The editor only looks whether that
+  question is still open.
+- **A link that moved** still made a cut save look done after a rename in its path.
+- **Replace All.** A second one changed a Tab that the first one had left out. A Tab that
+  came into the Session after the count was replaced without a word.
+- **Saves without an end:** one that had no answer to its last step each time, and an
+  export. A save that was given up after that left its Tab marked as changed.
+- **A second name that the old file gets** while its text is compared was not seen, and a
+  save that waited for a search held up the last steps of all others.
 
 ### Known and left
 
@@ -363,7 +386,9 @@ None of these loses text:
 Status: checked on Linux, and with a Mac as the server, on 2026-12-30 and 31 (Pacific).
 What only the user's computers can show is in a test plan that the user runs on the pull
 request into `main`; it is listed under [Not run](#not-run). The checks ran at
-`0.5.0-dev.12`; after them only tests, texts and the version changed, to `0.5.0`.
+`0.5.0-dev.12`. After them tests, texts and the version changed, to `0.5.0`, and then what
+the [review of the pull request into `main`](#from-the-review-of-the-pull-request-into-main)
+found. The live scenarios were not run again for that.
 
 **Where.** *Linux:* the implementer, in a cloud container (4 cores, ext4), ede in tmux
 with `TERM=xterm-256color`, OpenSSH 9.6 on the same machine as three separate servers, with
