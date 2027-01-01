@@ -1,6 +1,7 @@
 //! Unsaved edits to files of a server after an ede that was killed.
 
 use super::{entries::rename, *};
+use crate::{document::IoPoint, editor::backup::tests::Disk};
 
 impl Window {
     /// Wait until the disk has all that there is to back up.
@@ -154,6 +155,56 @@ fn a_crash_after_a_save_that_was_cut_off_is_no_change_by_others() {
     }
 }
 
+/// C6: a crash during a Save As, with a profile that is slower than the server. The new
+/// file has no name as long as the profile does not have its text.
+#[test]
+fn a_crash_during_a_save_as_is_no_change_by_others() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    let other = setup.remote.path("other.txt");
+    let disk = Arc::new(Disk::default());
+    let mut window = setup.window_of(Options {
+        faults: Some(disk.clone()),
+        interval: Duration::from_secs(3_600),
+        ..setup.options()
+    });
+    window.open(&[&notes]);
+    window.insert("mine ");
+    window.back_up();
+    window.insert("more ");
+    let is_there = Arc::new(AtomicUsize::new(0));
+    let seen = is_there.clone();
+    let files = window.connections.hold(&web1()).files().unwrap();
+    files.at_each_step(move |step| {
+        seen.fetch_add(usize::from(step == Step::Sync), Ordering::Relaxed);
+        Ok(())
+    });
+    disk.hold(IoPoint::BackupFiles);
+    window.act(Action::Save(Some(other.clone())));
+    window.until("no whole text", |_| {
+        is_there.load(Ordering::Relaxed) == 1 && disk.is_held()
+    });
+    let end = Instant::now() + Duration::from_millis(300);
+    window.until("no end", |_| Instant::now() >= end);
+    assert!(!other.exists(), "{}", window.message());
+    assert_eq!(window.results(), []);
+    window.local.kill(|| {
+        files.cut();
+        disk.die();
+    });
+    std::mem::forget((window.inbox, window.connections));
+
+    let mut window = setup.next_window();
+    window.connect();
+    assert_eq!(window.tabs(), ["notes.txt"]);
+    assert_eq!(window.message(), RESTORED);
+    assert_eq!(window.text(), "mine one\n");
+    assert_eq!(window.saved_as(), SaveResult::Saved);
+    assert_eq!(fs::read(&notes).unwrap(), b"mine one\n");
+    window.close();
+    assert!(setup.is_clean());
+}
+
 /// C5: ede is killed at Keep Edits, or once the profile has the edits, or at the end of
 /// Quit. The edits come back once.
 #[test]
@@ -225,7 +276,7 @@ impl Window {
 
 impl Setup {
     /// Whether nothing of a text is left in the profile, once ede has started again.
-    fn is_clean(&self) -> bool {
+    pub(super) fn is_clean(&self) -> bool {
         self.window().close();
         let root = self.options().root;
         let mut instances = fs::read_dir(root.join("instances")).unwrap();

@@ -197,8 +197,8 @@ no key is taken from the user.
 | **Opening a file** | The Tab appears, loading, with `Waiting for web1…`. Closing it cancels. |
 | The 5-second check for changes by others | Stops. After a reconnect the Tab on screen is checked at once, the others when shown. |
 | **Find across the Session** | Looks through the Tabs that have loaded. The others are named as skipped, with `Not connected to web1`. |
-| **Save Copy to This Computer**, HTTP(S) Tabs, untitled Tabs | As always. A page that is saved to the server waits like any save; until it is through, another Save Copy or page answers that ede is busy. |
-| Closing a Tab or a Session with a waiting save | The question for unsaved edits of 0.4.0, whose second line reads `web1 is not connected, so Save waits until it is.` Save closes the question; the Tab stays open and its save waits. The same happens when the connection drops while the answer Save is being carried out. Discard drops the waiting save (`Save of NAME was given up`, where the Tab stays open after all). A save that was cut off after the swap asks once more, as an uncertain save does in 0.4.0. |
+| **Save Copy to This Computer**, HTTP(S) Tabs, untitled Tabs | As always. A page that is saved to the server waits like any save; until it is through, another Save Copy or page answers that ede is busy. Escape gives it up. When nobody knows by then whether the file is there, the Tab stays the page ([07](07_server_files.md#from-the-final-checks)). |
+| Closing a Tab or a Session with a waiting save | The question for unsaved edits of 0.4.0, whose second line reads `web1 is not connected, so Save waits until it is.` Save closes the question; the Tab stays open and its save waits. The same happens when the connection drops while the answer Save is being carried out. Discard drops the waiting save (`Save of NAME was given up`, where the Tab stays open after all). A save that was cut off after the swap asks once more, as an uncertain save does in 0.4.0; where the Tab stays open, its next Save looks first whether that one has arrived ([07](07_server_files.md#from-the-final-checks)). |
 | **Quit** with waiting saves or unsaved server Tabs | The quit question of 0.4.0. For a server Tab whose Connection is not Connected it offers **Keep Edits** in place of Save ([stage 11](11_quit_and_reopen.md#keeping-edits-at-quit)). Save is not offered, because it could only wait. When the connection drops while the question is open, the focus goes to Cancel; when it drops while the answer Save is being carried out, ede asks again. An untitled Tab is asked about only when a save of it waits, with `web1 is not connected. Discard gives up the save and keeps the text.` |
 
 - A Tab with a waiting save does not sleep (stage 03: a queued save).
@@ -228,6 +228,11 @@ A save has one step that changes the user's file: the swap (step 8 of
   | The text ede was saving | The save happened: `Saved NAME to web1`. |
   | The text ede noted before the save | The swap did not happen: the save runs again. |
   | Anything else, or gone | Someone else changed it: the conflict dialog of stage 07. |
+  | Another one, because the path is a link, or goes through one, that leads there by now | The same dialog, also when that file has the text that ede was saving. What the file has that the save was for is not known. |
+
+  When the server has stopped answering twice during this save, it does not run again:
+  ede only looks, and gives the save up when its text is not there
+  ([stage 07](07_server_files.md#from-the-final-checks)).
 
 - In no case does ede report a save as done, or as failed, on a guess.
 

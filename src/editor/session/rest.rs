@@ -631,6 +631,8 @@ impl Coordinator {
             || self.opening.as_ref().is_some_and(|job| job.tab == id)
             || state.pending_edit.is_some()
             || state.uncertain.is_some()
+            // Its text is known only as long as the document is open.
+            || self.given_up_text(id).is_some()
             || self.borrowed.now == Some(id)
             // A comparison is not in the catalog: only this window has it.
             || tab.comparison_of.is_some()

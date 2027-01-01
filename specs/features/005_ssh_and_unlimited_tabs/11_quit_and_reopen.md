@@ -383,7 +383,7 @@ itself: the press was given for one version at one moment.
   | --- | --- |
   | The text ede was writing | The Overwrite happened: everything under "When it succeeds". |
   | Still the warned version | It did not happen and is not tried again. Status: `Overwrite of NAME did not happen. Save again to be asked again.` |
-  | Anything else, or gone | The dialog opens again, as when the file is no longer the warned version. |
+  | Anything else, or gone, or another file to which the path leads by now | The dialog opens again, as when the file is no longer the warned version. |
 
 - At Quit, an Overwrite that was cut off and not yet checked counts as
   any cut-off save: Keep Edits stores the text it was writing as the
@@ -654,6 +654,13 @@ A second look at these fixes found more:
 - **Enter** reconnects also on the page of a Session without Tabs.
 - **`ede ssh://web1/folder`** with a Session that has that folder: an open Sessions
   pane listed the Session that ede had made for the launch and then given up.
+- **An Overwrite that was cut off at the swap** was taken for done when the path led to
+  another file with the same text by then. Now it has to lead to the file of the warning.
+  After a rename in the path in ede, that is the place where the Overwrite had found it.
+- **Overwrite follows a rename** in its path in ede also when the path goes through a
+  link. Before, it took the file for another one, and the user was asked again. A Save
+  between the rename and the Overwrite still says that the link leads elsewhere (see
+  "After a rename in ede" above).
 
 ## Validation record
 

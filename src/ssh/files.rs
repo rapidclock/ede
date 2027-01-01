@@ -167,6 +167,8 @@ pub(crate) enum Step {
     Sync,
     /// Whether it is still the same file, just before the swap.
     SameAgain,
+    /// The same, for its text. That can take long.
+    Compare,
     Swap,
     Confirm,
     /// In a folder: something gets another name, or is made.
@@ -451,8 +453,11 @@ struct Listing {
     /// How many requests of it have no answer yet, and how many may be so.
     open: usize,
     most: usize,
-    /// Nothing more is asked of it.
+    /// Nothing more is asked of it. What was asked before can still bring names: a
+    /// server may answer in another order.
     is_over: bool,
+    /// Nobody wants more names of it.
+    is_enough: bool,
     /// How many names there were that nothing in it can have.
     no_names: usize,
     error: Option<Error>,
@@ -468,6 +473,7 @@ impl Listing {
             // for when the folder has more than that.
             most: 1,
             is_over: false,
+            is_enough: false,
             no_names: 0,
             error: None,
         }
@@ -480,7 +486,8 @@ impl Listing {
                 for name in names {
                     if !is_name(name.name.as_bytes()) {
                         self.no_names += 1;
-                    } else if !self.is_over && !each(name) {
+                    } else if !self.is_enough && !each(name) {
+                        self.is_enough = true;
                         self.is_over = true;
                     }
                 }
@@ -498,10 +505,14 @@ impl Listing {
     }
 
     fn fail(&mut self, error: Error) {
+        self.is_enough = true;
         self.is_over = true;
         self.error.get_or_insert(error);
     }
 }
+
+/// Where a path leads to, and what there is at another one.
+type Both = (Result<PathBuf, Error>, Result<Attributes, Error>);
 
 impl Files {
     /// The name of the server, as the user knows it.
@@ -730,6 +741,32 @@ impl Files {
         };
         let request = |at: usize| Request::RealPath(bytes(&paths[at]));
         self.ask_all(paths.len(), &request, &mut take, stop)
+    }
+
+    /// [`Self::resolve`] for `path` and [`Self::look`] for `other`, asked at once.
+    pub(crate) fn resolve_and_look(
+        &self,
+        path: &Path,
+        other: &Path,
+        stop: Stop,
+    ) -> Result<Both, Error> {
+        let (mut real, mut there) = (None, None);
+        let request = |at| match at {
+            0 => Request::RealPath(bytes(path)),
+            _ => Request::Lstat(bytes(other)),
+        };
+        let mut take = |at, answer: Result<Answer, Refused>| {
+            let answer = answer.map_err(Error::from);
+            match (at, answer) {
+                (0, answer) => real = Some(answer.and_then(full_path)),
+                (_, Ok(Answer::Attributes(found))) => there = Some(Ok(found)),
+                (_, Ok(_)) => return Err(misfit()),
+                (_, Err(error)) => there = Some(Err(error)),
+            }
+            Ok(())
+        };
+        self.ask_all(2, &request, &mut take, stop)?;
+        real.zip(there).ok_or_else(misfit)
     }
 
     /// The full path that each path leads to, and what there is at the path
@@ -1935,52 +1972,79 @@ pub(crate) mod tests {
         }
     }
 
-    /// A listing with names that nothing in the folder can have, and one that
-    /// has nothing else and could go on for ever.
-    #[test]
-    fn a_listing_stays_in_its_folder_and_has_an_end() {
+    /// What a listing of a folder gives when the server answers with `first`, and
+    /// with `rest` when it is asked for more: names, or that there are none. `enough`
+    /// says after which name the caller wants no more.
+    fn list(
+        first: &[&str],
+        rest: [Option<&str>; LISTS],
+        enough: &str,
+    ) -> Result<Vec<String>, Error> {
         let number = |number: usize| u32::try_from(number).unwrap().to_be_bytes();
         let text = |text: &str| [&number(text.len()), text.as_bytes()].concat();
         let packet = |kind: u8, request: usize, rest: &[u8]| {
             let length = number(1 + 4 + rest.len());
             [&length, &[kind][..], &number(request), rest].concat()
         };
-        let list = |names: &[&str]| {
+        let names = |names: &[&str]| {
             let of_name = |name: &&str| [text(name), text("line"), number(0).to_vec()].concat();
             let listed: Vec<_> = names.iter().map(of_name).collect();
-            let names = [&number(names.len()), &*listed.concat()].concat();
-            let end = [&number(1), &*text(""), &text("")].concat();
-            let ends: Vec<_> = (2..2 + LISTS).map(|at| packet(101, at, &end)).collect();
-            // Each answer comes when what it answers is there: the greeting and
-            // the request for the folder, one for names, and those for more.
-            let fixture = stand_in(&format!(
-                "take() {{ dd bs=1 count=$1 >/dev/null 2>&1; }}\n\
-                 greet; take 24; cat \"$0.1\"; take 14; cat \"$0.2\"; take {}; cat \"$0.3\"; serve",
-                14 * LISTS
-            ));
-            let answers = [
-                packet(102, 0, &text("h")),
-                packet(104, 1, &names),
-                ends.concat(),
-            ];
-            for (at, answer) in (1..).zip(answers) {
-                fs::write(fixture.root().join(format!("ssh.{at}")), answer).unwrap();
-            }
-            let web1 = login("web1", config([target("web1")]));
-            let connection = fixture.ssh().connect(web1).unwrap();
-            assert!(!logged_in(&connection));
-            let mut found = Vec::new();
-            let mut each = |name: Name| {
-                found.push(name.name.into_string().unwrap());
-                true
-            };
-            let listed = connection.files().list(Path::new("/x"), &mut each, ON);
-            listed.map(|()| found)
+            [&number(names.len()), &*listed.concat()].concat()
         };
+        let end = [&number(1), &*text(""), &text("")].concat();
+        let rest = (2..).zip(rest).map(|(at, name)| match name {
+            Some(name) => packet(104, at, &names(&[name])),
+            None => packet(101, at, &end),
+        });
+        // Each answer comes when what it answers is there: the greeting and
+        // the request for the folder, one for names, and those for more.
+        let fixture = stand_in(&format!(
+            "take() {{ dd bs=1 count=$1 >/dev/null 2>&1; }}\n\
+             greet; take 24; cat \"$0.1\"; take 14; cat \"$0.2\"; take {}; cat \"$0.3\"; serve",
+            14 * LISTS
+        ));
+        let answers = [
+            packet(102, 0, &text("h")),
+            packet(104, 1, &names(first)),
+            rest.collect::<Vec<_>>().concat(),
+        ];
+        for (at, answer) in (1..).zip(answers) {
+            fs::write(fixture.root().join(format!("ssh.{at}")), answer).unwrap();
+        }
+        let web1 = login("web1", config([target("web1")]));
+        let connection = fixture.ssh().connect(web1).unwrap();
+        assert!(!logged_in(&connection));
+        let mut found = Vec::new();
+        let mut each = |name: Name| {
+            found.push(name.name.into_string().unwrap());
+            found.last().unwrap() != enough
+        };
+        let listed = connection.files().list(Path::new("/x"), &mut each, ON);
+        listed.map(|()| found)
+    }
+
+    /// A listing with names that nothing in the folder can have, and one that
+    /// has nothing else and could go on for ever.
+    #[test]
+    fn a_listing_stays_in_its_folder_and_has_an_end() {
+        let list = |names: &[&str]| list(names, [None; LISTS], "");
         let names = [".", "..", "", "../x", "/etc/passwd", "a/b", "a\0b", "a"];
         assert_eq!(list(&names).unwrap(), ["a"]);
         let endless = list(&["."; NO_NAMES + 1]).unwrap_err();
         assert_eq!(endless.to_string(), "The server sent another answer");
+    }
+
+    /// A server may answer the requests for more names in any order, so names can
+    /// come after the end. A file whose name is missing could be written over.
+    #[test]
+    fn names_after_the_end_of_a_listing_count() {
+        let mut rest = [None; LISTS];
+        rest[1] = Some("A");
+        assert_eq!(list(&["a"], rest, "").unwrap(), ["a", "A"]);
+        rest[2] = Some("b");
+        assert_eq!(list(&["a"], rest, "").unwrap(), ["a", "A", "b"]);
+        // Nobody asked for more than these.
+        assert_eq!(list(&["a"], rest, "A").unwrap(), ["a", "A"]);
     }
 
     /// The server is there, but its file transfer hangs.

@@ -302,10 +302,12 @@ impl Play {
             self.log.push("the server goes".into());
             self.setup.remote.server.go();
         } else {
+            // Before the server has the text, or after that.
+            let at = [Step::Swap, Step::Confirm][self.random(2)];
             self.log
-                .push("the connection is cut in the next save".into());
+                .push(format!("the connection is cut in the next save: {at:?}"));
             let save = self.random(3) + 1;
-            self.window.cut_at(save);
+            self.window.cut_at_step(save, at);
             self.setup_goes_when_cut();
         }
     }

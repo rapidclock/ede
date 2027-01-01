@@ -1059,9 +1059,15 @@ mod tests {
         fail.arm();
         local.action(Action::Save(Some(path.clone()))).unwrap();
         local.action(Action::Insert(" and more".into())).unwrap();
-        pump(&mut local, |local| {
-            local.saving.is_none() && local.completed_saves.is_empty()
-        });
+        // What was typed is not stored before that is through: the disk would refuse it, and
+        // not the tab of the new file.
+        local.shared.as_mut().unwrap().checkpoint_due = Instant::now() + Duration::from_secs(3600);
+        let until = crate::test_support::deadline();
+        while local.saving.is_some() || !local.completed_saves.is_empty() {
+            assert!(Instant::now() < until, "{}", local.tab.screen.message);
+            local.poll_background();
+            thread::sleep(Duration::from_millis(1));
+        }
         assert!(fail.is_over());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "text");
         assert_eq!(contents(&mut local), "text and more");

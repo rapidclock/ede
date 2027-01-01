@@ -292,14 +292,17 @@ fn edits_that_are_there_already_end() {
 }
 
 /// C8: the save that was cut off before the quit had arrived, or had not. Both
-/// is found out when the edits come back, with edits made after it or without.
+/// is found out when the edits come back, with edits made after it or without, and also
+/// when the user has given up that save in an earlier quit.
 #[test]
 fn a_save_that_was_cut_off_is_known_after_a_quit() {
-    for (at, further) in [
-        (Step::Confirm, false),
-        (Step::Confirm, true),
-        (Step::Swap, false),
-        (Step::Swap, true),
+    for (at, further, is_given_up) in [
+        (Step::Confirm, false, false),
+        (Step::Confirm, true, false),
+        (Step::Confirm, true, true),
+        (Step::Swap, false, false),
+        (Step::Swap, true, false),
+        (Step::Swap, true, true),
     ] {
         let Some(setup) = Setup::new() else { return };
         let notes = setup.remote.write("notes.txt", b"one\n");
@@ -310,6 +313,9 @@ fn a_save_that_was_cut_off_is_known_after_a_quit() {
         let arrived = at == Step::Confirm;
         let there = if arrived { "mine one\n" } else { "one\n" };
         assert_eq!(fs::read_to_string(&notes).unwrap(), there);
+        if is_given_up {
+            give_up(&mut window, "notes.txt", || {});
+        }
         if further {
             window.insert("more ");
         }

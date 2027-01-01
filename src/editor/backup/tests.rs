@@ -36,7 +36,7 @@ struct Place {
 
 /// The disk of one window: it can refuse something, or keep somebody waiting.
 #[derive(Debug, Default)]
-struct Disk {
+pub(in crate::editor) struct Disk {
     state: Mutex<DiskState>,
     changed: Condvar,
 }
@@ -69,7 +69,7 @@ impl Disk {
     }
 
     /// Who comes to this point waits there from now on.
-    fn hold(&self, point: IoPoint) {
+    pub(in crate::editor) fn hold(&self, point: IoPoint) {
         self.set(|state| state.holds = Some(point));
     }
 
@@ -77,8 +77,13 @@ impl Disk {
         self.set(|state| state.holds = None);
     }
 
-    fn is_held(&self) -> bool {
+    pub(in crate::editor) fn is_held(&self) -> bool {
         self.state.lock().unwrap().is_held
+    }
+
+    /// What the threads of a killed window still do comes to nothing.
+    pub(in crate::editor) fn die(&self) {
+        self.set(|state| state.is_dead = true);
     }
 }
 
@@ -370,9 +375,8 @@ impl Window {
     /// End as with `kill -9`.
     fn kill(self) {
         self.local.kill(|| {
-            // What its threads still do comes to nothing.
-            self.profile.set(|state| state.is_dead = true);
-            self.files.set(|state| state.is_dead = true);
+            self.profile.die();
+            self.files.die();
         });
         std::mem::forget(self.inbox);
     }
@@ -1348,6 +1352,70 @@ fn edits_saved_as_another_file_stay_away() {
     }
 }
 
+/// Edits that were saved as a copy are over once the tab has the text of its file, also
+/// when a crash comes before the next comparison. Those that are still in the tab stay.
+#[test]
+fn edits_saved_as_a_copy_end_with_the_reload() {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum After {
+        Reloaded,
+        NotReloaded,
+        Typed,
+    }
+    for after in [After::Reloaded, After::NotReloaded, After::Typed] {
+        let place = Place::new();
+        place.write("a.txt", "file\n");
+        let startup = Startup {
+            paths: vec!["a.txt".into()],
+            ..Startup::default()
+        };
+        // Nothing is compared but when the test asks for it.
+        let mut window = place.start_at(Duration::from_secs(3_600), startup);
+        window.edit("a.txt", "my ");
+        window.back_up();
+        place.write("a.txt", "theirs\n");
+        let SaveResult::Conflict(conflict) = window.save() else {
+            panic!("{}", window.message());
+        };
+        if after == After::NotReloaded {
+            fs::remove_file(place.path("a.txt")).unwrap();
+            window.may_fail = true;
+        }
+        window.act(Action::SaveConflictCopy(conflict, place.path("b.txt")));
+        if after == After::Typed {
+            window.act(Action::Insert("more ".into()));
+        }
+        let id = window.tab("a.txt");
+        window.until("no copy", |window| {
+            let local = &window.local;
+            let state = local.state(id).unwrap();
+            let is_idle = local.saving.is_none() && local.opening.is_none();
+            is_idle && state.reopen.is_none() && place.path("b.txt").exists()
+        });
+        let message = &window.local.state(id).unwrap().screen.message;
+        let is_reloaded = message == "Copy saved; original reloaded";
+        assert_eq!(is_reloaded, after == After::Reloaded, "{message}");
+        if after == After::Typed {
+            window.back_up();
+        }
+        window.until("no note", |window| window.local.backups.is_settled());
+        let session = window.local.session_scope().unwrap();
+        window.kill();
+        assert_eq!(place.read("b.txt"), "my file\n");
+        let expected = match after {
+            After::Reloaded => saved("theirs\n"),
+            After::NotReloaded => unsaved("my file\n"),
+            After::Typed => unsaved("my more file\n"),
+        };
+        // `ede a.txt` would open a changed file in another session.
+        let mut window = place.start(&[]);
+        window.act(Action::SelectSession(session));
+        let there = (window.text("a.txt"), window.is_modified("a.txt"));
+        assert_eq!(there, expected, "{after:?}");
+        window.kill();
+    }
+}
+
 /// C6: a save goes on although its backup fails.
 #[test]
 fn a_save_does_not_depend_on_its_backup() {
@@ -1783,6 +1851,54 @@ fn damaged_edits_are_left_where_they_are() {
         );
         window.kill();
         assert!(texts[0].exists());
+    }
+}
+
+/// C15: a part of the list is damaged. The edits that could be read are in the same
+/// folder as the others until they are saved, so nobody is told to delete it.
+#[test]
+fn a_folder_with_restored_edits_is_not_to_be_deleted() {
+    for is_other_there in [true, false] {
+        let place = Place::new();
+        let mut window = place.edited("a.txt");
+        let list = |place: &Place| {
+            let instances = fs::read_dir(place.profile().join("instances")).unwrap();
+            let lists = instances.map(|instance| instance.unwrap().path().join("backup"));
+            let lists: Vec<_> = lists.filter(|list| list.exists()).collect();
+            <[PathBuf; 1]>::try_from(lists).unwrap()
+        };
+        let [path] = list(&place);
+        let first = fs::metadata(&path).unwrap().len() as usize;
+        window.edit("a.txt", "own ");
+        window.back_up();
+        let second = fs::metadata(&path).unwrap().len() as usize;
+        if is_other_there {
+            place.write("b.txt", "other\n");
+            window.act(Action::Open("b.txt".into()));
+            window.edit("b.txt", "my ");
+            window.back_up();
+        }
+        window.kill();
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[first - 1] ^= 1;
+        bytes[second - 1] ^= 1;
+        fs::write(&path, &bytes).unwrap();
+
+        let mut window = place.start(&[]);
+        window.until("no notice", |window| !window.notices.is_empty());
+        let message = window.notices.join("\n");
+        assert!(message.contains("could not be read"), "{message}");
+        let folder = path.parent().unwrap().to_str().unwrap();
+        assert!(message.contains(folder), "{message}");
+        let is_to_go = message.contains("you can delete");
+        assert_eq!(is_to_go, !is_other_there, "{message}");
+        assert_eq!(message.contains("Do not delete it"), is_other_there);
+        if is_other_there {
+            let session = window.with_kept("b.txt");
+            window.act(Action::SelectSession(session));
+            assert_eq!(window.text("b.txt"), "my other\n");
+        }
+        window.kill();
     }
 }
 
@@ -2259,7 +2375,8 @@ fn the_end_of_the_terminal_takes_nothing_from_many_tabs() {
             is_done || operation == Operation::First && screen.search.current.is_some()
         });
     }
-    let (worker, is_backed_up) = editor.leave().wait(Duration::from_secs(20));
+    let wait = crate::test_support::timeout();
+    let (worker, is_backed_up) = editor.leave().wait(wait);
     assert!(is_backed_up);
     worker.unwrap().join().unwrap();
 

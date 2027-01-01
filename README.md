@@ -309,7 +309,7 @@ longer drop time, and 10 minutes while its disk finishes the file. When the serv
 answering twice during one save, ede does not begin a third time:
 `Save failed: web1 stopped answering twice.` Your changes stay in the tab. Only a save
 that was cut off as it swapped the two files goes on until the server says which of them
-is there.
+is there. With the new one your file is saved. With the old one ede gives up then as well.
 
 A file named `.ede-save-` and 8 more characters on a server is a save that was not
 finished. ede removes its own ones at the next login. When no ede is saving in
@@ -812,6 +812,8 @@ changed: ede reports `Too many files` with how many more can have some, so save 
 or narrow the search first. **Cancel search** or Escape stops between two tabs, and
 those that were already changed stay changed. When the search stopped at its
 100,000-file limit, the confirmation says so: files past the limit are not changed.
+Neither is a tab that the search could not read; **Summary** names it, and the next
+**Find** looks at it again.
 
 Click the blue **`−`** to collapse either window into its title row and return
 to the editor. The editor status bar shows progress or the match count. Click
@@ -1481,9 +1483,14 @@ question, ede shows it in a dialog:
 - Your ssh-agent can ask whether a key may be used, and a security key can ask to
   be touched. ede shows both.
 
-A question can come up while you type. It takes keys only after you have paused for
-half a second, so that what you were writing answers nothing, and the status row says
-when a key was not taken. The mouse and Escape work at once.
+A question can come up while you type. It takes keys and pasted text only after you have
+paused for half a second, so that what you were writing answers nothing, and the status
+row says when something was not taken. The mouse and Escape work at once. A question can
+also close by itself while you type or paste the answer. The rest of it then goes
+nowhere, not into your text and not into the next question, until you have paused for a
+second. If you were in another window to copy the answer, a paste within a second after
+you are back goes nowhere either. Nor does what you type then, when the next question is
+there. For this your terminal has to tell ede that you were away.
 
 **Cancel** and Escape end the login. Only where the question is one of yes or no,
 Escape stands for **No**, and `ssh` goes on. An answer has at most 1,024 bytes. A
@@ -1606,7 +1613,10 @@ new tab that has no file yet keeps its text anyway.
 When a save was cut off in its last step, nobody knows at first whether the server
 has done it (`Save of notes.txt was cut off. ede checks it when web1 is back.`).
 After the reconnect ede looks at the file. It is saved, or ede saves it now, or
-somebody else has changed it, which is a `Save conflict`.
+somebody else has changed it, which is a `Save conflict`. Escape ends the **Save As** of a
+tab from the web, or an export, while it waits. When nobody knows by then what the server
+has done, ede says `It is not known whether copy.txt is on web1`, and the tab stays what it
+is.
 
 **When ede tries.** ede waits 1, 2, 4, 8 and 16 seconds before the first five
 tries, and 30 seconds before each later one. When ten minutes have passed since the

@@ -26,7 +26,7 @@ use super::{
     history::{ClosedHistory, History, State},
     kept::Mark,
     left::Edits,
-    model::{Baseline, CameBack, Kept, SaveTexts, is_dirty},
+    model::{Baseline, CameBack, Kept, SaveTexts, follow_rename, is_dirty},
     platform,
     resources::Resources,
     source::{
@@ -323,12 +323,7 @@ impl Sleeping {
 
     /// Follow a rename of the save destination, or of a folder containing it.
     pub(super) fn retarget(&mut self, from: &Path, to: &Path) {
-        if let Some(baseline) = &mut self.baseline {
-            baseline.retarget(from, to);
-        }
-        if let Some(mark) = &mut self.mark {
-            mark.retarget(from, to);
-        }
+        follow_rename((&mut self.baseline, &mut self.mark), from, to);
     }
 
     /// The same as [`Document::locate`](super::Document::locate).

@@ -964,4 +964,4 @@ impl Coordinator {
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::editor) mod tests;

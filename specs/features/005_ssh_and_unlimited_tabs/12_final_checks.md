@@ -314,7 +314,106 @@ changed. These are in no other file:
 - **Wording.** "can not" is "cannot" in the texts of ede and the README.
 - **A save on this computer to a file that is gone** offers **Save As** only.
 
-**Known and left.** None of these loses text:
+### From the review of the pull request into `main`
+
+The whole change was reviewed once more on its pull request into `main`, at `79923c2`.
+That review had 15 findings. All of them are real, and each is corrected with a test that
+fails without the correction. No approved rule is changed. Four could lose text or take
+one file for another, each in a rare case: a server whose answers come in another order,
+a link that somebody changes during a save, an Undo during a save that a crash follows,
+and a folder that ede said could be deleted. Two could put a part of a password where it
+does not belong: what was typed into the text, and what was pasted into the question of
+another server.
+
+| Finding | Corrected in | Tests |
+| --- | --- | --- |
+| Names after the end of a listing were dropped | [07](07_server_files.md#from-the-final-checks) | `names_after_the_end_of_a_listing_count` |
+| A link that moved made a cut save look done | [07](07_server_files.md#from-the-final-checks) | `a_link_that_moved_does_not_end_a_save_that_was_cut_off`, `a_link_does_not_end_an_overwrite_that_was_cut_off`, `a_save_that_was_cut_off_is_found_after_a_rename`, `a_link_that_moved_after_a_rename_does_not_end_a_save` |
+| Save As did not check its folder again | [07](07_server_files.md#from-the-final-checks) | `a_new_file_is_where_the_user_said` |
+| Save As did not wait for the backup of its text | [11b](11b_unsaved_edits_after_a_crash.md#from-the-final-checks) | `a_save_waits_for_its_backup`, `a_crash_during_a_save_as_is_no_change_by_others` |
+| A hard link or an access list that came during the save | [07](07_server_files.md#from-the-final-checks) | `another_name_that_is_made_during_the_save_refuses_it`, `a_name_that_is_made_while_the_text_is_compared_refuses_the_save` |
+| A cut save that had not arrived was tried without an end | [07](07_server_files.md#from-the-final-checks) | `a_save_that_did_not_arrive_is_not_tried_for_ever`, `a_save_without_an_answer_to_its_last_step_has_an_end` |
+| Keys and pastes for a question that had closed (2) | [06](06_logging_in.md#from-the-final-checks) | `what_is_typed_for_a_question_is_for_nothing_else`, `ssh_rest_of_a_password_goes_nowhere`, `ssh_password_for_a_server_is_not_for_the_next` |
+| An Undo during a save was not backed up | [11b](11b_unsaved_edits_after_a_crash.md#from-the-final-checks) | `an_undo_during_a_save_is_backed_up` |
+| The advice to delete a folder that is still needed | [11b](11b_unsaved_edits_after_a_crash.md#from-the-final-checks) | `a_folder_with_restored_edits_is_not_to_be_deleted`, `a_folder_that_no_tab_needs_can_go` |
+| Too many open files were taken for damage | [11b](11b_unsaved_edits_after_a_crash.md#from-the-final-checks) | `a_process_with_too_many_files_damages_no_edits` |
+| The backup of a copied text ended late | [11b](11b_unsaved_edits_after_a_crash.md#from-the-final-checks) | `edits_saved_as_a_copy_end_with_the_reload` |
+| Replace All changed Tabs that its count had left out | [04](04_no_tab_limit.md#find-and-replace-across-a-session) | `replace_all_leaves_what_was_not_counted`, `replace_all_leaves_out_what_was_not_read_until_the_next_find`, `a_tab_that_comes_after_the_count_is_not_replaced` |
+| Replace All counted what it does not change | [04](04_no_tab_limit.md#find-and-replace) | `replace_all_needs_room_only_for_what_changes` |
+| Two spellings of one path, `file` and `./file`, in one start | below | `a_start_tells_spellings_of_a_path_apart` |
+
+`ede file ./file` opens two Tabs, as before. The list of the open files took them for one,
+and showed the second.
+
+Two separate reviewers then looked at the corrections, one at saves and backups and one at
+questions, Replace All and Tabs. They found that one of the 15 findings had been
+overlooked, the one about Save As and the backup, and about 15 gaps beside what was
+corrected. All of them are corrected with tests, which are named in the files of the
+table. The ones of weight:
+
+- **A save behind a Save As** that was given up went into the old file, which the user had
+  chosen another name to leave alone.
+- **Passwords.** A paste still reached the text or the next question when a question had
+  closed by itself, and so did keys when two questions had closed one after the other, or
+  when the user began to type only as the question closed. Now the thread that reads the
+  terminal decides what each key and each paste is for. The editor only looks whether that
+  question is still open.
+- **A link that moved** still made a cut save look done after a rename in its path.
+- **Replace All.** A second one changed a Tab that the first one had left out. A Tab that
+  came into the Session after the count was replaced without a word.
+- **Saves without an end:** one that had no answer to its last step each time, and an
+  export. A save that was given up after that left its Tab marked as changed.
+- **A second name that the old file gets** while its text is compared was not seen, and a
+  save that waited for a search held up the last steps of all others.
+
+The same two looked at these corrections as well. What they had found before was gone. Two
+more faults had weight:
+
+- **A web page that was saved to a server** counted as saved when the user gave the save up
+  after a cut in its last step. Its Tab became that of a file that was perhaps not there,
+  and the text of the page was gone. One of the corrections had brought this in
+  ([07](07_server_files.md#from-the-final-checks)).
+- **The status row told the user to paste a password again** when its question had closed
+  and the question of another server was open by then
+  ([06](06_logging_in.md#from-the-final-checks)).
+
+The small ones are corrected too, each with a test: a password that is fetched from another
+window while its question closes ([06](06_logging_in.md#from-the-final-checks)), a canceled
+Next that ended what the search had left out, a Replace All that opened files before it was
+refused, one that left a counted file without a word, and one that was given up before it
+began and named its files later ([04](04_no_tab_limit.md#find-and-replace-across-a-session)).
+Four sentences in these files said more than was so, and some rules had no test. They have
+one now, but for one: a save that cannot even begin leaves the Tab of a server's file as it
+is. For that the storage thread would have to refuse a save while everything else works.
+
+Then three tests failed on GitHub now and then. Two of them waited for the wrong thing. The
+third, `save_all_in_random_orders_with_drops`, had found a fault, which is older than
+the review: after a save that was cut off at its last step and given up, the next one took
+ede's own text on the server for a change by somebody else
+([07](07_server_files.md#from-the-final-checks)).
+
+A third look at everything found four rare faults, and a fourth one seven beside the
+correction of that save:
+
+- **A password went to the next server.** Its question had closed while the user was in
+  another window, the question of another server was open by then, and what the user typed
+  on the return was for that one. ede's own **Paste** went into the text in such a case,
+  and the second after the return could be shorter than a second
+  ([06](06_logging_in.md#from-the-final-checks)).
+- **Replace All changed a Tab twice** when another program had moved one counted file over
+  another, and a Tab of that path came after the count
+  ([04](04_no_tab_limit.md#find-and-replace-across-a-session)).
+- **After a save that was given up** the next Save could still take ede's own text for a
+  change, when the Tab had slept meanwhile or a save could not begin. Keep Edits and Save
+  As told of a failure that was none. Save All did not notice that it waited for a server,
+  so Quit did not ask again. A server that never answered held the save up for good. No
+  text was lost in these cases. The look for the text was a save of its own; now it is the
+  first part of the next Save, which ends all of them but for an **Overwrite**
+  ([below](#known-and-left)).
+
+### Known and left
+
+None of these loses text:
 
 - A change of the server's file within the same second and with the same size is not shown
   by itself. A save compares the text and notices it.
@@ -325,14 +424,24 @@ changed. These are in no other file:
 - Two spellings of one file on a Mac are two Tabs when neither is renamed. The second save
   is a conflict.
 - A local file that can only be appended to is refused with the system's words.
+- On a server that allows one command at a time beside the file transfer, a save can be
+  refused when a search there was given up and its programs take more than two seconds to
+  end: `unable to check hard links and ACLs on web1`. The file and the text stay as they
+  are, and the next Save works.
 - `Straße` can not be renamed to `STRASSE` on a Mac server: `already exists`.
+- An **Overwrite** that was cut off at its last step and then given up can have arrived. The
+  next Save does not know that, and asks again.
+- After a save that was cut off and given up in a Quit, the Explorer refuses to rename that
+  file until the next Save, with `Wait for notes.txt to finish saving.`
 
 ## Validation record
 
 Status: checked on Linux, and with a Mac as the server, on 2026-12-30 and 31 (Pacific).
 What only the user's computers can show is in a test plan that the user runs on the pull
 request into `main`; it is listed under [Not run](#not-run). The checks ran at
-`0.5.0-dev.12`; after them only tests, texts and the version changed, to `0.5.0`.
+`0.5.0-dev.12`. After them tests, texts and the version changed, to `0.5.0`, and then what
+the [review of the pull request into `main`](#from-the-review-of-the-pull-request-into-main)
+found. The live scenarios were not run again for that.
 
 **Where.** *Linux:* the implementer, in a cloud container (4 cores, ext4), ede in tmux
 with `TERM=xterm-256color`, OpenSSH 9.6 on the same machine as three separate servers, with
@@ -453,6 +562,13 @@ check of [stage 06](06_logging_in.md#acceptance-and-checks) unless a stage is na
   screen. One more had the fault, `edits_are_kept_at_quit`. Three others need a quick
   answer by their nature. Five long ones were stopped before their end, without a failure.
 - For each correction there is a test that fails without it.
+- After the corrections of [the review of the pull request into
+  `main`](#from-the-review-of-the-pull-request-into-main): 2,396 tests of the library
+  passed and one failed, `a_sleep_after_every_step_changes_nothing`. It had found a fault
+  of a correction: a stored scratch had its `*` for good after a Replace All that changed
+  nothing in it. Corrected, it passes, and so do all tests of the search. The 335 tests of
+  the other programs and in a terminal passed. The old behaviour was planted again for
+  each finding, and the tests of the table noticed it.
 
 ### Requirement trace
 

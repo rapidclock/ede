@@ -201,9 +201,9 @@ pub enum Error {
     /// The document has kept edits to a file of a server that has changed since,
     /// so that nothing was saved. The user has to know what is there now.
     ChangedMeanwhile(Box<super::Warning>),
-    /// An overwrite whose connection ended did not happen, and the file still is
-    /// the one that the user was warned about.
-    NotOverwritten,
+    /// The text of a save that was cut off at its last step is not in the file, and
+    /// this try was only to find that out.
+    DidNotArrive,
     /// This destination cannot safely be replaced under the current policy.
     SaveAsRequired(&'static str),
     /// A save worker panicked; publication may have occurred and needs explicit user attention.
@@ -259,7 +259,7 @@ impl fmt::Display for Error {
             Self::SaveConflict | Self::ChangedMeanwhile(_) => {
                 f.write_str("Destination changed; save conflict")
             }
-            Self::NotOverwritten => f.write_str("The file was not replaced"),
+            Self::DidNotArrive => f.write_str("The file was not replaced"),
             Self::SaveAsRequired(reason) => write!(f, "Save As required: {reason}"),
             Self::SaveWorkerPanicked => {
                 f.write_str("Save worker stopped; destination may have changed")

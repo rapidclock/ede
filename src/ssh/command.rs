@@ -27,7 +27,8 @@ use std::{
 
 /// How many commands run on a connection at a time.
 const AT_ONCE: usize = 4;
-/// How long a command can take to start.
+/// How long the first command of a connection can take to start. The user waits for
+/// it, and it tells whether the login allows any.
 const START: Duration = Duration::from_secs(10);
 /// How long a command gets that has little to do.
 pub(super) const SHORTLY: Duration = Duration::from_secs(30);
@@ -154,6 +155,11 @@ pub(crate) enum Allowed {
 #[derive(Clone)]
 pub(crate) struct Commands(pub(super) Arc<Shared>);
 
+/// The server, or ede itself, allows no further command beside those that run, of
+/// which there are this many.
+#[derive(Debug)]
+pub(crate) struct Busy(usize);
+
 /// The right to run one command.
 struct Slot<'a>(&'a Shared);
 
@@ -192,11 +198,20 @@ impl Commands {
     /// Run `command` in `sh` on the server and wait for its end, until `stop`
     /// says that nobody waits for it. An exit status never ends the
     /// connection.
+    #[cfg(test)]
     pub(crate) fn run(
         &self,
         command: impl AsRef<[u8]>,
         stop: &dyn Fn() -> bool,
     ) -> io::Result<Ran> {
+        let stop = || self.0.is_ending() || stop();
+        match self.slot(&stop) {
+            Some(slot) => self.run_in(slot, command.as_ref(), &stop),
+            None => Ok(Ran::Stopped),
+        }
+    }
+
+    fn run_in(&self, slot: Slot, command: &[u8], stop: &dyn Fn() -> bool) -> io::Result<Ran> {
         let mut output = Vec::new();
         let mut listener = Listener {
             take: &mut |bytes| {
@@ -207,7 +222,7 @@ impl Commands {
             is_complaint: &|_| false,
             room: &Cell::new(usize::MAX),
         };
-        Ok(match self.listen(command, &mut listener, stop)? {
+        Ok(match self.listen_in(slot, command, &mut listener, stop)? {
             Heard::Done { status, .. } => Ran::Done { status, output },
             Heard::NoAnswer(status) => Ran::NoAnswer(status),
             // It never has enough.
@@ -222,11 +237,21 @@ impl Commands {
         listener: &mut Listener,
         stop: &dyn Fn() -> bool,
     ) -> io::Result<Heard> {
+        let stop = || self.0.is_ending() || stop();
+        match self.slot(&stop) {
+            Some(slot) => self.listen_in(slot, command.as_ref(), listener, &stop),
+            None => Ok(Heard::Stopped),
+        }
+    }
+
+    fn listen_in(
+        &self,
+        _slot: Slot,
+        command: &[u8],
+        listener: &mut Listener,
+        stop: &dyn Fn() -> bool,
+    ) -> io::Result<Heard> {
         let shared = &*self.0;
-        let stop = || shared.is_ending() || stop();
-        let Some(_slot) = self.slot(&stop) else {
-            return Ok(Heard::Stopped);
-        };
         let Some(mut ssh) = shared.command() else {
             // Without its socket, `ssh` would log in once more.
             return Ok(Heard::Stopped);
@@ -244,9 +269,11 @@ impl Commands {
         never_wait(&output)?;
         never_wait(&errors)?;
         // An `ssh` that has ended can not take it. Its status says so below.
-        let _ = send(&input, &script(&mark, command.as_ref()), SEND);
+        let _ = send(&input, &script(&mark, command), SEND);
 
-        let late = Instant::now() + START;
+        // Once one has run, a later one that takes long only shows a slow server.
+        let is_first = shared.allowed.get() != Some(&Allowed::Yes);
+        let late = Instant::now() + if is_first { START } else { SHORTLY };
         let mut heard = Heading::new(&mark);
         let mut complaints = Complaints::default();
         let (mut output_is_open, mut errors_are_open) = (true, true);
@@ -322,30 +349,60 @@ impl Commands {
         limit: Duration,
         stop: &dyn Fn() -> bool,
     ) -> io::Result<Ran> {
-        let command = command.as_ref();
-        let running = || self.0.count_commands(|count| *count);
         loop {
-            let late = Instant::now() + limit;
-            let is_late = || Instant::now() >= late;
-            let before = running();
-            let ran = self.run(command, &|| stop() || is_late())?;
-            let is_ended = || stop() || self.0.is_ending();
-            match ran {
-                Ran::Stopped if is_late() && !is_ended() => return Ok(Ran::NoAnswer(None)),
-                Ran::NoAnswer(Some(255)) if before.max(running()) > 0 => {
-                    let others = before.max(running());
-                    // Two that are refused do not make each other try all the time.
-                    let next = Instant::now() + AGAIN;
-                    while running() >= others || Instant::now() < next {
-                        if is_ended() {
-                            return Ok(Ran::Stopped);
-                        }
-                        self.0.wait_for_command(TICK);
+            match self.try_shortly(command.as_ref(), limit, stop)? {
+                Ok(ran) => return Ok(ran),
+                Err(busy) => {
+                    if !self.wait_for_turn(busy, stop) {
+                        return Ok(Ran::Stopped);
                     }
                 }
-                ran => return Ok(ran),
             }
         }
+    }
+
+    /// The same for somebody who has something to do before they wait for their turn.
+    pub(super) fn try_shortly(
+        &self,
+        command: &[u8],
+        limit: Duration,
+        stop: &dyn Fn() -> bool,
+    ) -> io::Result<Result<Ran, Busy>> {
+        let is_ended = || stop() || self.0.is_ending();
+        if is_ended() {
+            return Ok(Ok(Ran::Stopped));
+        }
+        let before = self.running();
+        let Some(slot) = self.free_slot() else {
+            return Ok(Err(Busy(before.max(AT_ONCE))));
+        };
+        let late = Instant::now() + limit;
+        let is_late = || Instant::now() >= late;
+        let ran = self.run_in(slot, command, &|| is_ended() || is_late())?;
+        let others = before.max(self.running());
+        Ok(match ran {
+            Ran::Stopped if is_late() && !is_ended() => Ok(Ran::NoAnswer(None)),
+            Ran::NoAnswer(Some(255)) if others > 0 => Err(Busy(others)),
+            ran => Ok(ran),
+        })
+    }
+
+    /// Wait until one of the commands that kept another one from running has ended.
+    /// `false` when nobody waits for that any more, or the connection has ended.
+    pub(super) fn wait_for_turn(&self, Busy(others): Busy, stop: &dyn Fn() -> bool) -> bool {
+        // Two that are refused do not make each other try all the time.
+        let next = Instant::now() + AGAIN;
+        while self.running() >= others || Instant::now() < next {
+            if stop() || self.0.is_ending() {
+                return false;
+            }
+            self.0.wait_for_command(TICK);
+        }
+        true
+    }
+
+    fn running(&self) -> usize {
+        self.0.count_commands(|count| *count)
     }
 
     /// Wait until fewer than [`AT_ONCE`] commands run.
@@ -354,16 +411,20 @@ impl Commands {
             if stop() {
                 return None;
             }
-            let has_room = self.0.count_commands(|count| {
-                let has_room = *count < AT_ONCE;
-                *count += usize::from(has_room);
-                has_room
-            });
-            if has_room {
-                return Some(Slot(&self.0));
+            if let Some(slot) = self.free_slot() {
+                return Some(slot);
             }
             self.0.wait_for_command(TICK);
         }
+    }
+
+    fn free_slot(&self) -> Option<Slot<'_>> {
+        let has_room = self.0.count_commands(|count| {
+            let has_room = *count < AT_ONCE;
+            *count += usize::from(has_room);
+            has_room
+        });
+        has_room.then(|| Slot(&self.0))
     }
 }
 

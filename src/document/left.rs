@@ -118,11 +118,14 @@ pub(super) struct Edits<'a> {
 }
 
 impl Edits<'_> {
-    /// `None` when there is nothing to back up: no unsaved edit, or no file.
+    /// `None` when there is nothing to back up: no unsaved edit, or no file. While a
+    /// save writes another text than the document has, nobody knows which of them the
+    /// file has. So the document has an edit even when it has the text of the last
+    /// save again, which can be gone by now.
     pub(super) fn unsaved(&self) -> Option<Unsaved> {
         let baseline = self.baseline?;
         let is_unsaved = is_dirty(&self.current, Some(baseline), self.attention);
-        is_unsaved.then(|| Unsaved {
+        (is_unsaved || self.cut().is_some()).then(|| Unsaved {
             content: self.current.identity,
             saved: baseline.state.identity,
             writing: self.cut().map(|state| state.identity),
@@ -270,7 +273,8 @@ impl LeftTexts {
     ///
     /// It is an error of the kind `NotFound` when their folder is not there. That
     /// happens when they were not needed any more, and means that there is nothing.
-    /// Everything else is damage.
+    /// While too many files are open, nobody can say anything (see
+    /// [`platform::is_short_of_files`]). Everything else is damage.
     pub(crate) fn open(&self, folders: &Path) -> io::Result<OpenLeft> {
         let damaged = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_owned());
         if !self.has_plain_name() {
@@ -293,6 +297,10 @@ impl LeftTexts {
         ];
         let open = |name: &str, length| {
             let file = private_open(&folder.join(name), false).map_err(|error| {
+                // This says nothing about the file, and whoever asks has to know that.
+                if platform::is_short_of_files(&error) {
+                    return error;
+                }
                 let kind = io::ErrorKind::InvalidData;
                 io::Error::new(kind, format!("Cannot open working file {name}: {error}"))
             })?;
@@ -1224,6 +1232,67 @@ mod tests {
         }
     }
 
+    /// C6: the user takes the edits back while a save writes them. The file can have
+    /// them already, and then the Undo is what a crash would lose.
+    #[test]
+    fn an_undo_during_a_save_is_backed_up() {
+        for has_arrived in [true, false] {
+            let work = Work::new();
+            let mut document = work.open("\u{feff}text\n");
+            insert(&mut document, 0, "saved ");
+            let snapshot = document.snapshot().unwrap();
+            let task = document
+                .prepare_save(&snapshot, SaveTarget::Current)
+                .unwrap();
+            drop(snapshot);
+            document.undo(document.revision()).unwrap();
+            let backup = back_up(&mut document);
+            let expected = ("text\n", "text\n", Some("saved text\n"));
+            let read = work.read(&backup.texts);
+            assert_eq!((&*read.0, &*read.1, read.2.as_deref()), expected);
+            // It goes on for as long as nobody knows what the save did, also in a
+            // tab that sleeps.
+            let mut document = asleep_and_awake(document, &work);
+            assert_eq!(back_up(&mut document).of, backup.of);
+            let done = has_arrived.then(|| task.run(&Cancellation::default(), None));
+            let (mut again, restored) = work.restore(&backup).unwrap();
+            assert_eq!(text(&again), "text\n");
+            if has_arrived {
+                assert_eq!(restored, Restored::Unchanged);
+                assert!(again.is_dirty());
+                again.undo(again.revision()).unwrap();
+                assert_eq!(text(&again), "saved text\n");
+                assert!(!again.is_dirty());
+            } else {
+                // The file has it.
+                assert_eq!(restored, Restored::AlreadyThere);
+                assert!(!again.is_dirty());
+            }
+            let Some(done) = done else {
+                continue;
+            };
+            assert_eq!(document.finish_save(done).outcome, SaveOutcome::Saved);
+            let texts = back_up(&mut document).texts;
+            let expected = ("saved text\n".into(), "text\n".into(), None);
+            assert_eq!(work.read(&texts), expected);
+        }
+        // A save that has left the file alone leaves nothing to back up.
+        let work = Work::new();
+        let mut document = work.open("text");
+        insert(&mut document, 0, "new ");
+        let snapshot = document.snapshot().unwrap();
+        let task = document
+            .prepare_save(&snapshot, SaveTarget::Current)
+            .unwrap();
+        document.undo(document.revision()).unwrap();
+        assert!(document.unsaved().unwrap().is_some());
+        let cancel = Cancellation::default();
+        cancel.cancel();
+        let report = document.finish_save(task.run(&cancel, None));
+        assert_eq!(report.outcome, SaveOutcome::NotCommitted);
+        assert!(document.unsaved().unwrap().is_none());
+    }
+
     /// C15: what can not be read as it was is never shown. The document is what
     /// the file has.
     #[test]
@@ -1308,6 +1377,50 @@ mod tests {
             assert_eq!(error.raw_os_error(), Some(code));
         }
         assert_eq!(restore(libc::ENOENT).unwrap().1, Restored::Damaged);
+    }
+
+    /// The same as the system says it. In a process of its own, because the others
+    /// need their files.
+    #[test]
+    fn a_process_with_too_many_files_damages_no_edits() {
+        let test = "a_process_with_too_many_files_damages_no_edits";
+        if std::env::var_os("EDE_TEST_NO_FILES").is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("document::left::tests::{test}")])
+                .env("EDE_TEST_NO_FILES", "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&child.stdout);
+            assert!(
+                child.status.success() && said.contains("1 passed"),
+                "{said}"
+            );
+            return;
+        }
+        use nix::sys::resource::{Resource::RLIMIT_NOFILE, getrlimit, setrlimit};
+        let work = Work::new();
+        let mut document = work.open("text");
+        insert(&mut document, 0, "new ");
+        let backup = back_up(&mut document);
+        let (_, hard) = getrlimit(RLIMIT_NOFILE).unwrap();
+        // One of the three files can be opened at most, and then none.
+        for left in [2, 1, 0] {
+            let mut taken = Vec::new();
+            setrlimit(RLIMIT_NOFILE, 100, hard).unwrap();
+            while let Ok(file) = fs::File::open("/dev/null") {
+                taken.push(file);
+            }
+            taken.truncate(taken.len() - left);
+            let texts = backup.texts.open(&work.folders());
+            drop(taken);
+            let Err(Error::Io(error)) = work.restore_from(&backup, texts) else {
+                panic!("opened with {left}");
+            };
+            assert_eq!(error.raw_os_error(), Some(libc::EMFILE), "{left}");
+        }
+        let (document, restored) = work.restore(&backup).unwrap();
+        assert_eq!(restored, Restored::Unchanged);
+        assert_eq!(text(&document), "new text");
     }
 
     /// C21: a name in the list is only ever that of a folder with working files,

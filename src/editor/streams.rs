@@ -156,6 +156,17 @@ impl Export {
     }
 }
 
+/// What is said of an export to `server` that had no answer to its last step, or after
+/// which another file is there. Then the tab is all that is sure to have the text.
+pub(super) fn not_known(path: &Path, server: &Server, error: Option<Error>) -> String {
+    format!(
+        "It is not known whether {} is on {}: {}",
+        super::session::path_label(path),
+        server.name,
+        error.unwrap_or(Error::CorruptStorage)
+    )
+}
+
 /// What came of [`Coordinator::save_copy`].
 fn copy_report(name: &str, path: &str, result: thread::Result<document::SaveReport>) -> String {
     let done = format!("Saved a copy of {name} to {path} on this computer");
@@ -396,23 +407,13 @@ impl Coordinator {
         let worker = thread::Builder::new()
             .name("ede-export".into())
             .spawn(move || {
-                let mut was_cut = false;
-                loop {
-                    let connected = |hold| super::servers::wait_for_login(hold, &token);
-                    let files = hold.as_ref().map(connected).transpose();
-                    let report = snapshot.export_retained(
-                        path.clone(),
-                        [source.as_deref(), protected_path.as_deref()],
-                        files,
-                        was_cut,
-                        &token,
-                    );
-                    // Begin again when the server is back.
-                    if hold.is_none() || !matches!(report.error, Some(Error::Disconnected)) {
-                        return report;
-                    }
-                    was_cut |= report.outcome == SaveOutcome::CommittedDurabilityUncertain;
-                }
+                let sources = [source.as_deref(), protected_path.as_deref()];
+                let Some(hold) = hold else {
+                    let nothing = document::Earlier::Nothing;
+                    return snapshot.export_retained(path, sources, Ok(None), nothing, &token);
+                };
+                let connect = || super::servers::wait_for_login(&hold, &token);
+                snapshot.export_to_server(&path, sources, connect, &token)
             })?;
         Ok((worker, cancel))
     }
@@ -433,7 +434,7 @@ impl Coordinator {
         let result = export.worker.take().expect("finished export").join();
         let answers = export.answers;
         let text = if let Some(copy) = export.replace.take() {
-            self.settle_remote_copy(export.tab, copy, result)
+            self.settle_remote_copy(export.tab, copy, export.server.as_deref(), result)
         } else if let Some(name) = export.copied.take() {
             let path = crate::text::safe(&export.written.to_string_lossy()).to_string();
             copy_report(&name, &path, result)
@@ -445,6 +446,11 @@ impl Coordinator {
                         "Export did not publish: {}",
                         report.error.unwrap_or(Error::CorruptStorage)
                     ),
+                    SaveOutcome::CommittedDurabilityUncertain
+                        if let Some(server) = &export.server =>
+                    {
+                        not_known(&export.written, server, report.error)
+                    }
                     SaveOutcome::CommittedDurabilityUncertain => format!(
                         "Export published; durability uncertain: {}",
                         report.error.unwrap_or(Error::CorruptStorage)

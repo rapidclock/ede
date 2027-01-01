@@ -3,13 +3,15 @@
 //! Crossterm's complete-string paste event is deliberately bypassed. One reader
 //! thread owns stdin, parses keys/mouse/protocol replies, and stages paste bytes
 //! directly to a private file. Bounded queues apply backpressure to the terminal.
-//! While a question of `ssh` is open, a paste goes into the locked memory for its
-//! answer and never into a file. A typed character waits there too.
+//! While a question of `ssh` is open, and for a moment after it has closed by itself,
+//! a paste goes into the locked memory for its answer and never into a file. A typed
+//! character waits there too. The reader decides what each of them is for: it alone
+//! knows when the user typed it.
 use crate::{
     document::Cancellation,
-    input::{Input, QUICK_CLICK},
+    input::{Answering, Input, QUICK_CLICK},
     spool::Spool,
-    ssh::secret::{self, Held, Vault, wipe},
+    ssh::secret::{self, Held, Secret, Vault, wipe},
     working_folder::WorkingFolder,
 };
 use crossterm::event::{
@@ -41,8 +43,9 @@ pub(crate) struct Ingress {
 /// What the reader queues for ede.
 enum Report {
     Input(Input),
-    /// A key whose character waits in the vault. Here it is a blank.
-    Hidden(KeyEvent),
+    /// A key for the question with this number, whose character waits in the vault.
+    /// Here it is a blank.
+    Hidden(u64, KeyEvent),
 }
 
 impl Report {
@@ -50,10 +53,20 @@ impl Report {
     fn open(self, vault: &Vault) -> Option<Input> {
         match self {
             Self::Input(input) => Some(input),
-            Self::Hidden(mut key) => {
+            Self::Hidden(question, mut key) => {
                 key.code = KeyCode::Char(vault.take_key()?);
-                Some(Input::Key(key))
+                Some(Input::ForQuestion(question, Answering::Key(key)))
             }
+        }
+    }
+
+    /// The number of the question that it is for.
+    fn question(&self) -> Option<u64> {
+        match self {
+            Self::Hidden(question, _) | Self::Input(Input::ForQuestion(question, _)) => {
+                Some(*question)
+            }
+            Self::Input(_) => None,
         }
     }
 }
@@ -144,31 +157,58 @@ fn send(
     }
 }
 
-/// Send what the terminal reported. A character goes into the vault first when it
-/// can be one of a secret.
+/// Send what the terminal reported. When a key is for a question, it names that one.
 fn send_input(
     sender: &SyncSender<io::Result<Report>>,
     input: Input,
     vault: &Vault,
     stop: &AtomicBool,
 ) -> bool {
-    let mut report = Report::Input(input);
-    if let Report::Input(Input::Key(key)) = &mut report
-        && let KeyCode::Char(ch) = key.code
-    {
-        let held = loop {
-            match vault.hold_key(ch) {
-                Held::Full if stop.load(Ordering::Acquire) => return false,
-                Held::Full => thread::sleep(Duration::from_millis(1)),
-                held => break held,
-            }
-        };
-        if held == Held::Yes {
-            key.code = KeyCode::Char(' ');
-            report = Report::Hidden(*key);
+    match &input {
+        Input::FocusLost => vault.goes_away(true),
+        // Not every terminal says that it has the focus again.
+        Input::FocusGained | Input::Key(_) | Input::PasteStarted(_) | Input::ForQuestion(..) => {
+            vault.goes_away(false);
         }
+        _ => {}
+    }
+    let question = match &input {
+        // Escape is no part of an answer. It ends what is open.
+        Input::Key(key) if key.code == KeyCode::Esc => vault.open_question(),
+        Input::Key(_) => vault.question(),
+        _ => None,
+    };
+    let report = match (input, question) {
+        (Input::Key(key), Some(question)) => hide(question, key, vault, stop),
+        (input, _) => Some(Report::Input(input)),
+    };
+    let Some(report) = report else {
+        return false;
+    };
+    if let Some(question) = report.question() {
+        vault.goes_on(question);
     }
     send(sender, Ok(report), stop)
+}
+
+/// A key for this question. Its character goes into the vault, because it can be one of
+/// a secret. `None` when ede ends.
+fn hide(question: u64, mut key: KeyEvent, vault: &Vault, stop: &AtomicBool) -> Option<Report> {
+    if let KeyCode::Char(ch) = key.code {
+        loop {
+            match vault.hold_key(ch) {
+                Held::Yes => {
+                    key.code = KeyCode::Char(' ');
+                    return Some(Report::Hidden(question, key));
+                }
+                Held::No => break,
+                Held::Full if stop.load(Ordering::Acquire) => return None,
+                Held::Full => thread::sleep(Duration::from_millis(1)),
+            }
+        }
+    }
+    let answering = Answering::Key(key);
+    Some(Report::Input(Input::ForQuestion(question, answering)))
 }
 
 /// The number of bytes waiting in the terminal's input queue, or `None` when
@@ -193,6 +233,10 @@ fn worth_reading(revents: PollFlags, queued: Option<nix::libc::c_int>) -> bool {
     revents.intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL)
         || (revents.contains(PollFlags::POLLIN) && queued.is_none_or(|queued| queued > 0))
 }
+
+/// How long the reader waits for input at once, in milliseconds. It looks for a new size
+/// of the terminal in between.
+const WAIT: u16 = 20;
 
 /// Poll stdin and terminal geometry without consuming capability replies elsewhere.
 ///
@@ -229,9 +273,10 @@ fn read_terminal(
                 break;
             }
         }
+        let since = Instant::now();
         let ready = {
             let mut fds = [PollFd::new(input.as_fd(), PollFlags::POLLIN)];
-            match poll(&mut fds, 20u16) {
+            match poll(&mut fds, WAIT) {
                 Ok(0) => false,
                 Ok(_) => {
                     let revents = fds[0].revents().unwrap_or(PollFlags::empty());
@@ -262,6 +307,9 @@ fn read_terminal(
         } else {
             None
         };
+        // A time in which ede stood still is no pause of the user.
+        let waited = since.elapsed().min(Duration::from_millis(WAIT.into()));
+        parser.vault.pauses(waited);
         let Some(count) = count else {
             if last.elapsed() >= Duration::from_millis(40) {
                 for event in parser.expire() {
@@ -279,15 +327,15 @@ fn read_terminal(
             ));
         }
         last = Instant::now();
-        for byte in &bytes[..count] {
-            for event in parser.push(*byte) {
-                if !send_input(sender, event, &parser.vault, stop) {
-                    return Ok(());
-                }
-            }
-        }
-        if parser.vault.is_typing() {
-            wipe(&mut bytes[..count]);
+        let bytes = &mut bytes[..count];
+        let is_sent = bytes.iter().all(|byte| {
+            let mut events = parser.push(*byte).into_iter();
+            events.all(|event| send_input(sender, event, &parser.vault, stop))
+        });
+        // A part of a password can be among them.
+        wipe(bytes);
+        if !is_sent {
+            return Ok(());
         }
     }
     Ok(())
@@ -319,6 +367,8 @@ fn paste_byte(prefix: &mut Vec<u8>, byte: u8, mut store: impl FnMut(u8)) -> bool
 /// A paste into a question of `ssh`. It may be a password, so none of it goes
 /// to a file, and its bytes are overwritten here.
 struct SecretPaste {
+    /// The question that it was for when it began.
+    question: u64,
     /// Holds the longest answer and the line break that a copied line ends
     /// with. It never grows, so that no copy of it stays behind.
     text: Vec<u8>,
@@ -329,8 +379,9 @@ struct SecretPaste {
 impl SecretPaste {
     const LIMIT: usize = secret::BYTES + 2;
 
-    fn new() -> Self {
+    fn new(question: u64) -> Self {
         Self {
+            question,
             text: Vec::with_capacity(Self::LIMIT),
             prefix: Vec::with_capacity(PASTE_END.len()),
             is_too_long: false,
@@ -352,27 +403,35 @@ impl SecretPaste {
     }
 
     fn finish(self, vault: &Vault) -> Input {
-        let rejected = |reason: String| Input::PasteRejected(format!("Paste rejected: {reason}"));
+        let answering = match self.answer(vault) {
+            Ok(secret) => Answering::Paste(Arc::new(secret)),
+            Err(reason) => Answering::Rejected(format!("Paste rejected: {reason}")),
+        };
+        Input::ForQuestion(self.question, answering)
+    }
+
+    /// The text as an answer, or why it is none.
+    fn answer(&self, vault: &Vault) -> Result<Secret, String> {
         let is_break = |byte: &u8| matches!(byte, b'\r' | b'\n');
         let end = self.text.iter().rposition(|byte| !is_break(byte));
         let text = &self.text[..end.map_or(0, |last| last + 1)];
         if self.is_too_long || text.len() > secret::BYTES {
-            return rejected(format!(
+            return Err(format!(
                 "an answer has at most {} bytes",
                 crate::text::grouped(secret::BYTES as u64)
             ));
         }
         let Ok(text) = str::from_utf8(text) else {
-            return rejected("not UTF-8 text".into());
+            return Err("not UTF-8 text".into());
         };
         if text.chars().any(char::is_control) {
-            return rejected("it has a line break or another control character".into());
+            return Err("it has a line break or another control character".into());
         }
         let Some(mut secret) = vault.secret() else {
-            return rejected("no memory for it".into());
+            return Err("no memory for it".into());
         };
         secret.push(text);
-        Input::Secret(Arc::new(secret))
+        Ok(secret)
     }
 }
 
@@ -395,7 +454,7 @@ const STRING_LIMIT: usize = 4 << 10;
 struct Parser {
     /// Where pastes are staged.
     folder: WorkingFolder,
-    /// Where they go instead while the user answers a question of `ssh`.
+    /// Where they go instead while they are for a question of `ssh`.
     vault: Vault,
     /// Set when the reader should end, also while a paste waits for `folder`.
     stop: Arc<AtomicBool>,
@@ -641,8 +700,8 @@ impl Parser {
         if self.pending == b"\x1b[200~" {
             self.pending.clear();
             self.reclaim();
-            if self.vault.is_typing() {
-                self.secret = Some(SecretPaste::new());
+            if let Some(question) = self.vault.question_of_paste() {
+                self.secret = Some(SecretPaste::new(question));
                 return vec![];
             }
             let cancel = Cancellation::default();
@@ -1082,9 +1141,56 @@ fn decode(bytes: &[u8]) -> Decoded {
     key(code, mods, kind)
 }
 
+/// The reader without a terminal, for tests of what ede makes of its reports.
+#[cfg(test)]
+pub(crate) struct Typist {
+    parser: Parser,
+    sender: SyncSender<io::Result<Report>>,
+    inbox: Receiver<io::Result<Report>>,
+}
+
+#[cfg(test)]
+impl Typist {
+    pub(crate) fn new(vault: Vault) -> Self {
+        let (sender, inbox) = mpsc::sync_channel(256);
+        Self {
+            parser: Parser::new(WorkingFolder::temporary(), vault, Arc::default()),
+            sender,
+            inbox,
+        }
+    }
+
+    /// The user types or pastes this. ede takes it later.
+    pub(crate) fn sends(&mut self, bytes: &[u8]) {
+        let stop = AtomicBool::new(false);
+        for byte in bytes.iter().map(Some).chain([None]) {
+            let events = match byte {
+                Some(byte) => self.parser.push(*byte),
+                // Nothing follows at once.
+                None => self.parser.expire(),
+            };
+            for event in events {
+                assert!(send_input(&self.sender, event, &self.parser.vault, &stop));
+            }
+        }
+    }
+
+    /// The user types and pastes nothing for so long.
+    pub(crate) fn pauses(&self, time: Duration) {
+        self.parser.vault.pauses(time);
+    }
+
+    /// What ede takes next.
+    pub(crate) fn next(&self) -> Option<Input> {
+        let report = self.inbox.try_recv().ok()?;
+        report.unwrap().open(&self.parser.vault)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ssh::secret::{PAUSE, Typing};
 
     impl Default for Parser {
         /// A parser that can stage pastes at once, in the system's temporary
@@ -1146,24 +1252,171 @@ mod tests {
             (KeyCode::Backspace, KeyModifiers::NONE),
             (KeyCode::Char('ß'), KeyModifiers::NONE),
             (KeyCode::Char('Q'), KeyModifiers::SHIFT),
+            (KeyCode::Esc, KeyModifiers::NONE),
         ];
-        for is_secret in [false, true] {
-            let _typing = is_secret.then(|| vault.typing());
+        // No question, one that is open, and one that has closed by itself, with and
+        // without another one that is open by then.
+        for (is_open, is_left, is_next) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, true, true),
+        ] {
+            let mut typing = (is_open || is_left).then(|| vault.typing());
+            let question = typing.as_ref().map(Typing::question);
+            if is_left {
+                typing.take().unwrap().leave();
+                typing = is_next.then(|| vault.typing());
+            }
+            let open = typing.as_ref().map(Typing::question);
             for (code, modifiers) in typed {
                 assert!(send_input(&sender, press(code, modifiers), &vault, &stop));
             }
+            drop(typing);
             for (code, modifiers) in typed {
                 let report = inbox.recv().unwrap().unwrap();
                 let hidden =
-                    matches!(&report, Report::Hidden(key) if key.code == KeyCode::Char(' '));
-                assert_eq!(hidden, is_secret && matches!(code, KeyCode::Char(_)));
-                let Some(Input::Key(key)) = report.open(&vault) else {
+                    matches!(&report, Report::Hidden(_, key) if key.code == KeyCode::Char(' '));
+                let is_secret = question.is_some() && matches!(code, KeyCode::Char(_));
+                assert_eq!(hidden, is_secret);
+                let input = report.open(&vault).unwrap();
+                // Each key says which question it is for, also when that has closed.
+                // Escape is for what is open.
+                let (of, input) = match input {
+                    Input::ForQuestion(question, input) => (Some(question), input.into()),
+                    input => (None, input),
+                };
+                let is_escape = code == KeyCode::Esc;
+                assert_eq!(of, if is_escape { open } else { question });
+                let Input::Key(key) = input else {
                     panic!("no key");
                 };
                 assert_eq!((key.code, key.modifiers), (code, modifiers));
             }
             assert!(vault.is_wiped());
+            vault.pauses(PAUSE);
         }
+    }
+
+    /// A terminal that says what the reader left in its buffer.
+    struct Watched {
+        tty: File,
+        was_wiped: Arc<AtomicBool>,
+        /// The program is stopped for a while, just before it reads the next time.
+        stops: Arc<AtomicBool>,
+    }
+
+    impl Read for Watched {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if buffer.iter().any(|byte| *byte != 0) {
+                self.was_wiped.store(false, Ordering::Release);
+            }
+            if self.stops.swap(false, Ordering::AcqRel) {
+                thread::sleep(PAUSE * 3 / 2);
+            }
+            self.tty.read(buffer)
+        }
+    }
+
+    impl AsFd for Watched {
+        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            self.tty.as_fd()
+        }
+    }
+
+    impl AsRawFd for Watched {
+        fn as_raw_fd(&self) -> std::os::fd::RawFd {
+            self.tty.as_raw_fd()
+        }
+    }
+
+    /// A question has closed by itself. What the user types goes on being for it until
+    /// they pause, which the reader alone can tell: what ede itself takes time for is no
+    /// pause, and the pointer moves while the user types nothing.
+    #[test]
+    fn the_reader_knows_when_the_user_pauses() {
+        use nix::{
+            pty::{Winsize, openpty},
+            sys::termios::{SetArg, cfmakeraw, tcgetattr, tcsetattr},
+        };
+        use std::io::Write;
+        let size = Winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let pty = openpty(Some(&size), None).unwrap();
+        let mut modes = tcgetattr(&pty.slave).unwrap();
+        cfmakeraw(&mut modes);
+        tcsetattr(&pty.slave, SetArg::TCSANOW, &modes).unwrap();
+        let mut keyboard = File::from(pty.master);
+        let was_wiped = Arc::new(AtomicBool::new(true));
+        let stops = Arc::new(AtomicBool::new(false));
+        let tty = Watched {
+            tty: File::from(pty.slave),
+            was_wiped: was_wiped.clone(),
+            stops: stops.clone(),
+        };
+        // A short queue, so that the reader has to wait for ede.
+        let (sender, inbox) = mpsc::sync_channel(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let parser = Parser::default();
+        let vault = parser.vault.clone();
+        let reader =
+            thread::spawn(move || read_terminal(tty, true, (80, 24), parser, &sender, &stopping));
+        let _secret = vault.secret().unwrap();
+        let typing = vault.typing();
+        let question = typing.question();
+        typing.leave();
+
+        let most = PAUSE * 2 / 3;
+        // What comes next that is no report of the mouse.
+        let next = || {
+            loop {
+                let report = inbox.recv_timeout(Duration::from_secs(10)).unwrap();
+                match report.unwrap().open(&vault).unwrap() {
+                    Input::Pointer(_) => {}
+                    Input::ForQuestion(of, input) => match input.into() {
+                        Input::Key(key) => break (Some(of), key.code),
+                        other => panic!("{other:?}"),
+                    },
+                    Input::Key(key) => break (None, key.code),
+                    other => panic!("{other:?}"),
+                }
+            }
+        };
+        for ch in ['a', 'b'] {
+            thread::sleep(most);
+            keyboard.write_all(&[ch as u8]).unwrap();
+            assert_eq!(next(), (Some(question), KeyCode::Char(ch)));
+        }
+        // ede takes nothing for a while.
+        keyboard.write_all(b"cdef").unwrap();
+        thread::sleep(PAUSE * 3 / 2);
+        for ch in ['c', 'd', 'e', 'f'] {
+            assert_eq!(next(), (Some(question), KeyCode::Char(ch)));
+        }
+        // ede itself stands still for a while, as after Ctrl+Z.
+        stops.store(true, Ordering::Release);
+        keyboard.write_all(b"g").unwrap();
+        assert_eq!(next(), (Some(question), KeyCode::Char('g')));
+        let begin = Instant::now();
+        while begin.elapsed() < PAUSE * 3 / 2 {
+            keyboard.write_all(b"\x1b[<35;10;5M").unwrap();
+            while let Ok(report) = inbox.recv_timeout(Duration::from_millis(5)) {
+                assert!(matches!(
+                    report.unwrap().open(&vault),
+                    Some(Input::Pointer(_))
+                ));
+            }
+        }
+        keyboard.write_all(b"h").unwrap();
+        assert_eq!(next(), (None, KeyCode::Char('h')));
+        assert!(was_wiped.load(Ordering::Acquire));
+        stop.store(true, Ordering::Release);
+        reader.join().unwrap().unwrap();
     }
 
     /// The reader reads only when the terminal holds bytes or has hung up.
@@ -1291,8 +1544,8 @@ mod tests {
             assert_eq!(events.len(), 1, "{events:?}");
             assert!(parser.outstanding.is_none() && parser.paste.is_none());
             match events.remove(0) {
-                Input::Secret(secret) => Ok(secret.read(str::to_owned)),
-                Input::PasteRejected(reason) => Err(reason),
+                Input::ForQuestion(1, Answering::Paste(secret)) => Ok(secret.read(str::to_owned)),
+                Input::ForQuestion(1, Answering::Rejected(reason)) => Err(reason),
                 other => panic!("{other:?}"),
             }
         };
@@ -1331,15 +1584,33 @@ mod tests {
         }
         assert!(vault.is_wiped());
 
-        // A paste that began while the question was open stays one.
-        assert!(feed(&mut parser, b"\x1b[200~late").is_empty());
         drop(typing);
-        let events = feed(&mut parser, b"r\x1b[201~");
-        assert!(
-            matches!(events.as_slice(), [Input::Secret(_)]),
-            "{events:?}"
-        );
-        drop(events);
+        // A paste that began while the question was open stays one, and stays one for
+        // that question, whatever is open at its end. So does one that begins after it
+        // has closed by itself, until the user has paused.
+        for (is_left, has_next) in [(false, false), (false, true), (true, false), (true, true)] {
+            let typing = vault.typing();
+            let question = typing.question();
+            let (before, after) = if is_left {
+                (b"".as_slice(), b"\x1b[200~later\x1b[201~".as_slice())
+            } else {
+                (b"\x1b[200~late".as_slice(), b"r\x1b[201~".as_slice())
+            };
+            assert!(feed(&mut parser, before).is_empty());
+            if is_left {
+                typing.leave();
+            } else {
+                drop(typing);
+            }
+            let _next = has_next.then(|| vault.typing());
+            let events = feed(&mut parser, after);
+            assert!(
+                matches!(events.as_slice(), [Input::ForQuestion(of, Answering::Paste(_))]
+                    if *of == question),
+                "{events:?}"
+            );
+            vault.pauses(PAUSE);
+        }
         let events = feed(&mut parser, b"\x1b[200~plain\x1b[201~");
         assert!(matches!(
             events.as_slice(),
@@ -1351,7 +1622,7 @@ mod tests {
     /// What the reader had in its own memory is overwritten.
     #[test]
     fn the_buffer_of_a_paste_is_overwritten() {
-        let mut paste = SecretPaste::new();
+        let mut paste = SecretPaste::new(1);
         for byte in b"password" {
             assert!(!paste.push(*byte));
         }

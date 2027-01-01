@@ -170,6 +170,10 @@ impl PreparedEdit {
     pub fn before(&self) -> &Snapshot {
         &self.data.as_ref().expect("live candidate").before
     }
+    /// Whether the edit changes the text.
+    pub(crate) fn changes_text(&self) -> bool {
+        self.data.as_ref().expect("live candidate").changed
+    }
     /// Have the report of this edit bring the text from before it, instead of
     /// removing that once the edit is made.
     pub fn keep_before(&mut self) {
@@ -329,7 +333,7 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::document::{Edit, Revision, SaveOutcome, SaveTarget, TextRange};
+    use crate::document::{Earlier, Edit, Revision, SaveOutcome, SaveTarget, TextRange};
     #[cfg(target_os = "linux")]
     use crate::document::{folder::Folder, resources::Resources};
     #[cfg(target_os = "linux")]
@@ -407,7 +411,13 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("text");
         let cancel = Cancellation::default();
-        let report = snapshot.export_retained(path.clone(), [None, None], Ok(None), false, &cancel);
+        let report = snapshot.export_retained(
+            path.clone(),
+            [None, None],
+            Ok(None),
+            Earlier::Nothing,
+            &cancel,
+        );
         assert_eq!(report.outcome, SaveOutcome::Saved, "{:?}", report.error);
         Ok(std::fs::read_to_string(path).unwrap())
     }

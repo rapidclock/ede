@@ -9,6 +9,10 @@
 //! What the user types goes into the locked memory of the
 //! [`Vault`](crate::ssh::secret::Vault), character by character, and from there
 //! to the helper that `ssh` waits for. It is never in a string of ede's own.
+//!
+//! A question can close by itself while the user types the answer. The rest of that is
+//! for nothing else then. The [reader](crate::ingress) of the terminal says for each key
+//! and each paste which question it is for, also for a moment after that has closed.
 
 use super::{
     AppState, Command, PasteTarget,
@@ -147,13 +151,20 @@ pub(crate) struct Dialog {
     /// Where the left button went down.
     press: Option<Spot>,
     since: Instant,
-    /// It did not take a key that was meant for something else, and has said so.
+    /// It did not take a key or a paste that was meant for something else, and has said
+    /// so.
     has_ignored: bool,
-    /// Keeps a paste out of files.
-    _typing: Option<Typing>,
+    /// Keeps a paste out of files, and tells what comes from the terminal for this
+    /// dialog from what came for another one.
+    typing: Option<Typing>,
 }
 
 impl Dialog {
+    /// The number of its question for what comes from the terminal.
+    fn question(&self) -> Option<u64> {
+        self.typing.as_ref().map(Typing::question)
+    }
+
     /// Where the answer is typed.
     pub(crate) fn field(&self) -> Option<&Secret> {
         match &self.about {
@@ -173,6 +184,17 @@ impl Dialog {
     pub(crate) fn is_shown(&self) -> bool {
         matches!(&self.about, About::Question(question) if question.class == Class::Other)
             && self.is_ticked
+    }
+
+    /// The dialog closes without the user. They can be typing the answer, when there is
+    /// one to type and they have seen that.
+    fn leave(self, unseen: Duration) {
+        if self.about.field_label().is_some()
+            && self.since.elapsed() >= unseen
+            && let Some(typing) = self.typing
+        {
+            typing.leave();
+        }
     }
 
     /// End the dialog with this button.
@@ -206,9 +228,15 @@ pub(crate) struct Questions {
     unseen: Duration,
 }
 
-/// How long a dialog takes no keys after it has come up. Nobody has read it by then,
-/// so what is typed is meant for what was there before.
+/// How long a dialog takes no keys and no paste after it has come up. Nobody has read it
+/// by then, so what comes is meant for what was there before.
 const UNSEEN: Duration = Duration::from_millis(300);
+
+/// What the row says about a key or a paste for a question that has closed, while the
+/// next one is open. That can be of another server and looks much the same. So nobody is
+/// told to send a password again.
+const FOR_AN_EARLIER_ONE: &str =
+    "Not taken: it was for the question before this one. Read this one first.";
 
 impl Questions {
     pub(super) fn new() -> Self {
@@ -248,7 +276,11 @@ impl AppState {
             None if self.questions.waiting.is_empty() => {}
             _ => {
                 let closed = self.questions.open.take();
-                self.next_question(closed.is_some());
+                let had_one = closed.is_some();
+                if let Some(dialog) = closed {
+                    dialog.leave(self.questions.unseen);
+                }
+                self.next_question(had_one);
             }
         }
     }
@@ -289,8 +321,65 @@ impl AppState {
             is_ticked: is_password,
             scroll: 0,
             press: None,
-            _typing: self.ssh.as_ref().map(|ssh| ssh.vault().typing()),
+            typing: self.ssh.as_ref().map(|ssh| ssh.vault().typing()),
         });
+    }
+
+    /// What came from the terminal for a question is for that one alone. `None` when it
+    /// has closed: then nothing else gets a part of a password.
+    pub(super) fn for_open_question(&mut self, input: Input) -> Option<Input> {
+        let Input::ForQuestion(question, answering) = input else {
+            return Some(input);
+        };
+        let input = Input::from(answering);
+        if self.question().and_then(Dialog::question) == Some(question) {
+            return Some(input);
+        }
+        let is_paste = matches!(input, Input::Secret(_) | Input::PasteRejected(_));
+        if is_paste || can_be_typed(&input) {
+            self.dropped(is_paste);
+        }
+        None
+    }
+
+    /// Whether ede's own Paste is for a question that has closed, as one of the terminal
+    /// would be: the clipboard can have a password that the user has just fetched from
+    /// another window. Nothing is pasted then.
+    pub(super) fn drops_paste(&mut self) -> bool {
+        let vault = self.ssh.as_ref().map(crate::ssh::Ssh::vault);
+        let drops = vault.is_some_and(|vault| vault.question_of_paste().is_some());
+        if drops {
+            self.dropped(true);
+        }
+        drops
+    }
+
+    /// Say that something was for a question that has closed.
+    fn dropped(&mut self, is_paste: bool) {
+        if self.question().is_some() {
+            self.message(FOR_AN_EARLIER_ONE);
+        } else {
+            self.minor_message(if is_paste {
+                "The question is closed; paste dropped"
+            } else {
+                "The question is closed; typing dropped"
+            });
+        }
+        self.dirty = true;
+    }
+
+    /// Say that the dialog on the screen did not take a key or a paste, which was meant
+    /// for what is under it.
+    fn not_taken(&mut self, is_paste: bool) {
+        let dialog = self.questions.open.as_mut();
+        if dialog.is_some_and(|dialog| !std::mem::replace(&mut dialog.has_ignored, true)) {
+            self.message(if is_paste {
+                "Not taken: pasted as the question came up. Paste it again."
+            } else {
+                "Not taken: typed as the question came up. Type it again."
+            });
+        }
+        self.dirty = true;
     }
 
     /// Whether `input` belongs to what the user was typing for something else as
@@ -301,11 +390,14 @@ impl AppState {
     }
 
     fn is_typed_below_at(&mut self, input: &Input, now: Instant) -> bool {
-        if !can_be_typed(input) {
+        let is_paste = matches!(input, Input::Secret(_));
+        // This one is for a file. It began before the dialog came up.
+        let is_older = matches!(input, Input::PasteStarted(_));
+        if !is_paste && !is_older && !can_be_typed(input) {
             return false;
         }
         let questions = &mut self.questions;
-        let Some(dialog) = &mut questions.open else {
+        let Some(dialog) = &questions.open else {
             let is_enter = matches!(input, Input::Key(key) if key.code == KeyCode::Enter);
             let is_in_text = self.focus == Some(Control::Content)
                 && self.modal.is_none()
@@ -316,16 +408,16 @@ impl AppState {
             questions.typed = (is_in_text || !is_enter).then_some(now);
             return false;
         };
-        let is_quick = |typed: Instant| now < typed + QUIET;
-        let ignores = now.saturating_duration_since(dialog.since) < questions.unseen
-            || questions.typed.is_some_and(is_quick);
+        let ignores = is_older
+            || now.saturating_duration_since(dialog.since) < questions.unseen
+            || questions.typed.is_some_and(|typed| now < typed + QUIET);
         if ignores {
             questions.typed = Some(now);
-            if !std::mem::replace(&mut dialog.has_ignored, true) {
-                self.message("Not taken: typed as the question came up. Type it again.");
+            if !is_older {
+                self.not_taken(is_paste);
             }
         }
-        ignores
+        ignores && !is_older
     }
 
     /// Keep the text of the dialog within its lines after a change of size.
@@ -551,8 +643,14 @@ mod tests {
         app::{Intent, Modal, tests::window_over},
         document::Cancellation,
         editor::Action,
+        ingress::Typist,
         runtime::reconcile_layout,
-        ssh::{Ssh, secret::Vault, tests::Fixture},
+        ssh::{
+            Ssh,
+            secret::{PAUSE, Vault},
+            tests::Fixture,
+        },
+        status::{Severity, StatusMessage},
     };
     use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, layout::Rect};
     use std::sync::{
@@ -580,6 +678,7 @@ mod tests {
         shown: LayoutSnapshot,
         answers: Option<Receiver<(u64, Reply)>>,
         is_open: Arc<AtomicBool>,
+        typist: Typist,
         _fixture: Fixture,
     }
 
@@ -587,13 +686,16 @@ mod tests {
         fn new(area: Rect) -> Self {
             let fixture = Fixture::with("no-ssh-here");
             let (mut app, shown) = window_over("text below");
-            app.ssh = Some(fixture.ssh());
+            let ssh = fixture.ssh();
+            let typist = Typist::new(ssh.vault().clone());
+            app.ssh = Some(ssh);
             Self {
                 app,
                 area,
                 shown,
                 answers: None,
                 is_open: Arc::default(),
+                typist,
                 _fixture: fixture,
             }
         }
@@ -686,6 +788,42 @@ mod tests {
         fn input(&mut self, input: Input) -> Option<Intent> {
             let layout = self.layout();
             self.app.input(input, &layout)
+        }
+
+        /// ede takes what the terminal has sent. This is what comes of it for the rest
+        /// of the program.
+        fn takes(&mut self) -> Vec<Intent> {
+            let mut intents = Vec::new();
+            while let Some(input) = self.typist.next() {
+                intents.extend(self.input(input));
+            }
+            intents
+        }
+
+        /// The user types or pastes this, as the terminal sends it.
+        fn sends(&mut self, text: &str) -> Vec<Intent> {
+            self.typist.sends(text.as_bytes());
+            self.takes()
+        }
+
+        /// Whether a letter that is typed now goes into the document.
+        fn types_into_text(&mut self) -> bool {
+            match self.sends("z").as_slice() {
+                [] => false,
+                [Intent::Editor(Action::Insert(text))] if text == "z" => true,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        /// `ssh` does not wait for the answer any more.
+        fn closes(&mut self, is_open: &AtomicBool) {
+            is_open.store(false, Ordering::Release);
+            self.app.poll_questions();
+        }
+
+        fn status(&self) -> String {
+            let status = self.app.screen_status(&self.app.screen.clone());
+            status.text().to_owned()
         }
 
         fn key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
@@ -807,6 +945,385 @@ mod tests {
         window.text("secret");
         window.press(KeyCode::Enter);
         assert_eq!(window.answer().as_deref(), Some("secret true"));
+    }
+
+    /// A question closes by itself while the user answers it, or as they begin. What they
+    /// type and paste until they pause can be a password. It is not for the document, not
+    /// for the next question, and not for a file.
+    #[test]
+    fn what_is_typed_for_a_question_is_for_nothing_else() {
+        let begun = [
+            ("", ""),
+            ("pass", "pass"),
+            ("\x1b[200~pass\x1b[201~", "pass"),
+        ];
+        let rest = [
+            ("word", "typed"),
+            ("\r", "typed"),
+            // Backspace, Left and Ctrl+U.
+            ("\x7f\x1b[D\x15", "typed"),
+            ("\x1b[200~word\x1b[201~", "pasted"),
+            // This is no answer.
+            ("\x1b[200~two\rlines\x1b[201~", "pasted"),
+        ];
+        for class in [Class::Password, Class::Passphrase, Class::Other] {
+            for (begun, typed) in begun {
+                for (rest, how) in rest {
+                    for has_next in [false, true] {
+                        goes_nowhere(class, begun, typed, rest, how, has_next);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The user sends `begun`, which is `typed` then, and `rest` as the question closes
+    /// and afterwards.
+    fn goes_nowhere(class: Class, begun: &str, typed: &str, rest: &str, how: &str, has_next: bool) {
+        let case = format!("{class:?}, {begun:?}, {rest:?}, {has_next}");
+        let mut window = Window::asked(USUAL, class, PASSWORD, |_| {});
+        let is_open = window.is_open.clone();
+        if has_next {
+            window.ask(Class::Password, PASSWORD, |_| {});
+        }
+        assert!(window.sends(begun).is_empty(), "{case}");
+        assert_eq!(window.typed(), typed, "{case}");
+        // This is on its way by then.
+        window.typist.sends(rest.as_bytes());
+        window.closes(&is_open);
+        assert_eq!(window.app.question().is_some(), has_next, "{case}");
+        for round in 0..3 {
+            let intents = window.takes();
+            assert!(intents.is_empty(), "{case}: {intents:?}");
+            let expected = match (has_next, how) {
+                (false, "pasted") => "The question is closed; paste dropped",
+                (false, _) => "The question is closed; typing dropped",
+                // Nobody is asked to send it again: this one can be of another server.
+                (true, _) => FOR_AN_EARLIER_ONE,
+            };
+            assert_eq!(window.status(), expected, "{case}, {round}");
+            // The user looks for the next key.
+            window.typist.pauses(PAUSE * 2 / 3);
+            window.typist.sends(rest.as_bytes());
+        }
+        let intents = window.takes();
+        assert!(intents.is_empty(), "{case}: {intents:?}");
+        if has_next {
+            assert_eq!((window.typed(), window.answer()), (String::new(), None));
+        }
+        assert!(window.vault().is_wiped(), "{case}");
+        window.typist.pauses(PAUSE);
+        assert_eq!(window.types_into_text(), !has_next, "{case}");
+        if has_next {
+            assert_eq!(window.typed(), "z", "{case}");
+        }
+    }
+
+    const PASTE: &str = "\x1b[200~secret\x1b[201~";
+    /// The terminal says that it has the focus no more, and has it again.
+    const AWAY: &str = "\x1b[O";
+    const BACK: &str = "\x1b[I";
+
+    /// The question closes while the user is in another window, where they stay for long.
+    fn away(has_next: bool) -> Window {
+        let mut window = Window::asked(USUAL, Class::Password, PASSWORD, |_| {});
+        let is_open = window.is_open.clone();
+        if has_next {
+            window.ask(Class::Password, PASSWORD, |_| {});
+        }
+        assert!(window.sends(AWAY).is_empty());
+        window.closes(&is_open);
+        window.typist.pauses(PAUSE * 100);
+        window
+    }
+
+    /// The user looks for the password in another window, and the question closes
+    /// meanwhile. What they paste as they are back is for it, however long they were away.
+    /// Nobody fetches what they type from there, so they can go on with the text at once.
+    #[test]
+    fn a_password_from_another_window_is_for_its_question() {
+        for has_next in [false, true] {
+            // Some terminals do not say that they have the focus again.
+            for back in [BACK, ""] {
+                let case = format!("{has_next}, {back:?}");
+                let mut window = away(has_next);
+                assert!(window.sends(back).is_empty(), "{case}");
+                window.typist.pauses(PAUSE * 2 / 3);
+                let intents = window.sends(PASTE);
+                assert!(intents.is_empty(), "{case}: {intents:?}");
+                let expected = match has_next {
+                    false => "The question is closed; paste dropped",
+                    true => FOR_AN_EARLIER_ONE,
+                };
+                assert_eq!(window.status(), expected, "{case}");
+                if !back.is_empty() {
+                    // So is what follows it.
+                    window.typist.pauses(PAUSE * 2 / 3);
+                    let intents = window.sends("\r");
+                    assert!(intents.is_empty(), "{case}: {intents:?}");
+                }
+                assert!(window.vault().is_wiped(), "{case}");
+                if has_next {
+                    assert_eq!((window.typed(), window.answer()), (String::new(), None));
+                }
+                // They have been back for long enough.
+                window.typist.pauses(PAUSE);
+                assert_eq!(window.sends(PASTE).len(), usize::from(!has_next), "{case}");
+                assert_eq!(window.types_into_text(), !has_next, "{case}");
+            }
+        }
+        let mut window = away(false);
+        window.sends(BACK);
+        assert!(window.types_into_text());
+        window.typist.pauses(PAUSE);
+        assert_eq!(window.sends(PASTE).len(), 1);
+    }
+
+    /// The next question looks the same but for the name of its server, and nobody has
+    /// read it as they come back. What they type is not for that server, and neither is
+    /// what a password manager types for them.
+    #[test]
+    fn a_password_typed_on_the_return_is_for_no_other_server() {
+        // Some terminals do not say that they have the focus again.
+        for (back, pause) in [(BACK, PAUSE * 2 / 3), ("", PAUSE * 100)] {
+            let mut window = away(true);
+            assert!(window.sends(back).is_empty());
+            window.typist.pauses(pause);
+            assert!(window.sends("secret\r").is_empty());
+            assert_eq!(window.status(), FOR_AN_EARLIER_ONE, "{back:?}");
+            assert_eq!((window.typed(), window.answer()), (String::new(), None));
+            assert!(window.vault().is_wiped());
+            window.typist.pauses(PAUSE);
+            assert!(window.sends("secret\r").is_empty());
+            assert_eq!(window.answer().as_deref(), Some("secret true"), "{back:?}");
+        }
+    }
+
+    /// ede's own Paste takes the text from the clipboard of the computer. That can be the
+    /// password too.
+    #[test]
+    fn a_paste_of_ede_on_the_return_is_for_the_closed_question() {
+        for key in ["\x16", "\x1b[118;9u"] {
+            for has_next in [false, true] {
+                let case = format!("{key:?}, next question: {has_next}");
+                let mut window = away(has_next);
+                window.sends(BACK);
+                window.typist.pauses(PAUSE * 2 / 3);
+                let intents = window.sends(key);
+                assert!(intents.is_empty(), "{case}: {intents:?}");
+                let expected = match has_next {
+                    false => "The question is closed; paste dropped",
+                    true => FOR_AN_EARLIER_ONE,
+                };
+                assert_eq!(window.status(), expected, "{case}");
+                window.typist.pauses(PAUSE);
+                let pastes = matches!(
+                    window.sends(key).as_slice(),
+                    [Intent::Editor(Action::Command(Command::Paste))]
+                );
+                assert_eq!(pastes, !has_next, "{case}");
+            }
+        }
+    }
+
+    /// The question closes as the user is on the way to the other window. They have a whole
+    /// second as they are back, and not what was left of the one before.
+    #[test]
+    fn the_second_after_the_return_is_a_whole_one() {
+        for has_next in [false, true] {
+            let mut window = Window::asked(USUAL, Class::Password, PASSWORD, |_| {});
+            let is_open = window.is_open.clone();
+            if has_next {
+                window.ask(Class::Password, PASSWORD, |_| {});
+            }
+            window.closes(&is_open);
+            window.typist.pauses(PAUSE * 9 / 10);
+            window.sends(AWAY);
+            window.typist.pauses(PAUSE * 100);
+            window.sends(BACK);
+            window.typist.pauses(PAUSE * 9 / 10);
+            let intents = window.sends(PASTE);
+            assert!(intents.is_empty(), "{has_next}: {intents:?}");
+            assert!(window.vault().is_wiped(), "{has_next}");
+        }
+        // Once it is over, a look at another window does not bring it back.
+        let mut window = Window::asked(USUAL, Class::Password, PASSWORD, |_| {});
+        let is_open = window.is_open.clone();
+        window.closes(&is_open);
+        window.typist.pauses(PAUSE);
+        window.sends(AWAY);
+        window.sends(BACK);
+        assert_eq!(window.sends(PASTE).len(), 1);
+    }
+
+    /// The servers of two questions go away one shortly after the other.
+    #[test]
+    fn two_questions_close_while_the_first_is_answered() {
+        let mut window = Window::asked(USUAL, Class::Password, PASSWORD, |_| {});
+        let is_open = window.is_open.clone();
+        window.ask(Class::Password, PASSWORD, |_| {});
+        window.sends("pass");
+        window.closes(&is_open);
+        window.typist.pauses(PAUSE / 2);
+        let is_open = window.is_open.clone();
+        window.closes(&is_open);
+        assert!(window.app.question().is_none());
+        window.typist.pauses(PAUSE * 2 / 3);
+        assert!(!window.types_into_text());
+        // Escape is no part of an answer. It works at once, for the question that is
+        // open then.
+        window.ask(Class::Password, PASSWORD, |_| {});
+        assert!(window.sends("\x1b").is_empty());
+        assert_eq!(window.answer().as_deref(), Some("Cancel"));
+        window.typist.pauses(PAUSE);
+        assert!(window.types_into_text());
+    }
+
+    /// Escape was for the question that has closed by the time that ede takes it. It ends
+    /// no other login.
+    #[test]
+    fn escape_is_for_the_question_that_was_open() {
+        for has_next in [false, true] {
+            let mut window = Window::asked(USUAL, Class::Password, PASSWORD, |_| {});
+            let is_open = window.is_open.clone();
+            if has_next {
+                window.ask(Class::Password, PASSWORD, |_| {});
+            }
+            window.typist.sends(b"pass\x1b");
+            window.closes(&is_open);
+            let intents = window.takes();
+            assert!(intents.is_empty(), "{has_next}: {intents:?}");
+            assert_eq!(window.app.question().is_some(), has_next);
+            if has_next {
+                assert_eq!(window.answer(), None);
+            }
+        }
+    }
+
+    /// What the user ends is over at once. Only what was on its way is for that alone.
+    #[test]
+    fn the_user_goes_on_after_an_answer() {
+        let mut window = Window::asked(USUAL, Class::Password, PASSWORD, |_| {});
+        assert!(window.sends("word\r").is_empty());
+        assert_eq!(window.answer().as_deref(), Some("word true"));
+        assert!(window.types_into_text());
+        std::thread::sleep(QUIET);
+        window.ask(Class::Password, PASSWORD, |_| {});
+        assert!(window.sends("word\rs").is_empty());
+        assert_eq!(window.status(), "The question is closed; typing dropped");
+        assert!(window.types_into_text());
+    }
+
+    /// Nobody types an answer for a question that has no field. Most notices close by
+    /// themselves, and what the user types for the document goes on.
+    #[test]
+    fn a_question_without_a_field_takes_nothing_with_it() {
+        for class in [Class::Notice, Class::Confirm, Class::NewServer] {
+            let mut window = Window::new(USUAL);
+            assert!(window.types_into_text());
+            window.ask(class, NEW_SERVER, |_| {});
+            assert!(!window.types_into_text());
+            let is_open = window.is_open.clone();
+            window.closes(&is_open);
+            assert!(window.types_into_text(), "{class:?}");
+            let paste = window.sends("\x1b[200~text\x1b[201~");
+            assert!(
+                matches!(
+                    paste.as_slice(),
+                    [Intent::Editor(Action::ForTab(_, action))] if matches!(**action, Action::Paste(_))
+                ),
+                "{class:?}: {paste:?}"
+            );
+
+            // It does not end what goes on for the question before it.
+            window.ask(Class::Password, PASSWORD, |_| {});
+            let is_open = window.is_open.clone();
+            window.ask(class, NEW_SERVER, |_| {});
+            window.closes(&is_open);
+            let is_open = window.is_open.clone();
+            window.closes(&is_open);
+            assert!(!window.types_into_text(), "{class:?}");
+        }
+    }
+
+    /// What comes before anybody can have read a question is not for it. Nor does it take
+    /// anything with it when it closes again.
+    #[test]
+    fn nobody_answers_what_they_have_not_seen() {
+        let paste = "\x1b[200~text\x1b[201~";
+        let mut window = Window::new(USUAL);
+        window.app.questions.unseen = UNSEEN;
+        window.ask(Class::Password, PASSWORD, |_| {});
+        assert!(window.sends(paste).is_empty());
+        assert_eq!(
+            window.status(),
+            "Not taken: pasted as the question came up. Paste it again."
+        );
+        std::thread::sleep(UNSEEN + Duration::from_millis(20));
+        // This ends what was pasted.
+        assert!(window.sends("\r").is_empty());
+        assert_eq!((window.typed(), window.answer()), (String::new(), None));
+        std::thread::sleep(QUIET);
+        window.sends(&format!("{paste}\r"));
+        assert_eq!(window.answer().as_deref(), Some("text true"));
+
+        window.ask(Class::Password, PASSWORD, |_| {});
+        let is_open = window.is_open.clone();
+        window.closes(&is_open);
+        assert!(window.types_into_text());
+    }
+
+    /// The question comes up while the user pastes into the document.
+    #[test]
+    fn a_paste_for_the_document_is_no_answer() {
+        let mut window = Window::new(USUAL);
+        window.typist.sends(b"\x1b[200~te");
+        window.ask(Class::Password, PASSWORD, |_| {});
+        assert!(window.sends("xt\x1b[201~\r").is_empty());
+        assert_eq!((window.typed(), window.answer()), (String::new(), None));
+
+        // The terminal sends this one after the question has come up.
+        let mut window = Window::new(USUAL);
+        assert!(window.types_into_text());
+        window.ask(Class::Password, PASSWORD, |_| {});
+        assert!(window.sends("\x1b[200~text\x1b[201~\r").is_empty());
+        assert!(window.status().starts_with("Not taken: pasted as"));
+        assert_eq!((window.typed(), window.answer()), (String::new(), None));
+
+        // The user ends with Enter what they pasted before that.
+        let mut window = Window::new(USUAL);
+        assert_eq!(window.sends("\x1b[200~text\x1b[201~").len(), 1);
+        window.ask(Class::Password, PASSWORD, |_| {});
+        assert!(window.sends("\r").is_empty());
+        assert_eq!(window.answer(), None);
+    }
+
+    /// The row says why the login ended, or what became of a save. That is worth more
+    /// than that a key went nowhere.
+    #[test]
+    fn what_happened_on_the_server_stays_in_the_row() {
+        const DROPPED: &str = "The question is closed; typing dropped";
+        const REASON: &str = "web1 needs you: ssh stopped. Use Reconnect.";
+        const OUTCOME: &str = "Save failed: web1 stopped answering twice.";
+        for expected in [DROPPED, REASON, OUTCOME] {
+            let mut window = Window::asked(USUAL, Class::Password, PASSWORD, |_| {});
+            window.app.message("Copied");
+            let is_open = window.is_open.clone();
+            window.closes(&is_open);
+            match expected {
+                REASON => window.app.connection_message(REASON),
+                OUTCOME => {
+                    let outcome = StatusMessage::new(Severity::Error, OUTCOME);
+                    window.app.show_outcome(outcome);
+                }
+                _ => {}
+            }
+            window.sends("word");
+            assert_eq!(window.status(), expected);
+            window.typist.pauses(PAUSE);
+            assert!(window.types_into_text());
+            assert_ne!(window.status(), expected);
+        }
     }
 
     /// Save All can end while the user types a password. The list that comes up below
@@ -1514,7 +2031,7 @@ mod tests {
     #[test]
     fn a_paste_goes_to_the_answer() {
         let mut window = Window::asked(USUAL, Class::Password, PASSWORD, |_| {});
-        assert!(window.vault().is_typing());
+        assert!(window.vault().question().is_some());
         let secret = |window: &Window, text: &str| {
             let mut secret = window.vault().secret().unwrap();
             assert!(secret.push(text));
@@ -1534,7 +2051,7 @@ mod tests {
         assert!(window.input(Input::Paste(spool.clone())).is_none());
         assert_eq!(window.typed(), "abc d");
         window.press(KeyCode::Esc);
-        assert!(!window.vault().is_typing());
+        assert!(window.vault().question().is_none());
 
         // A question without a field takes none.
         window.ask(Class::NewServer, NEW_SERVER, |_| {});

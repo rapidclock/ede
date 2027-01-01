@@ -205,6 +205,8 @@ pub(super) struct Warned {
     /// sleep.
     pub(super) bytes: Arc<TempPath>,
     pub(super) resolved: PathBuf,
+    /// A rename in the path since has left open where the file is.
+    pub(super) moved: bool,
     pub(super) version: Version,
 }
 
@@ -213,6 +215,7 @@ impl Warned {
         Self {
             bytes: Arc::new(file.file.into_temp_path()),
             resolved: file.resolved,
+            moved: false,
             version: file.version,
         }
     }
@@ -221,10 +224,20 @@ impl Warned {
 impl Mark {
     /// Follow a rename in the path of the file.
     pub(super) fn retarget(&mut self, from: &Path, to: &Path) {
-        if let Some(warned) = &mut self.warned
-            && let Some(resolved) = rebase(&warned.resolved, from, to)
-        {
+        if let Some(warned) = &mut self.warned {
+            match rebase(&warned.resolved, from, to) {
+                Some(resolved) => warned.resolved = resolved,
+                // The path goes through a link.
+                None => warned.moved = true,
+            }
+        }
+    }
+
+    /// The file is at `resolved`, whatever a rename had left open.
+    pub(super) fn locate(&mut self, resolved: PathBuf) {
+        if let Some(warned) = &mut self.warned {
             warned.resolved = resolved;
+            warned.moved = false;
         }
     }
 }
@@ -1345,7 +1358,7 @@ mod tests {
                         continue;
                     }
                     assert_eq!(report.outcome, SaveOutcome::NotCommitted);
-                    assert!(matches!(report.error, Some(Error::NotOverwritten)));
+                    assert!(matches!(report.error, Some(Error::DidNotArrive)));
                     assert!(!document.attention);
                 }
                 _ => assert_eq!(report.outcome, SaveOutcome::NotCommitted, "{at:?}"),
@@ -1369,6 +1382,124 @@ mod tests {
             assert_eq!(server.read("file"), b"third\n", "{at:?}");
             assert!(!document.attention);
         }
+    }
+
+    /// C21: the file of the warning is not at its path any more, and what is there has
+    /// the text of the overwrite. This one did not put it there.
+    #[test]
+    fn a_link_does_not_end_an_overwrite_that_was_cut_off() {
+        let Some(mut server) = Server::new() else {
+            return;
+        };
+        let (path, mut document) = warned(&server);
+        // A rename in the path does not change that.
+        document.retarget(&path, &path);
+        cut_at(&server, Step::Swap);
+        let uncertain = SaveOutcome::CommittedDurabilityUncertain;
+        assert_eq!(overwrite(&server, &mut document).outcome, uncertain);
+        fs::rename(&path, path.with_file_name("theirs")).unwrap();
+        server.remote.write("other", b"new text\n");
+        symlink("other", &path).unwrap();
+        server.remote.connect_again();
+        // As long as nobody could tell the user what is there, nothing is known.
+        for at in [Step::Arrived, Step::Look] {
+            cut_at(&server, at);
+            let report = server.save_as(&mut document, SaveTarget::Overwrite(1), true);
+            assert_eq!(report.outcome, uncertain, "{at:?}");
+            assert!(document.attention, "{at:?}");
+            server.remote.connect_again();
+        }
+        let report = server.save_as(&mut document, SaveTarget::Overwrite(1), true);
+        assert_eq!(found(report).found, Found::Elsewhere);
+        assert!(document.is_dirty() && document.is_marked());
+        assert_eq!(server.read("theirs"), b"theirs\n");
+        assert_eq!(server.read("other"), b"new text\n");
+    }
+
+    /// A folder with a file, which a link leads to, and a document with kept edits to
+    /// that file. The user was told that somebody else has changed it.
+    fn warned_in_folder(server: &Server, through: &str) -> (PathBuf, Document) {
+        fs::create_dir_all(server.remote.path("real/old")).unwrap();
+        if !server.remote.path("link").exists() {
+            symlink("real", server.remote.path("link")).unwrap();
+        }
+        let old = server.remote.path(through).join("old");
+        let path = old.join("file");
+        fs::write(&path, "text\n").unwrap();
+        touch(&path, "202501010000.00");
+        let mut document = server.open(&format!("{through}/old/file"));
+        write(&mut document, "new ");
+        let stored = Stored::of(&document, None);
+        fs::write(&path, "theirs\n").unwrap();
+        touch(&path, "202501020000.00");
+        let (mut document, _) = stored.open(server).unwrap();
+        assert!(!found(server.save(&mut document)).again);
+        (old, document)
+    }
+
+    /// C21: a folder in the path gets another name in ede before the server is asked
+    /// what became of an overwrite.
+    #[test]
+    fn an_overwrite_is_found_after_a_rename() {
+        let Some(mut server) = Server::new() else {
+            return;
+        };
+        for (through, at) in [
+            ("real", Step::Swap),
+            ("real", Step::Confirm),
+            ("link", Step::Swap),
+            ("link", Step::Confirm),
+        ] {
+            let what = format!("{through} {at:?}");
+            let (old, mut document) = warned_in_folder(&server, through);
+            cut_at(&server, at);
+            let uncertain = SaveOutcome::CommittedDurabilityUncertain;
+            assert_eq!(overwrite(&server, &mut document).outcome, uncertain);
+
+            let new = old.with_file_name("new");
+            fs::rename(&old, &new).unwrap();
+            document.retarget(&old, &new);
+            server.remote.connect_again();
+            let report = server.save_as(&mut document, SaveTarget::Overwrite(1), true);
+            let has_arrived = at == Step::Confirm;
+            if has_arrived {
+                saved(&report);
+            } else {
+                assert_eq!(report.outcome, SaveOutcome::NotCommitted, "{what}");
+                let is_known = matches!(report.error, Some(Error::DidNotArrive));
+                assert!(is_known, "{what}: {:?}", report.error);
+            }
+            assert_eq!(document.is_dirty(), !has_arrived, "{what}");
+            let text = [&b"theirs\n"[..], b"new text\n"][usize::from(has_arrived)];
+            assert_eq!(fs::read(new.join("file")).unwrap(), text, "{what}");
+            fs::remove_dir_all(new).unwrap();
+        }
+    }
+
+    /// C21: after a rename the first try of an overwrite finds out where the file is.
+    /// The next one goes by that, and not by any file with the same text.
+    #[test]
+    fn an_overwrite_goes_by_the_place_that_it_found() {
+        let Some(mut server) = Server::new() else {
+            return;
+        };
+        let (old, mut document) = warned_in_folder(&server, "link");
+        let new = old.with_file_name("new");
+        fs::rename(&old, &new).unwrap();
+        document.retarget(&old, &new);
+        cut_at(&server, Step::Swap);
+        let uncertain = SaveOutcome::CommittedDurabilityUncertain;
+        assert_eq!(overwrite(&server, &mut document).outcome, uncertain);
+
+        fs::create_dir_all(server.remote.path("other/new")).unwrap();
+        server.remote.write("other/new/file", b"new text\n");
+        fs::remove_file(server.remote.path("link")).unwrap();
+        symlink("other", server.remote.path("link")).unwrap();
+        server.remote.connect_again();
+        let report = server.save_as(&mut document, SaveTarget::Overwrite(1), true);
+        assert_eq!(found(report).found, Found::Elsewhere);
+        assert!(document.is_dirty() && document.is_marked());
+        assert_eq!(server.read("real/new/file"), b"theirs\n");
     }
 
     /// C21: an overwrite loses nothing that a save would not lose.

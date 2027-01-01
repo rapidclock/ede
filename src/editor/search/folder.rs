@@ -134,8 +134,18 @@ pub(crate) struct FileMatches {
     pub(crate) identity: Option<Identity>,
     /// Every match in the file.
     pub(crate) count: u64,
+    /// The text of every match, unless they differ in upper and lower case.
+    same: Option<Box<str>>,
     /// The first matches, within the scan's row budget.
     pub(crate) hits: Vec<Hit>,
+}
+
+impl FileMatches {
+    /// Whether it changes the file to put `replacement` in the place of every
+    /// match.
+    pub(super) fn changes(&self, replacement: &str) -> bool {
+        self.same.as_deref() != Some(replacement)
+    }
 }
 
 /// Files not searched, by reason.
@@ -440,6 +450,8 @@ pub(super) struct Search {
 /// The matches in one text.
 pub(super) struct Matches {
     pub(super) count: u64,
+    /// The text of all of them, when it is the same.
+    same: Option<Box<str>>,
     /// The first ones.
     pub(super) hits: Vec<Hit>,
 }
@@ -455,7 +467,11 @@ pub(super) fn search_text(
     let mut hits = Vec::new();
     let mut lines = Lines::default();
     let mut cancelled = false;
+    let mut first = None;
+    let mut is_same = true;
     let count = literal.find_in(text, cancel, |range| {
+        let matched = &text[range.clone()];
+        is_same = is_same && *first.get_or_insert(matched) == matched;
         if hits.len() < rows {
             match hit(text, range, &mut lines, cancel) {
                 Some(hit) => hits.push(hit),
@@ -465,7 +481,8 @@ pub(super) fn search_text(
         !cancelled
     });
     let count = count.ok().filter(|_| !cancelled)?;
-    Some(Matches { count, hits })
+    let same = first.filter(|_| is_same).map(Box::from);
+    Some(Matches { count, same, hits })
 }
 
 /// The walk of a folder of this computer. [`Scan::start`] builds it and calls
@@ -732,6 +749,7 @@ impl Matches {
             label: tree::display_name(relative.as_os_str()).into(),
             identity: Some(identity),
             count: self.count,
+            same: self.same,
             hits: self.hits,
         })
     }

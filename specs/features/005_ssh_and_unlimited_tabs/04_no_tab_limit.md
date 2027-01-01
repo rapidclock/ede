@@ -352,10 +352,28 @@ snapshot is held can not sleep (stage 03). From this stage:
   become Tabs without a count of free Tabs, all together in one change of
   the Tab list; the step `Opening N files for Replace All` is gone. A Tab
   that cannot be woken or loaded when its turn comes is skipped with the
-  reason. A resting Tab that the search had left out because its text
-  could not be read, and that has a match now, is skipped with `Skipped:
-  changed since the search`. The confirmation, the per-file outcomes and
+  reason. The confirmation, the per-file outcomes and
   the Summary are otherwise unchanged.
+- **What the search could not read stays as it is.** Nobody was told of the
+  matches in such a Tab. When its text can be read by the time of the
+  Replace All and has a match, the Tab is skipped with `Skipped: the search
+  could not read it; press Find again`, whether it rests, has to be loaded
+  for that or is awake by then. This holds for every Replace All until a
+  Find, Previous or Next has read the Tab, or the results are gone from the
+  screen because the user looks for something else, changes an option or
+  closes the pane. A Find, Previous or Next that is canceled before it comes
+  to the Tab does not end it.
+  It also holds when the count before the confirmation could not read the Tab.
+- **The user confirms a number** in a folder Session, so what was not
+  counted is not replaced. A Tab that Replace All can change and that came
+  after the count, because it was opened or was moved here from another
+  window, refuses the Replace All with `Results changed; press Replace All
+  again`. So does a Tab that could not be changed during the count and can
+  be now. A file that was counted as not open and is in a Tab by then is
+  replaced there. When that Tab cannot be changed, because its file did not
+  open or it is a followed one, the Summary says `NAME was not changed:` and
+  the reason. It says so as well of a file that another program has moved
+  over the one of that Tab: the Tab is replaced once.
 - Nothing shows that the file of a Tab at rest has changed. So Replace All
   compares. When a Find ends, the M matches that it found are kept for
   each Tab that is asleep or not loaded then and that it searched whole.
@@ -366,11 +384,15 @@ snapshot is held can not sleep (stage 03). From this stage:
   end it, and neither does a Replace All that is canceled or refused.
   The Tab is replaced like the others: unsaved, one undo step. When N
   matches were replaced and N is not M, the Summary says `NAME changed
-  since the search: replaced N of M matches`. A file that is not open
-  has this notice since `0.4.0`.
+  since the search: replaced N of M matches`. After a count that the user
+  has confirmed, this holds for the Tabs that are awake as well. A file that
+  is not open has this notice since `0.4.0`.
 - In the refusal for too many unsaved Tabs ([above](#the-limit-goes)), N
   counts only the Tabs and files that would be changed and have no unsaved
-  changes yet.
+  changes yet, also those of Tabs that came after the count. ede refuses
+  before it opens a file. When more of them have a match by then than were
+  counted, it finds that out only afterwards: then there are new Tabs, and
+  no text is changed.
 - Numbers of Tabs in buttons and messages have thousands separators.
 - Cancel stops after the Tab in progress. What was replaced stays replaced
   and is reported, as today.
@@ -524,13 +546,27 @@ searched. No other approved rule is touched.
 - **Unopened files become Tabs in one change** of the Tab list. The step
   `Opening N files for Replace All` is gone with the count of free Tabs.
 - **The refusal's N** counts only Tabs and files that have no unsaved
-  changes yet. The first text said "the Tabs it would change".
+  changes yet. The first text said "the Tabs it would change". And it counts
+  only those whose text the replacement changes: a match that has the text of
+  the replacement already stays, is counted as processed, and its Tab takes no
+  place among those with unsaved changes. In the first build such files that
+  were not open counted, and such a Tab took a place
+  ([stage 12](12_final_checks.md#from-the-review-of-the-pull-request-into-main)).
 - **Skipped Tabs.** A sleeping Tab whose text cannot be read is skipped
   with the reason. In a Replace All, a Tab that cannot be woken or loaded
-  at its turn is skipped with the reason, and a resting Tab that the
-  search had left out and that has a match now is skipped with `Skipped:
-  changed since the search`. The first text named only the unreadable
-  file of a not loaded Tab.
+  at its turn is skipped with the reason, and a Tab that the search had left
+  out and that has a match now is skipped with `Skipped: the search could not
+  read it; press Find again`. The first text named only the unreadable file
+  of a not loaded Tab. Until stage 12 only a resting Tab was skipped like
+  this, and only by the first Replace All after the Find
+  ([stage 12](12_final_checks.md#from-the-review-of-the-pull-request-into-main)).
+  The words were `changed since the search` then. Such a Tab need not have
+  changed, and the words did not say what to do.
+- **A Tab that comes after the count** was replaced without a word until stage
+  12, also when another window had moved it here. The user had confirmed a
+  number that did not hold its matches. A file that was counted and then
+  came in a Tab, and a Tab on screen whose file changed after the count, had
+  no notice of another number of matches.
 - **Changed scratches are stored at once** when a search begins to wait
   for room, once in each wait. In the build that was reviewed they were
   stored when their checkpoint was due. The review found that a Replace
@@ -705,7 +741,7 @@ is [`src/ui/tabs.rs`](../../../src/ui/tabs.rs), "shared" is
 | C10 | Pane: `the_filter_finds_names_and_groups`, `the_highlight_stays_on_a_row_that_is_shown`, `typing_in_the_list_starts_the_filter` (also empty on reopen), `keys_in_the_filter`, `the_filter_has_a_longest_text`, `escape_empties_the_filter_first`, `tabs_are_checked_with_several_filters`, `a_heading_acts_on_its_whole_section`, `no_match_has_no_actions`, `the_list_is_kept_until_something_changes`. `a_filtered_list_has_no_tabs_beside_one` (`src/app/tab_menu.rs`): a Tab's menu in a filtered list offers neither Close Tabs to the Left nor to the Right. Drawn: `the_filter_looks_as_specified` (the picture, section rows, counts, no match), `a_filter_hides_rows_and_keeps_the_size`, `the_filter_takes_the_room_beside_the_buttons`, `buttons_have_role_colors_and_a_focus_order`. |
 | C11 | `a_typed_name_finds_one_of_thousands_of_tabs` (terminal). The times are measured, above. |
 | C12 | `a_search_goes_through_thousands_of_tabs` (search): 2,000 Tabs, 12 awake, 50 asleep with unsaved edits, 30 with matches, the 17 MiB file, `.env`, `.git/config`, a file with a NUL byte and one that is not UTF-8; one working folder more, for the large file; every page of the list read; under 100 open files. `a_search_reads_tabs_that_rest_as_they_are` (search): 300 Tabs against the same 300 awake, and the working folders counted. `rows_of_a_file_that_changed_are_dropped` (search): the rows of a not loaded Tab whose file has another text go, when they are drawn from the file and when the Tab is loaded. |
-| C13 | All search. `replace_all_changes_only_tabs_with_a_match`: 30 Tabs, one undo step each, no other Tab loaded, at most 12 awake with the list open, under 100 open files. `a_canceled_replace_all_leaves_the_other_tabs` (600 Tabs). `replace_all_opens_hundreds_of_files`: 400 unopened files beside 100 Tabs. `replace_all_counts_the_tabs_that_it_changes`. `replace_all_names_the_tabs_whose_files_changed` (300 Tabs): the notice for not loaded Tabs whose files got more matches after the Find, none where the number is the same, and `Skipped: changed since the search` for a file that could not be opened at the Find. `a_changed_file_is_named_after_a_look_or_a_cancel` (300 Tabs): the notice also when the rows of the changed file were drawn before the Replace All, and after a Replace All that was canceled before or after its first changes. `replace_all_goes_through_many_scratches`: 60 sleeping scratches with a checkpoint interval of an hour, all changed, at most 16 Tabs awake. The end of `a_failing_checkpoint_lets_the_others_go_on` (`src/editor/shared/checkpoint.rs`): after a store that failed, a waiting search does not bring the next one forward. The replaced text: `a_replaced_text_is_kept_closed`, `a_replaced_text_closes_when_nobody_reads_it`, `a_replaced_text_without_names_stays_open`, `a_closed_text_that_has_moved_is_reported` (`src/document/closed.rs`). |
+| C13 | All search. `replace_all_changes_only_tabs_with_a_match`: 30 Tabs, one undo step each, no other Tab loaded, at most 12 awake with the list open, under 100 open files. `a_canceled_replace_all_leaves_the_other_tabs` (600 Tabs). `replace_all_opens_hundreds_of_files`: 400 unopened files beside 100 Tabs. `replace_all_counts_the_tabs_that_it_changes`. `replace_all_names_the_tabs_whose_files_changed` (300 Tabs): the notice for not loaded Tabs whose files got more matches after the Find, none where the number is the same, and `Skipped: the search could not read it; press Find again` for a file that could not be opened at the Find. `a_changed_file_is_named_after_a_look_or_a_cancel` (300 Tabs): the notice also when the rows of the changed file were drawn before the Replace All, and after a Replace All that was canceled before or after its first changes. `replace_all_goes_through_many_scratches`: 60 sleeping scratches with a checkpoint interval of an hour, all changed, at most 16 Tabs awake. What was not counted ([`src/editor/search/many_tests.rs`](../../../src/editor/search/many_tests.rs)): `replace_all_leaves_what_was_not_counted`, `replace_all_leaves_out_what_was_not_read_until_the_next_find` (after a Replace All with nothing to replace, without room, or canceled), `replace_all_leaves_a_tab_that_opens_after_the_search`, `replace_all_looks_at_a_tab_that_was_not_read`. What came after the count: `a_tab_that_comes_after_the_count_is_not_replaced` (opened here, and moved here by another window), `a_counted_file_that_comes_in_a_tab_is_replaced_there`, `a_counted_file_that_was_moved_over_another_is_replaced_once`, `an_open_tab_that_changed_after_the_count_is_named`. The end of `a_failing_checkpoint_lets_the_others_go_on` (`src/editor/shared/checkpoint.rs`): after a store that failed, a waiting search does not bring the next one forward. The replaced text: `a_replaced_text_is_kept_closed`, `a_replaced_text_closes_when_nobody_reads_it`, `a_replaced_text_without_names_stays_open`, `a_closed_text_that_has_moved_is_reported` (`src/document/closed.rs`). |
 | C14 | `migration_keeps_every_tab_and_missing_objects_in_the_owning_session` (`src/recovery/catalog/tests.rs`, 160 entries). |
 | C15 | The table and `changes_cost_the_same_with_many_tabs` (`src/recovery/catalog/registry/store_tests.rs`; ignored in ordinary runs, a measurement for a release build), above. The time of a switch is the benchmark's. |
 

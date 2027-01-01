@@ -697,7 +697,7 @@ fn update(latest: &Mutex<Update>, change: impl FnOnce(&mut Update)) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::document::{OpenOptions, StorageService};
+    use crate::document::{Earlier, OpenOptions, StorageService};
     use std::io::Write;
     use std::time::Instant;
 
@@ -731,15 +731,25 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let destination = directory.path().join("retained.txt");
         let cancel = Cancellation::default();
-        let report =
-            snapshot.export_retained(destination.clone(), [None, None], Ok(None), false, &cancel);
+        let report = snapshot.export_retained(
+            destination.clone(),
+            [None, None],
+            Ok(None),
+            Earlier::Nothing,
+            &cancel,
+        );
         assert_eq!(report.outcome, SaveOutcome::Saved);
         assert_eq!(
             std::fs::read(&destination).unwrap(),
             b"\xef\xbb\xbflead\r\n"
         );
-        let report =
-            snapshot.export_retained(destination.clone(), [None, None], Ok(None), false, &cancel);
+        let report = snapshot.export_retained(
+            destination.clone(),
+            [None, None],
+            Ok(None),
+            Earlier::Nothing,
+            &cancel,
+        );
         assert_eq!(report.outcome, SaveOutcome::NotCommitted);
         assert_eq!(std::fs::read(destination).unwrap(), b"\xef\xbb\xbflead\r\n");
     }

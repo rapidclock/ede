@@ -25,6 +25,7 @@ use std::{
         Arc, Mutex, MutexGuard,
         atomic::{Ordering, compiler_fence},
     },
+    time::Duration,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -37,6 +38,10 @@ const SLOTS: usize = 16;
 const REMEMBERED: usize = 12;
 /// How many typed characters can wait behind the answers.
 const KEYS: usize = BYTES / 4;
+/// How long the user has to pause after a question that closed by itself. Until then
+/// they can be typing the rest of the answer. They may look at the keyboard, and look
+/// for a key there.
+pub(crate) const PAUSE: Duration = Duration::from_secs(1);
 const AREA: NonZeroUsize = NonZeroUsize::new((SLOTS + 1) * BYTES).expect("a size");
 
 /// A target as ede knows it. An ede target and a host of the ssh config can
@@ -70,9 +75,25 @@ struct State {
     remembered: Vec<(Key, usize)>,
     /// Set when ede ends: everything was wiped, and nothing comes in any more.
     closed: bool,
-    /// How many [`Typing`] there are.
-    typing: usize,
+    /// The number of the newest [`Typing`], while there is one, and how many there
+    /// have been.
+    typing: Option<u64>,
+    count: u64,
+    /// The last question that closed while the user could be typing the answer.
+    left: Option<Left>,
+    /// The user has gone to another window, as far as the terminal tells.
+    is_away: bool,
     system: System,
+}
+
+/// A closed question, and what is left of [`PAUSE`] until something that comes from the
+/// terminal is not for it any more.
+struct Left {
+    question: u64,
+    for_keys: Duration,
+    /// The user can be fetching the answer from another window. So the time there is no
+    /// pause for a paste.
+    for_pastes: Duration,
 }
 
 /// What the vault asks of the system.
@@ -210,6 +231,16 @@ impl Drop for Area {
     }
 }
 
+impl Left {
+    fn new(question: u64) -> Self {
+        Self {
+            question,
+            for_keys: PAUSE,
+            for_pastes: PAUSE,
+        }
+    }
+}
+
 impl State {
     fn text(&mut self, slot: usize) -> &str {
         let Some(area) = &mut self.area else {
@@ -247,7 +278,10 @@ impl Vault {
             area: None,
             remembered: Vec::new(),
             closed: false,
-            typing: 0,
+            typing: None,
+            count: 0,
+            left: None,
+            is_away: false,
             system,
         })))
     }
@@ -304,28 +338,95 @@ impl Vault {
             .is_some_and(|area| area.count_free() >= 2)
     }
 
-    /// Say that the user types into a [`Secret`] now, until the result is
-    /// dropped.
+    /// Say that a question is open now, until the result is dropped or the next one
+    /// is.
     pub(crate) fn typing(&self) -> Typing {
-        self.state().typing += 1;
-        Typing(self.clone())
+        let mut state = self.state();
+        state.count += 1;
+        state.typing = Some(state.count);
+        Typing {
+            question: state.count,
+            vault: self.clone(),
+        }
     }
 
-    /// Whether what comes from the terminal is for a [`Secret`]. The reader of
-    /// the terminal then keeps a paste out of files.
-    pub(crate) fn is_typing(&self) -> bool {
-        self.state().typing > 0
+    /// The number of the question that is open.
+    pub(crate) fn open_question(&self) -> Option<u64> {
+        self.state().typing
+    }
+
+    /// The number of the question that a key is for which comes from the terminal now.
+    /// After [`Typing::leave`] that is the closed one until the user has paused, whatever
+    /// is open by then. With another question over the text nobody goes on with that, so
+    /// the time in another window is no pause then, as for a paste.
+    pub(crate) fn question(&self) -> Option<u64> {
+        self.question_while(|left, is_asked| {
+            if is_asked {
+                left.for_pastes
+            } else {
+                left.for_keys
+            }
+        })
+    }
+
+    /// The same for a paste. The reader of the terminal keeps one that is for a question
+    /// out of files.
+    pub(crate) fn question_of_paste(&self) -> Option<u64> {
+        self.question_while(|left, _| left.for_pastes)
+    }
+
+    /// `rest` says how much of the pause is left. It gets whether a question is open.
+    fn question_while(&self, rest: impl FnOnce(&Left, bool) -> Duration) -> Option<u64> {
+        let state = self.state();
+        let is_asked = state.typing.is_some();
+        let left = state.left.as_ref();
+        let left = left.filter(|left| !rest(left, is_asked).is_zero());
+        left.map(|left| left.question).or(state.typing)
+    }
+
+    /// Something has just come from the terminal for this question. The pause after it
+    /// begins again.
+    pub(crate) fn goes_on(&self, question: u64) {
+        let left = &mut self.state().left;
+        if left.as_ref().is_some_and(|left| left.question == question) {
+            *left = Some(Left::new(question));
+        }
+    }
+
+    /// Nothing has come from the terminal for this long.
+    pub(crate) fn pauses(&self, time: Duration) {
+        let mut state = self.state();
+        let is_away = state.is_away;
+        if let Some(left) = &mut state.left {
+            left.for_keys = left.for_keys.saturating_sub(time);
+            if !is_away {
+                left.for_pastes = left.for_pastes.saturating_sub(time);
+            }
+        }
+    }
+
+    /// The user has gone to another window, or is back.
+    pub(crate) fn goes_away(&self, is_away: bool) {
+        let mut state = self.state();
+        state.is_away = is_away;
+        // The pause after the return is a whole one.
+        if is_away
+            && let Some(left) = &mut state.left
+            && !left.for_pastes.is_zero()
+        {
+            left.for_pastes = PAUSE;
+        }
     }
 
     /// Hold a typed character until ede looks at it, because it can be one of a
     /// [`Secret`]: the queue of what comes from the terminal is ordinary memory.
     pub(crate) fn hold_key(&self, ch: char) -> Held {
         let mut state = self.state();
-        if state.typing == 0 || state.closed {
-            return Held::NoSecret;
+        if state.closed {
+            return Held::No;
         }
         let Some(area) = &mut state.area else {
-            return Held::NoSecret;
+            return Held::No;
         };
         let (first, waiting) = area.keys;
         if waiting == KEYS {
@@ -442,20 +543,42 @@ impl Vault {
 /// What became of a typed character (see [`Vault::hold_key`]).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Held {
+    /// It waits.
     Yes,
     /// ede has to take one first.
     Full,
-    /// Nobody types a secret.
-    NoSecret,
+    /// It can not wait here. No [`Secret`] was typed yet, or ede ends.
+    No,
 }
 
-/// Exists while the user types into a [`Secret`] (see [`Vault::typing`]).
+/// Exists while a question is open (see [`Vault::typing`]).
 #[derive(Debug)]
-pub(crate) struct Typing(Vault);
+pub(crate) struct Typing {
+    /// Tells the question from those before and after it.
+    question: u64,
+    vault: Vault,
+}
+
+impl Typing {
+    pub(crate) fn question(&self) -> u64 {
+        self.question
+    }
+
+    /// The question closes without the user, who can be typing the answer. What they
+    /// type until they have paused for [`PAUSE`] is for it all the same, and with that
+    /// for nothing else (see [`Vault::question`]).
+    pub(crate) fn leave(self) {
+        self.vault.state().left = Some(Left::new(self.question));
+    }
+}
 
 impl Drop for Typing {
     fn drop(&mut self) {
-        self.0.state().typing -= 1;
+        let mut state = self.vault.state();
+        // The next question can be open already.
+        if state.typing == Some(self.question) {
+            state.typing = None;
+        }
     }
 }
 
@@ -654,26 +777,67 @@ mod tests {
     }
 
     #[test]
-    fn the_vault_knows_when_the_user_types() {
+    fn the_vault_knows_which_question_is_open() {
         let vault = Vault::for_tests(true);
-        assert!(!vault.is_typing());
+        assert_eq!(vault.question(), None);
         let (one, other) = (vault.typing(), vault.clone().typing());
-        assert!(vault.is_typing());
+        assert_ne!(one.question(), other.question());
+        assert_eq!(vault.question(), Some(other.question()));
         drop(one);
-        assert!(vault.is_typing());
+        assert_eq!(vault.question(), Some(other.question()));
         drop(other);
-        assert!(!vault.is_typing());
+        assert_eq!(vault.question(), None);
+        // The number of a closed question does not come back.
+        assert_eq!(vault.typing().question(), 3);
     }
 
-    /// Typed characters wait in the area, in their order, and only while a
-    /// secret is typed.
+    /// After a question that closed by itself, what comes is for that one until the
+    /// user has paused.
+    #[test]
+    fn the_vault_knows_how_long_a_question_goes_on() {
+        let vault = Vault::for_tests(true);
+        let most = PAUSE - Duration::from_millis(1);
+        vault.typing().leave();
+        assert_eq!((vault.question(), vault.open_question()), (Some(1), None));
+        vault.pauses(most);
+        assert_eq!(vault.question(), Some(1));
+        vault.goes_on(1);
+        vault.pauses(most);
+        assert_eq!(vault.question(), Some(1));
+        // The pause can come in pieces.
+        vault.pauses(PAUSE - most);
+        assert_eq!(vault.question(), None);
+        // A paste that took its time ends.
+        vault.goes_on(1);
+        assert_eq!(vault.question(), Some(1));
+
+        // The next question waits for that as well.
+        let two = vault.typing();
+        assert_eq!(
+            (vault.question(), vault.open_question()),
+            (Some(1), Some(2))
+        );
+        vault.goes_on(2);
+        vault.pauses(PAUSE);
+        assert_eq!(vault.question(), Some(2));
+        vault.goes_on(2);
+        // It closes by itself as well, or the user answers it.
+        two.leave();
+        vault.pauses(most);
+        vault.goes_on(1);
+        assert_eq!(vault.question(), Some(2));
+        vault.pauses(most);
+        assert_eq!(vault.question(), None);
+        drop(vault.typing());
+        assert_eq!(vault.question(), None);
+    }
+
+    /// Typed characters wait in the area, in their order.
     #[test]
     fn typed_characters_wait_in_the_area() {
         let vault = Vault::for_tests(true);
-        assert_eq!(vault.hold_key('a'), Held::NoSecret, "no question");
+        assert_eq!(vault.hold_key('a'), Held::No, "nothing to type into");
         let secret = vault.secret().unwrap();
-        assert_eq!(vault.hold_key('a'), Held::NoSecret, "nobody types");
-        let typing = vault.typing();
         assert_eq!(vault.take_key(), None);
         for round in 0..3 {
             let text: Vec<_> = ('ä'..).take(KEYS - round).collect();
@@ -687,18 +851,11 @@ mod tests {
             assert_eq!(taken, text, "{round}");
             assert!(vault.is_wiped(), "{round}");
         }
-        // What was typed before the question closed is not lost.
-        vault.hold_key('x');
-        drop(typing);
-        assert_eq!(vault.hold_key('y'), Held::NoSecret);
-        assert_eq!(vault.take_key(), Some('x'));
-
-        let _typing = vault.typing();
         vault.hold_key('z');
         vault.close();
         assert!(vault.is_wiped());
         assert_eq!(vault.take_key(), None);
-        assert_eq!(vault.hold_key('z'), Held::NoSecret);
+        assert_eq!(vault.hold_key('z'), Held::No);
         drop(secret);
     }
 
