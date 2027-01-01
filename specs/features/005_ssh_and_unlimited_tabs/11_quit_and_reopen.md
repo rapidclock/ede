@@ -657,9 +657,10 @@ A second look at these fixes found more:
 - **An Overwrite that was cut off at the swap** was taken for done when the path led to
   another file with the same text by then. Now it has to lead to the file of the warning.
   After a rename in the path in ede, that is the place where the Overwrite had found it.
-- **A warning follows a rename** in its path in ede also when the path goes through a
-  link. Before, the Overwrite after such a rename took the file for another one, and the
-  user was asked again.
+- **Overwrite follows a rename** in its path in ede also when the path goes through a
+  link. Before, it took the file for another one, and the user was asked again. A Save
+  between the rename and the Overwrite still says that the link leads elsewhere (see
+  "After a rename in ede" above).
 
 ## Validation record
 

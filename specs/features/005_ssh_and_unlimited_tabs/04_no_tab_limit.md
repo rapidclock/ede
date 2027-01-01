@@ -358,16 +358,19 @@ snapshot is held can not sleep (stage 03). From this stage:
   matches in such a Tab. When its text can be read by the time of the
   Replace All and has a match, the Tab is skipped with `Skipped: the search
   could not read it; press Find again`, whether it rests, has to be loaded
-  for that or is awake by then. This holds for every Replace All until the
-  next Find, and also when the count before the confirmation could not read
-  the Tab.
+  for that or is awake by then. This holds for every Replace All until a
+  Find, Previous or Next has read the Tab, or a search for something else
+  begins. One that is canceled before it comes to the Tab does not end it.
+  It also holds when the count before the confirmation could not read the Tab.
 - **The user confirms a number** in a folder Session, so what was not
   counted is not replaced. A Tab that Replace All can change and that came
   after the count, because it was opened or was moved here from another
   window, refuses the Replace All with `Results changed; press Replace All
   again`. So does a Tab that could not be changed during the count and can
   be now. A file that was counted as not open and is in a Tab by then is
-  replaced there.
+  replaced there. When that Tab cannot be changed, because its file did not
+  open or it is a followed one, the Summary says `NAME was not changed:` and
+  the reason.
 - Nothing shows that the file of a Tab at rest has changed. So Replace All
   compares. When a Find ends, the M matches that it found are kept for
   each Tab that is asleep or not loaded then and that it searched whole.
@@ -383,7 +386,10 @@ snapshot is held can not sleep (stage 03). From this stage:
   is not open has this notice since `0.4.0`.
 - In the refusal for too many unsaved Tabs ([above](#the-limit-goes)), N
   counts only the Tabs and files that would be changed and have no unsaved
-  changes yet.
+  changes yet, also those of Tabs that came after the count. ede refuses
+  before it opens a file. When more of them have a match by then than were
+  counted, it finds that out only afterwards: then there are new Tabs, and
+  no text is changed.
 - Numbers of Tabs in buttons and messages have thousands separators.
 - Cancel stops after the Tab in progress. What was replaced stays replaced
   and is reported, as today.

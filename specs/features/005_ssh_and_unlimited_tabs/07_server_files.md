@@ -576,7 +576,8 @@ The check runs before every save over an existing file.
     Tab that may not. A group with an HTTP(S) Tab can move.
 - **HTTP(S) Tabs in a server's Session** are fetched from this computer,
   never through the server: `http://localhost` there means this computer.
-- **Export Retained Copy** in a server's Session writes to this computer.
+- **Export Retained Copy** in a server's Session writes to this computer, and
+  to the server since [stage 10](10_server_search_and_follow.md).
 - **Follow File** means this computer in every Session. In a server's
   Session its dialog has the first line `On this computer. The file is
   followed in a new local Session.` The follower opens in a new local
@@ -971,7 +972,8 @@ Known, and left:
   local Session, with its first line. The first text left this to stage
   10. Why here: a followed file of this computer in a server's Session
   would break the rule that a Session has the files of one computer.
-  **Export Retained Copy** writes to this computer.
+  **Export Retained Copy** writes to this computer, and to the server since
+  stage 10.
 
 ### Connections
 
@@ -1033,6 +1035,12 @@ Known, and left:
     still has its turn.
   - An export to the server (**Export Retained Copy**, the Save As of an HTTP(S) Tab)
     has the same end.
+- **An export whose end nobody knows is not done.** The user can give it up with Escape,
+  or by closing the Tab, while the server is away after a cut at the swap or does not
+  answer to the last step. The HTTP(S) Tab then became the Tab of a file that was perhaps
+  not there, and the text of the page was gone. Now it stays the Tab of the page, and the
+  status row says `It is not known whether NAME is on SERVER:` and the reason. It is the
+  same when the new file is another one by the time ede looks.
 - **A server whose commands see other folders than its file transfer,** as some
   storage devices have it. Every save over a file was refused there.
 - **File flags of a Mac server** were lost without a word.
@@ -1053,7 +1061,9 @@ Known, and left:
   to another file with the same text meanwhile. The save was then taken for done, though
   the file that it was for had the old text. Now the path has to lead to the same file.
   After a rename in the path in ede nobody knows the new place at first. The save notes
-  where it has found the file, and the look goes by that.
+  where it has found the file, and the look goes by that. Only when the rename comes
+  after the cut, and somebody sets the link to another file with the same text besides,
+  ede takes the save for done.
 - **Save As checks its place once more** just before the new file gets its name, and
   after that. Its folder can be a link that somebody changes while the text is on its
   way. Then the save is a conflict, and the Tab keeps its unsaved changes.
@@ -1101,8 +1111,8 @@ none. The server of a test is this computer.
 | C2 | editor: `a_file_of_a_server_opens_and_is_saved_there` (a new Session, then a Tab in it, and the open file gets the focus, also by a link to it), `a_file_that_does_not_open_leaves_no_session`, `a_login_that_fails_leaves_no_session`, `closing_a_tab_that_loads_cancels_it`, `a_file_on_another_server_opens_in_a_session_of_its_own` (a new Session each time, one login for the other server), `a_local_file_opens_in_a_new_local_session` (also Follow File, and a file that can not be followed leaves no Session). dialogs: `a_login_for_the_dialog` (a login that is given up, also by another choice), `an_address_whose_file_is_looked_for` (the dialog stays, and the login ends with it), `open_in_a_session_on_a_server`. editor: `a_file_here_with_the_same_path_is_another_one` (a rename and a delete on this computer). An HTTP(S) address in a server's Session: `a_launch_with_the_files_of_a_server` at launch, `a_page_in_a_session_on_a_server` typed in the dialog. |
 | C3 | address: `an_address_is_taken_as_it_is_typed`, `what_is_wrong_with_an_address_is_said`. dialogs: `open_remote_takes_an_address`, `open_remote_with_http_turned_off`. connect: `the_user_and_the_port_are_arguments_only_when_typed` (`-l` and `-p`). connections: `what_was_typed_tells_servers_apart` logs in with and without them. |
 | C4 | `startup_takes_the_files_of_one_server` ([`src/lib.rs`](../../../src/lib.rs): the three refused mixes, a bad address, an address without a path, `--follow`). dialogs: `a_launch_with_the_files_of_a_server` (two files and an HTTP address, one login). terminal: `ssh_addresses_open_at_launch`. No `ssh` without an address: editor: `a_session_that_comes_back_waits_for_the_user`; dialogs: `a_tab_that_is_not_connected`. editor: `files_that_come_late_do_not_disturb`, `a_file_of_a_launch_stays_without_a_connection`. **Without a test:** piped input together with an address. |
-| C5 | document: `a_file_that_changed_is_a_conflict` (seven changes, among them the same size at the same time), `a_change_that_leaves_no_sign_is_a_conflict` (the same during the save), `a_change_shows_in_the_time_after_some_seconds` and `a_long_text_is_not_compared_for_ever` (when the text is compared once more and when not), `the_last_look_tells_what_is_there` (step 9). editor: `a_file_that_changed_on_the_server_is_a_conflict` (the choices). |
-| C6 | document: `a_save_can_be_cut_at_every_step`, `a_file_is_never_missing_during_a_save`, `a_swap_without_an_answer_is_uncertain`, `a_save_that_fails_leaves_nothing`, `an_open_can_be_cut_at_every_step`, `a_save_ends_with_the_service`, `a_fetched_file_that_nobody_wants_goes`. `a_save_that_is_given_up_ends_in_the_swap`, `a_link_that_moved_does_not_end_a_save_that_was_cut_off`, `a_save_that_was_cut_off_is_found_after_a_rename`, `a_link_that_moved_after_a_rename_does_not_end_a_save`, `an_export_is_not_tried_for_ever`, `the_last_steps_of_a_save_have_an_end`. editor: `a_save_that_did_not_arrive_is_not_tried_for_ever`, `a_save_without_an_answer_to_its_last_step_has_an_end`, `a_tab_is_as_it_was_after_a_save_that_is_given_up`, `a_save_behind_a_save_as_that_is_given_up_ends_with_it`, `a_save_as_behind_one_that_is_given_up_has_its_turn`. files: `an_unfinished_file_is_removed_at_the_next_login` (without a Tab), `a_login_leaves_a_file_alone_that_is_being_written`, `an_unfinished_file_is_closed_before_it_is_removed`, `stopping_and_ending_leave_nobody_waiting`. |
+| C5 | document: `a_file_that_changed_is_a_conflict` (seven changes, among them the same size at the same time), `a_change_that_leaves_no_sign_is_a_conflict` (the same during the save), `a_change_in_the_same_second_refuses_the_save` (also while the server is asked about other names, and in a part that was compared already), `a_change_shows_in_the_time_after_some_seconds` and `a_long_text_is_not_compared_for_ever` (when the text is compared once more and when not), `the_last_look_tells_what_is_there` (step 9). editor: `a_file_that_changed_on_the_server_is_a_conflict` (the choices). |
+| C6 | document: `a_save_can_be_cut_at_every_step`, `a_file_is_never_missing_during_a_save`, `a_swap_without_an_answer_is_uncertain`, `a_save_that_fails_leaves_nothing`, `an_open_can_be_cut_at_every_step`, `a_save_ends_with_the_service`, `a_fetched_file_that_nobody_wants_goes`. `a_save_that_is_given_up_ends_in_the_swap`, `a_link_that_moved_does_not_end_a_save_that_was_cut_off`, `a_save_that_was_cut_off_is_found_after_a_rename`, `a_link_that_moved_after_a_rename_does_not_end_a_save`, `an_export_is_not_tried_for_ever`, `the_last_steps_of_a_save_have_an_end`, `an_export_that_is_given_up_can_be_there`, `the_next_try_of_a_save_as_ends_its_note`, `a_save_does_not_bring_an_older_name_back`. editor: `a_save_that_did_not_arrive_is_not_tried_for_ever`, `a_save_without_an_answer_to_its_last_step_has_an_end`, `a_tab_is_as_it_was_after_a_save_that_is_given_up`, `a_save_behind_a_save_as_that_is_given_up_ends_with_it`, `a_save_as_behind_one_that_is_given_up_has_its_turn`. exports ([`exports.rs`](../../../src/editor/servers/tests/exports.rs) beside it): `a_page_stays_when_nobody_knows_whether_it_is_saved`, `a_close_during_the_save_of_a_page_does_not_end_it`. files: `an_unfinished_file_is_removed_at_the_next_login` (without a Tab), `a_login_leaves_a_file_alone_that_is_being_written`, `an_unfinished_file_is_closed_before_it_is_removed`, `stopping_and_ending_leave_nobody_waiting`. |
 | C7 | document: `a_file_that_would_lose_something_is_not_replaced` (a second hard link, the set-user-ID bit, the set-group-ID bit and both together, with and without commands; an ACL on Linux), `no_clear_answer_about_a_file_refuses_the_save`, `an_extended_attribute_is_not_looked_at` (Linux), `a_new_file_takes_no_access_list_from_its_folder` (Linux), `a_private_text_stays_private`, `a_file_keeps_its_owner_and_group` (as root). During the save: `another_name_that_is_made_during_the_save_refuses_it`, `a_name_that_is_made_while_the_text_is_compared_refuses_the_save`, `a_change_is_said_before_a_loss`, `a_save_waits_for_a_server_that_got_slow`. loss: `the_start_of_a_line_is_read` (lines of GNU, BusyBox, macOS and FreeBSD, and of OpenSSH's listing), `an_access_list_is_seen`, `a_second_name_is_seen_with_and_without_commands`, `an_access_list_of_a_real_file_is_seen_by_commands_only` (on macOS with two extended attributes), `an_answer_of_another_form_is_no_answer`, `a_path_is_only_a_path`. command: `a_word_is_quoted_for_the_shell`. **Without a test:** a folder of 50,001 entries on a file-transfer-only login; a server whose listing lines have another form (only the parser sees such lines); the sticky bit; a real BusyBox. The macOS cases run only on a Mac (GitHub's). |
 | C8 | document: `a_link_stays_and_a_link_that_moved_is_a_conflict`. |
 | C9 | document: `a_file_keeps_its_name` (a leading `-`, blanks, a quote, a line break, `%20?#`, and on Linux bytes that are not UTF-8), `a_save_to_a_new_name_takes_no_other_file` (capital letters, or skipped). files: `a_folder_lists_its_names_and_nothing_else`. dialogs: `a_folder_of_a_server_in_pages` (a name that is no text, from the list). **Without a test on Linux:** the case of capital letters. |

@@ -417,8 +417,10 @@ way when it arrives, before it is broken into lines.
   question waits in the locked memory area on its way to the field. ede's
   queue of input events says only that there is one.
 - **Paste.** Every other paste is written to a working file by the input
-  thread before anything else sees it. While a dialog of `ssh` is open,
-  the input thread keeps a paste in memory instead: in one buffer of
+  thread before anything else sees it. While a dialog of `ssh` is open, and
+  as long as a paste can be for one that has closed by itself
+  ([From the final checks](#from-the-final-checks)), the input thread keeps
+  a paste in memory instead: in one buffer of
   1,026 bytes that never grows and is overwritten with zeros afterwards.
   The paste then goes to the dialog as text in the locked memory area,
   and is added at the end of the field.
@@ -428,8 +430,8 @@ way when it arrives, before it is broken into lines.
     message line says `Paste rejected: ` and the reason. The message
     holds no part of the paste.
   - When the dialog has closed in the meantime, the message is `The
-    question is closed; paste dropped`. In a dialog without a field a
-    paste does nothing.
+    question is closed; paste dropped`, or another one while the next
+    question is open. In a dialog without a field a paste does nothing.
   - A paste that was on its way to a file when the dialog opened is
     dropped.
 
@@ -1503,19 +1505,34 @@ last fixes at `c559fb5`.
   typing or pasting for it then reached the text or the next question, and with it a part
   of a password. Now the thread that reads the terminal decides as it reads: each key and
   each paste names the question that it is for. When that has closed, it is dropped, and
-  the status row says `The question is closed; typing dropped` or `The question is
-  closed; paste dropped`, unless it has to say why the login ended.
+  the status row says so.
+  - With no question open it says `The question is closed; typing dropped` or `The
+    question is closed; paste dropped`, unless it tells what happened on a server, such
+    as why the login ended or what became of a save. That says more.
+  - With the next question open it says `Not taken: it was for the question before this
+    one. Read this one first.` The next one can be of another server, and looks the same
+    but for the name. So the user is not told to send a password again. At first the row
+    did that, and who followed it gave the password to the wrong server.
   - **What follows is for the closed question too, until the user has paused for one
     second.** Nobody stops in the middle of a word because a dialog went away. The
     thread measures the pause as the time in which it waited and nothing came, so that
     an ede that was busy or stopped for a while does not take that for a pause. Moving
-    the mouse does not make it longer.
+    the mouse does not make it longer. ede cannot tell who was typing an answer from who
+    was writing in the text or pressed a shortcut. So until the pause all letters are
+    dropped, and Ctrl+S, Ctrl+Q, Ctrl+F and F10 as well.
+  - **For a paste, the time in another window is no pause.** That is where a password is
+    fetched, and the question can close meanwhile. So a paste within one second after
+    the return is for the closed question, however long the user was away. The terminal
+    reports that it has lost the focus and has it again; without these reports the second
+    runs on. It always does for what is typed: who comes back can write at once.
   - Only a question with a field leaves something like this behind, and only one that
     was on screen for 0.3 seconds: nobody types an answer to a question that they have
     not seen, or to one with buttons only. When the user answers or cancels the
-    question, what comes next is for what is there then.
+    question, what comes next is for what is there then, unless the second of an earlier
+    question has not ended.
   - Escape is for what is open at that moment. A question that comes up during that
-    second asks for a pause as any other.
+    second takes keys and pastes when the second is over. Any other waits for a pause of
+    half a second.
 - **A later command of a Connection has 30 seconds to begin.** The first one has 10. A
   server that got slow during a save had to answer within 10 seconds, and the save failed.
 
@@ -1563,7 +1580,7 @@ ports.
 | C12 | terminal: `ssh_leaves_nothing_behind` (a quit, and `kill -9`), `ssh_ends_with_an_ede_that_is_killed_during_a_login` (Linux). **Without a test:** macOS, where such an `ssh` stays. command: `the_end_of_the_connection_ends_its_commands`. |
 | C13 | terminal: `ssh_has_no_terminal`, with the control. |
 | C14 | terminal: the syntax helper at the end of `ssh_password_is_in_memory_only`. `the_clipboard_is_found_from_a_protected_ede` (`src/clipboard/linux.rs`). **Not run:** the X11 clipboard of the whole program (below). |
-| C15 | dialogs: `a_password_is_asked_for`, `lines_before_a_question_are_above_it`, `the_keys_of_a_password_dialog`, `an_answer_has_a_limit`, `a_password_that_can_not_be_remembered_says_why`, `a_passphrase_is_never_remembered`, `a_code_can_be_shown_while_it_is_typed`, `a_new_server_is_shown_with_its_fingerprint`, `a_question_with_two_answers_and_a_notice`, `a_small_window_scrolls_the_text`, `a_window_that_is_too_small_only_cancels`, `a_key_that_is_held_answers_nothing`, `control_characters_do_nothing`, `what_is_below_a_question_takes_no_input`, `questions_wait_for_each_other`, `the_mouse_answers`, `a_paste_goes_to_the_answer`, `the_document_stays_where_it_is`. connect: `yes_and_no_are_answers_and_a_notice_goes_away`. Typed as a question comes up: dialogs: `a_question_takes_keys_after_a_pause`, `a_paste_for_the_document_is_no_answer`, `a_password_goes_on_over_the_list_of_save_all`. Typed as it closes: dialogs: `what_is_typed_for_a_question_is_for_nothing_else` (what closes it, what comes next, and what is typed or pasted, in 90 combinations), `two_questions_close_while_the_first_is_answered`, `the_user_goes_on_after_an_answer`, `a_question_without_a_field_takes_nothing_with_it`, `nobody_answers_what_they_have_not_seen`, `the_end_of_a_login_stays_in_the_row`. secret: `the_vault_knows_which_question_is_open`, `the_vault_knows_how_long_a_question_goes_on`. `the_reader_knows_when_the_user_pauses` (`src/ingress.rs`, with a real terminal). terminal: `ssh_rest_of_a_password_goes_nowhere`, `ssh_password_for_a_server_is_not_for_the_next`. |
+| C15 | dialogs: `a_password_is_asked_for`, `lines_before_a_question_are_above_it`, `the_keys_of_a_password_dialog`, `an_answer_has_a_limit`, `a_password_that_can_not_be_remembered_says_why`, `a_passphrase_is_never_remembered`, `a_code_can_be_shown_while_it_is_typed`, `a_new_server_is_shown_with_its_fingerprint`, `a_question_with_two_answers_and_a_notice`, `a_small_window_scrolls_the_text`, `a_window_that_is_too_small_only_cancels`, `a_key_that_is_held_answers_nothing`, `control_characters_do_nothing`, `what_is_below_a_question_takes_no_input`, `questions_wait_for_each_other`, `the_mouse_answers`, `a_paste_goes_to_the_answer`, `the_document_stays_where_it_is`. connect: `yes_and_no_are_answers_and_a_notice_goes_away`. Typed as a question comes up: dialogs: `a_question_takes_keys_after_a_pause`, `a_paste_for_the_document_is_no_answer`, `a_password_goes_on_over_the_list_of_save_all`. Typed as it closes: dialogs: `what_is_typed_for_a_question_is_for_nothing_else` (what closes it, what comes next, and what is typed or pasted, in 90 combinations), `two_questions_close_while_the_first_is_answered`, `the_user_goes_on_after_an_answer`, `a_question_without_a_field_takes_nothing_with_it`, `nobody_answers_what_they_have_not_seen`, `what_happened_on_the_server_stays_in_the_row`, `a_password_from_another_window_is_for_its_question`, `escape_is_for_the_question_that_was_open`. secret: `the_vault_knows_which_question_is_open`, `the_vault_knows_how_long_a_question_goes_on`. `the_reader_knows_when_the_user_pauses` (`src/ingress.rs`, with a real terminal). terminal: `ssh_rest_of_a_password_goes_nowhere`, `ssh_password_for_a_server_is_not_for_the_next`. |
 | C16 | terminal: `ssh_test_logs_in`. |
 | C17 | command: `a_command_gives_its_output_and_status` (with `dash` and `bash`, the cancels, also of `cat /dev/zero`, the stand-in `ps`), `a_script_in_two_pieces_runs_once_and_whole`, `four_commands_run_at_a_time`, `a_command_never_logs_in_by_itself`, `a_killed_connection_logs_in_no_more`, `one_channel_is_for_file_transfer`, `a_command_that_is_ended_on_the_server_ends_nothing_else`, `a_cancelled_command_starts_nothing_more`, `a_missing_socket_ends_the_connection`, `output_starts_after_the_line_with_the_mark`, `a_server_that_answers_no_command`, `a_shell_that_fails_is_of_no_use`, `a_word_is_quoted_for_the_shell`. **Without a test:** a first command that gives no mark in 10 seconds or can not be started, and the line `NAME: commands give no usable answer`. |
 | Test | Beside the checks: `a_test_ends_with_what_it_is_about` (Stop, leaving the page, a change of the settings, the double click, a key that is held, the line `Testing NAME…`), `a_result_survives_a_save`. |

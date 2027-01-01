@@ -1488,7 +1488,9 @@ paused for half a second, so that what you were writing answers nothing, and the
 row says when something was not taken. The mouse and Escape work at once. A question can
 also close by itself while you type or paste the answer. The rest of it then goes
 nowhere, not into your text and not into the next question, until you have paused for a
-second.
+second. If you were in another window to copy the answer, a paste within a second after
+you are back goes nowhere either. For this your terminal has to tell ede that you were
+away.
 
 **Cancel** and Escape end the login. Only where the question is one of yes or no,
 Escape stands for **No**, and `ssh` goes on. An answer has at most 1,024 bytes. A
@@ -1611,7 +1613,10 @@ new tab that has no file yet keeps its text anyway.
 When a save was cut off in its last step, nobody knows at first whether the server
 has done it (`Save of notes.txt was cut off. ede checks it when web1 is back.`).
 After the reconnect ede looks at the file. It is saved, or ede saves it now, or
-somebody else has changed it, which is a `Save conflict`.
+somebody else has changed it, which is a `Save conflict`. Escape ends the **Save As** of a
+tab from the web, or an export, while it waits. When nobody knows by then what the server
+has done, ede says `It is not known whether copy.txt is on web1`, and the tab stays what it
+is.
 
 **When ede tries.** ede waits 1, 2, 4, 8 and 16 seconds before the first five
 tries, and 30 seconds before each later one. When ten minutes have passed since the

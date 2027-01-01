@@ -366,6 +366,26 @@ table. The ones of weight:
 - **A second name that the old file gets** while its text is compared was not seen, and a
   save that waited for a search held up the last steps of all others.
 
+The same two looked at these corrections as well. What they had found before was gone. Two
+more faults had weight:
+
+- **A web page that was saved to a server** counted as saved when the user gave the save up
+  after a cut in its last step. Its Tab became that of a file that was perhaps not there,
+  and the text of the page was gone. One of the corrections had brought this in
+  ([07](07_server_files.md#from-the-final-checks)).
+- **The status row told the user to paste a password again** when its question had closed
+  and the question of another server was open by then
+  ([06](06_logging_in.md#from-the-final-checks)).
+
+The small ones are corrected too, each with a test: a password that is fetched from another
+window while its question closes ([06](06_logging_in.md#from-the-final-checks)), a canceled
+Next that ended what the search had left out, a Replace All that opened files before it was
+refused, one that left a counted file without a word, and one that was given up before it
+began and named its files later ([04](04_no_tab_limit.md#find-and-replace-across-a-session)).
+Four sentences in these files said more than was so, and some rules had no test. They have
+one now, but for one: a save that cannot even begin leaves the Tab of a server's file as it
+is. For that the storage thread would have to refuse a save while everything else works.
+
 ### Known and left
 
 None of these loses text:
@@ -379,6 +399,10 @@ None of these loses text:
 - Two spellings of one file on a Mac are two Tabs when neither is renamed. The second save
   is a conflict.
 - A local file that can only be appended to is refused with the system's words.
+- On a server that allows one command at a time beside the file transfer, a save can be
+  refused when a search there was given up and its programs take more than two seconds to
+  end: `unable to check hard links and ACLs on web1`. The file and the text stay as they
+  are, and the next Save works.
 - `Straße` can not be renamed to `STRASSE` on a Mac server: `already exists`.
 
 ## Validation record
