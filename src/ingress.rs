@@ -164,6 +164,14 @@ fn send_input(
     vault: &Vault,
     stop: &AtomicBool,
 ) -> bool {
+    match &input {
+        Input::FocusLost => vault.goes_away(true),
+        // Not every terminal says that it has the focus again.
+        Input::FocusGained | Input::Key(_) | Input::PasteStarted(_) | Input::ForQuestion(..) => {
+            vault.goes_away(false);
+        }
+        _ => {}
+    }
     let question = match &input {
         // Escape is no part of an answer. It ends what is open.
         Input::Key(key) if key.code == KeyCode::Esc => vault.open_question(),
@@ -692,7 +700,7 @@ impl Parser {
         if self.pending == b"\x1b[200~" {
             self.pending.clear();
             self.reclaim();
-            if let Some(question) = self.vault.question() {
+            if let Some(question) = self.vault.question_of_paste() {
                 self.secret = Some(SecretPaste::new(question));
                 return vec![];
             }

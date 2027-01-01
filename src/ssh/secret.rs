@@ -79,10 +79,21 @@ struct State {
     /// have been.
     typing: Option<u64>,
     count: u64,
-    /// The last question that closed while the user could be typing the answer, and
-    /// what is left of [`PAUSE`].
-    left: Option<(u64, Duration)>,
+    /// The last question that closed while the user could be typing the answer.
+    left: Option<Left>,
+    /// The user has gone to another window, as far as the terminal tells.
+    is_away: bool,
     system: System,
+}
+
+/// A closed question, and what is left of [`PAUSE`] until something that comes from the
+/// terminal is not for it any more.
+struct Left {
+    question: u64,
+    for_keys: Duration,
+    /// The user can be fetching the answer from another window. So the time there is no
+    /// pause for a paste.
+    for_pastes: Duration,
 }
 
 /// What the vault asks of the system.
@@ -220,6 +231,16 @@ impl Drop for Area {
     }
 }
 
+impl Left {
+    fn new(question: u64) -> Self {
+        Self {
+            question,
+            for_keys: PAUSE,
+            for_pastes: PAUSE,
+        }
+    }
+}
+
 impl State {
     fn text(&mut self, slot: usize) -> &str {
         let Some(area) = &mut self.area else {
@@ -260,6 +281,7 @@ impl Vault {
             typing: None,
             count: 0,
             left: None,
+            is_away: false,
             system,
         })))
     }
@@ -333,31 +355,49 @@ impl Vault {
         self.state().typing
     }
 
-    /// The number of the question that a key or a paste is for which comes from the
-    /// terminal now. After [`Typing::leave`] that is the closed one until the user has
-    /// paused, whatever is open by then. The reader of the terminal keeps what is for a
-    /// question out of files.
+    /// The number of the question that a key is for which comes from the terminal now.
+    /// After [`Typing::leave`] that is the closed one until the user has paused, whatever
+    /// is open by then.
     pub(crate) fn question(&self) -> Option<u64> {
+        self.question_while(|left| !left.for_keys.is_zero())
+    }
+
+    /// The same for a paste. The reader of the terminal keeps one that is for a question
+    /// out of files.
+    pub(crate) fn question_of_paste(&self) -> Option<u64> {
+        self.question_while(|left| !left.for_pastes.is_zero())
+    }
+
+    fn question_while(&self, goes_on: impl FnOnce(&&Left) -> bool) -> Option<u64> {
         let state = self.state();
-        let left = state.left.filter(|(_, rest)| !rest.is_zero());
-        left.map(|(question, _)| question).or(state.typing)
+        let left = state.left.as_ref().filter(goes_on);
+        left.map(|left| left.question).or(state.typing)
     }
 
     /// Something has just come from the terminal for this question. The pause after it
     /// begins again.
     pub(crate) fn goes_on(&self, question: u64) {
-        if let Some((left, rest)) = &mut self.state().left
-            && *left == question
-        {
-            *rest = PAUSE;
+        let left = &mut self.state().left;
+        if left.as_ref().is_some_and(|left| left.question == question) {
+            *left = Some(Left::new(question));
         }
     }
 
     /// Nothing has come from the terminal for this long.
     pub(crate) fn pauses(&self, time: Duration) {
-        if let Some((_, rest)) = &mut self.state().left {
-            *rest = rest.saturating_sub(time);
+        let mut state = self.state();
+        let is_away = state.is_away;
+        if let Some(left) = &mut state.left {
+            left.for_keys = left.for_keys.saturating_sub(time);
+            if !is_away {
+                left.for_pastes = left.for_pastes.saturating_sub(time);
+            }
         }
+    }
+
+    /// The user has gone to another window, or is back.
+    pub(crate) fn goes_away(&self, is_away: bool) {
+        self.state().is_away = is_away;
     }
 
     /// Hold a typed character until ede looks at it, because it can be one of a
@@ -510,7 +550,7 @@ impl Typing {
     /// type until they have paused for [`PAUSE`] is for it all the same, and with that
     /// for nothing else (see [`Vault::question`]).
     pub(crate) fn leave(self) {
-        self.vault.state().left = Some((self.question, PAUSE));
+        self.vault.state().left = Some(Left::new(self.question));
     }
 }
 

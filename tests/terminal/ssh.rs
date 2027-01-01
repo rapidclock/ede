@@ -1224,7 +1224,7 @@ fn ssh_password_for_a_server_is_not_for_the_next() {
     process.expect(&format!("SSH: {second} · Password"));
     process.send(rest.as_bytes());
     process.send(format!("\x1b[200~{PASTED}\x1b[201~\r").as_bytes());
-    process.expect("Not taken: ");
+    process.expect("Not taken: it was for the question before this one.");
     process.expect(&format!("SSH: {second} · Password"));
     desk.end_login(second);
     process.expect_absent("· Password");

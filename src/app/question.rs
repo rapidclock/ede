@@ -232,6 +232,12 @@ pub(crate) struct Questions {
 /// by then, so what comes is meant for what was there before.
 const UNSEEN: Duration = Duration::from_millis(300);
 
+/// What the row says about a key or a paste for a question that has closed, while the
+/// next one is open. That can be of another server and looks much the same. So nobody is
+/// told to send a password again.
+const FOR_AN_EARLIER_ONE: &str =
+    "Not taken: it was for the question before this one. Read this one first.";
+
 impl Questions {
     pub(super) fn new() -> Self {
         Self {
@@ -331,27 +337,29 @@ impl AppState {
         }
         let is_paste = matches!(input, Input::Secret(_) | Input::PasteRejected(_));
         if is_paste || can_be_typed(&input) {
-            self.not_taken(is_paste);
+            if self.question().is_some() {
+                self.message(FOR_AN_EARLIER_ONE);
+            } else {
+                self.minor_message(if is_paste {
+                    "The question is closed; paste dropped"
+                } else {
+                    "The question is closed; typing dropped"
+                });
+            }
+            self.dirty = true;
         }
         None
     }
 
-    /// Say that a key or a paste went nowhere. It was meant for something else than what
-    /// is there now.
+    /// Say that the dialog on the screen did not take a key or a paste, which was meant
+    /// for what is under it.
     fn not_taken(&mut self, is_paste: bool) {
-        if let Some(dialog) = &mut self.questions.open {
-            if !std::mem::replace(&mut dialog.has_ignored, true) {
-                self.message(if is_paste {
-                    "Not taken: pasted as the question came up. Paste it again."
-                } else {
-                    "Not taken: typed as the question came up. Type it again."
-                });
-            }
-        } else {
-            self.minor_message(if is_paste {
-                "The question is closed; paste dropped"
+        let dialog = self.questions.open.as_mut();
+        if dialog.is_some_and(|dialog| !std::mem::replace(&mut dialog.has_ignored, true)) {
+            self.message(if is_paste {
+                "Not taken: pasted as the question came up. Paste it again."
             } else {
-                "The question is closed; typing dropped"
+                "Not taken: typed as the question came up. Type it again."
             });
         }
         self.dirty = true;
@@ -625,6 +633,7 @@ mod tests {
             secret::{PAUSE, Vault},
             tests::Fixture,
         },
+        status::{Severity, StatusMessage},
     };
     use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, layout::Rect};
     use std::sync::{
@@ -972,8 +981,8 @@ mod tests {
             let expected = match (has_next, how) {
                 (false, "pasted") => "The question is closed; paste dropped",
                 (false, _) => "The question is closed; typing dropped",
-                (true, "pasted") => "Not taken: pasted as the question came up. Paste it again.",
-                (true, _) => "Not taken: typed as the question came up. Type it again.",
+                // Nobody is asked to send it again: this one can be of another server.
+                (true, _) => FOR_AN_EARLIER_ONE,
             };
             assert_eq!(window.status(), expected, "{case}, {round}");
             // The user looks for the next key.
@@ -991,6 +1000,63 @@ mod tests {
         if has_next {
             assert_eq!(window.typed(), "z", "{case}");
         }
+    }
+
+    /// The user looks for the password in another window, and the question closes
+    /// meanwhile. What they paste as they are back is for it, however long they were away.
+    /// Nobody fetches what they type from there, so that is for what is open.
+    #[test]
+    fn a_password_from_another_window_is_for_its_question() {
+        const PASTE: &str = "\x1b[200~secret\x1b[201~";
+        // The terminal says that it has the focus no more, and has it again.
+        const AWAY: &str = "\x1b[O";
+        const BACK: &str = "\x1b[I";
+        let away = |has_next: bool| {
+            let mut window = Window::asked(USUAL, Class::Password, PASSWORD, |_| {});
+            let is_open = window.is_open.clone();
+            if has_next {
+                window.ask(Class::Password, PASSWORD, |_| {});
+            }
+            assert!(window.sends(AWAY).is_empty());
+            window.closes(&is_open);
+            window.typist.pauses(PAUSE * 100);
+            window
+        };
+        for has_next in [false, true] {
+            // Some terminals do not say that they have the focus again.
+            for back in [BACK, ""] {
+                let case = format!("{has_next}, {back:?}");
+                let mut window = away(has_next);
+                assert!(window.sends(back).is_empty(), "{case}");
+                window.typist.pauses(PAUSE * 2 / 3);
+                let intents = window.sends(PASTE);
+                assert!(intents.is_empty(), "{case}: {intents:?}");
+                let expected = match has_next {
+                    false => "The question is closed; paste dropped",
+                    true => FOR_AN_EARLIER_ONE,
+                };
+                assert_eq!(window.status(), expected, "{case}");
+                if !back.is_empty() {
+                    // So is what follows it.
+                    window.typist.pauses(PAUSE * 2 / 3);
+                    let intents = window.sends("\r");
+                    assert!(intents.is_empty(), "{case}: {intents:?}");
+                }
+                assert!(window.vault().is_wiped(), "{case}");
+                if has_next {
+                    assert_eq!((window.typed(), window.answer()), (String::new(), None));
+                }
+                // They have been back for long enough.
+                window.typist.pauses(PAUSE);
+                assert_eq!(window.sends(PASTE).len(), usize::from(!has_next), "{case}");
+                assert_eq!(window.types_into_text(), !has_next, "{case}");
+            }
+        }
+        let mut window = away(false);
+        window.sends(BACK);
+        assert!(window.types_into_text());
+        window.typist.pauses(PAUSE);
+        assert_eq!(window.sends(PASTE).len(), 1);
     }
 
     /// The servers of two questions go away one shortly after the other.
@@ -1014,6 +1080,27 @@ mod tests {
         assert_eq!(window.answer().as_deref(), Some("Cancel"));
         window.typist.pauses(PAUSE);
         assert!(window.types_into_text());
+    }
+
+    /// Escape was for the question that has closed by the time that ede takes it. It ends
+    /// no other login.
+    #[test]
+    fn escape_is_for_the_question_that_was_open() {
+        for has_next in [false, true] {
+            let mut window = Window::asked(USUAL, Class::Password, PASSWORD, |_| {});
+            let is_open = window.is_open.clone();
+            if has_next {
+                window.ask(Class::Password, PASSWORD, |_| {});
+            }
+            window.typist.sends(b"pass\x1b");
+            window.closes(&is_open);
+            let intents = window.takes();
+            assert!(intents.is_empty(), "{has_next}: {intents:?}");
+            assert_eq!(window.app.question().is_some(), has_next);
+            if has_next {
+                assert_eq!(window.answer(), None);
+            }
+        }
     }
 
     /// What the user ends is over at once. Only what was on its way is for that alone.
@@ -1105,24 +1192,36 @@ mod tests {
         assert!(window.sends("\x1b[200~text\x1b[201~\r").is_empty());
         assert!(window.status().starts_with("Not taken: pasted as"));
         assert_eq!((window.typed(), window.answer()), (String::new(), None));
+
+        // The user ends with Enter what they pasted before that.
+        let mut window = Window::new(USUAL);
+        assert_eq!(window.sends("\x1b[200~text\x1b[201~").len(), 1);
+        window.ask(Class::Password, PASSWORD, |_| {});
+        assert!(window.sends("\r").is_empty());
+        assert_eq!(window.answer(), None);
     }
 
-    /// The row says why the login ended. That is worth more than that a key went
-    /// nowhere.
+    /// The row says why the login ended, or what became of a save. That is worth more
+    /// than that a key went nowhere.
     #[test]
-    fn the_end_of_a_login_stays_in_the_row() {
+    fn what_happened_on_the_server_stays_in_the_row() {
+        const DROPPED: &str = "The question is closed; typing dropped";
         const REASON: &str = "web1 needs you: ssh stopped. Use Reconnect.";
-        for has_reason in [false, true] {
+        const OUTCOME: &str = "Save failed: web1 stopped answering twice.";
+        for expected in [DROPPED, REASON, OUTCOME] {
             let mut window = Window::asked(USUAL, Class::Password, PASSWORD, |_| {});
             window.app.message("Copied");
             let is_open = window.is_open.clone();
             window.closes(&is_open);
-            if has_reason {
-                window.app.connection_message(REASON);
+            match expected {
+                REASON => window.app.connection_message(REASON),
+                OUTCOME => {
+                    let outcome = StatusMessage::new(Severity::Error, OUTCOME);
+                    window.app.show_outcome(outcome);
+                }
+                _ => {}
             }
             window.sends("word");
-            let dropped = "The question is closed; typing dropped";
-            let expected = if has_reason { REASON } else { dropped };
             assert_eq!(window.status(), expected);
             window.typist.pauses(PAUSE);
             assert!(window.types_into_text());
