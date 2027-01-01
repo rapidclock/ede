@@ -40,6 +40,7 @@ use std::{
 mod crashed;
 mod entries;
 mod exports;
+mod given_up;
 mod kept;
 mod removals;
 mod save_all;
@@ -2949,7 +2950,12 @@ fn cut_off_at(window: &mut Window, setup: &Setup, at: Step, action: Action) {
 /// if nobody knows what became of its save, and then stay.
 #[track_caller]
 fn give_up(window: &mut Window, name: &str, discarded: impl Fn()) {
-    let after = After::QuitTab(window.tab(name));
+    give_up_in(window, After::QuitTab(window.tab(name)), discarded);
+}
+
+/// The same in another question about a tab.
+#[track_caller]
+fn give_up_in(window: &mut Window, after: After, discarded: impl Fn()) {
     window.act(Action::Guard(after));
     let mut acknowledged = None;
     for _ in 0..2 {

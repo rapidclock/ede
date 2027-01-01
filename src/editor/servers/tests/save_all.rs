@@ -24,7 +24,7 @@ impl Setup {
 
 /// What the window was told about a question.
 #[derive(Debug, PartialEq)]
-enum Heard {
+pub(super) enum Heard {
     Question(Option<usize>),
     NotKept(String),
     GoesOn,
@@ -55,14 +55,14 @@ impl Window {
 
     /// Do this for the question about a tab, and wait for the next one or its end.
     #[track_caller]
-    fn hear(&mut self, action: Action) -> Heard {
+    pub(super) fn hear(&mut self, action: Action) -> Heard {
         self.inbox.try_iter().for_each(drop);
         self.act(action);
         self.heard()
     }
 
     #[track_caller]
-    fn heard(&mut self) -> Heard {
+    pub(super) fn heard(&mut self) -> Heard {
         let mut heard = None;
         let mut offer = None;
         self.until("no answer", |window| {
@@ -205,6 +205,59 @@ fn quit_asks_again_when_the_server_goes_away() {
     let waiting: Vec<_> = window.local.saves.iter().map(|save| save.tab).collect();
     assert_eq!(waiting, [window.tab("b.txt")]);
     window.close();
+}
+
+/// A save that was given up is looked for before the next one. When the server goes away
+/// between the two, Save All waits for it as at any other time: Quit asks again.
+#[test]
+fn save_all_waits_for_a_server_that_goes_away_after_a_look() {
+    for at_quit in [false, true] {
+        let Some(setup) = Setup::new() else { return };
+        let mut window = setup.window();
+        let paths = setup.edited(&mut window, &["a.txt", "b.txt"]);
+        cut_off_at(&mut window, &setup, Step::Confirm, Action::Save(None));
+        give_up(&mut window, "b.txt", || {});
+        window.come_back(&setup);
+        window.saved();
+        window.insert("more ");
+        let files = window.files();
+        let (cut, has_looked) = (files.clone(), AtomicBool::new(false));
+        files.at_each_step(move |step| {
+            match step {
+                Step::Arrived => has_looked.store(true, Ordering::Relaxed),
+                Step::Same if has_looked.load(Ordering::Relaxed) => cut.cut(),
+                _ => {}
+            }
+            Ok(())
+        });
+        let after = After::QuitTab(window.tab("b.txt"));
+        if at_quit {
+            window.hear(Action::Guard(After::Quit));
+            assert_eq!(window.hear(Action::Guard(after)), Heard::Question(Some(2)));
+            window.inbox.try_iter().for_each(drop);
+            window.act(Action::SaveAllGuard(after));
+        } else {
+            window.act(Action::SaveAll);
+        }
+        window.until("not cut", |window| window.away().is_some());
+        setup.remote.server.go();
+        assert_eq!(fs::read_to_string(&paths[1]).unwrap(), "mine b.txt");
+        if at_quit {
+            assert!(matches!(window.heard(), Heard::Question(_)));
+            window.act(Action::CancelGuard);
+        } else {
+            window.until("it does not wait", |window| window.waits_for().is_some());
+        }
+        window.come_back(&setup);
+        if at_quit {
+            // That question has ended Save All, and not the save that waits.
+            window.saved();
+        } else {
+            assert_eq!(window.report().saved, 2);
+        }
+        assert_eq!(fs::read_to_string(&paths[1]).unwrap(), "mine more b.txt");
+        window.close();
+    }
 }
 
 impl Setup {
