@@ -1,8 +1,8 @@
 //! Append-only text for live captures, using the document store's paged source and index.
 
 use super::{
-    Cancellation, Document, DocumentId, Error, Format, Newline, OpenOptions, Revision, SaveOutcome,
-    SaveReport, Snapshot,
+    Cancellation, Document, DocumentId, Earlier, Error, Format, Newline, OpenOptions, Revision,
+    SaveOutcome, SaveReport, Snapshot,
     history::{History, State},
     kept::{KeptTexts, OneText},
     resources::Resources,
@@ -106,7 +106,7 @@ impl CaptureFactory {
         };
         match open() {
             Ok((_document, snapshot)) => {
-                snapshot.export_retained(path, [None; 2], Ok(None), false, cancel)
+                snapshot.export_retained(path, [None; 2], Ok(None), Earlier::Nothing, cancel)
             }
             Err(error) => SaveReport {
                 document: DocumentId(0),

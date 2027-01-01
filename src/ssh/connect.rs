@@ -244,10 +244,15 @@ impl Shared {
         Some(command)
     }
 
-    /// Look at the number of commands, or change it.
+    /// Look at the number of commands, or change it. Whoever waits for a command is told
+    /// only when there are fewer: two that wait would keep each other awake.
     pub(super) fn count_commands<T>(&self, change: impl FnOnce(&mut usize) -> T) -> T {
-        let result = change(&mut lock(&self.commands));
-        self.command_ended.notify_all();
+        let mut commands = lock(&self.commands);
+        let before = *commands;
+        let result = change(&mut commands);
+        if *commands < before {
+            self.command_ended.notify_all();
+        }
         result
     }
 

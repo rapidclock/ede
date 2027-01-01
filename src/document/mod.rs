@@ -45,7 +45,7 @@ pub use prepared_edit::{EditReport, EditTask, PreparedEdit};
 pub use refresh::{FileObservation, PreparedRefresh, RefreshProgress, RefreshReport, RefreshTask};
 pub(crate) use refresh::{observe, observe_on, open_observed};
 pub(crate) use resources::Permit;
-pub(crate) use save::UntilBackup;
+pub(crate) use save::{Earlier, UNANSWERED, UntilBackup};
 pub use save::{SaveOutcome, SaveReport, SaveTarget};
 pub use server::Fetched;
 pub(crate) use server::fetch;

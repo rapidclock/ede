@@ -57,10 +57,12 @@ impl Baseline {
     /// A server can not be asked here. Any folder in `to` can be a link, so
     /// only the next look at the file tells where it is now, see
     /// [`Self::moved`].
-    pub(super) fn retarget(&mut self, from: &Path, to: &Path) {
+    ///
+    /// `false` when it was not in the path.
+    pub(super) fn retarget(&mut self, from: &Path, to: &Path) -> bool {
         let Some(supplied) = crate::recovery::catalog::registry::rebase(&self.supplied, from, to)
         else {
-            return;
+            return false;
         };
         if self.place == Place::Server {
             self.moved = true;
@@ -70,7 +72,7 @@ impl Baseline {
                 self.resolved = resolved;
             }
             self.supplied = supplied;
-            return;
+            return true;
         }
         let observed = fs::canonicalize(&supplied).and_then(|resolved| {
             let version = super::platform::Version::of(&fs::metadata(&resolved)?);
@@ -90,6 +92,7 @@ impl Baseline {
             }
         }
         self.supplied = supplied;
+        true
     }
     /// The target and version that the file monitor compares with first.
     pub(super) fn observation(&self) -> super::FileObservation {
@@ -100,6 +103,20 @@ impl Baseline {
     pub(super) fn locate(&mut self, resolved: PathBuf) {
         self.resolved = resolved;
         self.moved = false;
+    }
+}
+/// Point the parts of a document that know where its file is at the new path of that
+/// file, or of a folder above it.
+pub(super) fn follow_rename(
+    (baseline, mark): (&mut Option<Baseline>, &mut Option<Box<Mark>>),
+    from: &Path,
+    to: &Path,
+) {
+    let is_in_path = baseline
+        .as_mut()
+        .is_some_and(|baseline| baseline.retarget(from, to));
+    if let Some(mark) = mark.as_mut().filter(|_| is_in_path) {
+        mark.retarget(from, to);
     }
 }
 /// Whether a document needs saving: `current` is not what `baseline` has, there
@@ -420,12 +437,7 @@ impl Document {
     /// Follow a rename of the save destination, or of a folder containing it
     /// (see [`Baseline::retarget`]).
     pub(super) fn retarget(&mut self, from: &Path, to: &Path) {
-        if let Some(baseline) = &mut self.baseline {
-            baseline.retarget(from, to);
-        }
-        if let Some(mark) = &mut self.mark {
-            mark.retarget(from, to);
-        }
+        follow_rename((&mut self.baseline, &mut self.mark), from, to);
     }
     /// The file was found again after a rename (see [`Baseline::locate`]).
     pub(super) fn locate(&mut self, resolved: PathBuf) {

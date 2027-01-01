@@ -205,6 +205,8 @@ pub(super) struct Warned {
     /// sleep.
     pub(super) bytes: Arc<TempPath>,
     pub(super) resolved: PathBuf,
+    /// A rename in the path since has left open where the file is.
+    pub(super) moved: bool,
     pub(super) version: Version,
 }
 
@@ -213,6 +215,7 @@ impl Warned {
         Self {
             bytes: Arc::new(file.file.into_temp_path()),
             resolved: file.resolved,
+            moved: false,
             version: file.version,
         }
     }
@@ -221,10 +224,20 @@ impl Warned {
 impl Mark {
     /// Follow a rename in the path of the file.
     pub(super) fn retarget(&mut self, from: &Path, to: &Path) {
-        if let Some(warned) = &mut self.warned
-            && let Some(resolved) = rebase(&warned.resolved, from, to)
-        {
+        if let Some(warned) = &mut self.warned {
+            match rebase(&warned.resolved, from, to) {
+                Some(resolved) => warned.resolved = resolved,
+                // The path goes through a link.
+                None => warned.moved = true,
+            }
+        }
+    }
+
+    /// The file is at `resolved`, whatever a rename had left open.
+    pub(super) fn locate(&mut self, resolved: PathBuf) {
+        if let Some(warned) = &mut self.warned {
             warned.resolved = resolved;
+            warned.moved = false;
         }
     }
 }
@@ -1345,7 +1358,7 @@ mod tests {
                         continue;
                     }
                     assert_eq!(report.outcome, SaveOutcome::NotCommitted);
-                    assert!(matches!(report.error, Some(Error::NotOverwritten)));
+                    assert!(matches!(report.error, Some(Error::DidNotArrive)));
                     assert!(!document.attention);
                 }
                 _ => assert_eq!(report.outcome, SaveOutcome::NotCommitted, "{at:?}"),

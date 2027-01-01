@@ -307,11 +307,6 @@ pub(super) struct OpenJob {
     abandoned: bool,
 }
 
-/// How often a server may stop answering during one save. Something on it can
-/// hang whenever this file is touched, and every try ends the connection for all
-/// others.
-const UNANSWERED: u32 = 2;
-
 /// How often a save waiting for the profile's file-save lock tries again.
 const SAVE_RETRY: Duration = Duration::from_millis(20);
 
@@ -405,6 +400,16 @@ impl SaveIntent {
     /// Whether it writes to `server`, or to this computer.
     fn goes_to(&self, server: Option<&Server>) -> bool {
         is_same_computer(self.server.as_deref(), server)
+    }
+
+    /// Whether it gives the tab a new name.
+    fn is_save_as(&self) -> bool {
+        self.destination.is_some() && self.copy.is_none()
+    }
+
+    /// What the last try can have left.
+    fn earlier(&self) -> document::Earlier {
+        document::Earlier::of(self.was_cut, self.unanswered)
     }
 }
 
@@ -2297,7 +2302,7 @@ impl Coordinator {
                             snapshot,
                             path.to_path_buf(),
                             files.clone(),
-                            intent.was_cut,
+                            intent.earlier(),
                         );
                     }
                     self.service.submit_save(
@@ -2305,7 +2310,7 @@ impl Coordinator {
                         snapshot,
                         target,
                         files.clone(),
-                        intent.was_cut,
+                        intent.earlier(),
                         backup,
                     )
                 });
@@ -2505,11 +2510,12 @@ impl Coordinator {
     ///
     /// When it was not the network but the server that gave no answer, other
     /// saves go first, and it is not tried for ever. Only what was cut off at the
-    /// last step is: nobody but the server can tell which text the file has.
+    /// last step is looked for as long as it takes: nobody but the server can tell
+    /// which text the file has. Once that is not the new one, such a save ends too.
     fn save_was_cut_off(
         &mut self,
         saving: RunningSave,
-        outcome: SaveOutcome,
+        report: &document::SaveReport,
         completion: &document::Completion,
     ) -> Result<(), Error> {
         let RunningSave {
@@ -2521,7 +2527,8 @@ impl Coordinator {
         } = saving;
         let id = intent.tab;
         let is_silent = files.is_some_and(|files| files.fell_silent());
-        let is_unknown = outcome == SaveOutcome::CommittedDurabilityUncertain;
+        let is_unknown = report.outcome == SaveOutcome::CommittedDurabilityUncertain;
+        let has_only_looked = matches!(report.error, Some(Error::DidNotArrive));
         // Whoever renames the file meanwhile does not wait for this. The save
         // looks at everything again.
         self.end_save_in_place(in_place);
@@ -2538,14 +2545,15 @@ impl Coordinator {
                 let _ = self.release_finished_save(id, reservation);
             }
         }
-        // A save that comes further than its first look has seen that the text of the
-        // try before is not there.
-        let is_settled = intent.was_cut && !is_unknown;
-        intent.was_cut = is_unknown;
-        intent.told.clear();
-        if is_settled && let Some(state) = self.state_mut(id) {
+        // Otherwise it has seen that the text of the try before is not there.
+        if intent.was_cut
+            && !is_unknown
+            && let Some(state) = self.state_mut(id)
+        {
             state.uncertain = None;
         }
+        intent.was_cut = is_unknown;
+        intent.told.clear();
         if intent.overwrites.is_some() && !intent.was_cut {
             self.refresh_tab(id, completion.document)?;
             self.did_not_overwrite(&intent)?;
@@ -2561,8 +2569,10 @@ impl Coordinator {
             && intent.destination.is_none()
             && self.saves.iter().any(is_newer);
         intent.unanswered += u32::from(is_silent);
-        let is_over = is_silent && intent.unanswered >= UNANSWERED && !intent.was_cut;
-        let server = intent.server.clone().filter(|_| is_over && !is_replaced);
+        let is_over = !is_unknown
+            && (has_only_looked || is_silent && intent.unanswered >= document::UNANSWERED)
+            && !is_replaced;
+        let given_up = is_over.then(|| (intent.server.clone(), intent.is_save_as()));
         if !is_replaced && !is_over {
             // Never behind a later save of the same tab.
             let next = self.saves.iter().position(|next| next.tab == id);
@@ -2573,21 +2583,32 @@ impl Coordinator {
         if self.state(id).is_some() {
             self.refresh_tab(id, completion.document)?;
         }
-        if let Some(server) = server {
-            // A Save As that waits behind it still has its turn.
-            let is_last = self.saves.iter().all(|next| next.tab != id);
-            let text = format!(
-                "Save failed: {} stopped answering twice. \
-                 Your edits are still in this Tab.",
-                server.name
-            );
-            if is_last {
-                self.refuse_save(id, text);
-            } else {
-                self.report_save(id, SaveResult::Failed, text);
-            }
+        if let Some((server, is_save_as)) = given_up {
+            self.give_up_save(id, server.as_deref(), is_save_as);
         }
         self.start_next_save()
+    }
+
+    /// The server has stopped answering too often during a save of tab `id`, which is no
+    /// longer in the queue. A Save As that waits behind it still has its turn.
+    fn give_up_save(&mut self, id: TabId, server: Option<&Server>, is_save_as: bool) {
+        // Until the next Save As, later saves were for the name that this one was to
+        // give the tab, and not for the file that it has.
+        let mut has_that_name = is_save_as;
+        self.saves.retain(|next| {
+            has_that_name &= next.tab != id || !next.is_save_as();
+            next.tab != id || !has_that_name
+        });
+        let is_last = self.saves.iter().all(|next| next.tab != id);
+        let text = format!(
+            "Save failed: {} stopped answering twice. Your edits are still in this Tab.",
+            server.map_or("the server", |server| &server.name)
+        );
+        if is_last {
+            self.refuse_save(id, text);
+        } else {
+            self.report_save(id, SaveResult::Failed, text);
+        }
     }
 
     /// Apply the exact saved point and pathname only to the originating document.
@@ -2596,14 +2617,22 @@ impl Coordinator {
         let place = running.position(|save| save.is_of(&completion));
         let saving = self.saving.0.remove(place.expect("matching save job"));
         let id = saving.intent.tab;
+        let is_cut = |error: &Error| match error {
+            Error::Disconnected => true,
+            Error::DidNotArrive => saving.intent.overwrites.is_none(),
+            _ => false,
+        };
         if let Ok(Response::Saved(report)) = &completion.result
-            && matches!(report.error, Some(Error::Disconnected))
+            && report.error.as_ref().is_some_and(is_cut)
             && saving.intent.server.is_some()
             && !self.is_discarding(id)
         {
-            let outcome = report.outcome;
-            return self.save_was_cut_off(saving, outcome, &completion);
+            return self.save_was_cut_off(saving, report, &completion);
         }
+        // Not when the save did not even begin.
+        let is_settled = saving.intent.was_cut
+            && matches!(&completion.result, Ok(Response::Saved(report))
+                if report.outcome == SaveOutcome::NotCommitted);
         let server = saving.intent.server.as_deref().map(|on| on.name.clone());
         let name = self.name_of(&saving.intent);
         // Published or not, the file no longer needs peers to wait.
@@ -2640,8 +2669,12 @@ impl Coordinator {
                     (SaveResult::Cancelled, "Save cancelled".into())
                 }
                 SaveOutcome::NotCommitted
-                    if matches!(report.error, Some(Error::NotOverwritten)) =>
+                    if matches!(report.error, Some(Error::DidNotArrive))
+                        && saving.intent.overwrites.is_none() =>
                 {
+                    (SaveResult::Cancelled, "Save cancelled".into())
+                }
+                SaveOutcome::NotCommitted if matches!(report.error, Some(Error::DidNotArrive)) => {
                     let text = format!(
                         "Overwrite of {name} did not happen. Save again to be asked again."
                     );
@@ -2743,7 +2776,7 @@ impl Coordinator {
                 }
                 SaveResult::Uncertain => state.uncertain = Some(completion.job),
                 // The server's file has been looked at: the text is not there.
-                _ if saving.intent.was_cut => state.uncertain = None,
+                _ if is_settled => state.uncertain = None,
                 _ => {}
             }
         }

@@ -4,9 +4,9 @@
 //! stop workers, but closing/cancelling remains independent of queue capacity.
 
 use super::{
-    ByteOffset, Cancellation, DocumentId, Error, JobId, OpenOptions, OpenProgress, Revision,
-    SaveReport, SaveTarget, Snapshot, StagedTransaction, StorageLimits, StorageStats, TextRange,
-    Window,
+    ByteOffset, Cancellation, DocumentId, Earlier, Error, JobId, OpenOptions, OpenProgress,
+    Revision, SaveReport, SaveTarget, Snapshot, StagedTransaction, StorageLimits, StorageStats,
+    TextRange, Window,
     model::Document,
     resources::{Permit, Resources},
     sleep::Sleeping,
@@ -485,8 +485,8 @@ struct Envelope {
     save_copy: bool,
     /// The connection to save over, when the target is on a server.
     files: Option<Files>,
-    /// Whether an earlier try can have saved the text there already.
-    was_cut: bool,
+    /// What an earlier try of the save can have left there.
+    earlier: Earlier,
     backup: Option<super::UntilBackup>,
     closed: Arc<AtomicBool>,
     progress: Arc<Mutex<Progress>>,
@@ -499,7 +499,7 @@ struct Admit {
     detect_line_ending: bool,
     save_copy: bool,
     files: Option<Files>,
-    was_cut: bool,
+    earlier: Earlier,
     backup: Option<super::UntilBackup>,
 }
 /// The only worker-owned mutable document state and its resident metadata reservation.
@@ -959,20 +959,19 @@ impl StorageService {
         snapshot: Snapshot,
         path: PathBuf,
         files: Option<Files>,
-        was_cut: bool,
+        earlier: Earlier,
     ) -> Result<Job, Error> {
         let target = SaveTarget::New(path);
         let options = Admit {
             save_copy: true,
             files,
-            was_cut,
+            earlier,
             ..Admit::default()
         };
         self.admit(request_id, Request::Save { snapshot, target }, options)
             .map_err(|(error, _)| error)
     }
-    /// Save a snapshot, over the connection to a server when `files` are its.
-    /// `was_cut` if an earlier try can have put the text there already. The save
+    /// Save a snapshot, over the connection to a server when `files` are its. The save
     /// waits for `backup` before its last steps.
     pub(crate) fn submit_save(
         &mut self,
@@ -980,12 +979,12 @@ impl StorageService {
         snapshot: Snapshot,
         target: SaveTarget,
         files: Option<Files>,
-        was_cut: bool,
+        earlier: Earlier,
         backup: Option<super::UntilBackup>,
     ) -> Result<Job, Error> {
         let options = Admit {
             files,
-            was_cut,
+            earlier,
             backup,
             ..Admit::default()
         };
@@ -1072,7 +1071,7 @@ impl StorageService {
             detect_line_ending: options.detect_line_ending,
             save_copy: options.save_copy,
             files: options.files,
-            was_cut: options.was_cut,
+            earlier: options.earlier,
             backup: options.backup,
             closed: closed.clone(),
             progress: progress.clone(),
@@ -1602,21 +1601,19 @@ fn worker(
         };
         let request = if let Request::Save { snapshot, target } = request {
             let files = envelope.files.clone();
-            let was_cut = envelope.was_cut;
+            let earlier = envelope.earlier;
             let backup = envelope.backup.take();
             let task = if saving.iter().any(|save| save.holds_up(files.as_ref())) {
                 Err(Error::Busy)
             } else {
-                documents
-                    .open(envelope.document)
-                    .and_then(|document| {
-                        let task = document.prepare_save(&snapshot, target)?;
-                        Ok(match envelope.save_copy {
-                            true => task,
-                            false => document.note_save_as(task),
-                        })
+                documents.open(envelope.document).and_then(|document| {
+                    let task = document.prepare_save(&snapshot, target)?;
+                    let task = task.on_server(files, earlier).after(backup);
+                    Ok(match envelope.save_copy {
+                        true => task,
+                        false => document.note_save_as(task),
                     })
-                    .map(|task| task.on_server(files, was_cut).after(backup))
+                })
             };
             if let Ok(task) = task {
                 let cancel = envelope.cancel.clone();

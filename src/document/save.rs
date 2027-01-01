@@ -39,10 +39,42 @@ pub enum SaveTarget {
 pub enum SaveOutcome {
     /// Complete output and parent-directory synchronization acknowledged.
     Saved,
-    /// This operation did not publish a destination name.
+    /// This operation did not publish a destination name. When it is the next try of
+    /// one that had no answer to its last step, that one did not do it either.
     NotCommitted,
-    /// The destination name was published, but a subsequent check/sync failed.
+    /// The destination name was published, but a subsequent check/sync failed. Or an
+    /// earlier try can have done that, and nobody could look yet.
     CommittedDurabilityUncertain,
+}
+/// How often a server may stop answering during one save. Something on it can hang
+/// whenever this file is touched, and every try ends the connection for all others.
+pub(crate) const UNANSWERED: u32 = 2;
+/// What an earlier try of the same save can have left on the server.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Earlier {
+    /// Nothing: there was none, or its text is known not to be there.
+    #[default]
+    Nothing,
+    /// It had no answer to its last step, so that the text can be there. When it is
+    /// not, this one saves it.
+    Unanswered,
+    /// The same, and this one only looks.
+    OnlyLook,
+}
+impl Earlier {
+    /// `was_cut` when the last try had no answer to its last step, or could not look
+    /// what became of that. `unanswered` is how often the server stopped answering.
+    pub(crate) fn of(was_cut: bool, unanswered: u32) -> Self {
+        match was_cut {
+            false => Self::Nothing,
+            true if unanswered < UNANSWERED => Self::Unanswered,
+            true => Self::OnlyLook,
+        }
+    }
+
+    pub(super) fn is_open(self) -> bool {
+        self != Self::Nothing
+    }
 }
 /// Exact save outcome, including an OS/semantic error when acknowledgement failed.
 #[derive(Debug)]
@@ -98,7 +130,7 @@ impl Document {
             target,
             excluded: [None, None],
             files: None,
-            was_cut: false,
+            earlier: Earlier::Nothing,
             mark: self.mark.clone(),
             backup: None,
             is_noted: false,
@@ -110,18 +142,25 @@ impl Document {
     }
     /// The same for a Save As, which is not only a copy: when ede is killed after it,
     /// the tab can have the new file already. A save of which nobody knows what became
-    /// of it goes before.
+    /// of it goes before, unless this is the next try of that one.
     pub(super) fn note_save_as(&mut self, mut task: SaveTask) -> SaveTask {
-        if !task.is_to_own_file() && self.kept.writing.is_none() {
-            self.kept.writing = Some((task.revision, task.state));
+        let text = Some((task.revision, task.state));
+        let writing = self.kept.writing;
+        let is_next_try = task.earlier.is_open() && writing == text;
+        if !task.is_to_own_file() && (writing.is_none() || is_next_try) {
+            self.kept.writing = text;
             task.is_noted = true;
         }
         task
     }
     /// Reconcile precisely the state published by a save, preserving newer edits.
     pub(super) fn finish_save(&mut self, completion: SaveCompletion) -> SaveReport {
-        if completion.is_known {
+        let is_open = completion.report.outcome == SaveOutcome::CommittedDurabilityUncertain;
+        if completion.is_noted && !is_open {
             self.kept.writing = None;
+        }
+        if let Some(found) = completion.found {
+            self.locate_for_save(found);
         }
         match completion.baseline {
             Some(baseline) => {
@@ -134,14 +173,10 @@ impl Document {
                 self.attention = false;
                 self.mark = None;
             }
-            None if completion.report.outcome == SaveOutcome::CommittedDurabilityUncertain => {
-                self.attention = true
-            }
-            // An overwrite that did not happen leaves nothing uncertain.
-            None if matches!(
-                completion.report.error,
-                Some(Error::NotOverwritten | Error::ChangedMeanwhile(_))
-            ) =>
+            None if is_open => self.attention = true,
+            // The try before did not do it either, so that nothing is uncertain.
+            None if completion.is_next_try
+                || matches!(completion.report.error, Some(Error::ChangedMeanwhile(_))) =>
             {
                 self.attention = false;
             }
@@ -154,19 +189,34 @@ impl Document {
         }
         completion.report
     }
+    /// The save has found the file, after a rename in its path had left open where
+    /// that is. The next try of the save then knows the place. The path can have
+    /// changed once more since.
+    fn locate_for_save(&mut self, found: FoundAt) {
+        let Some(baseline) = &mut self.baseline else {
+            return;
+        };
+        if baseline.supplied.as_os_str() != found.supplied.as_os_str() {
+            return;
+        }
+        if !found.is_warned {
+            baseline.locate(found.resolved);
+        } else if let Some(mark) = &mut self.mark {
+            mark.locate(found.resolved);
+        }
+    }
 }
 
 impl Snapshot {
     /// Publish the retained bytes to a new path without acquiring a saved baseline.
     /// `files` are those of the server where the path is, if it is on one, or
-    /// why they are not at hand. `was_cut` if an earlier try can have put the
-    /// text there already.
+    /// why they are not at hand.
     pub(crate) fn export_retained(
         &self,
         path: PathBuf,
         sources: [Option<&Path>; 2],
         files: Result<Option<Files>, Error>,
-        was_cut: bool,
+        earlier: Earlier,
         cancel: &Cancellation,
     ) -> SaveReport {
         let result = (|| {
@@ -183,7 +233,7 @@ impl Snapshot {
                 target: SaveTarget::New(path),
                 excluded: sources.map(|source| source.map(Path::to_owned)),
                 files: files?,
-                was_cut,
+                earlier,
                 mark: None,
                 backup: None,
                 is_noted: false,
@@ -194,7 +244,11 @@ impl Snapshot {
             Err(error) => SaveReport {
                 document: self.document(),
                 revision: self.revision(),
-                outcome: SaveOutcome::NotCommitted,
+                outcome: if earlier.is_open() {
+                    SaveOutcome::CommittedDurabilityUncertain
+                } else {
+                    SaveOutcome::NotCommitted
+                },
                 error: Some(error),
             },
         }
@@ -214,13 +268,31 @@ pub(super) struct SaveTask {
     /// The files of the server where the target is. `None` for a target on
     /// this computer.
     files: Option<Files>,
-    /// Whether an earlier try can have put the text there already.
-    was_cut: bool,
+    earlier: Earlier,
     /// That the document has kept edits to a file that has changed since.
     mark: Option<Box<Mark>>,
     backup: Option<UntilBackup>,
     /// The document has noted that this Save As writes its text.
     is_noted: bool,
+}
+/// What a save finds out on its way.
+#[derive(Default)]
+pub(super) struct Learned {
+    /// The file with the user's name can be the new one.
+    pub(super) committed: bool,
+    /// What the user is warned about from now on, when the file was looked at for
+    /// that.
+    pub(super) warned: Option<Box<Mark>>,
+    /// Where the file is that a save was to replace, when a rename had left that open.
+    pub(super) place: Option<PathBuf>,
+}
+/// A file whose place a save has found out.
+struct FoundAt {
+    /// The path that led there.
+    supplied: PathBuf,
+    resolved: PathBuf,
+    /// It is the one that the user was warned about.
+    is_warned: bool,
 }
 /// Is over, by the other end being dropped, when the text of a save is backed up or
 /// that has failed.
@@ -249,12 +321,13 @@ pub(super) fn wait_for_backup(
 /// Worker result, reconciled on the mutable document owner before acknowledgement.
 pub(super) struct SaveCompletion {
     baseline: Option<Baseline>,
-    /// What the user is warned about from now on, when the file was looked at
-    /// for that.
+    /// See [`Learned::warned`].
     mark: Option<Box<Mark>>,
-    /// It was a save of the document's own file, and it is known whether that has
-    /// the text now.
-    is_known: bool,
+    found: Option<FoundAt>,
+    /// The document has noted that this save writes its text.
+    is_noted: bool,
+    /// It was the next try of a save that had no answer to its last step.
+    is_next_try: bool,
     report: SaveReport,
 }
 
@@ -262,7 +335,6 @@ impl SaveCompletion {
     /// A confirmed copy leaves the source document's path and dirty baseline intact.
     pub(super) fn keep_source(mut self) -> Self {
         self.baseline = None;
-        self.is_known = false;
         self
     }
 }
@@ -273,10 +345,9 @@ impl SaveTask {
     }
 
     /// Save to the server with these files, when there are any.
-    /// `was_cut` if an earlier try can have put the text there already.
-    pub(super) fn on_server(mut self, files: Option<Files>, was_cut: bool) -> Self {
+    pub(super) fn on_server(mut self, files: Option<Files>, earlier: Earlier) -> Self {
         self.files = files;
-        self.was_cut = was_cut;
+        self.earlier = earlier;
         self
     }
 
@@ -288,29 +359,31 @@ impl SaveTask {
 
     /// Perform all potentially slow filesystem work using immutable read handles.
     pub(super) fn run(self, cancel: &Cancellation, profile: Option<&Path>) -> SaveCompletion {
-        let mut committed = false;
-        let mut mark = None;
-        let result = self.save_inner(cancel, profile, &mut committed, &mut mark);
+        // As long as nobody could look, the text of an earlier try can be there.
+        let mut learned = Learned {
+            committed: self.earlier.is_open(),
+            ..Learned::default()
+        };
+        let result = self.save_inner(cancel, profile, &mut learned);
         let (baseline, outcome, error) = match result {
             Ok(baseline) => (Some(baseline), SaveOutcome::Saved, None),
-            Err(error) if committed => {
+            Err(error) if learned.committed => {
                 (None, SaveOutcome::CommittedDurabilityUncertain, Some(error))
             }
             Err(error) => (None, SaveOutcome::NotCommitted, Some(error)),
         };
-        let is_known = match (outcome, &error) {
-            (SaveOutcome::Saved, _) => true,
-            (SaveOutcome::CommittedDurabilityUncertain, _) => false,
-            // Whoever could not look does not know what became of an earlier try.
-            (_, Some(Error::SaveConflict | Error::ChangedMeanwhile(_) | Error::NotOverwritten)) => {
-                true
-            }
-            _ => !self.was_cut,
-        };
+        let supplied = self.baseline.as_ref().map(|baseline| &baseline.supplied);
+        let found = learned.place.zip(supplied);
         SaveCompletion {
             baseline,
-            mark,
-            is_known: is_known && (self.is_to_own_file() || self.is_noted),
+            mark: learned.warned,
+            found: found.map(|(resolved, supplied)| FoundAt {
+                supplied: supplied.clone(),
+                resolved,
+                is_warned: matches!(self.target, SaveTarget::Overwrite(_)),
+            }),
+            is_noted: self.is_to_own_file() || self.is_noted,
+            is_next_try: self.earlier.is_open(),
             report: SaveReport {
                 document: self.document,
                 revision: self.revision,
@@ -324,8 +397,7 @@ impl SaveTask {
         &self,
         cancel: &Cancellation,
         profile: Option<&Path>,
-        committed: &mut bool,
-        warned: &mut Option<Box<Mark>>,
+        learned: &mut Learned,
     ) -> Result<Baseline, Error> {
         cancel.check()?;
         let store = &self.reader;
@@ -350,7 +422,7 @@ impl SaveTask {
                 state: self.state,
                 cancel,
                 profile,
-                was_cut: self.was_cut,
+                earlier: self.earlier,
                 excluded: &self.excluded,
                 backup: self.backup.as_ref(),
             };
@@ -362,9 +434,9 @@ impl SaveTask {
                         folder: self.folder.as_deref().ok_or(Error::CorruptStorage)?,
                         headroom: store.source.limits.disk_reserve_bytes,
                     };
-                    save.run_marked(target, &look, committed, warned)
+                    save.run_marked(target, &look, learned)
                 }
-                _ => save.run(target, expected, committed),
+                _ => save.run(target, expected, learned),
             };
         }
         if expected.is_some_and(|baseline| baseline.place == Place::Server) {
@@ -491,7 +563,7 @@ impl SaveTask {
                 }
             })?
         };
-        *committed = true;
+        learned.committed = true;
         store.source.check(IoPoint::DirectorySync)?;
         parent.sync_all()?;
         store.source.check(IoPoint::Verify)?;
@@ -799,7 +871,7 @@ mod tests {
             target.clone(),
             [Some(&alias.join("source.log")), None],
             Ok(None),
-            false,
+            Earlier::Nothing,
             &cancel,
         );
         assert_eq!(report.outcome, SaveOutcome::NotCommitted);
@@ -821,7 +893,7 @@ mod tests {
             target.clone(),
             [Some(&alias), None],
             Ok(None),
-            false,
+            Earlier::Nothing,
             &Cancellation::default(),
         );
         assert!(matches!(report.error, Some(Error::SaveConflict)));

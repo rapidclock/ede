@@ -11,10 +11,11 @@ use super::{
     kept::{Found, Mark, There, Warned, Warning, are_same, leads_to},
     model::{Baseline, Place},
     platform::{self, Version},
-    save::{SaveTarget, UntilBackup, wait_for_backup},
+    save::{Earlier, Learned, SaveTarget, UntilBackup, wait_for_backup},
     source::Reader,
 };
 use crate::ssh::{
+    command::Busy,
     files::{self, Attributes, Files, New, Step},
     loss::Loss,
 };
@@ -41,6 +42,9 @@ const LOCK_RETRY: Duration = Duration::from_millis(5);
 const GIVEN_UP: Duration = Duration::from_secs(5);
 /// Two times of a server that are no further apart can be the same moment.
 const SAME_TIME: i64 = 2;
+/// A text that is compared in less time than this can be compared right before the
+/// swap.
+const QUICK: Duration = Duration::from_millis(500);
 
 impl From<files::Error> for Error {
     fn from(error: files::Error) -> Self {
@@ -218,6 +222,30 @@ impl Patience<'_> {
     }
 }
 
+/// When the text of the old file was looked at. A server gives whole seconds, so a change
+/// in the same second as the one before it leaves no sign in the time.
+struct OldText {
+    /// The time that the server gives for its last change.
+    changed: i64,
+    /// When the save began.
+    began: Instant,
+    /// A time of the server, and how long the save had run by then at most.
+    clock: (i64, Duration),
+    /// How long the save had run when the text was compared last.
+    compared: Duration,
+}
+
+impl OldText {
+    /// Whether every change since the text was compared has another time.
+    fn is_known(&self) -> bool {
+        let seconds = |time: u64| i64::try_from(time).unwrap_or(i64::MAX);
+        let (time, at) = self.clock;
+        let began = time.saturating_sub(seconds(at.as_secs().saturating_add(1)));
+        let compared = began.saturating_add(seconds(self.compared.as_secs()));
+        compared > self.changed.saturating_add(SAME_TIME)
+    }
+}
+
 /// What a file on a server has to have in it for a save to replace it.
 #[derive(Clone, Copy)]
 enum Content<'a> {
@@ -245,9 +273,7 @@ pub(super) struct ServerSave<'a> {
     pub cancel: &'a Cancellation,
     /// The folder of the profile, which has the lock for the last steps.
     pub profile: Option<&'a Path>,
-    /// Whether an earlier try had no answer to its swap, so that the text can
-    /// be there already.
-    pub was_cut: bool,
+    pub earlier: Earlier,
     /// The paths of files that it must not take the names of, even while
     /// nothing is there.
     pub excluded: &'a [Option<PathBuf>],
@@ -255,27 +281,40 @@ pub(super) struct ServerSave<'a> {
     pub backup: Option<&'a UntilBackup>,
 }
 
+/// What became of the earlier try of a save.
+enum Arrived {
+    /// The file has its text.
+    Yes(Baseline),
+    /// The file has another one.
+    No,
+    /// The path leads to another file, or to none. Nobody knows what the one has that
+    /// it was for.
+    Elsewhere,
+}
+
 impl ServerSave<'_> {
-    /// Save. `committed` is set once the file with the user's name can be the
-    /// new one.
     pub(super) fn run(
         &self,
         target: &SaveTarget,
         baseline: Option<&Baseline>,
-        committed: &mut bool,
+        learned: &mut Learned,
     ) -> Result<Baseline, Error> {
-        if self.was_cut {
-            // As long as nobody could look, the text can be there.
-            let arrived = self.arrived(target, baseline);
-            *committed = arrived.is_err();
-            if let Some(saved) = arrived? {
-                return Ok(saved);
+        if self.earlier.is_open() {
+            let arrived = self.arrived(target, baseline)?;
+            learned.committed = false;
+            match arrived {
+                Arrived::Yes(saved) => return Ok(saved),
+                Arrived::Elsewhere => return Err(Error::SaveConflict),
+                Arrived::No if self.earlier == Earlier::OnlyLook => {
+                    return Err(Error::DidNotArrive);
+                }
+                Arrived::No => {}
             }
         }
         let saved = match (target, baseline) {
-            (SaveTarget::New(path), _) => self.create(path, committed),
+            (SaveTarget::New(path), _) => self.create(path, &mut learned.committed),
             (SaveTarget::Current, Some(baseline)) if baseline.place == Place::Server => {
-                self.replace(baseline, Content::Text(baseline.state), committed)
+                self.replace(baseline, Content::Text(baseline.state), learned)
             }
             (SaveTarget::Current, _) => Err(Error::SaveAsRequired("unnamed document")),
             (SaveTarget::Overwrite(_), _) => Err(Error::SaveConflict),
@@ -294,8 +333,7 @@ impl ServerSave<'_> {
 
     /// Save a document with kept edits to a file that has changed since, or
     /// rather say what is there now: only an overwrite saves, and only when
-    /// that is what the user was warned about. `warned` is set to what they are
-    /// warned about from now on.
+    /// that is what the user was warned about.
     ///
     /// A save can have found another file after the warning that the user has
     /// answered. Then they are asked about that one.
@@ -303,8 +341,7 @@ impl ServerSave<'_> {
         &self,
         target: &SaveTarget,
         look: &Look,
-        committed: &mut bool,
-        warned: &mut Option<Box<Mark>>,
+        learned: &mut Learned,
     ) -> Result<Baseline, Error> {
         let mut is_answered = true;
         if let SaveTarget::Overwrite(number) = target {
@@ -314,50 +351,59 @@ impl ServerSave<'_> {
             && is_answered
             && let Some(version) = &look.mark.warned
         {
-            match self.overwrite(look.baseline, version, committed) {
-                Err(Error::SaveConflict) if !*committed => {}
-                saved => return saved.map_err(|error| self.explained(error)),
+            match self.overwrite(look.baseline, version, learned) {
+                Ok(None) => {}
+                Ok(Some(saved)) => return Ok(saved),
+                Err(error) => return Err(self.explained(error)),
             }
         }
         let (mut warning, mark) = self.look(look)?;
+        learned.committed = false;
         warning.again |= !is_answered;
-        *warned = Some(Box::new(mark));
+        learned.warned = Some(Box::new(mark));
         Err(Error::ChangedMeanwhile(Box::new(warning)))
     }
 
     /// Put the text in the place of the `version` that the user was warned
-    /// about. A second try only looks whether the first one did that: it was
-    /// asked for at one moment and does not come later by itself.
+    /// about. `None` when that is not there any more. A second try only looks whether
+    /// the first one did that: it was asked for at one moment and does not come later
+    /// by itself.
     fn overwrite(
         &self,
         baseline: &Baseline,
         version: &Warned,
-        committed: &mut bool,
-    ) -> Result<Baseline, Error> {
+        learned: &mut Learned,
+    ) -> Result<Option<Baseline>, Error> {
         let bytes = File::open(&*version.bytes)?;
         let content = Content::Bytes(&bytes, bytes.metadata()?.len());
         let expected = Baseline {
             resolved: version.resolved.clone(),
             version: version.version.clone(),
-            // The server has said where that is.
-            moved: false,
+            moved: version.moved,
             ..baseline.clone()
         };
-        if !self.was_cut {
-            return self.replace(&expected, content, committed);
+        if !self.earlier.is_open() {
+            return match self.replace(&expected, content, learned) {
+                Err(Error::SaveConflict) if !learned.committed => Ok(None),
+                saved => saved.map(Some),
+            };
         }
-        // As long as nobody could look, the text can be there.
-        *committed = true;
-        if let Some(saved) = self.arrived(&SaveTarget::Current, Some(&expected))? {
-            return Ok(saved);
+        match self.arrived(&SaveTarget::Current, Some(&expected))? {
+            Arrived::Yes(saved) => return Ok(Some(saved)),
+            Arrived::No => {}
+            // That stays open until the user has been told what is there now.
+            Arrived::Elsewhere => return Ok(None),
         }
         let stop = &|| self.is_stopped();
         let is_same = self
             .check_same(&expected, stop)
             .and_then(|resolved| self.compare(&resolved, content, stop));
-        *committed = !matches!(is_same, Ok(()) | Err(Error::SaveConflict));
-        is_same?;
-        Err(Error::NotOverwritten)
+        learned.committed = !matches!(is_same, Ok(()) | Err(Error::SaveConflict));
+        match is_same {
+            Ok(()) => Err(Error::DidNotArrive),
+            Err(Error::SaveConflict) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Read what the server has now, for the user to decide.
@@ -436,18 +482,14 @@ impl ServerSave<'_> {
         Ok((warning, mark))
     }
 
-    /// The file as the earlier try left it, if that has put the text there. A file
-    /// that has the same text elsewhere is another one: the path can be a link, or
-    /// go through one, that leads there only since.
-    fn arrived(
-        &self,
-        target: &SaveTarget,
-        baseline: Option<&Baseline>,
-    ) -> Result<Option<Baseline>, Error> {
-        let supplied = match (target, baseline) {
-            (SaveTarget::New(path), _) => path,
-            (_, Some(baseline)) => &baseline.supplied,
-            (_, None) => return Ok(None),
+    /// Look whether the earlier try has put the text into the file. A file that has the
+    /// same text elsewhere is another one: the path can be a link, or go through one,
+    /// that leads there only since.
+    fn arrived(&self, target: &SaveTarget, baseline: Option<&Baseline>) -> Result<Arrived, Error> {
+        let (supplied, replaced) = match (target, baseline) {
+            (SaveTarget::New(path), _) => (path, None),
+            (_, Some(baseline)) => (&baseline.supplied, Some(baseline)),
+            (_, None) => return Ok(Arrived::No),
         };
         let stop = &|| self.is_stopped();
         self.files.step(Step::Arrived)?;
@@ -456,21 +498,23 @@ impl ServerSave<'_> {
             Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             found => found.map(Some),
         };
-        let Some((resolved, version)) = look()? else {
-            return Ok(None);
+        let seen = match (look()?, replaced) {
+            (None, None) => return Ok(Arrived::No),
+            (None, Some(_)) => return Ok(Arrived::Elsewhere),
+            (Some((resolved, _)), Some(replaced)) if !is_place_of(replaced, &resolved) => {
+                return Ok(Arrived::Elsewhere);
+            }
+            (Some(seen), _) => seen,
         };
-        if matches!(target, SaveTarget::Current)
-            && !baseline.is_some_and(|baseline| is_place_of(baseline, &resolved))
-        {
-            return Ok(None);
-        }
-        match self.compare(&resolved, Content::Text(self.state), stop) {
-            Err(Error::SaveConflict) => return Ok(None),
+        match self.compare(&seen.0, Content::Text(self.state), stop) {
+            Err(Error::SaveConflict) => return Ok(Arrived::No),
             compared => compared?,
         }
-        let seen = (resolved, version);
         self.files.step(Step::LookAgain)?;
-        Ok((look()?.as_ref() == Some(&seen)).then(|| Baseline {
+        if look()?.as_ref() != Some(&seen) {
+            return Ok(Arrived::No);
+        }
+        Ok(Arrived::Yes(Baseline {
             state: self.state,
             supplied: supplied.clone(),
             resolved: seen.0,
@@ -505,24 +549,26 @@ impl ServerSave<'_> {
         &self,
         baseline: &Baseline,
         content: Content,
-        committed: &mut bool,
+        learned: &mut Learned,
     ) -> Result<Baseline, Error> {
         let began = Instant::now();
         let stop = &|| self.is_stopped();
         let files = self.files;
         let server = files.server();
         files.step(Step::Same)?;
+        let was_moved = baseline.moved;
         let mut baseline = baseline.clone();
         baseline.locate(self.check_same(&baseline, stop)?);
         let baseline = &baseline;
         self.check_stays(&baseline.resolved)?;
         self.compare(&baseline.resolved, content, stop)?;
+        learned.place = was_moved.then(|| baseline.resolved.clone());
 
         files.step(Step::Faithful)?;
         if baseline.version.mode & 0o7000 != 0 {
             return Err(Error::SaveAsRequired("special permissions or flags"));
         }
-        self.check_no_loss(&baseline.resolved, stop)?;
+        self.check_loss(files.loss(&baseline.resolved, stop)?)?;
         if !files.can_replace()? {
             return Err(Error::Server(format!(
                 "Save As required: {server} cannot replace a file in one step"
@@ -546,6 +592,12 @@ impl ServerSave<'_> {
         files.step(Step::Permissions)?;
         let written = preserve(&new, &baseline.version, stop)?;
         self.check_written(&written)?;
+        let mut old = OldText {
+            changed: baseline.version.modified.0,
+            began,
+            clock: (written.modified.0, began.elapsed()),
+            compared: Duration::ZERO,
+        };
         files.step(Step::Sync)?;
         new.finish(stop)?;
 
@@ -554,29 +606,31 @@ impl ServerSave<'_> {
             .profile
             .map(crate::recovery::open_server_save_lock)
             .transpose()?;
-        let _guard = lock.as_ref().map(|lock| self.wait_for(lock)).transpose()?;
-        let last = self.patience();
-        let stop = &|| self.is_stopped() || last.is_at_its_end();
-        files.step(Step::SameAgain)?;
-        // Somebody can have given the file another name while the text was on its way,
-        // and nothing else shows that. A file that has changed says so first.
-        let has_no_loss = self.check_no_loss(&baseline.resolved, stop);
-        // A change in the same second as the one before it leaves no sign in
-        // the time. When the file is as young as this save, its text tells.
-        let age = written
-            .modified
-            .0
-            .saturating_sub(baseline.version.modified.0);
-        let took = i64::try_from(began.elapsed().as_secs()).unwrap_or(i64::MAX);
-        if age <= took.saturating_add(SAME_TIME) {
-            self.compare(&baseline.resolved, content, stop)?;
-        }
-        self.check_same(baseline, stop)?;
-        has_no_loss?;
+        let (_guard, last) = loop {
+            let guard = lock.as_ref().map(|lock| self.wait_for(lock)).transpose()?;
+            let last = self.patience();
+            let stop = &|| self.is_stopped() || last.is_at_its_end();
+            files.step(Step::SameAgain)?;
+            let loss = self.look_once_more(&baseline.resolved, content, &mut old, stop)?;
+            // A file that has changed says so first.
+            self.check_same(baseline, stop)?;
+            match loss {
+                Ok(loss) => {
+                    self.check_loss(loss)?;
+                    break (guard, last);
+                }
+                // A search can be all that the server allows beside the files. Other
+                // saves do not wait for that.
+                Err(busy) => {
+                    drop(guard);
+                    files.wait_for_turn(busy, &|| self.is_stopped())?;
+                }
+            }
+        };
         self.cancel.check()?;
 
         files.step(Step::Swap)?;
-        self.named(&last, committed, |stop| {
+        self.named(&last, &mut learned.committed, |stop| {
             new.replace(&baseline.resolved, stop)
         })?;
         let supplied = &baseline.supplied;
@@ -584,9 +638,39 @@ impl ServerSave<'_> {
         self.confirm(supplied, place, &baseline.resolved, &written, &last)
     }
 
-    /// Another file can take the place of `path` without a loss.
-    fn check_no_loss(&self, path: &Path, stop: files::Stop) -> Result<(), Error> {
-        Err(match self.files.loss(path, stop)? {
+    /// Whether the old file still has this `content`, and what it would lose now: somebody
+    /// can have given it another name while the new text was on its way, and nothing else
+    /// shows that.
+    ///
+    /// The text can take long to read, so that the other question comes after it.
+    fn look_once_more(
+        &self,
+        path: &Path,
+        content: Content,
+        old: &mut OldText,
+        stop: files::Stop,
+    ) -> Result<Result<Loss, Busy>, Error> {
+        loop {
+            let start = old.began.elapsed();
+            if !old.is_known() {
+                old.compared = start;
+                self.compare(path, content, stop)?;
+            }
+            let is_quick = old.began.elapsed().saturating_sub(start) < QUICK;
+            let loss = self.files.loss_now(path, stop)?;
+            if loss.is_err() || old.is_known() {
+                return Ok(loss);
+            }
+            if is_quick {
+                self.compare(path, content, stop)?;
+                return Ok(loss);
+            }
+        }
+    }
+
+    /// Another file can take the place of one that would have this `loss`.
+    fn check_loss(&self, loss: Loss) -> Result<(), Error> {
+        Err(match loss {
             Loss::None => return Ok(()),
             Loss::Links => Error::SaveAsRequired("multiple hard links"),
             Loss::AccessList => {
@@ -659,6 +743,7 @@ impl ServerSave<'_> {
         let written = regular(new.look(stop)?)?;
         self.check_written(&written)?;
         new.finish(stop)?;
+        wait_for_backup(self.backup, || self.check_goes_on())?;
         files.step(Step::SameAgain)?;
         // The folder can be a link that leads elsewhere by now.
         let (now, there) = files.resolve_and_look(folder, &resolved, stop)?;
@@ -1000,7 +1085,7 @@ pub(super) mod tests {
             let task = document.prepare_save(&snapshot, target).unwrap();
             let files = Some(self.remote.files());
             let done = task
-                .on_server(files, was_cut)
+                .on_server(files, Earlier::of(was_cut, 0))
                 .run(&Cancellation::default(), Some(self.profile.path()));
             document.finish_save(done)
         }
@@ -1734,7 +1819,9 @@ pub(super) mod tests {
         let snapshot = document.snapshot().unwrap();
         let task = document.prepare_save(&snapshot, SaveTarget::Current);
         let files = there.remote.files();
-        let task = task.unwrap().on_server(Some(files.clone()), false);
+        let task = task
+            .unwrap()
+            .on_server(Some(files.clone()), Earlier::Nothing);
         let began = Instant::now();
         let done = task.run(&cancel, Some(there.profile.path()));
         assert!(began.elapsed() >= GIVEN_UP);
@@ -2260,7 +2347,7 @@ pub(super) mod tests {
             let task = document
                 .prepare_save(&snapshot, SaveTarget::Current)
                 .unwrap()
-                .on_server(Some(files.clone()), false);
+                .on_server(Some(files.clone()), Earlier::Nothing);
             let profile = there.profile.path().to_owned();
             thread::spawn(move || task.run(&Cancellation::default(), Some(&profile)))
         };
@@ -2358,7 +2445,7 @@ pub(super) mod tests {
                     snapshot,
                     SaveTarget::Current,
                     Some(files),
-                    false,
+                    Earlier::Nothing,
                     None,
                 )
                 .unwrap()

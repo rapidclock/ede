@@ -12,7 +12,7 @@
 //! No clear answer is never taken for a good one.
 
 use super::{
-    command::{Allowed, Ran, SHORTLY, quoted_bytes},
+    command::{Allowed, Busy, Ran, SHORTLY, quoted_bytes},
     files::{Attributes, Error, Files, Stop},
 };
 use std::{os::unix::ffi::OsStrExt, path::Path};
@@ -136,12 +136,41 @@ fn of_command(output: &[u8], is_mac: bool, found: &Attributes) -> Option<Loss> {
 impl Files {
     /// What the file `path` would lose. It is no link.
     pub(crate) fn loss(&self, path: &Path, stop: Stop) -> Result<Loss, Error> {
+        self.in_turn(|| self.loss_now(path, stop), stop)
+    }
+
+    /// The same for somebody who has something to do before they wait for their turn.
+    /// The server can allow no command beside those that run.
+    pub(crate) fn loss_now(&self, path: &Path, stop: Stop) -> Result<Result<Loss, Busy>, Error> {
         match self.commands().are_allowed().ok_or(Error::Gone)? {
             Allowed::Yes => match self.loss_by_command(path, stop)? {
-                Some(loss) => Ok(loss),
-                None => self.loss_by_listing(path, stop),
+                Ok(Some(loss)) => Ok(Ok(loss)),
+                Ok(None) => self.loss_by_listing(path, stop).map(Ok),
+                Err(busy) => Ok(Err(busy)),
             },
-            Allowed::No | Allowed::NoAnswer => self.loss_by_listing(path, stop),
+            Allowed::No | Allowed::NoAnswer => self.loss_by_listing(path, stop).map(Ok),
+        }
+    }
+
+    /// Wait until one of the commands has ended that kept another one from running.
+    pub(crate) fn wait_for_turn(&self, busy: Busy, stop: Stop) -> Result<(), Error> {
+        match self.commands().wait_for_turn(busy, stop) {
+            true => Ok(()),
+            false => Err(self.stopped(stop)),
+        }
+    }
+
+    /// Do `ask` until the server has room for its command.
+    fn in_turn<T>(
+        &self,
+        ask: impl Fn() -> Result<Result<T, Busy>, Error>,
+        stop: Stop,
+    ) -> Result<T, Error> {
+        loop {
+            match ask()? {
+                Ok(answer) => return Ok(answer),
+                Err(busy) => self.wait_for_turn(busy, stop)?,
+            }
         }
     }
 
@@ -150,19 +179,27 @@ impl Files {
     /// show it.
     pub(crate) fn inherited(&self, path: &Path, stop: Stop) -> Result<Loss, Error> {
         match self.commands().are_allowed().ok_or(Error::Gone)? {
-            Allowed::Yes => Ok(match self.loss_by_command(path, stop)? {
-                // The old file has its own.
-                None | Some(Loss::Flags) => Loss::None,
-                Some(loss) => loss,
-            }),
+            Allowed::Yes => {
+                let loss = self.in_turn(|| self.loss_by_command(path, stop), stop)?;
+                Ok(match loss {
+                    // The old file has its own.
+                    None | Some(Loss::Flags) => Loss::None,
+                    Some(loss) => loss,
+                })
+            }
             Allowed::No | Allowed::NoAnswer => Ok(Loss::None),
         }
     }
 
     /// Nothing when the commands do not see this file.
-    fn loss_by_command(&self, path: &Path, stop: Stop) -> Result<Option<Loss>, Error> {
+    fn loss_by_command(
+        &self,
+        path: &Path,
+        stop: Stop,
+    ) -> Result<Result<Option<Loss>, Busy>, Error> {
+        let unknown = |loss: Loss| Ok(Some(loss));
         let Some(is_mac) = self.is_mac(stop)? else {
-            return self.no_answer(path, stop).map(Some);
+            return self.no_answer(path, stop).map(unknown);
         };
         // `-q` keeps a line break in the name from looking like another line, and
         // `-O` shows the file flags.
@@ -177,18 +214,22 @@ impl Files {
             &word,
         ]
         .concat();
-        let (status, output) = match self.commands().run_shortly(&command, SHORTLY, stop)? {
+        let ran = match self.commands().try_shortly(&command, SHORTLY, stop)? {
+            Ok(ran) => ran,
+            Err(busy) => return Ok(Err(busy)),
+        };
+        let (status, output) = match ran {
             Ran::Done { status, output } => (status, output),
-            Ran::NoAnswer(_) => return self.no_answer(path, stop).map(Some),
+            Ran::NoAnswer(_) => return self.no_answer(path, stop).map(unknown),
             Ran::Stopped => return Err(self.stopped(stop)),
         };
         // The end of a connection can end a command with any status.
-        match self.look(path, stop) {
-            Ok(_) if status == NOTHING => Ok(None),
-            Ok(found) if status == 0 => Ok(of_command(&output, is_mac, &found)),
-            Err(error @ (Error::Gone | Error::Stopped)) => Err(error),
-            Ok(_) | Err(_) => Ok(Some(Loss::Unknown)),
-        }
+        Ok(Ok(match self.look(path, stop) {
+            Ok(_) if status == NOTHING => None,
+            Ok(found) if status == 0 => of_command(&output, is_mac, &found),
+            Err(error @ (Error::Gone | Error::Stopped)) => return Err(error),
+            Ok(_) | Err(_) => Some(Loss::Unknown),
+        }))
     }
 
     /// A command gave no answer, or failed. That says something about the server only
@@ -431,7 +472,7 @@ mod tests {
         let files = remote.connection.files();
         let path = remote.write("file", b"text");
         let by_command = files.loss_by_command(&path, ON).unwrap();
-        assert_eq!(by_command, Some(Loss::None));
+        assert_eq!(by_command.unwrap(), Some(Loss::None));
     }
 
     /// The commands of a server with other folders than its file transfer.

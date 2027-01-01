@@ -397,21 +397,32 @@ impl Coordinator {
             .name("ede-export".into())
             .spawn(move || {
                 let mut was_cut = false;
+                let mut unanswered = 0;
                 loop {
                     let connected = |hold| super::servers::wait_for_login(hold, &token);
                     let files = hold.as_ref().map(connected).transpose();
-                    let report = snapshot.export_retained(
+                    let there = files.as_ref().ok().cloned().flatten();
+                    let mut report = snapshot.export_retained(
                         path.clone(),
                         [source.as_deref(), protected_path.as_deref()],
                         files,
-                        was_cut,
+                        document::Earlier::of(was_cut, unanswered),
                         &token,
                     );
-                    // Begin again when the server is back.
-                    if hold.is_none() || !matches!(report.error, Some(Error::Disconnected)) {
+                    let is_cut = matches!(report.error, Some(Error::Disconnected));
+                    let has_only_looked = matches!(report.error, Some(Error::DidNotArrive));
+                    let Some(there) = there.filter(|_| is_cut || has_only_looked) else {
+                        return report;
+                    };
+                    unanswered += u32::from(is_cut && there.fell_silent());
+                    was_cut = report.outcome == SaveOutcome::CommittedDurabilityUncertain;
+                    if !was_cut && unanswered >= document::UNANSWERED {
+                        let server = there.server();
+                        report.error =
+                            Some(Error::Server(format!("{server} stopped answering twice")));
                         return report;
                     }
-                    was_cut |= report.outcome == SaveOutcome::CommittedDurabilityUncertain;
+                    // Begin again when the server is back.
                 }
             })?;
         Ok((worker, cancel))
