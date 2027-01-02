@@ -734,3 +734,39 @@ fn a_start_is_about_what_the_user_has_named() {
     };
     assert_eq!(started(beside_input), ["Stdin", "a.txt"]);
 }
+
+/// After a crash the folder of a session is gone, as that of a disk that is not mounted.
+/// The session is shown nevertheless when it has edits, since nothing else leads to
+/// them, and Save As stores them elsewhere. Without edits it stays shut.
+#[test]
+fn a_session_with_edits_is_shown_without_its_folder() {
+    let place = Place::new();
+    let mut window = place.start(&[]);
+    for folder in ["empty", "project"] {
+        fs::create_dir(place.path(folder)).unwrap();
+        window.act(Action::OpenFolder(place.path(folder)));
+    }
+    place.write("project/a.txt", "file\n");
+    let path = place.path("project/a.txt");
+    window.local.open_and_switch(&path).unwrap();
+    window.settle();
+    window.edit("a.txt", "my ");
+    window.back_up();
+    window.kill();
+
+    for folder in ["empty", "project"] {
+        fs::remove_dir_all(place.path(folder)).unwrap();
+    }
+    let mut window = place.start(&[]);
+    let (empty, project) = (window.session("empty"), window.session("project"));
+    let refused = window.local.action(Action::SelectSession(empty));
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("Folder not found"), "{refused}");
+    window.act(Action::SelectSession(project));
+    window.settle();
+    assert_eq!(window.text("a.txt"), "my file\n");
+    window.act(Action::Save(Some(place.path("b.txt"))));
+    window.until("not saved", |window| window.labels() == ["b.txt"]);
+    assert_eq!(place.read("b.txt"), "my file\n");
+    window.kill();
+}

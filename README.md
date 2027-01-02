@@ -58,7 +58,9 @@ stdin or `--follow`. Rename a folder session like any other; clearing its name
 restores the folder's name. The Sessions list shows each folder session's
 folder after its name. If the folder is missing or unreadable, the row shows
 why in red and the session can be renamed or closed but not opened until the
-folder is back. A profile with a folder session cannot be opened by ede 0.2.x.
+folder is back. One with kept edits, as after a crash, can be opened all the
+same, so that you can save them elsewhere. A profile with a folder session
+cannot be opened by ede 0.2.x.
 
 A folder session shows the folder's tree in a panel on the left. Folders show an
 orange `>` (collapsed) or `v` (expanded) and a blue name; files show a magenta
@@ -196,9 +198,10 @@ highlighting overrides and query files and disables Reload Highlighting. Press
 F1 to see the expected config path. Editing and scratch recovery work as usual.
 
 Pipe, FIFO, and regular-file stdin open a read-only **Stdin** tab ahead of any
-named files. Use a foreground controlling terminal and leave stdout attached to
-a terminal. A clean text EOF converts the same tab into an editable, recoverable
-scratch. `--follow FILE` requires terminal stdin and accepts exactly one path,
+named files, and ede starts with that tab on screen. Use a foreground
+controlling terminal and leave stdout attached to a terminal. A clean text EOF
+converts the same tab into an editable, recoverable scratch. `--follow FILE`
+requires terminal stdin and accepts exactly one path,
 which can be an address such as `ssh://web1/var/log/syslog`.
 **Menu → Streams → Follow File…** opens the same kind of read-only follower from the
 picker, and **Follow Remote File…** below it one for a file on a server (see

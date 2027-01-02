@@ -189,8 +189,10 @@ fn a_replace_all_changes_the_text_that_a_file_has_by_now() {
 fn a_count_waits_for_the_text_that_a_file_has_by_now() {
     let mut many = Many::visited(COUNT, 2);
     fs::write(many.file(3), format!("{NEWER}{NEWER}")).unwrap();
-    many.search_folder(Operation::List, Some(1), "thread");
     many.worker.switch_tab(many.tabs[3]).unwrap();
+    many.search_folder(Operation::List, Some(1), "thread");
+    let (_, counts) = many.worker.search.status.counted.unwrap();
+    assert_eq!(counts.tab_matches, COUNT as u64 + 1);
     many.search_folder(Operation::ReplaceAll, None, "thread");
     let status = &many.worker.search.status;
     assert_eq!(

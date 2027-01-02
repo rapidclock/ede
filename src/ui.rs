@@ -1455,7 +1455,7 @@ impl LayoutSnapshot {
                             (Control::SessionRename, regular),
                             (
                                 Control::SessionSwitch,
-                                highlighted.is_some_and(|row| row.folder_error.is_none()),
+                                highlighted.is_some_and(|row| row.can_be_shown()),
                             ),
                             (Control::SessionClose, regular),
                         ],

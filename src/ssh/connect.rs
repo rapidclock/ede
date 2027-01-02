@@ -658,7 +658,14 @@ impl<'a> Attempt<'a> {
         let resolved = ssh
             .resolve(&shared.name, &login.config, &typed(login), until, &stop)
             .map_err(|answer| match answer {
-                Answer::Refused(refusal) => Outcome::Options(refusal),
+                Answer::Refused(refusal) => match refusal.unresolved() {
+                    Some(reason) => Outcome::Unreachable {
+                        way: Way::Direct,
+                        reason: clean(reason),
+                        other: None,
+                    },
+                    None => Outcome::Options(refusal),
+                },
                 Answer::Unavailable(reason) => Outcome::Unavailable(reason),
                 Answer::Late | Answer::Values(_) => Outcome::Unavailable(NO_ANSWER.into()),
             })?;
@@ -973,14 +980,14 @@ impl<'a> Attempt<'a> {
     fn read_messages(&mut self) {
         let (notes, recent, reason) = (&mut self.notes, &mut self.recent, &mut self.reason);
         let mut each = |line: &str, is_kept: bool| {
-            if !is_kept {
-                return;
+            let explanation = outcome::explanation(line);
+            if let Some(text) = explanation.or(is_kept.then_some(line)) {
+                if recent.len() == LINES_BEFORE {
+                    recent.pop_front();
+                }
+                recent.push_back(outcome::shown(text));
             }
-            if recent.len() == LINES_BEFORE {
-                recent.pop_front();
-            }
-            recent.push_back(outcome::shown(line));
-            if let Some(reason) = reason {
+            if is_kept && let Some(reason) = reason {
                 *reason = outcome::reason_of_drop(line).unwrap_or(reason);
             }
         };
@@ -1248,6 +1255,7 @@ pub(crate) mod tests {
 for argument; do
     case $argument in ControlPath=*) socket=${argument#*=};; esac
     [ "$argument" = -G ] || continue
+    [ ! -e "$0.options" ] || . "$0.options"
     printf 'user rt\nhostname h\nport 22\nuserknownhostsfile /k\n'
     [ ! -e "$0.values" ] || cat "$0.values"
     exit
@@ -1892,6 +1900,34 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
                 assert!(!log_in_with(&ssh, automatic, ""));
             }
         }
+    }
+
+    /// C2: what a server explains with its question is above it, also where `ssh` writes
+    /// that as a note about progress. Nothing follows from such a line.
+    #[test]
+    fn what_a_server_explains_is_above_its_question() {
+        let start = "debug1: input_userauth_info_req: kbd int";
+        let refused = "rt@h: Permission denied (password).";
+        let fixture = stand_in(&format!(
+            "own 'debug1: Next authentication method: keyboard-interactive'\n\
+             own '{start} name: SafeWord'\nown '{start} inst: Challenge: 4711-0815'\n\
+             own 'Use your calculator.'\nask '(rt@h) Response: '\n\
+             own '{start} inst: {refused}'\nask '(rt@h) Again: '\nexit 1"
+        ));
+        let connection = fixture.ssh().connect(web1()).unwrap();
+        let question = asked(&connection);
+        let expected = ["SafeWord", "Challenge: 4711-0815", "Use your calculator."];
+        assert_eq!(question.before, expected);
+        type_in(question, "first", false);
+        let question = asked(&connection);
+        assert_eq!(question.before, [refused]);
+        type_in(question, "second", false);
+        let outcome = ended(&connection);
+        let says = outcome.lines("web1").join(" ");
+        assert!(
+            !says.contains("denied"),
+            "the server's words decide: {says}"
+        );
     }
 
     #[test]

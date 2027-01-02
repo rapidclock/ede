@@ -54,6 +54,9 @@ pub(super) struct OwnKept {
     text: Option<(DocumentId, document::Revision)>,
     /// They are saved or discarded, and the row may still have them.
     pub(super) is_over: bool,
+    /// They were in the text when the user was last asked about it. What a discard ends
+    /// is no more than that.
+    pub(super) is_asked: bool,
     pub(super) part: Part,
 }
 
@@ -280,6 +283,16 @@ impl Coordinator {
         })
     }
 
+    /// The user is asked about the text of tab `id`. Edits of another window that the tab
+    /// gets while the question is open, or before it is closed, are not meant by the
+    /// answer.
+    pub(super) fn note_question(&mut self, id: TabId) {
+        let own = self.state_mut(id).map(|state| &mut state.own_kept);
+        for own in own.into_iter().flatten() {
+            own.is_asked = true;
+        }
+    }
+
     /// Whether these kept edits of tab `id` are saved or discarded, and their row
     /// has them only because it could not be written yet.
     pub(super) fn is_over(&self, id: TabId, kept: KeptId) -> bool {
@@ -298,12 +311,11 @@ impl Coordinator {
     /// Whether closing tab `id` would discard kept edits that the user was not
     /// asked about.
     pub(super) fn would_lose_kept(&self, id: TabId, has_discarded: bool) -> bool {
-        if has_discarded {
-            self.has_other_kept(id)
-        } else {
-            let kept = self.kept_on_row(id);
-            kept.is_some_and(|kept| !self.is_over(id, kept))
-        }
+        let is_decided = |own: &OwnKept| own.is_over || has_discarded && own.is_asked;
+        self.kept_on_row(id).is_some_and(|kept| {
+            let mut own = self.state(id).into_iter().flat_map(|state| &state.own_kept);
+            !own.any(|own| own.id == kept && is_decided(own))
+        })
     }
 
     /// The user wants the edits of a tab kept, whose server is not connected, and
@@ -490,6 +502,7 @@ impl Coordinator {
                 id: kept,
                 text: Some(text),
                 is_over: false,
+                is_asked: false,
                 part: Part::Stored,
             });
         }
@@ -573,14 +586,16 @@ impl Coordinator {
     }
 
     /// Quit has asked everything. Unsaved edits that were not kept are over, and so
-    /// are the kept edits in these texts.
+    /// are the kept edits in these texts, as far as the user was asked about them. Newer
+    /// ones, which another window has left to the tab since, stay on its row.
     ///
     /// The backup list says that first. Should ede end before the rows say it, or
     /// should they not be written, the next start completes them from there.
     pub(super) fn end_edits_at_quit(&mut self) {
         for id in std::mem::take(&mut self.quit_discarded) {
             if let Some(state) = self.state_mut(id) {
-                state.own_kept.iter_mut().for_each(|own| own.is_over = true);
+                let asked = state.own_kept.iter_mut().filter(|own| own.is_asked);
+                asked.for_each(|own| own.is_over = true);
                 self.ending_kept.push((id, Instant::now()));
             }
         }
@@ -822,6 +837,7 @@ impl Coordinator {
             id,
             text: None,
             is_over: false,
+            is_asked: false,
             part: Part::CameBack,
         }));
         if *outcome == Restored::AlreadyThere {

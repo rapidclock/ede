@@ -2,7 +2,7 @@
 
 use super::{
     KeptElsewhere, Records, Registry, TabAuthority, instance_directory, instance_is_live, invalid,
-    tabs,
+    maintenance, tabs,
 };
 use crate::{
     recovery::{Id, catalog::TabKind, private_open},
@@ -487,14 +487,12 @@ impl Registry {
         let instances = self.options.root.join("instances");
         for entry in fs::read_dir(&instances)? {
             let entry = entry?;
-            let peer = entry.file_name();
-            let peer = peer
-                .to_str()
-                .filter(|name| name.len() == 32)
-                .and_then(|name| u128::from_str_radix(name, 16).ok())
-                .map(Id)
-                .filter(|id| *id != Id::default())
-                .ok_or_else(|| invalid("Invalid session instance identity"))?;
+            // Another program can leave something here, as Finder does with a
+            // folder that somebody has looked at. It is no Instance.
+            let name = entry.file_name();
+            let Some(peer) = name.to_str().and_then(maintenance::parse_id) else {
+                continue;
+            };
             if peer == self.instance || !instance_is_live(&instances, peer)? {
                 continue;
             }
@@ -691,6 +689,36 @@ mod tests {
             .reserve_save_as(at, None, Id::fresh().unwrap(), PathBuf::from(limit))
             .unwrap();
         assert_eq!(published(&registry), 1);
+    }
+
+    /// What another program leaves between the folders of the Instances, such as
+    /// Finder's `.DS_Store`, stops no work. What another window has under way is
+    /// still found.
+    #[test]
+    fn a_foreign_file_between_the_instances_stops_no_work() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut registry, at) = fixture(directory.path());
+        let instances = registry.options.root.join("instances");
+        for name in [".DS_Store", &"0".repeat(32), &"F".repeat(32)] {
+            fs::write(instances.join(name), "foreign").unwrap();
+        }
+        fs::create_dir(instances.join("lost+found")).unwrap();
+
+        registry.claim(at, None, Work::Dirty).unwrap();
+        transact_tab(
+            &mut registry,
+            TabChange::Add {
+                session: at.session,
+                id: Id::fresh().unwrap(),
+                kind: NewTab::Named(directory.path().join("b.txt")),
+            },
+        )
+        .unwrap();
+
+        let mut other = Registry::open(registry.options.clone()).unwrap();
+        let save = Work::Transition(Id::fresh().unwrap());
+        let error = other.claim(at, None, save).unwrap_err();
+        assert_eq!(error.to_string(), "Another window has work in this tab");
     }
 
     /// F12: a window can protect at most `MAX_CLAIMS` tabs; a tab it

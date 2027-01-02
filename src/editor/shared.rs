@@ -552,11 +552,20 @@ impl Coordinator {
     /// Switch this window to a session the user chose in Sessions.
     ///
     /// A folder session is usable only while its folder can be listed, so a
-    /// missing folder refuses the switch. Internal attachments, such as
+    /// missing folder refuses the switch, unless the session has kept edits:
+    /// the user must be able to save those elsewhere. Internal attachments, such as
     /// showing a session that is being closed, skip this check so a session
     /// whose folder is gone can still be closed.
     pub(super) fn select_session(&mut self, id: Id) -> Result<(), Error> {
-        self.check_session_folder(id)?;
+        if let Err(error) = self.check_session_folder(id) {
+            let shared = self.shared.as_ref().ok_or(Error::InvalidRange)?;
+            let kept = shared
+                .profile
+                .call(move |registry| registry.kept_in(&[id]))?;
+            if kept == [0] {
+                return Err(error);
+            }
+        }
         self.attach_session(Some(id))
     }
 
@@ -2306,6 +2315,14 @@ impl Coordinator {
 /// What to say when a change is made, and only the disk's confirmation is open.
 fn unconfirmed_text(done: &str, error: &io::Error) -> String {
     format!("{done}. Not confirmed on disk yet: {error}")
+}
+
+impl SessionRow {
+    /// Whether the user can switch to this session: not as long as its folder is gone,
+    /// unless it has kept edits, to which there is no other way.
+    pub(crate) fn can_be_shown(&self) -> bool {
+        self.folder_error.is_none() || self.kept != 0
+    }
 }
 
 fn session_row(session: &Session) -> SessionRow {

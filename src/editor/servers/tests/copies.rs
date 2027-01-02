@@ -325,9 +325,9 @@ fn a_save_as_has_its_turn_after_a_save_that_fails() {
             window.act(Action::Save(None));
         }
         window.act(Action::Save(Some(new.clone())));
-        fs::write(&notes, "theirs\n").unwrap();
         window.results();
         if is_cut {
+            fs::write(&notes, "theirs\n").unwrap();
             window.come_back(&setup);
         }
         window.saved();
@@ -337,7 +337,8 @@ fn a_save_as_has_its_turn_after_a_save_that_fails() {
         };
         assert_ne!(*first, SaveResult::Saved, "{is_cut}");
         assert_eq!(fs::read(&new).unwrap(), b"mine one\n", "{is_cut}");
-        assert_eq!(fs::read(&notes).unwrap(), b"theirs\n", "{is_cut}");
+        let there: &[u8] = if is_cut { b"theirs\n" } else { b"one\n" };
+        assert_eq!(fs::read(&notes).unwrap(), there, "{is_cut}");
         assert_eq!(window.tabs(), ["new.txt"], "{is_cut}");
         assert!(!window.local.tab.screen.modified, "{is_cut}");
         window.close();

@@ -221,7 +221,9 @@ impl AppState {
             return;
         };
         let generation = Some(self.settings_generation);
-        if !self.settings.starting && self.configured != generation {
+        if let Some(unread) = self.settings.unread {
+            connections.has_no_settings(unread);
+        } else if !self.settings.starting && self.configured != generation {
             connections.configure(&self.settings.applied.ssh_config());
             self.configured = generation;
         }

@@ -72,6 +72,8 @@ pub(super) struct Target {
     files: Option<Files>,
     /// The version of the file that the tab had when it asked.
     known: Option<document::FileObservation>,
+    /// When the tab woke before this look, if nothing was seen since.
+    woke: Option<Instant>,
 }
 
 impl TabState {
@@ -338,6 +340,7 @@ impl Coordinator {
                 document: state.screen.document?,
                 path: path.to_owned(),
                 known: state.known_file(),
+                woke: state.watch.woke,
             })
         });
         watched.collect()
@@ -537,6 +540,8 @@ impl Coordinator {
                 }
                 let watch = &mut state.watch;
                 let before = watch.warning.clone();
+                // A look from before the tab slept says nothing of what came after it.
+                let has_seen_it = watch.woke == observation.target.woke;
                 match observation.result {
                     Ok(observed)
                         if state
@@ -545,7 +550,7 @@ impl Coordinator {
                             .and_then(|info| info.file_observation.as_ref())
                             == Some(&observed) =>
                     {
-                        watch.woke = None;
+                        watch.woke = watch.woke.filter(|_| !has_seen_it);
                         watch.observed = None;
                         watch.stable = None;
                         watch.confirmed = false;
@@ -580,7 +585,7 @@ impl Coordinator {
                         }
                     }
                     Err(error) => {
-                        watch.woke = None;
+                        watch.woke = watch.woke.filter(|_| !has_seen_it);
                         watch.warning = Some(format!("File refresh unavailable: {error}"));
                         watch.confirmed = false;
                     }
@@ -1188,6 +1193,7 @@ mod tests {
                     path: path.clone(),
                     files: None,
                     known: Some(before.clone()),
+                    woke: None,
                 },
                 result: Ok(before),
             }])
@@ -1202,6 +1208,41 @@ mod tests {
         std::fs::write(&path, "changed outside").unwrap();
         look(&mut worker);
         assert_eq!(worker.tab.screen.message, REFRESHING);
+        shutdown(worker);
+    }
+
+    /// A look that was under way when a tab went to sleep, and that is told once it has
+    /// woken, says nothing about what was written in between. A search goes on waiting.
+    #[test]
+    fn a_look_from_before_the_sleep_ends_no_waiting() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("named");
+        std::fs::write(&path, "text").unwrap();
+        let (mut worker, _events) = coordinator(root.path(), None);
+        worker.open_and_switch(&path).unwrap();
+        let tab = worker.tab.screen.tab.unwrap();
+        let (sender, inbox) = mpsc::sync_channel(1);
+        let monitor = worker.monitor.as_mut().unwrap();
+        monitor.inbox = inbox;
+        monitor.due = Instant::now() + Duration::from_secs(3600);
+        let known = worker.tab.known_file();
+        for seen in [known.clone(), None] {
+            worker.tab.note_waking();
+            for (woke, goes_on) in [(None, true), (worker.tab.watch.woke, false)] {
+                let target = Target {
+                    tab,
+                    document: worker.document().unwrap(),
+                    path: path.clone(),
+                    files: None,
+                    known: known.clone(),
+                    woke,
+                };
+                let result = seen.clone().ok_or_else(|| "not there".to_owned());
+                sender.send(vec![Observation { target, result }]).unwrap();
+                worker.poll_refreshes().unwrap();
+                assert_eq!(worker.catches_up(tab), goes_on, "{seen:?}");
+            }
+        }
         shutdown(worker);
     }
 
@@ -1579,6 +1620,7 @@ mod tests {
                     path: path.clone(),
                     files: None,
                     known: worker.tab.known_file(),
+                    woke: None,
                 },
                 result: Ok(document::observe(&path).unwrap()),
             }])
@@ -1627,6 +1669,7 @@ mod tests {
                     path: path.clone(),
                     files: None,
                     known: worker.tab.known_file(),
+                    woke: None,
                 };
                 let result = Ok(document::observe(&path).unwrap());
                 let (sender, inbox) = mpsc::sync_channel(1);

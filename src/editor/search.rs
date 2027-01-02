@@ -1032,8 +1032,14 @@ impl State {
     pub(super) fn is_replacing(&self) -> bool {
         self.busy() && self.status.replacing
     }
-    /// Lifecycle decisions wait for every possible publication to be reconciled.
-    pub(super) fn defer_lifecycle(&mut self, action: &Action, sequence: u64) -> bool {
+    /// Lifecycle decisions wait for every possible publication to be reconciled. They end
+    /// a replacement, unless a Save All waits for it: that would save half of it then.
+    pub(super) fn defer_lifecycle(
+        &mut self,
+        action: &Action,
+        sequence: u64,
+        is_awaited: bool,
+    ) -> bool {
         if self.is_replacing()
             && matches!(
                 action,
@@ -1043,7 +1049,9 @@ impl State {
                     | Action::FinishQuit
             )
         {
-            self.cancel(false);
+            if !is_awaited {
+                self.cancel(false);
+            }
             self.deferred = Some((action.clone(), sequence));
             return true;
         }

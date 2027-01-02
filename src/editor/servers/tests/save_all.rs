@@ -155,6 +155,34 @@ fn save_all_goes_on_after_a_drop() {
     window.close();
 }
 
+/// C12: a text without a file whose Save As waits for the server is one of the files.
+/// Its file gets what was typed since, as after a Save.
+#[test]
+fn save_all_gives_a_save_as_that_waits_the_newest_text() {
+    let Some(setup) = Setup::new() else { return };
+    let mut window = setup.window();
+    window.open(&[&setup.remote.write("notes.txt", b"one\n")]);
+    window.lose(&setup);
+    window.act(Action::New);
+    window.insert("first ");
+    let new = setup.remote.path("new.txt");
+    window.act(Action::Save(Some(new.clone())));
+    window.local.poll_background();
+    assert_eq!(window.message(), "Save of new.txt waits for web1");
+
+    window.insert("second ");
+    window.inbox.try_iter().for_each(drop);
+    window.act(Action::SaveAll);
+    window.until("it does not wait", |window| window.waits_for().is_some());
+    window.come_back(&setup);
+    let report = window.report();
+    assert_eq!((report.saved, report.left.len()), (1, 0), "{report:?}");
+    assert!(report.unnamed.is_empty(), "{report:?}");
+    assert_eq!(fs::read_to_string(&new).unwrap(), "first second ");
+    assert!(!window.local.tab.screen.modified);
+    window.close();
+}
+
 /// C12: a close that asks for it does not wait for a server that is away. The
 /// saves do.
 #[test]

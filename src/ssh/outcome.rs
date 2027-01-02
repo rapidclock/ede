@@ -72,6 +72,13 @@ const ASIDE: [&str; 6] = [
     "Transferred: sent ",
     "Bytes per second: sent ",
 ];
+/// The name and the text that a server sends along with a question. The user can need
+/// them for the answer. When `ssh` asks through a helper, that of Ubuntu 24.04 writes
+/// them only as such notes, while others write them with nothing in front.
+const EXPLAINED: [&str; 2] = [
+    "debug1: input_userauth_info_req: kbd int name: ",
+    "debug1: input_userauth_info_req: kbd int inst: ",
+];
 /// `ssh` saved the server's key in this login, or could not save it. In both
 /// cases it did not know the key before.
 const ACCEPTED: [&str; 2] = [
@@ -93,6 +100,10 @@ const REFUSED: [&str; 3] = [
     "Authentication failed",
 ];
 const NO_SUBSYSTEM: &str = "subsystem request failed";
+/// The start of the line with which `ssh` says that this computer could not connect. The
+/// reason after it is that of the system, which each names as it likes: `Host is down` on
+/// a Mac, and `Permission denied` when a firewall here forbids it.
+const NOT_CONNECTED: &str = "ssh: connect to host ";
 const UNREACHABLE: [&str; 13] = [
     GOODBYE,
     DISCONNECTED,
@@ -246,6 +257,13 @@ fn has_odd_list(line: &str) -> bool {
     // The names of GSSAPI have a part in Base64.
     let is_name = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.@+/=,".contains(&byte);
     !list.is_some_and(|list| list.bytes().all(is_name))
+}
+
+/// What the server explains in this line about the question that comes next. It is not
+/// kept among the messages: nothing may follow from it.
+pub(super) fn explanation(line: &str) -> Option<&str> {
+    let mut starts = EXPLAINED.iter();
+    starts.find_map(|start| line.strip_prefix(start))
 }
 
 /// A line to show above the next question.
@@ -459,6 +477,9 @@ impl End<'_> {
             .filter(|last| last.starts_with(DISCONNECTED))
             .and_then(|_| goodbye())
             .map_or(last, String::as_str);
+        if last.starts_with(NOT_CONNECTED) {
+            return self.unreachable(last);
+        }
         if has_sign(last, &REFUSED) {
             return self.refused(last);
         }
@@ -511,8 +532,9 @@ impl End<'_> {
         } else {
             Way::Direct
         };
+        let is_refused = |line: &str| !line.starts_with(NOT_CONNECTED) && has_sign(line, &REFUSED);
         match other {
-            Some(line) if has_sign(line, &REFUSED) => Outcome::RefusedOnTheWay {
+            Some(line) if is_refused(line) => Outcome::RefusedOnTheWay {
                 way,
                 line: clean(line),
             },
@@ -575,7 +597,9 @@ impl Outcome {
     /// Whether ede must not try again by itself.
     pub(crate) fn is_final(&self, by_user: bool) -> bool {
         match self {
-            Self::Unreachable { .. } => false,
+            // What keeps a login from starting can pass, too: before each one `ssh` may
+            // look up a name, or run a program of the user's config that does.
+            Self::Unreachable { .. } | Self::Unavailable(_) => false,
             Self::Other(_) => by_user,
             _ => true,
         }
@@ -752,6 +776,36 @@ mod tests {
 
     fn text(outcome: &Outcome) -> String {
         outcome.lines("web1").join("\n")
+    }
+
+    /// This computer could not connect. The server has refused nothing, whatever the
+    /// system says, and that can pass: ede goes on trying, also after the user has.
+    #[test]
+    fn a_connection_that_did_not_come_about_is_no_refused_login() {
+        for reason in [
+            "Permission denied",
+            "Operation not permitted",
+            "Host is down",
+            "Network is down",
+            "Can't assign requested address",
+        ] {
+            let failed = format!("ssh: connect to host h port 22: {reason}");
+            let outcome = end(&format!("{failed}\r\n"), "", &Way::Direct, Some(255));
+            let expected = format!("Could not reach web1:\n  {failed}");
+            assert_eq!(text(&outcome), expected);
+            assert!(
+                !outcome.is_final(false) && !outcome.is_final(true),
+                "{reason}"
+            );
+
+            // The same for the jump host.
+            let jump = Way::Jump("j".into());
+            let own = "Connection closed by UNKNOWN port 65535\r\n";
+            let outcome = end(own, &format!("{failed}\r\n"), &jump, Some(255));
+            assert!(text(&outcome).starts_with("Could not reach web1 through j:"));
+            assert!(text(&outcome).contains(reason), "{}", text(&outcome));
+            assert!(!outcome.is_final(true), "{reason}");
+        }
     }
 
     /// What is said in the list of sessions, where there is room for a few

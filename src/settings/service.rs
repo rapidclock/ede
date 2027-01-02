@@ -1,7 +1,7 @@
 //! One detached settings operation with a coalesced reload and explicit publication authority.
 
 use super::{Base, Location, Revision, file, ssh};
-use crate::ssh::{Ssh, probe::Refusal};
+use crate::ssh::{Ssh, connections::Unread, probe::Refusal};
 use std::{
     path::PathBuf,
     sync::{
@@ -116,6 +116,9 @@ pub(crate) struct Service {
     pub refusal: Option<Refusal>,
     /// What the user should know about the last save, which succeeded.
     pub note: Option<String>,
+    /// Why [`Self::applied`] has ede's own values and not those of the user. Once they
+    /// were read, the last good ones stay.
+    pub unread: Option<Unread>,
     pub starting: bool,
     queued_reload: bool,
     task: Option<Task>,
@@ -156,7 +159,17 @@ impl Service {
             self.reload();
             self.queued_reload = false;
             self.starting = false;
+            self.unread = Some(Unread::Skipped);
         }
+    }
+
+    /// A read or a write has failed.
+    fn fail(&mut self, message: String) {
+        if self.starting || self.unread.is_some() {
+            self.unread = Some(Unread::Error);
+        }
+        self.starting = false;
+        self.diagnostic = Some(message);
     }
 
     /// Starting a write transfers one immutable draft and its original base.
@@ -279,8 +292,7 @@ impl Service {
                         })
                     }
                     Err(error) => {
-                        self.starting = false;
-                        self.diagnostic = Some(format!("Unable to start settings worker: {error}"));
+                        self.fail(format!("Unable to start settings worker: {error}"));
                         return Some(Update::Diagnostic);
                     }
                 }
@@ -304,11 +316,10 @@ impl Service {
                 None
             }
             Err(Failed { failure, refusal }) => {
-                self.starting = false;
                 if failure.uncertain {
                     self.base = None;
                 }
-                self.diagnostic = Some(failure.message);
+                self.fail(failure.message);
                 self.refusal = refusal;
                 Some(Update::Diagnostic)
             }
@@ -327,6 +338,7 @@ impl Service {
     pub fn apply_ready(&mut self) -> Option<Update> {
         let (update, done) = self.ready.take()?;
         self.starting = false;
+        self.unread = None;
         self.applied = done.revision;
         self.user_config = done.base.present();
         self.base = Some(done.base);
@@ -465,6 +477,51 @@ mod tests {
             assert_eq!(service.applied.values.get(Scalar::Checkpoint), 7);
             assert!(service.user_config);
         }
+    }
+
+    /// ede goes on with its own values when the first read fails or the user does not
+    /// wait for it, and that is known until the file could be read. After that the last
+    /// good values stay.
+    #[test]
+    fn values_that_were_never_read_are_known_as_such() {
+        let (root, location) = fixture();
+        let file = root.path().join("config.toml");
+        let good = "[recovery]\ncheckpoint_interval_seconds = 7";
+        let settle = |service: &mut Service| {
+            assert_eq!(service.poll(&location), None);
+            wait_finished(service);
+            let update = service.poll(&location);
+            update.or_else(|| service.apply_ready())
+        };
+        for skips in [false, true] {
+            let mut service = Service::default();
+            fs::write(&file, "tab_width = = 4").unwrap();
+            service.startup(&location);
+            assert_eq!(service.unread, None);
+            if skips {
+                service.bypass();
+                assert_eq!(service.unread, Some(Unread::Skipped));
+                service.reload();
+            }
+            assert_eq!(settle(&mut service), Some(Update::Diagnostic));
+            assert_eq!(service.unread, Some(Unread::Error));
+
+            fs::write(&file, good).unwrap();
+            service.reload();
+            assert_eq!(settle(&mut service), Some(Update::ReadApplied));
+            assert_eq!(service.unread, None);
+            fs::write(&file, "tab_width = = 4").unwrap();
+            service.reload();
+            assert_eq!(settle(&mut service), Some(Update::Diagnostic));
+            assert_eq!(service.unread, None);
+            assert_eq!(service.applied.values.get(Scalar::Checkpoint), 7);
+        }
+        // Out of threads.
+        let mut service = Service::default();
+        service.startup(&location);
+        REFUSE_SPAWN.set(true);
+        assert_eq!(service.poll(&location), Some(Update::Diagnostic));
+        assert_eq!(service.unread, Some(Unread::Error));
     }
 
     #[test]

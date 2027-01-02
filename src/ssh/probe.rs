@@ -297,6 +297,15 @@ pub(crate) struct Refusal {
     pub text: String,
 }
 
+impl Refusal {
+    /// What `ssh` says when it could not look a name up that it has to
+    /// (`CanonicalizeFallbackLocal no`). No option is wrong then.
+    pub(super) fn unresolved(&self) -> Option<&str> {
+        let text = self.text.strip_prefix("ssh: ssh: ")?;
+        text.starts_with("Could not resolve host ").then_some(text)
+    }
+}
+
 /// Find the first message of `ssh` about its configuration, and the part of
 /// ede's settings that caused it. `origins` belongs to the lines of `file`.
 pub(super) fn refusal(messages: &[u8], file: &Path, origins: &[Option<Origin>]) -> Refusal {

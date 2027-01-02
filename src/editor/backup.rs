@@ -420,14 +420,7 @@ impl Coordinator {
         matches!(row.kind, TabKind::Named { .. }).then_some(row.id)
     }
 
-    /// The kept edits that are in the text of this tab, or were.
-    fn all_own_kept(&self, id: TabId) -> Vec<KeptId> {
-        let state = self.state(id);
-        let own = state.into_iter().flat_map(|state| &state.own_kept);
-        own.map(|own| own.id).collect()
-    }
-
-    /// Those of them that are saved or discarded.
+    /// The kept edits of this tab that are saved or discarded.
     pub(super) fn ended_kept(&self, id: TabId) -> Vec<KeptId> {
         let state = self.state(id);
         let own = state.into_iter().flat_map(|state| &state.own_kept);
@@ -435,10 +428,13 @@ impl Coordinator {
         ended.collect()
     }
 
-    /// The kept edits that go when tab `id` is closed: those in its own text, and
-    /// those on its row that the user was `asked` about.
+    /// The kept edits that go when tab `id` is closed: those that were in its text when
+    /// the user was asked about it, and those on its row that the user was `asked` about.
+    /// A close is refused when the row has others by now.
     pub(super) fn kept_to_close(&self, id: TabId, asked: Option<KeptId>) -> Vec<KeptId> {
-        let mut kept = self.all_own_kept(id);
+        let own = self.state(id).into_iter().flat_map(|state| &state.own_kept);
+        let own = own.filter(|own| own.is_over || own.is_asked);
+        let mut kept: Vec<_> = own.map(|own| own.id).collect();
         kept.extend(asked.filter(|asked| !kept.contains(asked)));
         kept
     }

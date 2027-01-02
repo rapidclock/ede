@@ -3203,6 +3203,25 @@ fn piped_input_displays_incrementally_and_becomes_editable_at_eof() {
     process.assert_restored();
 }
 
+/// What is piped in is in front, also when files are named beside it.
+#[test]
+fn piped_input_is_in_front_of_named_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("named.txt");
+    std::fs::write(&file, "text of the file\n").unwrap();
+    let (mut process, mut writer) = piped_editor_with_options(&[file.to_str().unwrap()], None);
+    writer.write_all(b"text of the pipe\n").unwrap();
+    process.expect("text of the pipe");
+    process.expect("named.txt");
+    process.expect("[Follow: On]");
+    drop(writer);
+    process.expect("Editable scratch");
+    process.send(b"\x1b[19~");
+    process.expect("text of the file");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+}
+
 fn piped_editor() -> (PtyChild, File) {
     piped_editor_with_options(&[], None)
 }

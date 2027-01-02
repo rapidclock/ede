@@ -570,7 +570,8 @@ impl Coordinator {
             tab.startup = !others.contains(&tab.id) || tab.state.as_deref().is_some_and(is_live);
         }
         self.check_startup_files();
-        if let Some(named) = named
+        if self.tab.live.is_none()
+            && let Some(named) = named
             && let Err(error) = self.show_file(&named)
         {
             self.event(Event::Failure(error.to_string()));
@@ -1709,6 +1710,14 @@ impl Coordinator {
 
     pub(super) fn queued_for(&self, id: TabId) -> bool {
         self.saves.iter().any(|save| save.tab == id)
+    }
+
+    /// Whether tab `id` has no file yet, and a Save As that waits or runs is to give it
+    /// one. What was typed since that was asked for is in no file then.
+    pub(super) fn is_getting_a_file(&self, id: TabId) -> bool {
+        let running = self.saving.iter().map(|save| &save.intent);
+        let mut saves = running.chain(&self.saves);
+        saves.any(|save| save.tab == id && save.copy.is_none()) && self.tab_path(id).is_none()
     }
 
     /// Whether the only saves of tab `id` are such as wait for a server that is
@@ -3139,6 +3148,7 @@ impl Coordinator {
                 || state.uncertain.is_some()
                 || state.live.is_some()
         }) || self.save_in_progress(tab.id)
+            || self.is_to_be_saved(tab)
     }
 
     pub(super) fn check_guard(&mut self, after: After, sequence: u64) -> Result<(), Error> {
@@ -3176,6 +3186,11 @@ impl Coordinator {
                 dirty = true;
             }
             dirty |= self.waits_for_server(id);
+            dirty |= !matches!(after, After::Close(_))
+                && self
+                    .tabs
+                    .with_id(id)
+                    .is_some_and(|tab| self.is_to_be_saved(tab));
             if !dirty && self.save_in_progress(id) {
                 self.waiting_guard = Some(WaitingGuard {
                     after,
@@ -3202,6 +3217,7 @@ impl Coordinator {
             if self.is_to_be_kept(after, id) {
                 return self.keep_edits(after, sequence);
             }
+            self.note_question(id);
             self.offer_all(after, sequence);
         }
         self.event(Event::Guard(sequence, after, dirty));

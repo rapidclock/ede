@@ -271,9 +271,33 @@ impl Coordinator {
 
     /// The tabs that `run` still has to save, in display order.
     fn unsaved_of<'a>(&'a self, run: &'a SaveAll) -> impl Iterator<Item = &'a Tab> {
-        let tabs = self.tabs.iter().filter(|tab| tab.scope == run.session);
-        let tabs = tabs.filter(|tab| !run.done.contains(&tab.id));
-        tabs.filter(|tab| self.is_unsaved_file(tab) || run.takes_kept && self.has_kept_file(tab))
+        self.tabs.iter().filter(|tab| self.is_ahead_in(run, tab))
+    }
+
+    /// Whether `run` still has to save `tab`, and its turn has not come.
+    fn is_ahead_in(&self, run: &SaveAll, tab: &Tab) -> bool {
+        tab.scope == run.session
+            && !run.done.contains(&tab.id)
+            && (self.is_unsaved_file(tab)
+                || self.is_getting_a_file(tab.id)
+                || run.takes_kept && self.has_kept_file(tab))
+    }
+
+    /// Whether a Save All has still to save `tab`, or is at it. That can be so without an
+    /// unsaved text: restored edits are loaded only when the tab has its turn. A Save All
+    /// that waits for its server does not count, since that can take for ever.
+    pub(super) fn is_to_be_saved(&self, tab: &Tab) -> bool {
+        self.save_all.iter().any(|run| {
+            let has_turn = |turn: &Turn| turn.tab == tab.id && !self.turn_is_over(turn);
+            !run.is_stopping
+                && (self.is_ahead_in(run, tab) || run.now.as_ref().is_some_and(has_turn))
+                && self.awaited_by(run).is_none()
+        })
+    }
+
+    /// Whether a Save All waits until everything is replaced.
+    pub(super) fn awaits_replacement(&self) -> bool {
+        self.search.is_replacing() && self.save_all.iter().any(|run| !run.is_stopping)
     }
 
     /// How many tabs `run` still has to save, with the one whose turn it is.
@@ -758,7 +782,7 @@ impl Coordinator {
         let Some(tab) = self.tabs.with_id(id) else {
             return Ok(Some(Outcome::Nothing));
         };
-        let is_unsaved = self.is_unsaved_file(tab);
+        let is_unsaved = self.is_unsaved_file(tab) || self.is_getting_a_file(id);
         let is_kept = self.has_kept_file(tab);
         let is_there = tab.scope == self.save_all[place].session;
         let (is_saving, is_waiting) = (self.saving_for(id), self.queued_for(id));
@@ -854,12 +878,15 @@ impl Coordinator {
     fn report_save_all(&mut self, mut run: SaveAll) -> Result<(), Error> {
         // In display order. The user can have closed or saved some of them meanwhile.
         let mut left: HashMap<_, _> = run.left.drain(..).map(|left| (left.tab, left)).collect();
-        let tabs = self.tabs.iter();
-        let tabs = tabs.filter(|tab| {
+        let is_left = |tab: &Tab| {
             let is_unread = run.unread.contains(&tab.id);
-            is_unread || self.is_unsaved_file(tab) || self.has_kept_file(tab)
-        });
-        run.left = tabs.filter_map(|tab| left.remove(&tab.id)).collect();
+            // After a Save As that failed there is no file.
+            let has_no_file = || self.tab_path(tab.id).is_none();
+            is_unread || self.is_unsaved_file(tab) || self.has_kept_file(tab) || has_no_file()
+        };
+        let tabs = self.tabs.iter();
+        let tabs = tabs.filter_map(|tab| left.remove(&tab.id).filter(|_| is_left(tab)));
+        run.left = tabs.collect();
         if let Some((after, sequence)) = run.guard
             && run.left.is_empty()
         {
@@ -872,7 +899,10 @@ impl Coordinator {
         // Quit keeps such a text, and a close has asked about it before.
         let is_command = run.guard.is_none() && !run.is_for_guard;
         let unnamed = if is_command {
-            self.unnamed_in(run.session)
+            let listed: HashSet<_> = run.left.iter().map(|left| left.tab).collect();
+            let mut unnamed = self.unnamed_in(run.session);
+            unnamed.retain(|row| !listed.contains(&row.tab));
+            unnamed
         } else {
             Vec::new()
         };

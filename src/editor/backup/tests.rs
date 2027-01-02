@@ -24,6 +24,7 @@ use std::{
 
 mod cases;
 mod lost;
+mod quit;
 mod random;
 
 /// How often the windows here back up.

@@ -1683,8 +1683,9 @@ impl Coordinator {
     ) -> Result<(), Error> {
         self.launch_directory = launch_directory.clone();
         let elsewhere = self.attach_for(&mut startup)?;
+        // What is piped in or followed is in front, also beside named files.
         if let Some(source) = startup.source
-            && let Err(error) = self.add_stream(source, false)
+            && let Err(error) = self.add_stream(source, true)
         {
             self.event(Event::OpenFailed(error.to_string()));
         }
@@ -2805,7 +2806,9 @@ impl Coordinator {
             }
             self.is_back(Cause::Typing);
         }
-        if self.search.defer_lifecycle(&action, self.active_sequence) {
+        let is_awaited = self.awaits_replacement();
+        let sequence = self.active_sequence;
+        if self.search.defer_lifecycle(&action, sequence, is_awaited) {
             return Ok(());
         }
         // An edit or a movement starts from the carets, which a sleeping tab

@@ -457,6 +457,40 @@ fn typing_goes_on_during_save_all() {
     assert_eq!(contents(&mut desk.local), "1 2 a");
 }
 
+/// C5: a text whose first Save As still runs is one of the files, so what was typed
+/// since is saved as well. When that fails, the tab is listed once, with the reason.
+#[test]
+fn save_all_takes_a_text_that_is_about_to_get_its_file() {
+    for fails in [false, true] {
+        let gate = SaveGate::pause_publication();
+        let mut desk = Desk::gated(gate.clone());
+        let label = desk.note("first ");
+        let folder = desk.path("folder");
+        fs::create_dir(&folder).unwrap();
+        desk.act(Action::Save(Some(folder.join("new"))));
+        desk.is_writing(&gate);
+
+        desk.act(Action::Insert("second ".into()));
+        desk.act(Action::SaveAll);
+        if fails {
+            fs::remove_dir_all(&folder).unwrap();
+        }
+        gate.release();
+        let report = desk.report();
+        assert_eq!(labels(&report.unnamed), Vec::<String>::new(), "{report:?}");
+        if fails {
+            assert_eq!(report.saved, 0);
+            let reason = "No such file or directory (os error 2)";
+            assert_eq!(labels(&report.left), [format!("{label}: {reason}")]);
+            assert_eq!(contents(&mut desk.local), "first second ");
+        } else {
+            assert_eq!((report.saved, report.left.len()), (1, 0));
+            assert_eq!(desk.read("folder/new"), "first second ");
+            assert!(!desk.is_modified("new"));
+        }
+    }
+}
+
 /// C6: the save that runs ends, and nothing after it is saved.
 #[test]
 fn save_all_can_be_stopped() {
@@ -656,6 +690,48 @@ fn save_all_waits_for_replace_all() {
     assert_eq!((report.saved, report.left.len()), (12, 0));
     for (at, name) in names.iter().enumerate() {
         assert_eq!(desk.read(name), format!("new {at}"));
+    }
+}
+
+/// C8, C10: a Quit or a close meanwhile does not end that Replace All, or half of the
+/// files would be replaced and saved. Canceled it leaves both alone.
+#[test]
+fn quit_waits_until_everything_is_replaced_and_saved() {
+    for (closes, cancels) in [(false, false), (false, true), (true, false)] {
+        let mut desk = Desk::new();
+        let names: Vec<_> = (0..12).map(|at| format!("word {at}")).collect();
+        for name in &names {
+            desk.open(&[name]);
+        }
+        desk.act(replace_all("word", "new", Operation::First));
+        desk.until("nothing found", |desk| !desk.local.search.busy());
+        desk.act(replace_all("word", "new", Operation::ReplaceAll));
+        desk.act(Action::SaveAll);
+        let tab = desk.tab("word 0");
+        desk.local.active_sequence = 1;
+        desk.act(Action::Guard(match closes {
+            true => After::Close(tab),
+            false => After::Quit,
+        }));
+        assert!(desk.local.search.is_replacing());
+        if closes {
+            // Save All has not come to this tab.
+            assert_eq!(desk.asked(1), Asked::Question(None));
+        } else if !cancels {
+            assert_eq!(desk.asked(1), Asked::GoesOn);
+            for (at, name) in names.iter().enumerate() {
+                let tab = After::QuitTab(desk.tab(name));
+                assert_eq!(desk.guard(tab, 2 + at as u64), Asked::GoesOn, "{name}");
+            }
+        }
+        if closes || cancels {
+            desk.act(Action::CancelGuard);
+            let report = desk.report();
+            assert_eq!((report.saved, report.left.len()), (12, 0));
+        }
+        for (at, name) in names.iter().enumerate() {
+            assert_eq!(desk.read(name), format!("new {at}"), "{closes}, {cancels}");
+        }
     }
 }
 

@@ -246,7 +246,9 @@ impl AppState {
             self.dirty = true;
         }
         let row = dialog.rows.iter().find(|row| Some(row.id) == recheck)?;
-        if let Some(error) = &row.folder_error {
+        if let Some(error) = &row.folder_error
+            && (dialog.choosing() || !row.can_be_shown())
+        {
             let next_step = if dialog.choosing() {
                 "choose another session"
             } else {
@@ -283,13 +285,13 @@ impl AppState {
     }
 
     fn select_session(&mut self, id: Id) -> Option<Intent> {
-        // A folder session whose folder was missing can be neither entered
-        // nor given tabs. The mark may be stale (the folder restored since
+        // A folder session whose folder was missing can not be given tabs, nor be
+        // entered without kept edits. The mark may be stale (the folder restored since
         // the listing), so list again; the reply goes ahead or explains.
         if let Some(Modal::Sessions(d)) = &mut self.modal
-            && d.rows
-                .iter()
-                .any(|row| row.id == id && row.folder_error.is_some())
+            && let Some(row) = d.rows.iter().find(|row| row.id == id)
+            && row.folder_error.is_some()
+            && (d.choosing() || !row.can_be_shown())
         {
             d.recheck = Some(id);
             d.error = None;
@@ -721,6 +723,19 @@ mod tests {
             dialog.error.as_deref(),
             Some("gone: Folder not found. Restore the folder or close the session.")
         );
+
+        // With kept edits it can be entered, since there is no other way to them.
+        broken.kept = 1;
+        let rows = vec![session_row("default", true), folder, broken.clone()];
+        app.sessions_reply(rows.into(), None);
+        let (layout, _) = render(&mut app, Rect::new(0, 0, 80, 24));
+        assert!(layout.contains(Control::SessionSwitch));
+        let intent = app.command(Command::Activate, &layout);
+        assert!(
+            matches!(intent, Some(Intent::Editor(Action::SelectSession(id))) if id == broken.id),
+            "{intent:?}"
+        );
+        assert!(app.modal.is_none());
     }
 
     /// F08. A folder restored while Sessions is open: Enter on its marked
@@ -764,6 +779,7 @@ mod tests {
         let mut broken = session_row("gone", false);
         broken.folder = Some("/home/user/gone".into());
         broken.folder_error = Some("Folder not found".into());
+        broken.kept = 1;
         let tab = TabId(3);
         let mut app = AppState::new();
         app.screen.session = Some(source.clone());

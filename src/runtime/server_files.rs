@@ -278,7 +278,9 @@ impl Desk {
             ],
         };
         // The settings are read, and an editor is there that takes commands.
-        program.sees("User config");
+        program.until("no settings", |screen| {
+            screen.contains("User config") || screen.contains("Settings error")
+        });
         program.has_loaded();
         program
     }
@@ -1577,6 +1579,76 @@ fn a_session_whose_target_is_gone() {
     ede.click("[Change]");
     ede.sees("No SSH servers yet.");
     assert_eq!(desk.remote.server.logins(), logins);
+}
+
+/// With an error in the settings ede does not know that `web1` is a target. `ssh` knows
+/// another computer of that name. Nothing leads there: not a session, not an address
+/// of the command line, and none that is typed.
+#[test]
+fn with_an_error_in_the_settings_no_name_is_taken_for_another_computer() {
+    let Some(desk) = Desk::new() else { return };
+    let notes = desk.remote.write("notes.txt", b"one\n");
+    let mut ede = desk.start();
+    open(&mut ede, &desk, "notes.txt");
+    drop(ede);
+    let server = &desk.remote.server;
+    desk.has_hosts(&format!(
+        "Host web1\n  HostName 127.0.0.1\n  Port {}\n  IdentityFile \"{}\"\n  \
+         IdentitiesOnly yes\n  IdentityAgent none\n  UserKnownHostsFile \"{}\"\n",
+        server.port(),
+        server.key(),
+        desk.remote.fixture.home.join("known").display(),
+    ));
+    let logins = server.logins();
+    desk.configure("[editor]\ntab_width = = 4\n");
+
+    let expected = "config.toml has an error, so ede does not know its SSH targets.";
+    let address = format!("ssh://web1{}", notes.display());
+    let mut ede = desk.launch(WIDE, |startup| {
+        startup.on_server = Some(crate::stream::OnServer {
+            address: crate::ssh::address::parse(address.as_ref()).unwrap(),
+            paths: vec![notes.clone()],
+            no_folder: None,
+            follows: false,
+        });
+        Vec::new()
+    });
+    // The whole text is in a dialog.
+    ede.sees("choose Reload in Settings.");
+    assert!(ede.screen().contains(expected), "{}", ede.screen());
+    ede.press(KeyCode::Enter);
+    ede.has_closed();
+    ede.command(Command::OpenUrl);
+    ede.sees("Address");
+    ede.write(&address);
+    ede.press(KeyCode::Enter);
+    ede.until("it does not say why", |_| {
+        ede.first_line().starts_with(expected)
+    });
+    ede.press(KeyCode::Esc);
+    ede.press(KeyCode::Esc);
+    ede.has_closed();
+    ede.command(Command::Sessions);
+    ede.sees("Session 1 @ web1");
+    ede.press(KeyCode::Down);
+    ede.press(KeyCode::Enter);
+    ede.sees("Not connected to web1.");
+    assert!(!ede.screen().contains(expected), "{}", ede.screen());
+    ede.press(KeyCode::Enter);
+    ede.sees(expected);
+    assert_eq!(server.logins(), logins);
+
+    // The file is corrected, and read again.
+    desk.configure("");
+    ede.command(Command::Settings);
+    ede.sees("[Reload]");
+    ede.click("[Reload]");
+    ede.sees("User config");
+    ede.press(KeyCode::Esc);
+    ede.has_closed();
+    ede.click("[Reconnect]");
+    ede.sees("1 one");
+    assert_eq!(server.logins(), logins + 1);
 }
 
 /// The settings that let ede open what [`page`] serves.

@@ -60,8 +60,8 @@ struct Shared {
 
 #[derive(Default)]
 struct Table {
-    /// The settings that a login uses. Nothing until they were read.
-    config: Option<Config>,
+    /// The settings that a login uses. Nothing until ede has tried to read them.
+    config: Option<Result<Config, Unread>>,
     entries: Vec<Entry>,
     news: VecDeque<News>,
     watch: Watch,
@@ -174,9 +174,30 @@ pub(crate) struct Account {
     pub key_changed: bool,
 }
 
+/// Why ede does not know the settings of the user, and with them the SSH targets.
+/// Any name could be that of a target then, while `ssh` takes it for another computer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Unread {
+    /// `config.toml` can not be read, or has an error.
+    Error,
+    /// The user did not wait for it.
+    Skipped,
+}
+
+impl Unread {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Error => "config.toml has an error",
+            Self::Skipped => "config.toml was not read",
+        }
+    }
+}
+
 /// Why there is no connection.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Down {
+    /// ede does not know what the name means.
+    Unread(Unread),
     /// The name was a target of the settings, and is none any more.
     Gone,
     /// The login did not succeed.
@@ -189,6 +210,16 @@ impl Down {
     /// What the user is told, line by line.
     pub(crate) fn lines(&self, name: &str) -> Vec<String> {
         match self {
+            Self::Unread(unread) => {
+                let advice = match unread {
+                    Unread::Error => "Correct it and choose Reload in Settings.",
+                    Unread::Skipped => "Choose Reload in Settings.",
+                };
+                let reason = unread.reason();
+                vec![format!(
+                    "{reason}, so ede does not know its SSH targets. {advice}"
+                )]
+            }
             Self::Gone => vec![format!(
                 "{name} is no longer a target in Settings > SSH. Add it again to connect, or \
                  close this Session."
@@ -369,11 +400,20 @@ impl Connections {
     /// Use these settings from the next login on. A connection that is there
     /// stays as it is.
     pub(crate) fn configure(&self, config: &Config) {
+        self.use_settings(Ok(config.clone()));
+    }
+
+    /// The settings could not be read. No login begins until they are there.
+    pub(crate) fn has_no_settings(&self, unread: Unread) {
+        self.use_settings(Err(unread));
+    }
+
+    fn use_settings(&self, config: Result<Config, Unread>) {
         let mut table = self.table();
-        if table.config.as_ref() == Some(config) {
+        if table.config.as_ref() == Some(&config) {
             return;
         }
-        table.config = Some(config.clone());
+        table.config = Some(config);
         for at in 0..table.entries.len() {
             if matches!(table.entries[at].stage, Stage::Waiting) {
                 self.start(&mut table, at, true);
@@ -383,15 +423,11 @@ impl Connections {
     }
 
     /// What a server's name is now: a target, a host of the ssh config, or
-    /// neither. `None` until the settings are there.
+    /// neither. `None` until ede has tried to read the settings. Without them no name
+    /// is that of a target, and no login begins.
     pub(crate) fn kind(&self, name: &str) -> Option<Kind> {
-        let config = self.config()?;
+        let config = self.table().config.clone()?.unwrap_or_default();
         Some(address::kind(name, &config, &self.0.ssh.hosts()))
-    }
-
-    /// The settings that a login uses, once they were read.
-    pub(crate) fn config(&self) -> Option<Config> {
-        self.table().config.clone()
     }
 
     /// Keep the connection to this server from now on. There is none yet when
@@ -501,7 +537,8 @@ impl Connections {
                 entry.stage = Stage::Waiting;
                 return self.changed();
             }
-            Some(config) => match entry.server.destination(config) {
+            Some(Err(unread)) => Err(Down::Unread(*unread)),
+            Some(Ok(config)) => match entry.server.destination(config) {
                 None => Err(Down::Gone),
                 Some(to) => {
                     let login = Login {
@@ -723,6 +760,7 @@ impl Entry {
             news.push_back(News::Told(down.line(name)));
         }
         let reason = match &down {
+            Down::Unread(unread) => unread.reason().into(),
             Down::Gone => format!("{name} is no longer a target in Settings > SSH"),
             Down::Failed(outcome) if outcome.is_final(by_user) => outcome.need(name),
             Down::Failed(_) | Down::Lost(_) => {
@@ -889,8 +927,9 @@ impl Hold {
                 loss => *loss = Some(Loss::new(now, true)),
             }
             let server = &entry.server;
-            let to = table.config.as_ref();
-            let to = to.and_then(|config| server.destination(config));
+            let config = table.config.as_ref();
+            let config = config.and_then(|config| config.as_ref().ok());
+            let to = config.and_then(|config| server.destination(config));
             let owner = to.map(|to| to.owner).unwrap_or_else(|| Owner {
                 name: server.name.clone(),
                 is_target: server.kind == Kind::Target,

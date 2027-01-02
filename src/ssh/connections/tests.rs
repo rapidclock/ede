@@ -206,6 +206,47 @@ fn a_target_that_is_gone_starts_no_ssh() {
     assert!(started.exists());
 }
 
+/// As long as the settings could not be read, each name could be that of a target. So
+/// none reaches anything, whatever it was taken for.
+#[test]
+fn without_the_settings_no_name_starts_ssh() {
+    let fixture = stand_in("touch \"$0.started\"; greet; serve");
+    let started = fixture.root().join("ssh.started");
+    for (unread, text) in [
+        (
+            Unread::Error,
+            "config.toml has an error, so ede does not know its SSH targets. Correct it and \
+             choose Reload in Settings.",
+        ),
+        (
+            Unread::Skipped,
+            "config.toml was not read, so ede does not know its SSH targets. Choose Reload in \
+             Settings.",
+        ),
+    ] {
+        let connections = Connections::new(fixture.ssh());
+        assert_eq!(connections.kind("web1"), None);
+        let kinds = [Kind::Target, Kind::Host, Kind::Other];
+        let holds = kinds.map(|kind| connections.hold(&Server::picked("web1", kind)));
+        holds[0].login();
+        assert!(matches!(holds[0].state(), State::LoggingIn));
+        connections.has_no_settings(unread);
+        assert_eq!(connections.kind("web1"), Some(Kind::Other));
+        for hold in &holds {
+            hold.login();
+            assert_eq!(hold.down().line("web1"), text);
+            hold.reconnect();
+            assert_eq!(hold.down().line("web1"), text);
+        }
+        assert!(!started.exists());
+
+        connections.configure(&config([target("web1")]));
+        assert_eq!(connections.kind("web1"), Some(Kind::Target));
+        holds[0].logged_in();
+        fs::remove_file(&started).unwrap();
+    }
+}
+
 /// A target was taken out of the settings, and its name is one of a computer
 /// too. Whoever comes first, only the one who means the computer gets it.
 #[test]
@@ -459,6 +500,34 @@ fn a_connection_comes_back_by_itself() {
     line.does(GONE);
     line.cut();
     assert_eq!(line.hold.next_try(), SECOND);
+}
+
+/// C2: before each try `ssh` tells ede its options. It can look up a name for that, or run
+/// a program of the user's config, which takes too long or fails while the network is away.
+/// The tries go on, also after one that the user asked for.
+#[test]
+fn a_failed_question_for_the_options_ends_no_tries() {
+    let line = Line::lost();
+    line.connections.told();
+    let options = line.fixture.root().join("ssh.options");
+    let fails = |script: &str| {
+        fs::write(&options, script).unwrap();
+        line.connections.pass(line.hold.next_try());
+        assert!(!line.hold.next_try().is_zero());
+        assert_eq!(line.connections.told(), [""; 0]);
+    };
+    fails("exec sleep 60");
+    fails("echo 'ssh: Could not resolve host \"web1\"' >&2; exit 255");
+    line.hold.reconnect();
+    assert_eq!(line.hold.next_try(), SECOND);
+    assert_eq!(
+        line.connections.told(),
+        ["Could not reach web1: Could not resolve host \"web1\""]
+    );
+    fs::remove_file(&options).unwrap();
+    line.does(THERE);
+    line.connections.pass(SECOND);
+    line.hold.logged_in();
 }
 
 /// C5: every sign that the user or the computer is back makes one try at once,
