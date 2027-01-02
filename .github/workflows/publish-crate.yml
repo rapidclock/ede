@@ -66,7 +66,9 @@ jobs:
   check:
     needs: resolve
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    # Everything is built here without a cache, and on a slow Mac the tests alone
+    # need about 20 minutes. Without this check nothing is published.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -83,6 +85,16 @@ jobs:
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # Tests log in to servers that they start themselves. They fail here when a
+      # program is missing instead of being skipped.
+      - name: Show the version of ssh
+        run: |
+          if [ ! -x /usr/sbin/sshd ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends openssh-server
+          fi
+          ssh -V
 
       - name: Run normal tests
         shell: bash
