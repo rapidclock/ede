@@ -5,7 +5,7 @@
 //! Immutable objects become reachable only after their bytes are synchronized.
 
 use crate::document::{
-    ByteOffset, Cancellation, FaultInjector, Format, IoPoint, Newline, Snapshot,
+    ByteOffset, Cancellation, FaultInjector, Format, IoPoint, Newline, Snapshot, headroom,
 };
 use nix::libc;
 use std::{
@@ -31,6 +31,11 @@ mod service;
 pub(crate) use service::{Request, Service, Value};
 pub(crate) mod catalog;
 pub(crate) mod profile;
+
+/// What stays free at least beside what is written into the profile. It is less than
+/// beside a working file, so that ede can still store what was typed, and quit, when it
+/// takes no more letters.
+const LEAST: u64 = 1 << 20;
 
 /// Production sessions use the V2 profile worker. Legacy fixtures exercise the old store.
 pub(crate) enum Startup {
@@ -134,13 +139,18 @@ impl Options {
             .map_or(Ok(()), |faults| faults.check(point))
     }
 
+    /// Check that the disk has room for `bytes` and leaves enough free beside them.
     fn reserve(&self, file: &File, bytes: u64) -> io::Result<()> {
         let stat = nix::sys::statvfs::fstatvfs(file).map_err(io::Error::from)?;
         #[cfg(target_os = "macos")]
         let blocks = u64::from(stat.blocks_available());
         #[cfg(target_os = "linux")]
         let blocks = stat.blocks_available();
-        if blocks.saturating_mul(stat.fragment_size()) < bytes.saturating_add(self.reserve_bytes) {
+        let free = blocks.saturating_mul(stat.fragment_size());
+        #[cfg(test)]
+        let free = self.check(IoPoint::Reserve).map_or(0, |()| free);
+        let headroom = headroom(bytes, LEAST, self.reserve_bytes);
+        if free < bytes.saturating_add(headroom) {
             Err(io::Error::other("Insufficient recovery disk space"))
         } else {
             Ok(())
@@ -1151,6 +1161,30 @@ mod tests {
                 Ok(())
             }
         }
+    }
+
+    /// What is stored leaves as much free as it takes, and the large reserve at most. So a
+    /// small change of the list is made on a disk that is nearly full, too.
+    #[test]
+    fn what_is_stored_decides_how_much_stays_free() {
+        let root = tempfile::tempdir().unwrap();
+        let disk = File::open(root.path()).unwrap();
+        let stat = nix::sys::statvfs::fstatvfs(&disk).unwrap();
+        let free = stat.blocks_available() as u64 * stat.fragment_size() as u64;
+        let options = |reserve_bytes| Options {
+            reserve_bytes,
+            ..Options::default()
+        };
+        assert!(free > 64 << 20, "this test needs some room");
+        options(u64::MAX).reserve(&disk, 4096).unwrap();
+        let error = options(u64::MAX).reserve(&disk, free / 2 + (8 << 20));
+        assert_eq!(
+            error.unwrap_err().to_string(),
+            "Insufficient recovery disk space"
+        );
+        options(1 << 20)
+            .reserve(&disk, free / 2 + (8 << 20))
+            .unwrap();
     }
 
     /// Construct a private store without imposing production disk headroom on tiny fixtures.

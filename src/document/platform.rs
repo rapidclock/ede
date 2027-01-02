@@ -302,8 +302,32 @@ pub(crate) fn open_regular(path: &Path) -> Result<(File, Version), Error> {
     }
     Ok((file, version))
 }
-/// Check available storage before allocating, preserving configured free-space headroom.
-pub(super) fn reserve(file: &File, bytes: u64, headroom: u64) -> Result<(), Error> {
+/// What stays free at least beside a working file. The saved list and the user's own
+/// files ask for less, so that both can still be written when the next letter is refused.
+const LEAST: u64 = 8 << 20;
+/// What stays free beside a file of the user that is saved, here and on a server.
+pub(super) const BESIDE_A_SAVE: u64 = 1 << 20;
+
+/// How much stays free beside `bytes` that ede writes for itself: as much again, so that
+/// it takes no more than half of what is left on a disk that is nearly full. `least` is
+/// for what has to be written after that, and `most` is enough beside large files.
+pub(crate) fn headroom(bytes: u64, least: u64, most: u64) -> u64 {
+    bytes.max(least).min(most)
+}
+
+/// Check that a working file can grow by `bytes` and leaves enough free, at `most` that
+/// much. `before` is what the same piece of work has written already: what it writes in
+/// small steps counts as a whole.
+pub(super) fn reserve(file: &File, before: u64, bytes: u64, most: u64) -> Result<(), Error> {
+    has_room(
+        file,
+        bytes,
+        headroom(before.saturating_add(bytes), LEAST, most),
+    )
+}
+
+/// Check that there is room for `bytes` and, beside them, `headroom`.
+pub(super) fn has_room(file: &File, bytes: u64, headroom: u64) -> Result<(), Error> {
     let free = free_space(file)?;
     if free
         < bytes
@@ -733,7 +757,7 @@ pub(super) mod free_space_override {
         static REPORT: RefCell<Option<Report>> = const { RefCell::new(None) };
     }
 
-    /// Run `body` with `report` deciding the free space [`super::reserve`]
+    /// Run `body` with `report` deciding the free space [`super::has_room`]
     /// sees on this thread; `None` from it means the real free space.
     pub(in crate::document) fn with<T>(
         report: impl Fn(&File) -> Option<u64> + 'static,

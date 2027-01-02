@@ -1,5 +1,5 @@
 //! Private disk-backed clipboard/paste bytes with bounded streaming readers.
-use crate::document::Newline;
+use crate::document::{Newline, headroom};
 use std::{
     fs::File,
     io::{self, BufRead, BufReader, Read, Seek, Write},
@@ -7,11 +7,12 @@ use std::{
     path::Path,
 };
 
-/// Free space a spool leaves for the rest of the system: an append that
-/// would leave less fails.
-const RESERVE: u128 = 512 << 20;
+/// Free space that a spool leaves beside itself: as much again as it has, between these
+/// two. An append that would leave less fails.
+const LEAST: u64 = 8 << 20;
+const RESERVE: u64 = 512 << 20;
 
-/// The error an append reports when it would cut into [`RESERVE`].
+/// The error that such an append reports.
 pub(crate) const INSUFFICIENT_SPACE: &str = "Insufficient temporary disk space";
 
 /// Bytes available to unprivileged writers on `file`'s file system.
@@ -45,16 +46,18 @@ impl Spool {
     /// Append a bounded chunk after checking available disk space and the reserve.
     ///
     /// The chunk is refused, and nothing is written, when it would leave
-    /// less than [`RESERVE`] bytes free on the spool's file system.
+    /// too little free on the spool's file system.
     pub fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
-        if available(&self.file)? < RESERVE + bytes.len() as u128 {
-            return Err(io::Error::other(INSUFFICIENT_SPACE));
-        }
-        self.file.write_all(bytes)?;
-        self.len = self
+        let len = self
             .len
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| io::Error::other("Paste length overflow"))?;
+        let headroom = headroom(len, LEAST, RESERVE);
+        if available(&self.file)? < u128::from(headroom) + bytes.len() as u128 {
+            return Err(io::Error::other(INSUFFICIENT_SPACE));
+        }
+        self.file.write_all(bytes)?;
+        self.len = len;
         Ok(())
     }
     /// Read without changing another user's file position (clipboard reads may overlap).
@@ -164,20 +167,29 @@ pub(crate) mod tests {
         f()
     }
 
-    /// F14: an append succeeds while it leaves the 512 MiB reserve free and
-    /// fails, writing nothing, once it would cut into it. (The override is a
-    /// fixed answer: it does not shrink as the spool grows.)
+    /// F14: an append succeeds while it leaves as much free as the spool has then,
+    /// between 8 and 512 MiB, and fails, writing nothing, once it would leave less.
+    /// (The override is a fixed answer: it does not shrink as the spool grows.)
     #[test]
     fn append_keeps_the_disk_reserve() {
+        let available = |spare: u64| u128::from(spare);
         let mut spool = Spool::temporary();
-        with_available(RESERVE + 4, || {
+        with_available(available(LEAST + 4), || {
             spool.append(b"abcd").unwrap();
             let error = spool.append(b"abcde").unwrap_err();
             assert_eq!(error.to_string(), INSUFFICIENT_SPACE);
         });
-        with_available(RESERVE - 1, || {
+        with_available(available(LEAST - 1), || {
             assert!(spool.append(b"").is_err(), "already inside the reserve");
         });
+        for (len, spare) in [(100 << 20, (100 << 20) + 1), (5 << 30, RESERVE)] {
+            let mut spool = Spool::temporary();
+            spool.len = len;
+            with_available(available(spare), || {
+                assert!(spool.append(b"a").is_err(), "{len} bytes before");
+            });
+            with_available(available(spare + 1), || spool.append(b"a").unwrap());
+        }
         assert_eq!(spool.len, 4);
         let mut text = String::new();
         spool.reader().read_to_string(&mut text).unwrap();

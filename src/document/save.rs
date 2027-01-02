@@ -516,7 +516,7 @@ impl SaveTask {
             .bytes
             .checked_add(if self.state.format.bom { 3 } else { 0 })
             .ok_or(Error::ResourceLimit("save length overflow"))?;
-        platform::reserve(&parent, raw_length, store.source.limits.disk_reserve_bytes)?;
+        platform::has_room(&parent, raw_length, platform::BESIDE_A_SAVE)?;
         let staging = tempfile::Builder::new()
             .prefix(".ede-save-")
             .tempdir_in(parent_path)?;
@@ -768,15 +768,14 @@ mod tests {
         names
     }
 
-    /// `source` holding `text`, opened with `headroom` bytes of disk reserve
-    /// and its private storage in `work`, then edited to `edited`.
-    fn edited(source: &Path, work: &Path, headroom: u64, edited: &str) -> Document {
+    /// `source` holding `text`, opened with its private storage in `work`, then
+    /// edited to `edited`.
+    fn edited(source: &Path, work: &Path, edited: &str) -> Document {
         fs::write(source, b"before").unwrap();
-        let mut options = OpenOptions {
+        let options = OpenOptions {
             working_directory: Some(work.to_owned()),
             ..OpenOptions::default()
         };
-        options.limits.disk_reserve_bytes = headroom;
         let mut document =
             Document::open(source, options, &Cancellation::default(), |_| {}).unwrap();
         let cancel = Cancellation::default();
@@ -793,17 +792,17 @@ mod tests {
         document
     }
 
-    /// M1: Save needs the document's length plus the headroom free beside
-    /// the file. One byte short, it is refused before anything is staged:
-    /// the directory, the file and the edits are as they were. With exactly
-    /// enough it saves.
+    /// M1: Save needs the document's length plus 1 MiB free beside the file, as
+    /// on a server: the large reserve is for ede's own files. One byte short, it
+    /// is refused before anything is staged: the directory, the file and the
+    /// edits are as they were. With exactly enough it saves.
     #[test]
     fn save_needs_length_plus_headroom_beside_the_file() {
         let directory = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
         let path = directory.path().join("source");
-        let mut document = edited(&path, work.path(), 1000, "after");
-        let needed = 5 + 1000;
+        let mut document = edited(&path, work.path(), "after");
+        let needed = 5 + (1 << 20);
         let before = listing(directory.path());
         let report = free_space_override::with(low_at(directory.path(), needed - 1), || {
             document.save(
@@ -844,7 +843,7 @@ mod tests {
         let destinations = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
         let path = sources.path().join("source");
-        let mut document = edited(&path, work.path(), 1000, "after");
+        let mut document = edited(&path, work.path(), "after");
         let copy = destinations.path().join("copy");
         let save_as = |document: &mut Document| {
             document.save(

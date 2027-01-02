@@ -40,7 +40,9 @@ pub(crate) use left::{LeftText, LeftTexts, OpenLeft};
 pub use live::CaptureAdoption;
 pub(crate) use live::{Capture, CaptureFactory, StoredCopy};
 pub use model::Document;
-pub(crate) use platform::{Unsynced, Version as FileVersion, is_short_of_files, open_regular};
+pub(crate) use platform::{
+    Unsynced, Version as FileVersion, headroom, is_short_of_files, open_regular,
+};
 pub use prepared_edit::{EditReport, EditTask, PreparedEdit};
 pub use refresh::{FileObservation, PreparedRefresh, RefreshProgress, RefreshReport, RefreshTask};
 pub(crate) use refresh::{observe, observe_on, open_observed};

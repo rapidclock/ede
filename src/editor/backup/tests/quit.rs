@@ -114,10 +114,11 @@ fn a_close_does_not_end_edits_that_have_just_come() {
 }
 
 /// C10 of Save All: after a crash it loads one restored tab after the other. Quit waits
-/// for those that it has not loaded yet, also for the last one, whose turn it is.
+/// for those that it has not loaded yet, before the first one has its turn, and during
+/// that of the last one.
 #[test]
 fn quit_waits_for_the_save_all_of_restored_edits() {
-    for is_last in [false, true] {
+    for turn in [None, Some("1.txt"), Some("7.txt")] {
         let place = Place::new();
         let names: Vec<_> = (0..8).map(|number| format!("{number}.txt")).collect();
         let names: Vec<_> = names.iter().map(String::as_str).collect();
@@ -133,17 +134,25 @@ fn quit_waits_for_the_save_all_of_restored_edits() {
 
         let mut window = place.start(&["0.txt"]);
         assert_eq!(window.text("0.txt"), "my file\n");
+        if turn.is_none() {
+            // Nothing that is loaded has unsaved changes then.
+            window.act(Action::Save(None));
+            window.until("not saved", |_| place.read("0.txt") == "my file\n");
+            window.settle();
+        }
         window.act(Action::SaveAll);
-        let tab = window.tab(if is_last { "7.txt" } else { "1.txt" });
-        window.until("it had no turn", |window| {
-            window.local.has_save_all_turn(tab)
-        });
-        let document = window.local.state(tab).unwrap().screen.document;
-        assert!(document.is_none(), "it is loaded already");
+        if let Some(name) = turn {
+            let tab = window.tab(name);
+            window.until("it had no turn", |window| {
+                window.local.has_save_all_turn(tab)
+            });
+            let document = window.local.state(tab).unwrap().screen.document;
+            assert!(document.is_none(), "it is loaded already");
+        }
         assert_eq!(window.quit_with(&[]), None);
         window.local.close();
         for name in &names {
-            assert_eq!(place.read(name), "my file\n", "{name}, {is_last}");
+            assert_eq!(place.read(name), "my file\n", "{name}, {turn:?}");
         }
     }
 }

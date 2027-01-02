@@ -31,8 +31,6 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-/// The free space that stays on a server besides the new file.
-const HEADROOM: u64 = 1024 * 1024;
 /// How long the last steps of a save may take, on a slow line too. Other saves
 /// to servers wait for them.
 const LAST_STEPS: Duration = Duration::from_secs(600);
@@ -97,7 +95,7 @@ pub(crate) fn fetch(
     let mut unsynced = platform::Unsynced::default();
     // Once more when the file changed meanwhile.
     for _ in 0..2 {
-        platform::reserve(file.as_file(), version.len, headroom)?;
+        platform::reserve(file.as_file(), 0, version.len, headroom)?;
         file.as_file().set_len(0)?;
         files.step(Step::Read)?;
         let mut done = 0;
@@ -878,7 +876,9 @@ impl ServerSave<'_> {
         let stop = &|| self.is_stopped();
         self.files.step(Step::Room)?;
         let space = self.files.space(folder, stop)?;
-        if space.is_some_and(|space| space <= self.text().len().saturating_add(HEADROOM)) {
+        if space
+            .is_some_and(|space| space <= self.text().len().saturating_add(platform::BESIDE_A_SAVE))
+        {
             return Err(Error::Server(format!(
                 "Insufficient disk space on {}",
                 self.files.server()

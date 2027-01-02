@@ -202,6 +202,20 @@ fn a_count_waits_for_the_text_that_a_file_has_by_now() {
     assert_eq!(status.notices, [""; 0]);
 }
 
+/// When there are more tabs than can have unsaved changes, a Replace All counts first
+/// those that it will change. It counts them in the newer text, too.
+#[test]
+fn a_plan_counts_in_the_text_that_a_file_has_by_now() {
+    let mut many = Many::visited(COUNT, 2);
+    many.worker.fill_claims(many.tabs[0], COUNT - 1);
+    fs::write(many.file(3), "without a match\n").unwrap();
+    many.worker.switch_tab(many.tabs[3]).unwrap();
+    assert!(many.worker.catches_up(many.tabs[3]));
+    many.search(Operation::ReplaceAll);
+    let status = &many.worker.search.status;
+    assert_eq!(status.changed, COUNT - 1, "{}", status.message);
+}
+
 /// A file that is gone, or has no text that ede can open, leaves the tab with the text
 /// that it has, awake or not. That is what is searched and changed.
 #[test]

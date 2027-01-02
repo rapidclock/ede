@@ -422,6 +422,7 @@ impl OneText {
             .tempfile_in(folder)?;
         platform::reserve(
             file.as_file(),
+            0,
             from.len(),
             options.limits.disk_reserve_bytes,
         )?;

@@ -77,6 +77,8 @@ pub(super) struct Tree {
     pub(super) uncached: bool,
     /// What was written while it was [`Self::uncached`].
     unsynced: Unsynced,
+    /// How many pages there were when the present work began.
+    before: u64,
     pub(super) stream_reader: bool,
 }
 /// A [`Tree`] whose file is closed.
@@ -96,6 +98,7 @@ impl ClosedTree {
     pub(super) fn open(&self, file: File, page_size: usize, cache: Arc<Mutex<Cache>>) -> Tree {
         Tree {
             pages: self.pages,
+            before: self.pages,
             uncached: self.uncached,
             stream_reader: self.stream_reader,
             ..Tree::new(file, page_size, self.generation, cache)
@@ -148,6 +151,7 @@ impl Tree {
             cache,
             uncached: false,
             unsynced: Unsynced::default(),
+            before: 0,
             stream_reader: false,
         }
     }
@@ -162,6 +166,7 @@ impl Tree {
             cache: self.cache.clone(),
             uncached: self.uncached,
             unsynced: Unsynced::default(),
+            before: self.pages,
             stream_reader: self.stream_reader,
         })
     }
@@ -199,9 +204,15 @@ impl Tree {
             source.resources.nodes.clone(),
         );
         tree.pages = self.pages;
+        tree.before = self.pages;
         tree.uncached = true;
         tree.unsynced = unsynced;
         Ok(tree)
+    }
+    /// A piece of work begins, such as an edit. The more of the disk it takes, the more it
+    /// has to leave free (see [`platform::reserve`]).
+    pub(super) fn begin_work(&mut self) {
+        self.before = self.pages;
     }
     /// Allocated disk bytes, including not-yet-reclaimed old versions.
     pub fn disk_bytes(&self) -> u64 {
@@ -297,7 +308,8 @@ impl Tree {
         }
         let mut entry = totals(&node.entries)?;
         entry.id = self.pages;
-        source.reserve(self.page_size as u64)?;
+        let before = (self.pages - self.before) * self.page_size as u64;
+        source.reserve_after(before, self.page_size as u64)?;
         self.file.write_all_at(&page, self.disk_bytes())?;
         self.pages = self
             .pages

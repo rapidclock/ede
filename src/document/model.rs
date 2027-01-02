@@ -707,6 +707,7 @@ impl Document {
         transaction: &mut StagedTransaction,
         cancel: &Cancellation,
     ) -> Result<(Root, bool), Error> {
+        store.tree.begin_work();
         let mut root = self.current.root;
         let mut changed = false;
         let mut tail = transaction.length;
@@ -905,7 +906,76 @@ pub(super) fn absolute(path: &Path) -> Result<PathBuf, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::document::StorageLimits;
+    use crate::document::{StorageLimits, platform::free_space_override};
+
+    /// On a disk that is nearly full a letter still goes into the text. An edit leaves as
+    /// much free as it writes, 8 MiB at least and the reserve at most. What it writes in
+    /// small steps counts as a whole. One that is refused for that changes nothing, and
+    /// does not count for the next one.
+    #[test]
+    fn what_an_edit_writes_decides_how_much_stays_free() {
+        const MIB: u64 = 1 << 20;
+        let cancel = Cancellation::default();
+        let mut document = Document::new(OpenOptions::default()).unwrap();
+        let mut edit = |free: u64, edits: &[(u64, &str)]| {
+            let length = document.current.root.entry.bytes;
+            let edits = edits.iter().map(|(at, text)| Edit {
+                range: TextRange::new(*at, *at).unwrap(),
+                text,
+            });
+            let revision = document.revision();
+            let result = free_space_override::with(
+                move |_| Some(free),
+                || document.apply(revision, edits, &cancel),
+            );
+            match result {
+                Ok(_) => true,
+                Err(Error::ResourceLimit("insufficient working disk space")) => {
+                    assert_eq!(document.revision(), revision);
+                    assert_eq!(document.current.root.entry.bytes, length);
+                    false
+                }
+                Err(error) => panic!("{error}"),
+            }
+        };
+        assert!(!edit(8 * MIB, &[(0, "a")]));
+        assert!(edit(9 * MIB, &[(0, "a")]));
+
+        let long = "x".repeat(12 << 20);
+        assert!(!edit(23 * MIB, &[(0, &long)]));
+        assert!(edit(25 * MIB, &[(0, &long)]));
+
+        // Each of them writes some pages of the tree, 32 MiB together.
+        let many: Vec<_> = (0..1000).map(|at| (at * 1000, "b")).collect();
+        assert!(!edit(20 * MIB, &many));
+        assert!(edit(9 * MIB, &[(0, "a")]));
+        assert!(edit(600 * MIB, &many));
+    }
+
+    /// Room for the text is checked before a working file grows: an open without it is
+    /// refused and leaves nothing behind.
+    #[test]
+    fn an_open_without_room_leaves_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("source");
+        std::fs::write(&path, b"kept").unwrap();
+        let open = |free: u64| {
+            let options = OpenOptions {
+                working_directory: Some(directory.path().to_owned()),
+                force_copy: true,
+                ..OpenOptions::default()
+            };
+            let opens = || Document::open(&path, options, &Cancellation::default(), |_| {});
+            free_space_override::with(move |_| Some(free), opens)
+        };
+        let needed = 4 + (8 << 20);
+        assert!(matches!(
+            open(needed - 1),
+            Err(Error::ResourceLimit("insufficient working disk space"))
+        ));
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+        open(needed + (1 << 20)).unwrap();
+    }
 
     /// Exercise structural occupancy after fragmented edits and broad deletion/repair.
     #[test]

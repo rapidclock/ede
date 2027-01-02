@@ -13255,26 +13255,63 @@ fn two_instances_share_the_catalog_and_the_last_puts_it_to_rest() {
     assert_eq!(instance_folders(&profile), Vec::<std::path::PathBuf>::new());
 }
 
-/// Too little space on the profile's disk fails only what needs more of it,
-/// with the reason. Open Tabs can still be read, nothing in them is lost, and
-/// ede can be ended and shows the scratch's last checkpoint when it starts
-/// again.
+/// ede works on a disk with little room, where the files of the user are, too. When next to
+/// nothing is left, it takes no more letters, and what was typed can still be saved and
+/// stored. With less than 1 MiB only what needs more fails, with the reason: open Tabs
+/// can still be read, nothing in them is lost, and ede can be ended and shows the
+/// scratch's last checkpoint when it starts again.
 ///
-/// `EDE_TEST_SMALL_DISK` is an empty folder on a file system with between 530
-/// and 700 MiB of free space, of which ede keeps 512 MiB free. On Linux:
-/// `mount -t tmpfs -o size=600m tmpfs FOLDER`.
+/// `EDE_TEST_SMALL_DISK` is an empty folder on a file system with between 60 and
+/// 400 MiB of free space. On Linux: `mount -t tmpfs -o size=100m tmpfs FOLDER`.
 #[test]
 #[ignore = "needs a small file system: set EDE_TEST_SMALL_DISK"]
 fn a_full_disk_fails_only_what_needs_space() {
+    const MIB: u64 = 1 << 20;
     let disk = std::env::var_os("EDE_TEST_SMALL_DISK").expect("set EDE_TEST_SMALL_DISK");
     let root = tempfile::tempdir_in(disk).unwrap();
-    let files = tempfile::tempdir().unwrap();
+    let free = || {
+        let stat = nix::sys::statvfs::statvfs(root.path()).unwrap();
+        stat.blocks_available() as u64 * stat.fragment_size() as u64
+    };
+    assert!((60 * MIB..400 * MIB).contains(&free()), "{} bytes", free());
+    let filler = root.path().join("filler");
+    let fill = |left: u64| {
+        let mut file = File::options()
+            .create(true)
+            .append(true)
+            .open(&filler)
+            .unwrap();
+        while free() > left {
+            let bytes = (free() - left).min(MIB) as usize;
+            if file.write_all(&vec![1; bytes]).is_err() {
+                break;
+            }
+        }
+    };
     let profile = root.path().join("state");
-    let one = files.path().join("one.txt");
-    let two = files.path().join("two.txt");
+    let one = root.path().join("one.txt");
+    let two = root.path().join("two.txt");
     std::fs::write(&one, "first text\n").unwrap();
     std::fs::write(&two, "second text\n").unwrap();
-    let mut process = PtyChild::editor_with_state(Some("xterm-256color"), [&one], Some(&profile));
+    let open = |process: &mut PtyChild, path: &std::path::Path| {
+        process.send(b"\x0f");
+        process.expect("Open file");
+        process.send(b"\t\x01");
+        process.send(path.as_os_str().as_encoded_bytes());
+        process.send(b"\r");
+    };
+    let refused = |process: &mut PtyChild, reason: &str| {
+        process.expect(reason);
+        process.expect("Dismiss");
+        process.send(b"\r");
+        process.expect_absent("Dismiss");
+    };
+    let start = |names: &[&std::path::Path]| {
+        PtyChild::editor_with_state(Some("xterm-256color"), names, Some(&profile))
+    };
+
+    // Little room.
+    let mut process = start(&[&one]);
     process.expect_body("first text", support::timeout());
     process.expect_status("Ready");
     process.send(b"\x0e");
@@ -13287,58 +13324,80 @@ fn a_full_disk_fails_only_what_needs_space() {
             .iter()
             .any(|object| std::fs::read(object).is_ok_and(|text| text == b"checkpointed"))
     });
+    open(&mut process, &two);
+    process.expect_body("second text", support::timeout());
+    process.send(b"my \x1b[200~own \x1b[201~");
+    process.expect_body("my own second text", support::timeout());
+    process.send(b"\x13");
+    process.expect_status("Saved");
+    assert_eq!(std::fs::read(&two).unwrap(), b"my own second text\n");
+    process.send(b"\x11");
+    assert!(process.wait().success());
 
-    let filler = root.path().join("filler");
-    std::fs::write(&filler, vec![1; 100 << 20]).unwrap();
-    process.send(b"\x0f");
-    process.expect("Open file");
-    process.send(b"\t\x01");
-    process.send(two.as_os_str().as_encoded_bytes());
-    process.send(b"\r");
+    // Next to no room.
+    let mut process = start(&[]);
+    process.choose_session("Session 1");
+    process.expect_body("my own second text", support::timeout());
+    process.click_label("one.txt", 1);
+    process.expect_body("first text", support::timeout());
+    process.send(b"my ");
+    process.expect_body("my first text", support::timeout());
+    fill(4 * MIB);
+    process.send(b"!");
+    refused(&mut process, "insufficient working disk space");
+    process.expect_body("my first text", support::timeout());
+    process.send(b"\x13");
+    process.expect_status("Saved");
+    assert_eq!(std::fs::read(&one).unwrap(), b"my first text\n");
+    process.send(b"\x11");
+    assert!(process.wait().success());
+
+    // Less than the saved list needs.
+    std::fs::remove_file(&filler).unwrap();
+    let mut process = start(&[]);
+    process.choose_session("Session 1");
+    process.expect_body("my first text", support::timeout());
+    process.click_label("Untitled", 1);
+    process.expect_body("checkpointed", support::timeout());
+    fill(MIB / 2);
+    let three = root.path().join("three.txt");
+    std::fs::File::create(&three).unwrap();
     // ede says so when it lists the new Tab in the catalog, the first thing
     // here that needs space. Later steps need some for a working file.
-    let refused = |process: &mut PtyChild, reason: &str| {
-        process.expect(reason);
-        process.expect("Dismiss");
-        process.send(b"\r");
-        process.expect_absent("Dismiss");
-    };
+    open(&mut process, &three);
     refused(&mut process, "Insufficient recovery disk space");
     process.click_label("one.txt", 1);
-    process.expect_status("2 lines · 11 B");
+    process.expect_status("2 lines · 14 B");
     process.barrier();
     if process.parser.screen().contents().contains("Dismiss") {
         // Showing the Tab again compared it with its file.
         refused(&mut process, "insufficient working disk space");
     }
-    process.expect_body("first text", support::timeout());
+    process.expect_body("my first text", support::timeout());
     process.send(b"!");
     refused(&mut process, "insufficient working disk space");
-    process.expect_body("first text", support::timeout());
-    process.expect_absent("!first text");
+    process.expect_body("my first text", support::timeout());
+    // Quit first saves where the carets are, and says why it cannot.
+    process.send(b"\x11");
+    refused(&mut process, "Insufficient recovery disk space");
 
     std::fs::remove_file(&filler).unwrap();
     process.send(b"!");
-    process.expect_body("!first text", support::timeout());
+    process.expect_body("my !first text", support::timeout());
     process.send(b"\x13");
     process.expect_status("Saved");
-    std::fs::write(&filler, vec![1; 100 << 20]).unwrap();
-    // Quit first saves where the scratch's caret is, and says why it cannot.
+    fill(MIB / 2);
     process.send(b"\x11");
     refused(&mut process, "Insufficient recovery disk space");
-    process.expect_body("!first text", support::timeout());
+    process.expect_body("my !first text", support::timeout());
     kill(process.editor_pid(), Signal::SIGTERM).unwrap();
     assert_eq!(process.wait().code(), Some(143));
     process.assert_restored();
     assert_eq!(instance_folders(&profile), Vec::<std::path::PathBuf>::new());
     std::fs::remove_file(&filler).unwrap();
-    let mut next = PtyChild::editor_with_state(
-        Some("xterm-256color"),
-        std::iter::empty::<&str>(),
-        Some(&profile),
-    );
+    let mut next = start(&[]);
     next.choose_session("Session 1");
-    next.expect_body("!first text", support::timeout());
+    next.expect_body("my !first text", support::timeout());
     next.expect_status("Ready");
     next.click_label("Untitled", 1);
     next.expect_body("checkpointed", support::timeout());

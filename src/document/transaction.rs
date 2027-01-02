@@ -109,7 +109,8 @@ impl StagedTransaction {
                     break;
                 }
                 // Insertions are logical bytes; a BOM here is text, never removed.
-                platform::reserve(&self.file, count as u64 + 32, self.reserve)?;
+                let before = start + written;
+                platform::reserve(&self.file, before, count as u64 + 32, self.reserve)?;
                 self.file.write_all(&buffer[..count])?;
                 self.wrote(count as u64)?;
                 written = written

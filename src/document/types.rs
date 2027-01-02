@@ -414,7 +414,8 @@ pub struct StorageLimits {
     pub leases: usize,
     /// Bounded request and result queue capacity.
     pub queue_entries: usize,
-    /// Free disk space required beyond planned allocation.
+    /// Free disk space that is left beside what is written: as much again as that, and
+    /// this at most.
     pub disk_reserve_bytes: u64,
     /// How many tabs an editor keeps open at most while it is idle. The other
     /// documents sleep (see [`Request::Sleep`](super::Request::Sleep)). The

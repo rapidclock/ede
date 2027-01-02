@@ -2769,7 +2769,9 @@ impl State {
                     let (Some(document), true) = (document, counts && open < AWAKE_AT_ONCE) else {
                         break;
                     };
-                    if !state.is_searchable() {
+                    // It is waited for when it is the next one.
+                    let is_coming = owner.arrives(tab) || owner.catches_up(tab);
+                    if is_coming || !state.is_searchable() {
                         break;
                     }
                     open += 1;

@@ -276,7 +276,8 @@ impl Capture {
             .checked_add(1)
             .ok_or(Error::CorruptStorage)?;
         let next_identity = identity()?;
-        store.source.reserve(count as u64 + 512)?;
+        let received = store.source.length;
+        store.source.reserve_after(received, count as u64 + 512)?;
         if let Err(error) = store
             .source
             .append(&bytes[..count], false)
@@ -368,7 +369,7 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::document::{FaultInjector, IoPoint, StorageService};
+    use crate::document::{FaultInjector, IoPoint, StorageService, platform};
     use std::{
         io,
         sync::{
@@ -436,6 +437,32 @@ mod tests {
             capture
         });
         (result, handle)
+    }
+
+    /// A stream can go on for ever. It takes no more than half of a disk that has little
+    /// room, in however small pieces it comes.
+    #[test]
+    fn a_stream_leaves_as_much_free_as_it_has() {
+        let service = StorageService::new(OpenOptions::default()).unwrap();
+        let mut capture = service.captures().open().unwrap();
+        let (piece, cancel) = ([b'a'; 32 << 10], Cancellation::default());
+        let free = 9 << 20;
+        let mut received = 0;
+        let error = loop {
+            let appended = platform::free_space_override::with(
+                move |_| Some(free),
+                || capture.append(&piece, false, |n| n, &cancel),
+            );
+            match appended {
+                Ok(count) => received += count as u64,
+                Err(error) => break error,
+            }
+        };
+        assert!(matches!(
+            error,
+            Error::ResourceLimit("insufficient working disk space")
+        ));
+        assert!(free - received < 1 << 20, "{received}");
     }
 
     /// Another capture's in-flight reservation is not treated as used: a contending append

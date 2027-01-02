@@ -627,17 +627,20 @@ mod tests {
         let fails = Arc::new(Fails::default());
         work.options.faults = Some(fails.clone());
         work.registry = Registry::open(work.options.clone()).unwrap();
-        for point in [IoPoint::Write, IoPoint::Sync, IoPoint::JournalWrite] {
+        for point in [
+            IoPoint::Reserve,
+            IoPoint::Write,
+            IoPoint::Sync,
+            IoPoint::JournalWrite,
+        ] {
             *fails.0.lock().unwrap() = Some(point);
-            work.keep(edits("base", "text", None), None).unwrap_err();
+            let error = work.keep(edits("base", "text", None), None).unwrap_err();
             assert!(fails.0.lock().unwrap().is_none(), "{point:?}");
             assert_eq!(work.kept(), None);
             assert!(work.stored().is_empty(), "{point:?}");
+            if point == IoPoint::Reserve {
+                assert_eq!(error.to_string(), "Insufficient recovery disk space");
+            }
         }
-        work.options.reserve_bytes = u64::MAX;
-        work.registry = Registry::open(work.options.clone()).unwrap();
-        let error = work.keep(edits("base", "text", None), None).unwrap_err();
-        assert_eq!(error.to_string(), "Insufficient recovery disk space");
-        assert!(work.stored().is_empty());
     }
 }

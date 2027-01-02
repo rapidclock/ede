@@ -2118,23 +2118,6 @@ fn first_crlf_split_across_validation_pages_is_detected() {
     assert_eq!(document.snapshot().unwrap().format().newline, Newline::Lf);
 }
 
-/// Free-space headroom is enforced before private storage grows: an open
-/// without it is refused and writes nothing. (Save and Save As headroom is
-/// tested exactly in `document::save::tests`, with a free-space seam.)
-#[test]
-fn insufficient_disk_headroom_refuses_open_without_side_effects() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("source");
-    fs::write(&path, b"kept").unwrap();
-    let mut low = options(directory.path());
-    low.limits.disk_reserve_bytes = u64::MAX / 2;
-    assert!(matches!(
-        Document::open(&path, low, &Cancellation::default(), |_| {}),
-        Err(Error::ResourceLimit("insufficient working disk space"))
-    ));
-    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
-}
-
 /// A symlink into another filesystem stages beside the target, never beside the link.
 #[cfg(target_os = "linux")]
 #[test]
@@ -2205,54 +2188,6 @@ fn undo_byte_budget_prunes_oldest_transactions_first() {
     }
     assert_eq!(undone as u64 + pruned, 4);
     assert!(undone >= 1);
-}
-
-/// Save As stages on its destination's file system, so that file system's
-/// free space is what the headroom is checked against: a Save As there is
-/// refused before anything is written, while the source opened elsewhere.
-#[cfg(target_os = "linux")]
-#[test]
-fn save_as_refuses_without_headroom_on_its_destination_filesystem() {
-    use nix::sys::statvfs::statvfs;
-    let free = |path: &Path| {
-        let stat = statvfs(path).unwrap();
-        stat.blocks_available() * stat.fragment_size()
-    };
-    let directory = tempfile::tempdir().unwrap();
-    let Ok(destinations) = tempfile::tempdir_in("/dev/shm") else {
-        eprintln!("skipped: no writable /dev/shm");
-        return;
-    };
-    // Leave 64 MiB of slack for the source's file system; skip unless the
-    // destination has clearly less free space than the headroom.
-    let headroom = free(directory.path()).saturating_sub(64 << 20);
-    if free(destinations.path()) + (64 << 20) >= headroom {
-        eprintln!("skipped: /dev/shm does not have clearly less free space");
-        return;
-    }
-    let path = directory.path().join("source");
-    fs::write(&path, b"kept").unwrap();
-    let mut configuration = options(directory.path());
-    configuration.limits.disk_reserve_bytes = headroom;
-    let mut document =
-        Document::open(&path, configuration, &Cancellation::default(), |_| {}).unwrap();
-    let destination = destinations.path().join("copy");
-    let report = document.save(
-        &document.snapshot().unwrap(),
-        SaveTarget::New(destination.clone()),
-        &Cancellation::default(),
-    );
-    assert_eq!(report.outcome, SaveOutcome::NotCommitted);
-    assert!(
-        matches!(
-            report.error,
-            Some(Error::ResourceLimit("insufficient working disk space"))
-        ),
-        "{:?}",
-        report.error
-    );
-    assert_eq!(fs::read_dir(destinations.path()).unwrap().count(), 0);
-    assert_eq!(fs::read(&path).unwrap(), b"kept");
 }
 
 /// A file with setuid, setgid or the sticky bit cannot be replaced in place

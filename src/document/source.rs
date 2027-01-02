@@ -130,16 +130,19 @@ impl Source {
         }
         Ok(())
     }
-    /// Check working filesystem space, including configured reserve.
+    /// Check that the disk has room for `bytes` and leaves enough free.
     pub fn reserve(&self, bytes: u64) -> Result<(), Error> {
+        self.reserve_after(0, bytes)
+    }
+    /// The same for work that has written `before` already, in small steps.
+    pub fn reserve_after(&self, before: u64, bytes: u64) -> Result<(), Error> {
+        let most = self.limits.disk_reserve_bytes;
+        let reserve = || platform::reserve(&self.file, before, bytes, most);
         #[cfg(test)]
         if self.check(IoPoint::Reserve).is_err() {
-            return platform::free_space_override::with(
-                |_| Some(0),
-                || platform::reserve(&self.file, bytes, self.limits.disk_reserve_bytes),
-            );
+            return platform::free_space_override::with(|_| Some(0), reserve);
         }
-        platform::reserve(&self.file, bytes, self.limits.disk_reserve_bytes)
+        reserve()
     }
     /// Append immutable bytes, or only index bytes already copied by a filesystem clone.
     pub(super) fn append(&mut self, bytes: &[u8], cloned: bool) -> Result<(), Error> {
