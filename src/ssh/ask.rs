@@ -38,7 +38,7 @@ use std::{
     path::Path,
     process::Command,
     sync::{Arc, Mutex, MutexGuard, mpsc::Sender},
-    thread,
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -186,6 +186,7 @@ struct State {
 #[derive(Debug)]
 struct Socket {
     name: Written,
+    listens: JoinHandle<()>,
     /// The thread that listens ends when this is dropped.
     _open: UnixStream,
 }
@@ -228,7 +229,8 @@ impl Desk {
     ) -> io::Result<(Process, Ticket)> {
         let token = random()?;
         let mut state = self.state();
-        let is_there = |socket: &Socket| socket.name.path().exists();
+        let is_there =
+            |socket: &Socket| socket.name.path().exists() && !socket.listens.is_finished();
         if !state.socket.as_ref().is_some_and(is_there) {
             state.socket = Some(self.listen(folder)?);
         }
@@ -258,7 +260,7 @@ impl Desk {
         let (open, ends) = UnixStream::pair()?;
         // The thread does not keep the state, or it would never end.
         let state = Arc::downgrade(&self.0);
-        thread::Builder::new()
+        let listens = thread::Builder::new()
             .name("ede-ssh-ask".into())
             .spawn(move || {
                 receive(&listener, &ends, |helper, request| {
@@ -267,7 +269,11 @@ impl Desk {
                     }
                 });
             })?;
-        Ok(Socket { name, _open: open })
+        Ok(Socket {
+            name,
+            listens,
+            _open: open,
+        })
     }
 
     /// Hand a question to the login it belongs to. Everything else is closed
@@ -836,22 +842,39 @@ mod tests {
         assert!(questions.recv_timeout(LIMIT / 2).is_ok());
     }
 
+    /// Without the name of the socket, and without the thread that listens, nobody would
+    /// hear the questions of the logins that come later.
     #[test]
     fn a_socket_that_was_lost_is_made_anew() {
-        let asking = Asking::start("exit");
-        let first = asking.socket();
-        fs::remove_file(&first).unwrap();
-        let (to, questions) = channel();
-        let (wake, _woken) = Wake::new().unwrap();
-        let mut ssh = Command::new("sh");
-        ssh.args(["-c", "\"$SSH_ASKPASS\" q; exit"]);
-        let helper = asking.fixture.helper();
-        let (_ssh, _ticket) = asking
-            .desk
-            .start(ssh, &helper, &asking.folder, to, wake)
-            .unwrap();
-        assert_ne!(asking.socket(), first);
-        assert!(questions.recv_timeout(timeout()).is_ok());
+        for ends in [false, true] {
+            let asking = Asking::start("exit");
+            let first = asking.socket();
+            if ends {
+                let is_over = || {
+                    let state = asking.desk.state();
+                    let socket = state.socket.as_ref().unwrap();
+                    socket._open.shutdown(std::net::Shutdown::Both).unwrap();
+                    socket.listens.is_finished()
+                };
+                let until = deadline();
+                while !is_over() {
+                    assert!(Instant::now() < until);
+                }
+            } else {
+                fs::remove_file(&first).unwrap();
+            }
+            let (to, questions) = channel();
+            let (wake, _woken) = Wake::new().unwrap();
+            let mut ssh = Command::new("sh");
+            ssh.args(["-c", "\"$SSH_ASKPASS\" q; exit"]);
+            let helper = asking.fixture.helper();
+            let (_ssh, _ticket) = asking
+                .desk
+                .start(ssh, &helper, &asking.folder, to, wake)
+                .unwrap();
+            assert_ne!(asking.socket(), first);
+            assert!(questions.recv_timeout(timeout()).is_ok());
+        }
     }
 
     #[test]

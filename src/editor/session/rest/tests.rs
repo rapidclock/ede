@@ -1822,3 +1822,57 @@ fn the_files_of_a_launch_are_added_together() {
     assert!(message.contains("No such file"), "{message}");
     close(worker);
 }
+
+/// Stage 04: `ede *` in a folder of pictures. Each one says for itself that it can not be
+/// opened, and the first file with text is on screen, however many come before it. Shown
+/// one inside the other, they kept their places among the requests, so that from the 15th
+/// on nothing was opened any more, and with several hundred the stack was full.
+#[test]
+fn a_launch_passes_over_files_that_can_not_be_opened() {
+    const PICTURES: usize = 300;
+    for has_profile in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let working = root.path().join("work");
+        fs::create_dir(&working).unwrap();
+        let picture = |n| {
+            (
+                format!("a{n:03}.png"),
+                b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec(),
+            )
+        };
+        let text = |n| (format!("text{n}.txt"), format!("text {n}\n").into_bytes());
+        let files = (0..PICTURES).map(picture).chain((0..3).map(text));
+        let mut paths = Vec::new();
+        for (name, bytes) in files {
+            paths.push(root.path().join(name));
+            fs::write(paths.last().unwrap(), bytes).unwrap();
+        }
+        let mut worker = if has_profile {
+            window(root.path(), &working)
+        } else {
+            coordinator(OpenOptions::default())
+        };
+        worker.start(root.path().into(), paths);
+        until(&mut worker, "no text on screen", |worker| {
+            worker.tab.screen.path.is_some() && worker.tab.screen.document.is_some()
+        });
+        let shown = worker.tab.screen.path.clone().unwrap();
+        assert!(shown.ends_with("text0.txt"), "{shown:?}");
+        let named: Vec<_> = worker
+            .tabs
+            .iter()
+            .filter(|tab| tab.path_hint.is_some())
+            .collect();
+        // Without a profile those that failed are gone.
+        let pictures = if has_profile { PICTURES } else { 0 };
+        assert_eq!(named.len(), pictures + 3);
+        for tab in named {
+            let state = worker.state(tab.id).unwrap();
+            let is_text = tab.label.starts_with("text");
+            let message = &state.screen.message;
+            assert_eq!(state.open_failed, !is_text, "{}: {message}", tab.label);
+            assert!(is_text || message.contains("binary"), "{message}");
+        }
+        close(worker);
+    }
+}

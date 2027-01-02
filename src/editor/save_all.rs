@@ -763,6 +763,7 @@ impl Coordinator {
         let is_there = tab.scope == self.save_all[place].session;
         let (is_saving, is_waiting) = (self.saving_for(id), self.queued_for(id));
         let is_keeping = self.is_keeping(id);
+        let is_copying = self.is_copying(id);
         let run = &mut self.save_all[place];
         let Some(turn) = &mut run.now else {
             return Ok(Some(Outcome::Nothing));
@@ -777,6 +778,9 @@ impl Coordinator {
             // It had no turn after all.
             run.done.remove(&id);
             return Ok(Some(Outcome::Nothing));
+        }
+        if is_copying {
+            return Ok(None);
         }
         match turn.ended.take() {
             Some(Some(reason)) => return Ok(Some(Outcome::Left(reason))),

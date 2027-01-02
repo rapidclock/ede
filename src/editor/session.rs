@@ -1796,8 +1796,10 @@ impl Coordinator {
         let is_replaced = |save: &SaveIntent| replaces && save.tab == id && save.is_replaceable();
         let state = self.state(id).ok_or(Error::Closed)?;
         let mut queued = self.saves.iter().filter(|save| save.tab == id);
-        // One that was cut off is looked at first, and this one comes after it.
-        let pending = queued.any(|save| !save.was_cut && !is_replaced(save));
+        // One that was cut off is looked at first, and this one comes after it. So does a
+        // save behind a copy, which is another file.
+        let counts = |save: &SaveIntent| path.is_some() || save.copy.is_none();
+        let pending = queued.any(|save| !save.was_cut && !is_replaced(save) && counts(save));
         let running_as = self.running_save_as(id);
         let destination = if let Some(path) = path {
             if pending || running_as {
@@ -1835,6 +1837,12 @@ impl Coordinator {
                 Some((path.into(), charge))
             }
         } else {
+            if self.goes_into_copy(id) {
+                return match &server {
+                    Some(server) => self.go_on_with(id, server),
+                    None => Ok(()),
+                };
+            }
             if pending {
                 // A save still waiting for the file-save lock saves the
                 // latest text once it runs, as this request asks.
@@ -1882,6 +1890,32 @@ impl Coordinator {
             Some(server) => self.go_on_with(id, server),
             None => self.start_next_save(),
         }
+    }
+
+    /// The copies of a conflict of tab `id` that wait or are being written.
+    fn copies_of(&self, id: TabId) -> impl Iterator<Item = NamedConflict> {
+        let running = self.saving.iter().map(|save| &save.intent);
+        let saves = running.chain(&self.saves);
+        saves.filter_map(move |save| save.copy.filter(|_| save.tab == id))
+    }
+
+    /// Whether one of them has all that tab `id` has. Then the tab is about to get the
+    /// text of the others, and nothing is left to save.
+    fn goes_into_copy(&self, id: TabId) -> bool {
+        self.copies_of(id)
+            .any(|copy| self.conflict_path(copy).is_ok())
+    }
+
+    /// Whether one of them is on its way, or the tab is about to get the text of the
+    /// others. Until then nobody knows what is left to save.
+    pub(super) fn is_copying(&self, id: TabId) -> bool {
+        let opening = self.opening.as_ref();
+        let opening = opening.filter(|job| job.tab == id && !job.abandoned);
+        let opening = opening.and_then(|job| job.reopen.as_ref());
+        let waiting = self.state(id).and_then(|state| state.reopen.as_ref());
+        let mut reopens = opening.into_iter().chain(waiting);
+        self.copies_of(id).next().is_some()
+            || reopens.any(|reopen| matches!(reopen, Reopen::ResolvedConflict(..)))
     }
 
     /// The user wants tab `id` saved to `server`. Connect to it if need be, and
@@ -2424,6 +2458,11 @@ impl Coordinator {
     /// The same for the save that had its turn. It has left the queue.
     fn refuse_next_save(&mut self, intent: SaveIntent, message: String) {
         let id = intent.tab;
+        if intent.copy.is_some() && self.queued_for(id) {
+            // What waits behind it is for the file of the tab.
+            self.report_copy(id, SaveResult::Failed, message);
+            return;
+        }
         self.saves.push_front(intent);
         self.refuse_save(id, message);
     }
@@ -2471,8 +2510,23 @@ impl Coordinator {
         Ok(())
     }
 
-    fn report_save(&mut self, id: TabId, result: SaveResult, mut message: String) {
+    fn report_save(&mut self, id: TabId, result: SaveResult, message: String) {
         let is_for_all = self.note_for_save_all(id, &result, &message);
+        self.tell_result(id, result, message, is_for_all);
+    }
+
+    /// The same for the copy of a conflict, which is not what a Save All is about.
+    fn report_copy(&mut self, id: TabId, result: SaveResult, message: String) {
+        self.tell_result(id, result, message, false);
+    }
+
+    fn tell_result(
+        &mut self,
+        id: TabId,
+        result: SaveResult,
+        mut message: String,
+        is_for_all: bool,
+    ) {
         if self.tab.screen.tab != Some(id)
             && let Some(tab) = self.tabs.with_id(id)
         {
@@ -2943,10 +2997,17 @@ impl Coordinator {
             message.push('.');
             message.push_str(&pending);
         }
-        if result != SaveResult::Saved {
-            self.saves.retain(|next| next.tab != id);
+        let is_copy = saving.intent.copy.is_some();
+        if result != SaveResult::Saved && !is_copy {
+            // A Save As and a copy are for another file.
+            let has_turn = |next: &SaveIntent| next.tab != id || !next.is_to_own_file();
+            self.saves.retain(has_turn);
         }
-        self.report_save(id, result.clone(), message);
+        if is_copy {
+            self.report_copy(id, result.clone(), message);
+        } else {
+            self.report_save(id, result.clone(), message);
+        }
         if result == SaveResult::Saved {
             self.end_saved_kept(id, completion.document, revision);
             self.note_saved(id);

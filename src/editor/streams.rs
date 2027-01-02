@@ -189,6 +189,9 @@ fn copy_report(name: &str, path: &str, result: thread::Result<document::SaveRepo
     }
 }
 
+/// Another window can close a tab while the user picks a name here.
+pub(super) const TAB_IS_GONE: &str = "The Tab has been closed, so nothing was saved";
+
 impl Drop for Export {
     fn drop(&mut self) {
         self.cancel.cancel();
@@ -197,7 +200,10 @@ impl Drop for Export {
 
 impl Coordinator {
     pub(super) fn export_retained(&mut self, tab: TabId, path: PathBuf) -> Result<(), Error> {
-        let state = self.state(tab).ok_or(Error::Closed)?;
+        let Some(state) = self.state(tab) else {
+            self.event(Event::Exported(TAB_IS_GONE.into()));
+            return Ok(());
+        };
         let stopped = state.screen.stream.as_ref().map(|status| status.stopped);
         if stopped != Some(true) {
             return Err(Error::ReadOnly);
@@ -214,7 +220,10 @@ impl Coordinator {
         }
         self.need_newest(tab)?;
         let path = absolute(&self.launch_directory, &path);
-        let state = self.state(tab).ok_or(Error::Closed)?;
+        let Some(state) = self.state(tab) else {
+            self.event(Event::Exported(TAB_IS_GONE.into()));
+            return Ok(());
+        };
         let is_here = state.live.as_ref().map(|live| live.snapshot.is_some());
         let refusal = if !is_here.unwrap_or_else(|| !self.settling(tab)) {
             if self.gets_edits_back(tab) {
@@ -254,7 +263,9 @@ impl Coordinator {
     /// Write the kept edits of tab `id` to a new file on this computer. The
     /// question about them waits for that.
     pub(super) fn save_kept_copy(&mut self, id: TabId, path: PathBuf) -> Result<(), Error> {
-        if let Err(error) = self.copy_stored(id, path, true) {
+        if self.tabs.with_id(id).is_none() {
+            self.event(Event::KeptCopied(id, TAB_IS_GONE.into()));
+        } else if let Err(error) = self.copy_stored(id, path, true) {
             self.event(Event::KeptCopied(id, error.to_string()));
         }
         Ok(())

@@ -56,7 +56,8 @@ impl Coordinator {
     /// catalog's reason in a session).
     pub(super) fn save_remote_copy(&mut self, tab: TabId, path: PathBuf) -> Result<(), Error> {
         let Some(state) = self.state(tab) else {
-            return Err(Error::Closed);
+            self.event(Event::Exported(super::streams::TAB_IS_GONE.into()));
+            return Ok(());
         };
         let Some(status) = state
             .screen

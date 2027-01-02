@@ -696,7 +696,20 @@ impl Coordinator {
     }
 
     /// Wait a moment for the file of tab `id`, which is on screen.
+    ///
+    /// When that can not be opened, the next tab comes on screen, from in here. Nothing
+    /// waits for its file then: it arrives like any other. A launch can have hundreds of
+    /// files that are not text, and one inside the other they would fill the stack.
     fn finish_quick_load(&mut self, id: TabId) -> Result<(), Error> {
+        if std::mem::replace(&mut self.awaits_load, true) {
+            return Ok(());
+        }
+        let result = self.await_load(id);
+        self.awaits_load = false;
+        result
+    }
+
+    fn await_load(&mut self, id: TabId) -> Result<(), Error> {
         let deadline = Instant::now() + self.load_wait;
         while self.tab.screen.tab == Some(id)
             && self.loads_file(id)

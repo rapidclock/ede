@@ -1108,6 +1108,12 @@ From the full review:
   the `ls` of BusyBox. Now a save asks such a login again and waits longer, and it asks
   `getfacl` beside BusyBox. What a folder gives to new files is seen in the same way.
   One command asks for everything. Before, each save had up to five.
+- **Save Copy to This Computer for a Tab that another window has closed** meanwhile says `The
+  Tab has been closed, so nothing was saved`. That the Tab was gone had been taken for the
+  end of the storage, which ends the editor's thread, and the window took no key any more,
+  not even Quit. Now only the end of the storage ends that thread, and ede notices when it
+  has ended by itself: it gives the terminal back and says so. That had been meant before,
+  but ede asked for a mark that is always set by then.
 
 ## Validation record
 

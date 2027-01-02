@@ -618,6 +618,15 @@ searched. No other approved rule is touched.
 - **The memory caps** (peak RSS), the storage benchmark and the refresh
   benchmark run in CI only.
 
+### From the full review
+
+[Stage 12](12_final_checks.md#from-the-full-review): `ede *` in a folder that begins with
+pictures. When a named file can not be opened, the next one comes on screen, and ede waits
+a moment for its text. It did so while it was still busy with the first, and so on, one
+inside the other. From the 15th on every later file was marked `!`, those with text, too,
+and at about 600 the stack was full. Now only the first of them is waited for like that,
+and the next ones arrive like any other file.
+
 ## Validation record
 
 Status: implemented on `stage/no_tab_limit` at `0.5.0-dev.4`, based on

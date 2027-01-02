@@ -1120,6 +1120,12 @@ impl StorageService {
             Err(TryRecvError::Disconnected) => Err(Error::Closed),
         }
     }
+    /// Whether it was told to end, or one of its threads has ended by itself. From
+    /// `Error::Closed` alone nobody can tell: that is also the answer about a document
+    /// that is gone.
+    pub(crate) fn has_ended(&self) -> bool {
+        self.stopping.load(Ordering::Acquire) || self.workers.iter().any(JoinHandle::is_finished)
+    }
     /// Immediately invalidate a document and cancel pre-commit work, even with full queues.
     pub fn close(&mut self, document: DocumentId) {
         if let Some(closed) = self.documents.remove(&document) {

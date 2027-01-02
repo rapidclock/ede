@@ -37,6 +37,7 @@ use std::{
     },
 };
 
+mod copies;
 mod crashed;
 mod entries;
 mod exports;

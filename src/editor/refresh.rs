@@ -333,7 +333,10 @@ impl Coordinator {
         if self.retry_shared_open(tab) {
             return Ok(());
         }
-        let state = self.state_mut(tab).ok_or(Error::Closed)?;
+        // Another window can have closed it.
+        let Some(state) = self.state_mut(tab) else {
+            return Ok(());
+        };
         if state.screen.path.is_none() || state.live.is_some() {
             return Ok(());
         }

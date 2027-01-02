@@ -113,6 +113,9 @@ struct ViewControl {
     streamed: AtomicBool,
     /// The coordinator has backed up what is unsaved, and goes.
     has_left: AtomicBool,
+    /// It was told to go, or has said why it can not start. Without this its thread has
+    /// ended by itself.
+    is_expected_to_end: AtomicBool,
     export: Mutex<Option<Cancellation>>,
     clipboard: Mutex<Option<ClipboardTransfer>>,
     /// Serializes successful copies with admission to the terminal clipboard transport.
@@ -171,6 +174,10 @@ impl ViewControl {
                 .map(|(tab, epoch)| (*tab, epoch.read_only.load(Ordering::Acquire)))
                 .collect(),
         }
+    }
+
+    fn expect_end(&self) {
+        self.is_expected_to_end.store(true, Ordering::Release);
     }
 
     /// The epochs of the Tabs that `action` is input for.
@@ -1078,6 +1085,7 @@ impl Editor {
                             Ok(shared) => (shared.work().to_owned(), Some(shared), None),
                             Err(error) => {
                                 folder.fail();
+                                view_cancellation.expect_end();
                                 let message = shared::unusable(&root, error);
                                 let _ = event_sender.send(Event::ProfileUnavailable(message));
                                 stopping.store(true, Ordering::Release);
@@ -1107,6 +1115,7 @@ impl Editor {
                         if coordinator.shared.is_some()
                             && let Err(error) = coordinator.start_file_monitor()
                         {
+                            coordinator.view_cancel.expect_end();
                             coordinator.event(Event::ProfileUnavailable(error.to_string()));
                             coordinator.stop.store(true, Ordering::Release);
                             coordinator.close();
@@ -1375,9 +1384,10 @@ impl Editor {
         self.screen.lock().ok()?.take()
     }
     /// Unexpected worker termination must become a restored-terminal failure, not an eternal busy state.
+    /// The mark to stop does not tell: the storage sets it, too, whenever it goes.
     pub fn failed(&self) -> bool {
         self.worker.as_ref().is_some_and(JoinHandle::is_finished)
-            && !self.stop.load(Ordering::Acquire)
+            && !self.view_cancel.is_expected_to_end.load(Ordering::Acquire)
     }
     /// Whether the displayed state predates an admitted interaction.
     pub fn pending(&self, acknowledged: u64) -> bool {
@@ -1451,6 +1461,8 @@ struct Coordinator {
     awake_limit: usize,
     /// How long showing a tab waits for its file (see `session::LOAD_WAIT`).
     load_wait: Duration,
+    /// Whether it waits for one now.
+    awaits_load: bool,
     /// When to look again at tabs that could not be put to sleep.
     rest_due: Option<Instant>,
     /// When to try again to have the content of the tab on screen.
@@ -1598,6 +1610,7 @@ impl Coordinator {
             borrowed: session::Borrowed::default(),
             awake_limit,
             load_wait: session::LOAD_WAIT,
+            awaits_load: false,
             rest_due: None,
             show_due: None,
             next_tab: 0,
@@ -1681,6 +1694,7 @@ impl Coordinator {
     }
     fn run(mut self, launch_directory: PathBuf, startup: crate::stream::Startup) {
         if let Err(error) = self.start_with(launch_directory, startup) {
+            self.view_cancel.expect_end();
             self.event(Event::ProfileUnavailable(error.to_string()));
             self.stop.store(true, Ordering::Release);
             self.close();
@@ -1723,20 +1737,25 @@ impl Coordinator {
                     } else {
                         self.action(action)
                     };
-                    let closed = matches!(result, Err(Error::Closed));
                     self.acknowledged = envelope.sequence;
                     if let Err(error) = result {
                         self.report_failure(subject, &error);
                     }
                     let storage_available = self.poll_background();
                     self.publish();
-                    if closed || !storage_available {
+                    if !storage_available {
                         break;
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(_) => break,
+                Err(_) => {
+                    self.view_cancel.expect_end();
+                    break;
+                }
             }
+        }
+        if self.stop.load(Ordering::Acquire) {
+            self.view_cancel.expect_end();
         }
         self.back_up_and_leave();
         self.close();
@@ -2275,6 +2294,8 @@ impl Coordinator {
     }
 
     /// Publish background changes and surface failures without blocking terminal input.
+    /// Returns whether the storage still works. A document or a tab that is gone is no
+    /// reason to end.
     fn poll_background(&mut self) -> bool {
         let result = (|| {
             let changed = self.settle_completions()?
@@ -2307,7 +2328,7 @@ impl Coordinator {
         match result {
             Ok(true) => self.publish(),
             Ok(false) => {}
-            Err(Error::Closed) => return false,
+            Err(Error::Closed) if self.service.has_ended() => return false,
             Err(error) => {
                 self.event(Event::Failure(error.to_string()));
                 self.publish();

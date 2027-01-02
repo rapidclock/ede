@@ -72,22 +72,30 @@ pub(super) fn send(pipe: impl AsFd, mut bytes: &[u8], limit: Duration) -> io::Re
 
 /// Wait until something can be done with one of the pipes, one of them is
 /// closed, or `limit` has passed. Tells for each whether something happened.
+///
+/// A signal is no such thing. The one that comes when a stopped ede goes on can
+/// reach any thread, and who waits for a pipe to close would take it for that.
 pub(super) fn wait(pipes: &[(BorrowedFd, PollFlags)], limit: Option<Duration>) -> Vec<bool> {
     let mut waiting: Vec<_> = pipes
         .iter()
         .map(|(pipe, flags)| PollFd::new(*pipe, *flags))
         .collect();
-    // Rounded up, so that a short rest does not become a busy loop.
-    let limit = limit.map_or(PollTimeout::NONE, |limit| {
-        PollTimeout::try_from(limit.as_micros().div_ceil(1000)).unwrap_or(PollTimeout::MAX)
-    });
-    match poll(&mut waiting, limit) {
-        Ok(_) => waiting
-            .iter()
-            .map(|pipe| pipe.any().unwrap_or(true))
-            .collect(),
-        // Interrupted: nothing is known, and a look at each does no harm.
-        Err(_) => vec![true; pipes.len()],
+    let until = limit.map(|limit| Instant::now() + limit);
+    loop {
+        let left = until.map_or(PollTimeout::NONE, |until| {
+            let left = until.saturating_duration_since(Instant::now());
+            // Rounded up, so that a short rest does not become a busy loop.
+            PollTimeout::try_from(left.as_micros().div_ceil(1000)).unwrap_or(PollTimeout::MAX)
+        });
+        match poll(&mut waiting, left) {
+            Err(Errno::EINTR) => {}
+            Ok(_) => {
+                let happened = waiting.iter().map(|pipe| pipe.any().unwrap_or(true));
+                return happened.collect();
+            }
+            // Nothing is known, and a look at each does no harm.
+            Err(_) => return vec![true; pipes.len()],
+        }
     }
 }
 
@@ -199,5 +207,45 @@ mod tests {
         assert!(look(Duration::from_secs(20)));
         woken.clear();
         assert!(!look(Duration::ZERO));
+    }
+
+    /// After Suspend and `fg` the system gives SIGCONT to any thread of ede, also to one
+    /// that waits here, and ede has a handler for it.
+    #[test]
+    fn a_signal_is_nothing_that_happened() {
+        use signal_hook::{consts::SIGCONT, flag, low_level::unregister};
+        use std::{sync::atomic::AtomicBool, sync::atomic::Ordering, sync::mpsc, thread};
+        const LIMIT: Duration = Duration::from_millis(100);
+        let seen = Arc::new(AtomicBool::new(false));
+        let handler = flag::register(SIGCONT, seen.clone()).unwrap();
+        let (wake, woken) = Wake::new().unwrap();
+        let (to, from) = mpsc::channel();
+        let waits = thread::spawn(move || {
+            // SAFETY: it only tells which thread this is.
+            to.send(unsafe { nix::libc::pthread_self() } as usize)
+                .unwrap();
+            let pipe = [(woken.as_fd(), PollFlags::POLLIN)];
+            let since = Instant::now();
+            let limited = wait(&pipe, Some(LIMIT))[0];
+            (
+                limited,
+                since.elapsed(),
+                wait(&pipe, None)[0],
+                since.elapsed(),
+            )
+        });
+        let thread = from.recv().unwrap() as nix::libc::pthread_t;
+        let since = Instant::now();
+        while since.elapsed() < 2 * LIMIT {
+            // SAFETY: the thread has not been joined, and the signal has a handler.
+            assert_eq!(unsafe { nix::libc::pthread_kill(thread, SIGCONT) }, 0);
+            thread::sleep(Duration::from_millis(2));
+        }
+        wake.wake();
+        let (limited, limit, unlimited, whole) = waits.join().unwrap();
+        unregister(handler);
+        assert!(seen.load(Ordering::Relaxed));
+        assert!(!limited && limit >= LIMIT, "{limited}, {limit:?}");
+        assert!(unlimited && whole >= 2 * LIMIT, "{unlimited}, {whole:?}");
     }
 }
