@@ -327,6 +327,7 @@ impl Ssh {
                     return Ok(Resolved {
                         values: probe::values(&output),
                         file: generated.file,
+                        place,
                         version,
                     });
                 }
@@ -505,6 +506,8 @@ impl Ssh {
 struct Resolved {
     values: Vec<(String, String)>,
     file: folder::Written,
+    /// Where the Global options are in it.
+    place: Place,
     version: probe::Version,
 }
 
@@ -804,6 +807,27 @@ pub(crate) mod tests {
         let values = fixture.values("web1", &config([], &[("Port", "1004")]));
         assert_eq!(values.get("port"), "1004");
         assert_eq!(fixture.left(), 0);
+    }
+
+    /// The `ssh` of a jump host waits without an end for the server behind it, unless
+    /// the user has set a limit.
+    #[test]
+    fn a_login_through_a_jump_host_has_no_limit_of_ede() {
+        let Some(fixture) = Fixture::real() else {
+            return;
+        };
+        let limit = |global: &[(&str, &str)], user: &str| {
+            fixture.user(user);
+            let config = config([target("jump")], global).without_limit();
+            fixture
+                .values("jump", &config)
+                .get("connecttimeout")
+                .to_owned()
+        };
+        assert_eq!(limit(&[], ""), "0");
+        assert_eq!(limit(&[], "Match final all\nPort 1002\n"), "0");
+        assert_eq!(limit(&[], "Host *\nConnectTimeout 7\n"), "7");
+        assert_eq!(limit(&[("connecttimeout", "9")], ""), "9");
     }
 
     /// C2: when the user's ssh config makes `ssh` read it twice, what only the

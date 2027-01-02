@@ -1503,7 +1503,10 @@ you are back goes nowhere either. Nor does what you type then, when the next que
 there. For this your terminal has to tell ede that you were away.
 
 **Cancel** and Escape end the login. Only where the question is one of yes or no,
-Escape stands for **No**, and `ssh` goes on. An answer has at most 1,024 bytes. A
+Escape stands for **No**, and `ssh` goes on. Take the time that you need: a login ends by
+itself when the server does not answer within 15 seconds (an option `ConnectTimeout`
+changes that), or when nothing goes on for two minutes, but never while a question is
+open. An answer has at most 1,024 bytes. A
 pasted answer loses the line breaks at its end, and is not taken when it has
 others, or a tab.
 

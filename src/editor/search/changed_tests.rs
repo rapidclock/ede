@@ -115,15 +115,21 @@ fn a_match_in_a_newer_text_is_gone_to() {
 }
 
 /// What was found stays listed when the tab is shown, as it gets the text that was
-/// searched. It is gone when the user changes the old text before that.
+/// searched. It is gone when the user changes the old text before that, or the new one
+/// before the search has looked at the tab again.
 #[test]
 fn results_in_a_newer_text_follow_the_tab() {
-    for is_changed in [false, true] {
+    for (changes_old, changes_new) in [(false, false), (true, false), (false, true)] {
         let mut many = Many::visited(COUNT, 2);
         fs::write(many.file(3), NEWER).unwrap();
         many.search(Operation::First);
         many.worker.switch_tab(many.tabs[3]).unwrap();
-        if is_changed {
+        if changes_new {
+            let search = std::mem::take(&mut many.worker.search);
+            until_refreshed(&mut many, 3);
+            many.worker.search = search;
+        }
+        if changes_old || changes_new {
             many.worker.action(Action::Insert("mine ".into())).unwrap();
             many.until("they are still listed", |worker| {
                 worker.search.status.rows.count == COUNT as u64 - 1
@@ -175,6 +181,23 @@ fn a_replace_all_changes_the_text_that_a_file_has_by_now() {
         }
         assert!(many.failures().is_empty());
     }
+}
+
+/// What the user confirms is counted in the text that is replaced, also in a tab that was
+/// shown a moment ago.
+#[test]
+fn a_count_waits_for_the_text_that_a_file_has_by_now() {
+    let mut many = Many::visited(COUNT, 2);
+    fs::write(many.file(3), format!("{NEWER}{NEWER}")).unwrap();
+    many.search_folder(Operation::List, Some(1), "thread");
+    many.worker.switch_tab(many.tabs[3]).unwrap();
+    many.search_folder(Operation::ReplaceAll, None, "thread");
+    let status = &many.worker.search.status;
+    assert_eq!(
+        (status.changed, status.processed),
+        (COUNT, COUNT as u64 + 1)
+    );
+    assert_eq!(status.notices, [""; 0]);
 }
 
 /// A file that is gone, or has no text that ede can open, leaves the tab with the text

@@ -504,6 +504,16 @@ impl Text {
 }
 
 impl Config {
+    /// The same without ede's limit for the first answer of a server, for a login
+    /// through a jump host. The `ssh` of each jump host reads the same file, and would
+    /// count the time that the user takes for a question of the jump host before it.
+    /// A limit of the user's own holds as it does in a terminal.
+    pub(crate) fn without_limit(mut self) -> Self {
+        // Refused when the user has set it here.
+        let _ = self.options.add("ConnectTimeout", "0", Scope::Global);
+        self
+    }
+
     /// The configuration file for `ssh -F`.
     ///
     /// Every target is in it, not only the one to connect to: for a jump host

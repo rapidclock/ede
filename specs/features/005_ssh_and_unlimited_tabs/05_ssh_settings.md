@@ -63,6 +63,9 @@ Host *                          4. Global options, then ede's defaults
 ```
 
 - `ssh`'s built-in defaults come last, as always.
+- For a login through a jump host the Global options also have
+  `ConnectTimeout 0`, unless the user has one there
+  ([stage 06](06_logging_in.md#from-the-final-checks)).
 - A target's options are written in the alphabetical order of their keys,
   the values of one key in the order they were entered.
 - **Every ede target is in every file**, not only the one being connected

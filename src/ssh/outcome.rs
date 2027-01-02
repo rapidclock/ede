@@ -192,6 +192,11 @@ impl Messages {
     fn last(&self) -> Option<&str> {
         self.before_last(0)
     }
+
+    /// Whether anything was written.
+    pub(super) fn has_begun(&self) -> bool {
+        self.is_used || !self.partial.is_empty()
+    }
 }
 
 /// What is noted of a whole login when its line arrives, so that no later text
@@ -391,6 +396,19 @@ pub(super) struct End<'a> {
 }
 
 impl End<'_> {
+    /// `ssh` still runs, but nothing has gone on for too long.
+    pub(super) fn given_up(&self, reason: String) -> Outcome {
+        let is_on_the_way = !self.notes.answered && *self.way != Way::Direct;
+        let other = self.other.last().filter(|_| is_on_the_way);
+        Outcome::Unreachable {
+            way: Some(self.way.clone())
+                .filter(|_| is_on_the_way)
+                .unwrap_or_default(),
+            reason,
+            other: other.map(clean),
+        }
+    }
+
     pub(super) fn outcome(&self) -> Outcome {
         let last = self.own.last();
         let is_not_trusted = last.is_some_and(|last| last.contains(NOT_TRUSTED));

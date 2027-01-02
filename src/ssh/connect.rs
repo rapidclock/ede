@@ -49,6 +49,9 @@ const ENDED: &str = "the connection ended";
 /// The same, when requests for files stay without an answer. `ssh` does not
 /// notice that: the server itself can still be there.
 const SILENT: &str = "the server stopped answering";
+/// The arguments that leave it to ede how long a server can take for its first answer.
+/// With `none`, `ssh` would take the limit in its file.
+const NO_LIMIT: &[&str] = &["-o", "ConnectTimeout=0"];
 /// How many lines are shown above a question.
 const LINES_BEFORE: usize = 4;
 /// How long [`Ssh::close`] waits for the connections. This is more than
@@ -539,6 +542,9 @@ struct Attempt<'a> {
     vault: &'a Vault,
     /// How long it can go on without progress.
     patience: Duration,
+    /// How long it can take for a first sign of anybody, when the server is behind a
+    /// jump host. Otherwise `ssh` looks at that itself.
+    reach: Option<Duration>,
     /// How long a server can leave a request for files without any answer.
     silence: Duration,
     /// It is never left sooner than `ssh` leaves a silent connection.
@@ -658,6 +664,19 @@ impl<'a> Attempt<'a> {
             })?;
         let value = |key: &str| probe::value(&resolved.values, key).unwrap_or_default();
         let sources = ssh.sources();
+        let way = Way::from_values(&resolved.values);
+        // A jump host has questions of its own, and `ssh` counts the time that the user
+        // takes for them as one in which the server does not answer. So ede counts it.
+        let asks_on_the_way = login.by_user && way != Way::Direct;
+        let limit = value("connecttimeout").parse().ok();
+        let limit = limit.filter(|limit| asks_on_the_way && *limit > 0);
+        let file = if asks_on_the_way {
+            let config = login.config.clone().without_limit();
+            let generated = ssh.generate(&config, resolved.place);
+            generated.map_err(Outcome::Unavailable)?.file
+        } else {
+            resolved.file
+        };
         let ede = ssh.0.program.as_ref().ok_or_else(|| {
             Outcome::Unavailable("ede could not find its own program, which ssh starts".into())
         })?;
@@ -667,12 +686,13 @@ impl<'a> Attempt<'a> {
         let mut command = Command::new(&sources.program);
         command
             .args(arguments(
-                &resolved.file,
+                &file,
                 &own_name,
                 &socket,
                 resolved.version,
                 login,
             ))
+            .args(if asks_on_the_way { NO_LIMIT } else { &[] })
             .args(["-s", &shared.name, "sftp"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -709,6 +729,7 @@ impl<'a> Attempt<'a> {
             login,
             vault: ssh.vault(),
             patience: sources.patience,
+            reach: limit.map(Duration::from_secs),
             silence: sources.silence,
             least_silence: ssh_waits(alive),
             revival: sources.revival,
@@ -728,7 +749,7 @@ impl<'a> Attempt<'a> {
             program: sources.program.clone(),
             version: resolved.version,
             server: ["user", "hostname", "port"].map(|key| value(key).to_owned()),
-            way: Way::from_values(&resolved.values),
+            way,
             place: KeyPlace::from_values(&resolved.values, account),
             has_known_hosts: known_hosts
                 .split_ascii_whitespace()
@@ -744,7 +765,7 @@ impl<'a> Attempt<'a> {
             candidate: None,
             _ticket: ticket,
             socket,
-            file: resolved.file,
+            file,
         })
     }
 
@@ -793,12 +814,8 @@ impl<'a> Attempt<'a> {
             }
             if went_on || self.open.is_some() {
                 progress = Instant::now();
-            } else if progress.elapsed() >= self.patience {
-                return Err(Outcome::Unreachable {
-                    way: Way::Direct,
-                    reason: format!("No progress in {} seconds", self.patience.as_secs()),
-                    other: None,
-                });
+            } else if let Some(reason) = self.waits_in_vain(progress.elapsed()) {
+                return Err(self.end(None).given_up(reason));
             }
             let helper = self.open.as_ref().map(|open| open.asked.helper());
             let helper = helper.map(|helper| (helper.as_fd(), PollFlags::POLLIN));
@@ -1028,13 +1045,20 @@ impl<'a> Attempt<'a> {
         Outcome::Garbled(text.trim().to_owned())
     }
 
-    /// `ssh` ended before the login was done.
-    fn ended(&mut self, status: Option<i32>) -> Outcome {
-        // The last line can be without an end.
-        let notes = &mut self.notes;
-        self.own_messages.end(|line, _| notes.read(line));
-        self.other_messages.end(|_, _| {});
-        let outcome = End {
+    /// Why ede gives up when nothing has gone on for as long as `time`.
+    fn waits_in_vain(&self, time: Duration) -> Option<String> {
+        // Somebody on the way can wait for the user without a question, for a tap on a
+        // phone for example. All that ede knows of it is that there was some text.
+        let is_heard = self.notes.answered || self.count > 0 || self.other_messages.has_begun();
+        let (limit, what) = match self.reach.filter(|_| !is_heard) {
+            Some(reach) => (self.patience.min(reach), "answer"),
+            None => (self.patience, "progress"),
+        };
+        (time >= limit).then(|| format!("No {what} in {} seconds", limit.as_secs()))
+    }
+
+    fn end(&self, status: Option<i32>) -> End<'_> {
+        End {
             own: &self.own_messages,
             other: &self.other_messages,
             notes: self.notes,
@@ -1042,7 +1066,15 @@ impl<'a> Attempt<'a> {
             place: &self.place,
             status,
         }
-        .outcome();
+    }
+
+    /// `ssh` ended before the login was done.
+    fn ended(&mut self, status: Option<i32>) -> Outcome {
+        // The last line can be without an end.
+        let notes = &mut self.notes;
+        self.own_messages.end(|line, _| notes.read(line));
+        self.other_messages.end(|_, _| {});
+        let outcome = self.end(status).outcome();
         if let Some(given) = &self.given
             && matches!(outcome, Outcome::Refused(_) | Outcome::PasswordsOff)
         {
@@ -2047,8 +2079,7 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
             ),
             "{text}"
         );
-        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = silent.local_addr().unwrap().port();
+        let (_silent, port) = silent_port();
         let text = outcome_with(&hasty, &|target| target.port = Some(port));
         assert_eq!(text, "Could not reach web1:\n  No progress in 0 seconds");
         let text = outcome(&|target| {
@@ -2534,13 +2565,118 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
         Host key for evil has changed and you have requested strict checking.\n\
         Host key verification failed.\n";
 
+    /// Where somebody who never says a word takes connections.
+    fn silent_port() -> (std::net::TcpListener, u16) {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port();
+        (silent, port)
+    }
+
+    /// The limit for the first answer of a server is not one for the user, who looks for
+    /// the password of the jump host meanwhile.
+    #[test]
+    fn a_question_of_a_jump_host_stays_open() {
+        let Some(mut behind) = Behind::new("") else {
+            return;
+        };
+        let set = |target: &mut Target, key: &str, value: &str| {
+            target.options.set_first(key, Some(value)).unwrap();
+        };
+        make_key(&behind.fixture.root().join("x"), "secret");
+        let locked = behind.fixture.root().join("x").display().to_string();
+        let accepted = behind.jump.path("accepted");
+        fs::copy(behind.fixture.root().join("x.pub"), accepted).unwrap();
+        let connection = behind.connect(|web1, jump| {
+            set(web1, "ConnectTimeout", "1");
+            set(jump, "IdentityFile", &locked);
+        });
+        let question = asked(&connection);
+        thread::sleep(Duration::from_millis(1500));
+        assert!(question.is_open());
+        type_in(question, "secret", false);
+        assert!(!logged_in(&connection));
+
+        // Nobody is there.
+        let (_silent, port) = silent_port();
+        let text = |by_user| {
+            let mut web1 = behind.server.target("web1", &behind.known);
+            let mut jump = behind.jump.target("jump", &behind.known_jump);
+            set(&mut web1, "ProxyJump", "jump");
+            set(&mut web1, "ConnectTimeout", "1");
+            jump.port = Some(port);
+            let login = Login {
+                by_user,
+                ..login("web1", config([web1, jump]))
+            };
+            let connection = behind.ssh.connect(login).unwrap();
+            ended(&connection).lines("web1").join("\n")
+        };
+        assert_eq!(
+            text(true),
+            "Could not reach web1 through jump:\n  No answer in 1 seconds"
+        );
+        // A try of ede's own asks nothing, and is left to `ssh`.
+        assert_eq!(
+            text(false),
+            "Could not reach web1 through jump:\n  Connection to UNKNOWN port 65535 timed out"
+        );
+
+        // The jump host is there, and the server is not.
+        behind.fixture.patience = Duration::from_secs(2);
+        behind.ssh = behind.fixture.ssh();
+        let connection = behind.connect(|web1, jump| {
+            set(web1, "ConnectTimeout", "1");
+            web1.port = Some(port);
+            set(jump, "IdentityFile", &locked);
+        });
+        let question = asked(&connection);
+        let answered = Instant::now();
+        type_in(question, "secret", false);
+        assert_eq!(
+            ended(&connection).lines("web1").join("\n"),
+            "Could not reach web1 through jump:\n  No progress in 2 seconds"
+        );
+        assert!(answered.elapsed() >= Duration::from_secs(2));
+    }
+
+    /// The `ssh` of each jump host reads the file, too, and can wait behind another one.
+    #[test]
+    fn nobody_but_ede_counts_the_time_behind_a_jump_host() {
+        let fixture = stand_in(
+            "cp \"$2\" \"$0.file\"; printf '%s\\n' \"$*\" > \"$0.arguments\"; greet; serve",
+        );
+        for (way, by_user, is_counted) in [
+            ("proxyjump jump\n", true, true),
+            ("proxycommand ssh -W %h:%p jump\n", true, true),
+            ("proxyjump jump\n", false, false),
+            ("proxyjump none\n", true, false),
+            ("", true, false),
+        ] {
+            let of_ssh = |name: &str| fixture.root().join(format!("ssh.{name}"));
+            fs::write(of_ssh("values"), format!("connecttimeout 15\n{way}")).unwrap();
+            let login = Login { by_user, ..web1() };
+            let connection = fixture.ssh().connect(login).unwrap();
+            assert!(!logged_in(&connection));
+            let has = |name, text| fs::read_to_string(of_ssh(name)).unwrap().contains(text);
+            assert_eq!(
+                has("arguments", "-o ConnectTimeout=0 "),
+                is_counted,
+                "{way}"
+            );
+            assert_eq!(has("file", "    ConnectTimeout 0\n"), is_counted, "{way}");
+            assert!(has("file", "    ConnectTimeout 15\n"));
+            connection.end();
+            assert_eq!(ended(&connection), Outcome::Cancelled);
+        }
+    }
+
     /// What a server or a jump host shows before a login is no word of `ssh`.
     #[test]
     fn a_banner_decides_nothing() {
         let folder = tempfile::tempdir().unwrap();
         let banner = folder.path().join("banner");
         let options = format!("Banner {}\nLoginGraceTime 1\n", banner.display());
-        let Some(behind) = Behind::new(&options) else {
+        let Some(mut behind) = Behind::new(&options) else {
             return;
         };
         // The jump host lets `ssh` in, and nobody greets behind it.
@@ -2556,14 +2692,20 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
         );
 
         fs::write(&banner, "Authorized users only.\n").unwrap();
-        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = silent.local_addr().unwrap().port();
+        let (_silent, port) = silent_port();
+        behind.fixture.patience = Duration::from_secs(2);
+        let patient = std::mem::replace(&mut behind.ssh, behind.fixture.ssh());
         let (outcome, text) = behind.text(|web1, _| {
             web1.port = Some(port);
             web1.options.set_first("ConnectTimeout", Some("1")).unwrap();
         });
         assert!(!outcome.is_final(true));
-        assert!(text.contains("timed out"), "{text}");
+        assert_eq!(
+            text,
+            "Could not reach web1 through jump:\n  No progress in 2 seconds\n  \
+             Authorized users only."
+        );
+        behind.ssh = patient;
 
         // The server itself, which cuts the connection while the user thinks.
         for text in [FORGED, "Permission denied\n"] {

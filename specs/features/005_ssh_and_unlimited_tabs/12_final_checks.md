@@ -432,6 +432,7 @@ test that fails without the correction:
 | Save Copy for a Tab that another window had just closed left a window that took no key, and ede did not notice that its editor had ended | [07](07_server_files.md#from-the-final-checks) | `nothing_that_names_a_tab_that_is_gone_ends_the_editor`, `the_editor_goes_on_after_an_action_for_a_tab_that_is_gone`, `an_editor_that_ends_by_itself_is_noticed` |
 | Find and Replace All used the old text of a sleeping Tab whose file another program had changed | [04](04_no_tab_limit.md#from-the-full-review) | `a_search_takes_the_text_that_a_file_has_by_now`, `a_replace_all_changes_the_text_that_a_file_has_by_now`, `a_match_in_a_newer_text_is_gone_to`, `results_in_a_newer_text_follow_the_tab`, and four more in the same file |
 | After Suspend and `fg`, logins that need an answer could be refused until ede was started again | [06](06_logging_in.md#from-the-final-checks) | `a_signal_is_nothing_that_happened`, `a_socket_that_was_lost_is_made_anew` |
+| The questions of a jump host closed by themselves after 15 seconds | [06](06_logging_in.md#from-the-final-checks) | `a_question_of_a_jump_host_stays_open`, `nobody_but_ede_counts_the_time_behind_a_jump_host`, `a_login_through_a_jump_host_has_no_limit_of_ede` |
 
 ### Known and left
 
