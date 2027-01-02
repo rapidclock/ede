@@ -780,6 +780,13 @@ file system was tried. Two computers can still not share the working files of on
 where the locks of one are not seen by the other, so the README asks for a profile for
 each.
 
+Also there: a foreign file between the folders of the Instances, such as the `.DS_Store`
+that Finder leaves in a folder that somebody has looked at, stopped every edit and every
+save in every window: `Invalid session instance identity`. ede looks there for the work of
+the others before a change. What has no name of an Instance is passed over now, as it was
+already where ede removes what ended Instances have left
+(`a_foreign_file_between_the_instances_stops_no_work`).
+
 ## Validation record
 
 Status: implemented on `stage/saved_tab_list` at `0.5.0-dev.2`, based on

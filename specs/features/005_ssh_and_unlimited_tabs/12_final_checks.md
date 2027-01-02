@@ -433,6 +433,17 @@ test that fails without the correction:
 | Find and Replace All used the old text of a sleeping Tab whose file another program had changed | [04](04_no_tab_limit.md#from-the-full-review) | `a_search_takes_the_text_that_a_file_has_by_now`, `a_replace_all_changes_the_text_that_a_file_has_by_now`, `a_match_in_a_newer_text_is_gone_to`, `results_in_a_newer_text_follow_the_tab`, and four more in the same file |
 | After Suspend and `fg`, logins that need an answer could be refused until ede was started again | [06](06_logging_in.md#from-the-final-checks) | `a_signal_is_nothing_that_happened`, `a_socket_that_was_lost_is_made_anew` |
 | The questions of a jump host closed by themselves after 15 seconds | [06](06_logging_in.md#from-the-final-checks) | `a_question_of_a_jump_host_stays_open`, `nobody_but_ede_counts_the_time_behind_a_jump_host`, `a_login_through_a_jump_host_has_no_limit_of_ede` |
+| Replace All, Save All and Quit in a row ended ede with half of the files replaced | [11a](11a_save_all.md#from-the-final-checks) | `quit_waits_until_everything_is_replaced_and_saved` |
+| Save All and Quit in a row did not save edits that had come back after a crash | [11a](11a_save_all.md#from-the-final-checks) | `quit_waits_for_the_save_all_of_restored_edits` |
+| Save All passed over what was typed after a Save As that still waited or ran | [11a](11a_save_all.md#from-the-final-checks) | `save_all_takes_a_text_that_is_about_to_get_its_file`, `save_all_gives_a_save_as_that_waits_the_newest_text` |
+| A Discard ended edits of another window that the Tab had got after the question | [11b](11b_unsaved_edits_after_a_crash.md#from-the-final-checks) | `a_discard_at_quit_is_about_the_text_that_was_asked_about`, `a_discard_at_a_close_is_about_the_text_that_was_asked_about`, `a_close_does_not_end_edits_that_have_just_come` |
+| Unsaved edits could not be reached when the folder of their Session was gone | [11b](11b_unsaved_edits_after_a_crash.md#from-the-final-checks) | `a_session_with_edits_is_shown_without_its_folder`, `folder_rows_show_their_folder_and_missing_folders_cannot_switch` |
+| `producer \| ede notes.txt` showed the file, and not that the text of the pipe is there | [11b](11b_unsaved_edits_after_a_crash.md#from-the-final-checks) | `piped_input_is_in_front_of_named_files` |
+| What kept `ssh` from starting ended the tries for good | [06](06_logging_in.md#from-the-final-checks), [08](08_dropped_connections.md#from-the-full-review) | `a_failed_question_for_the_options_ends_no_tries` |
+| A connection that a firewall of this computer forbade was called a refused login, and ended the tries | [06](06_logging_in.md#from-the-final-checks) | `a_connection_that_did_not_come_about_is_no_refused_login` |
+| What a server explains with its question was missing with the `ssh` of Ubuntu 24.04 | [06](06_logging_in.md#from-the-final-checks) | `what_a_server_explains_is_above_its_question` |
+| With an error in `config.toml` the name of an ede target could reach another computer | [07](07_server_files.md#from-the-final-checks) | `without_the_settings_no_name_starts_ssh`, `values_that_were_never_read_are_known_as_such`, `with_an_error_in_the_settings_no_name_is_taken_for_another_computer` |
+| One foreign file in the profile's folder `instances` stopped typing and saving | [02](02_saved_tab_list.md#from-the-full-review) | `a_foreign_file_between_the_instances_stops_no_work` |
 
 ### Known and left
 

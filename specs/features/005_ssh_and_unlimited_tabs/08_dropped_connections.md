@@ -100,8 +100,9 @@ Times are measured from the drop.
   ([stage 06](06_logging_in.md#sshs-questions)). Stage 06's result
   "needs you" does not say which kind of question it was; this stage
   adds the kind, for the reasons in the table below.
-- Only the result Unreachable (and Other) leads to the next try. Every
-  final result of stage 06 ends the schedule with the state Needs you.
+- Only the results Unreachable and Unavailable (and Other) lead to the next
+  try. Every final result of stage 06 ends the schedule with the state Needs
+  you.
   The same table holds after a Reconnect of the user, where Other is
   final too:
 
@@ -532,6 +533,12 @@ a conflict** and a **Save As** are for another file than that of the Tab.
 - **A Save As that waited went with the save before it**, when that one ended in a conflict
   or failed. Now only saves of the Tab's own file go with it.
 
+Two more are about the tries. They ended for good, until the user chose Reconnect, when
+`ssh` could not even be asked for its options before a try, and when a firewall of this
+computer forbade the connection. Both pass by themselves like a network that is away
+([stage 06](06_logging_in.md#from-the-final-checks)). What ends the tries is a login that
+was refused, and a key that changed.
+
 ## Validation record
 
 Status: implemented on `stage/dropped_connections` at `0.5.0-dev.8`,
@@ -556,7 +563,7 @@ the real `ssh` or `sshd` are skipped where there is none.
 | Check | Tests, and what has none |
 | --- | --- |
 | C1 | schedule: `tries_come_at_the_agreed_times` (tries that fail at once and tries of 15 seconds), `a_restart_starts_over`. connections: `a_server_that_is_gone_is_tried_for_an_hour`, `a_sleep_is_part_of_the_time_without_a_connection` (what the dim text says). |
-| C2 | connections: `a_connection_comes_back_by_itself`. editor: `a_dropped_connection_changes_nothing_about_a_tab` (text, undo, Find, the unsaved mark). window: `the_window_says_how_a_connection_stands`, `a_first_login_by_command_is_told`. |
+| C2 | connections: `a_connection_comes_back_by_itself`, `a_failed_question_for_the_options_ends_no_tries`. editor: `a_dropped_connection_changes_nothing_about_a_tab` (text, undo, Find, the unsaved mark). window: `the_window_says_how_a_connection_stands`, `a_first_login_by_command_is_told`. |
 | C3 | connections: `a_silent_server_is_noticed_after_the_time_of_the_settings`. window: `a_silent_server_holds_up_no_key` (each key within 100 ms). |
 | C4 | connections: `a_silent_server_is_noticed_after_the_time_of_the_settings` (the general value, a target's own, an ssh config's, and one that changes while connected). |
 | C5 | connections: `a_server_that_is_gone_is_tried_for_an_hour`, `each_cause_begins_a_try_and_starts_over`, `causes_that_come_together_make_one_try`, `a_try_that_goes_on_is_the_one`, `a_connection_that_does_not_hold_follows_the_schedule`, `a_connection_that_holds_ends_the_schedule`, `an_answer_that_ede_does_not_understand_ends_the_tries`, `a_first_login_that_fails_is_not_repeated`, `the_end_of_a_first_login_is_told`, `a_login_of_a_dialog_ends_with_it`, `a_first_login_of_a_dialog_ends_with_it`, `a_dialog_that_asks_twice_has_one_login`. schedule: `restarts_are_held_back` (typing), `a_restart_during_a_try_begins_no_other`, `a_connection_that_does_not_hold_changes_nothing`. editor: `the_user_makes_ede_try_at_once` (typing, Save and switching to the Session), `a_save_fits_into_a_connection_that_does_not_hold`. |

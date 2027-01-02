@@ -36,8 +36,8 @@ connected to web1. Use Reconnect.` The text of such a Session is not loaded.
 
 ### Which Tabs
 
-A Tab is **unsaved** for Save All when it is in the current Session, has a file,
-can be edited, and
+A Tab is **unsaved** for Save All when it is in the current Session, has a file or
+is about to get one from a Save As that waits or runs, can be edited, and
 
 - its text differs from what ede last read or saved (its unsaved mark `*`), or
 - a save of it was uncertain, or waits for its server, or
@@ -66,7 +66,10 @@ in no file.
   it had its turn. Choosing Save All again while it runs gives every Tab another
   turn.
 - While a Replace All runs, Save All waits for it, so that Replace All followed
-  at once by Save All saves everything that was replaced.
+  at once by Save All saves everything that was replaced. Quit, and closing a Tab or
+  a Session, end a Replace All that runs by itself. One that a Save All waits for they
+  let finish: half of the files would be replaced and saved otherwise, and nothing
+  would say so. Escape ends it.
 - Every save is an ordinary save with all its checks. Nothing is ever replaced
   that Save would not replace.
 - When it takes longer than a moment, the status row says `Save All: 12 of 300
@@ -176,7 +179,9 @@ questions have a button more:
   open.` That is what a single Save at Quit does at a conflict.
 - Quit while Save All runs waits until it has ended, and then goes on or stops
   in the same way. Cancel then stops the quit and not Save All: `Save All: 12 of
-  300 saved | Escape cancels Quit`.
+  300 saved | Escape cancels Quit`. That is so also when all that is left to save are
+  edits that [came back after a crash](11b_unsaved_edits_after_a_crash.md) and whose
+  Tabs nobody has loaded yet.
 - When the user discards a file whose save waits for its server and then cancels
   the quit, the text is still in its Tab, and Save All does not save it any more:
   `Save of notes.txt was given up`.
@@ -385,6 +390,21 @@ Tab when it is not the one on the screen, and **Keep Editing**, **Close** and Es
 the user where they are. When the user has closed a Tab or quits, they wait for the
 answer: then the dialog takes keys at once, and Keep Editing shows that Tab.
 
+From the full review:
+
+- Replace All, Save All and Quit in a row ended ede with half of the files replaced.
+  Quit canceled the replacement, Save All saved what had been replaced so far, and
+  then nothing was unsaved that Quit could have asked about. Now a replacement that a
+  Save All waits for goes on until it has ended.
+- After a crash, Save All and Quit in a row ended ede before the edits that had come
+  back were in their files. Such a Tab is loaded only when it has its turn, and until
+  then Quit took it for one without unsaved changes. The edits were kept, and the next
+  start showed them again. Now Quit waits for the run.
+- What was typed after a Save As into an untitled Tab was not in the new file when Save
+  All followed while that save still waited or ran: the Tab had no file yet, and Save
+  All passed over it. Now it gets its turn, and the file gets the newest text. When the
+  Save As fails, the Tab is listed.
+
 ## Validation record
 
 Status: built, and checked on Linux on 2026-12-29 (Pacific). Two separate reviewers,
@@ -397,16 +417,16 @@ GitHub follow.
 
 | Check | Tests |
 | --- | --- |
-| C1 | `every_unsaved_tab_of_the_session_is_saved` |
+| C1 | `every_unsaved_tab_of_the_session_is_saved`, `save_all_takes_a_text_that_is_about_to_get_its_file`, `save_all_gives_a_save_as_that_waits_the_newest_text` |
 | C2 | `sleeping_tabs_are_saved_one_after_the_other`. 2,000 Tabs: `how_long_many_tabs_take`, 64 s in a debug build on 4 cores (60 Tabs: 1.1 s) |
 | C3 | `what_cannot_be_saved_is_listed`, `a_save_that_fails_is_listed_with_its_error`, `what_is_not_saved_can_be_shown`, `files_of_one_name_are_listed_with_their_folder`, `a_file_counts_as_in_its_last_turn` |
 | C4 | `save_all_tells_what_it_saved`, `the_status_row_tells_the_result`, `a_stored_text_without_a_name_is_listed` |
 | C5 | `typing_goes_on_during_save_all`, `what_is_not_saved_can_be_shown`, `what_is_being_typed_presses_no_button`, `a_pause_of_half_a_second_is_needed`, `going_on_leaves_the_tab_and_the_focus`, `the_dialog_says_which_tab_it_is_about`, `a_dialog_that_is_awaited_takes_keys_at_once`, `only_the_dialog_that_came_up_waits`, `a_password_goes_on_over_the_list_of_save_all` |
 | C6 | `save_all_can_be_stopped`, `save_all_goes_on_after_a_drop`, `save_all_says_what_it_waits_for` |
 | C7 | `save_all_leaves_out_what_is_closed_or_moved`, `a_discard_that_ends_at_kept_edits_leaves_the_file_to_save_all`, `a_discarded_file_says_that_it_is_not_saved` |
-| C8 | `save_all_waits_for_replace_all` |
+| C8 | `save_all_waits_for_replace_all`, `quit_waits_until_everything_is_replaced_and_saved` |
 | C9 | `quit_saves_all_but_what_was_discarded`, `quit_offers_save_all_for_each_session`, `no_button_takes_the_place_of_another`, `the_same_keys_do_not_discard_the_next_file`, `the_same_keys_do_not_save_what_is_to_be_discarded` |
-| C10 | `quit_stops_when_something_is_left`, `canceling_the_quit_stops_its_save_all`, `quit_waits_for_save_all`, `quit_offers_save_all_for_each_session` |
+| C10 | `quit_stops_when_something_is_left`, `canceling_the_quit_stops_its_save_all`, `quit_waits_for_save_all`, `quit_offers_save_all_for_each_session`, `quit_waits_for_the_save_all_of_restored_edits` |
 | C11 | `a_close_saves_all_but_what_was_discarded`, `a_session_is_not_closed_during_save_all`, `a_close_offers_save_all` |
 | C12 | `save_all_goes_on_after_a_drop`, `a_close_does_not_wait_for_save_all_without_a_server`, `quit_asks_again_when_the_server_goes_away`, `save_all_waits_for_a_server_that_goes_away_after_a_look`, `save_all_waits_for_each_save_of_a_tab`, `save_all_says_what_it_waits_for`, `a_close_goes_on_between_two_turns`, `a_file_that_was_left_is_asked_about`, `save_all_does_not_take_a_copy_for_the_file`, `save_all_waits_for_a_copy_that_has_everything`, `a_close_with_save_does_not_take_a_copy_for_the_file` |
 | C13 | `keep_all_keeps_the_edits_of_a_session`, `keep_all_ends_with_a_failure_or_a_connection`, `keep_all_is_for_one_session`, `keep_all_takes_the_place_of_save_all` |

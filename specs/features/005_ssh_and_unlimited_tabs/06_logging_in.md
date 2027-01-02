@@ -75,6 +75,11 @@ ssh -F GENERATED -E LOG
     with nothing in front. So a line on this stream is not always
     `ssh`'s. The rules for that are under
     [How a login attempt ends](#how-a-login-attempt-ends).
+    The `ssh` of Ubuntu 24.04 writes the name and the first line of
+    such an instruction as notes about progress instead (`debug1:
+    input_userauth_info_req: kbd int inst: TEXT`), which ede sets
+    aside otherwise. It shows their text above the question, and
+    nothing else follows from them.
   - **Other lines.** The standard error pipe carries everything else: the
     text a server sends before the login is finished (its banner), the
     messages of a jump host's `ssh` (which `ssh` starts itself, and which
@@ -736,10 +741,12 @@ below say that the line may be a server's.
 | The user chose Cancel in a dialog or Stop, left the page of the Test, or ede ended the attempt | Cancelled | `Login to NAME cancelled` |
 | A question in an attempt that was not asked by the user, which ede may not answer | Needs you | `NAME asks a question. Log in again to answer it.` |
 | `ssh -G` refuses an option before the login starts | Options refused | `ssh refused the options:` and `ssh`'s text. Test also shows it under the row of the option |
+| `ssh -G` can not find out the address of a name that it has to look up (`CanonicalizeHostname yes` with `CanonicalizeFallbackLocal no`) | Unreachable | `Could not reach NAME:` and its line |
 | ede can not start the login: no usable `ssh`, no answer of `ssh -G` in 5 seconds, no place for the ssh files, ede's own program file not found, no memory for a typed answer | Unavailable | The reason, for example `ssh did not answer in 5 seconds`, `ede could not find its own program, which ssh starts` or `ede has no memory left for a typed answer` |
 | The first bytes from the server are not an SFTP answer (a length over 256 KiB, or another type than `SSH_FXP_VERSION`) | Garbled start | `NAME prints text when a program logs in, which breaks file transfer. Look for a line that prints in a start-up file on the server, such as .bashrc. It began with: TEXT` (the first 60 bytes, without control characters) |
 | Last line `Host key verification failed.` after a key check, the kept line right before it is `Host key for HOST has changed and you have requested strict checking.` with ede's own name of the server's key as `HOST`, and status 255 | Changed key | The [dialog below](#a-changed-server-key) |
 | `Host key verification failed.` otherwise | Not trusted | `ssh does not trust NAME:` and the kept line before it (for example `No ED25519 host key is known for web1 and you have requested strict checking.`), or the last line itself when there is none, no key check was seen, or the rules above say that the line may be a server's |
+| The last line begins with `ssh: connect to host `, whatever reason follows. The system can say `Permission denied` there when a firewall of this computer forbids the connection, and a Mac says `Host is down` | Unreachable | `Could not reach NAME:` and its line |
 | `Permission denied`, `Too many authentication failures`, `Authentication failed` | Refused | `NAME refused the login:` and its line, or the sign alone where the rules above say so |
 | `terminating,` in the last line itself | Bad options | `ssh refused the options:` and the kept line before the last, which names the option |
 | `subsystem request failed` | No file transfer | `NAME does not offer file transfer (SFTP), which ede needs.` |
@@ -751,9 +758,9 @@ Where the text has two lines or more, the words of `ssh` and of others
 are on lines of their own, indented by two blanks.
 
 Changed key, Not trusted, Refused, Bad options, No file transfer, Garbled
-start, Cancelled, Needs you, Options refused and Unavailable are
+start, Cancelled, Needs you and Options refused are
 **final**: stage 08 never retries them by itself.
-Unreachable is the only result it retries. Other is retried only when the
+It retries Unreachable and Unavailable. Other is retried only when the
 attempt was not asked by the user.
 
 ### Results on the way
@@ -766,7 +773,7 @@ ProxyCommand:`.
 
 | Last line of the other stream | Result | Shown |
 | --- | --- | --- |
-| Fits a sign of the Refused row | Refused on the way, **final** | `ssh could not log in on the way to NAME. The way there said:`, the line indented, and `To see ssh's own words, test the jump host itself (JUMP) in Settings > SSH.` |
+| Fits a sign of the Refused row, and does not begin with `ssh: connect to host ` | Refused on the way, **final** | `ssh could not log in on the way to NAME. The way there said:`, the line indented, and `To see ssh's own words, test the jump host itself (JUMP) in Settings > SSH.` |
 | `Host key verification failed.` | Not trusted on the way, **final** | `ssh did not trust a host on the way to NAME, or its key changed. The way there said:`, up to 4 lines indented, and the same last sentence |
 | Anything else, or nothing | Unreachable | `Could not reach NAME through JUMP:` and `ssh`'s own last line; the other stream's last line indented below it when there is one |
 
@@ -1570,6 +1577,18 @@ From the full review:
   said `Connection to UNKNOWN port 65535 timed out`. That was the `ConnectTimeout` of the
   `ssh` that waits behind the jump host. ede counts that time itself now, without the
   time of a question ([above](#how-ede-connects)).
+- **What keeps a login from starting passes, too.** Before each try ede asks `ssh -G` for
+  the options. With a name that `ssh` has to look up, or a program in the ssh config that
+  does, that takes too long or fails while the network is away, and that ended the tries
+  of [stage 08](08_dropped_connections.md) after the first one. So a laptop that woke up
+  before its network was there did not connect again by itself.
+- **No connection is no refused login.** `ssh: connect to host web1 port 22: Permission
+  denied` comes from this computer, for example from a firewall that lets nothing through
+  while a VPN is off. ede said that the server refused the login, and stopped trying. A
+  line of this form is about the way now, whatever the system says in it.
+- **What a server explains is above its question, also with the `ssh` of Ubuntu 24.04.** A
+  challenge of a code generator was not to be seen there, and without it nobody can
+  answer. `ssh` writes it as a note about progress when it asks through a helper.
 
 ## Validation record
 
@@ -1602,13 +1621,13 @@ ports.
 | Check | Tests, and what has none |
 | --- | --- |
 | C1 | connect: `a_key_logs_in_and_nothing_is_left`, `a_login_for_file_transfer_only_allows_no_commands`. Test: `a_test_tells_who_logged_in_and_whether_commands_run`, `a_host_of_the_ssh_config_can_be_tested`. |
-| C2 | connect: `a_new_server_is_trusted_by_the_user_only`, `a_new_server_says_nothing_for_itself`. Test: `a_test_asks_about_a_new_server`. |
+| C2 | connect: `what_a_server_explains_is_above_its_question` (stand-in), `a_new_server_is_trusted_by_the_user_only`, `a_new_server_says_nothing_for_itself`. Test: `a_test_asks_about_a_new_server`. |
 | C3 | connect: `a_passphrase_is_asked_for_every_time` (wrong and right, the jump host that uses the same key, the agent). |
 | C4 | connect: `a_password_is_asked_for_until_it_is_right`, `cancelling_a_question_ends_ssh_first`, and the ignored `ssh_password_login` with a real server (below). Test: `a_remembered_password_can_be_forgotten`. |
 | C5 | Test: `a_target_that_is_gone_leaves_no_password`. connect: `a_remembered_password_is_given_to_its_own_server_only`, `a_remembered_password_is_given_once`, `a_server_that_was_just_accepted_gets_no_remembered_password`, `a_question_from_a_jump_host_is_never_remembered`, `the_password_of_an_unchecked_server_is_not_remembered`. secret: `an_answer_is_remembered_for_its_own_question_only`, `the_oldest_answer_makes_room`, `closing_wipes_everything_and_lets_nothing_in`, `nothing_is_remembered_without_locked_memory`, `the_system_locks_the_area`, `the_area_stays_with_ede` (Linux: the area is neither copied nor dumped). |
 | C6 | terminal: `ssh_password_is_in_memory_only`, run as an ordinary user. `a_paste_into_a_question_never_is_in_a_file` and `the_buffer_of_a_paste_is_overwritten` (`src/ingress.rs`). `the_clipboard_is_found_from_a_protected_ede` (`src/clipboard/linux.rs`) asks the system whether the process is dumpable. `a_typed_secret_is_not_in_the_queue` and `the_reader_knows_when_the_user_pauses` (`src/ingress.rs`): what was typed is neither in the queue of input events nor in the read buffer of the input thread, also when the question has closed. **Without a test:** the core limit on macOS. |
 | C7 | connect: `a_changed_key_is_told_with_the_words_of_ssh`, and the jump host's changed key in `failures_on_the_way`. `a_server_can_not_forge_a_changed_key`, `a_server_can_not_choose_what_ede_shows` (real `ssh`). outcome: `a_changed_key_names_host_and_command`, `a_changed_key_shows_nothing_that_is_new_to_ede`, `a_changed_key_can_not_be_hidden`, `earlier_text_is_no_changed_key` (also the "turned password login off" text), `nothing_from_before_the_key_check_counts`. Test: `a_changed_key_is_shown_in_a_dialog`. dialogs: `a_changed_key_is_explained`. |
-| C8 | connect: `failures_of_the_real_ssh` (also the server with `MaxAuthTries 1`), `a_server_without_file_transfer`, `failures_on_the_way`, `a_banner_decides_nothing`, `a_server_that_only_writes_is_given_up`, `a_question_of_a_jump_host_stays_open`, `nobody_but_ede_counts_the_time_behind_a_jump_host` (a stand-in), `a_login_through_a_jump_host_has_no_limit_of_ede` (`src/ssh.rs`), `output_without_end_holds_nothing_up` (a stand-in that runs `yes` on either stream of messages: Cancel, the limit, and the end after the login, that also with the server's output), `what_is_written_at_the_end_does_not_stop_the_end` (stand-in), `a_server_can_not_choose_what_ede_shows` (real `ssh`). `a_read_takes_what_is_there_and_ends`, `a_signal_is_nothing_that_happened` (`src/ssh/pipe.rs`). outcome: `the_last_line_of_ssh_decides`, `a_silent_ssh_is_described` (status 3 before the login, with and without a kept last line; the other stream when `ssh` wrote only a set-aside line), `the_goodbye_of_a_server_is_only_shown`, `no_line_after_the_login_is_believed` (statuses 0 and 127 after the login, with a kept last line), `a_sentence_of_a_server_is_no_list`, `the_reason_of_a_drop_has_no_words_of_a_server`. connect: `a_lost_connection_has_a_reason` (stand-in). Also outcome: `the_other_stream_only_makes_a_failure_on_the_way_final`, `the_way_is_read_from_the_answer_of_ssh`, `lines_have_a_limit_and_no_control_characters`. Test: `a_failure_is_readable_in_a_small_window`, `a_refused_option_is_shown_under_its_row`, `a_connection_that_ends_during_the_test_is_told`. |
+| C8 | connect: `failures_of_the_real_ssh` (also the server with `MaxAuthTries 1`), `a_server_without_file_transfer`, `failures_on_the_way`, `a_banner_decides_nothing`, `a_server_that_only_writes_is_given_up`, `a_question_of_a_jump_host_stays_open`, `nobody_but_ede_counts_the_time_behind_a_jump_host` (a stand-in), `a_login_through_a_jump_host_has_no_limit_of_ede` (`src/ssh.rs`), `output_without_end_holds_nothing_up` (a stand-in that runs `yes` on either stream of messages: Cancel, the limit, and the end after the login, that also with the server's output), `what_is_written_at_the_end_does_not_stop_the_end` (stand-in), `a_server_can_not_choose_what_ede_shows` (real `ssh`). `a_read_takes_what_is_there_and_ends`, `a_signal_is_nothing_that_happened` (`src/ssh/pipe.rs`). outcome: `a_connection_that_did_not_come_about_is_no_refused_login`, `the_last_line_of_ssh_decides`, `a_silent_ssh_is_described` (status 3 before the login, with and without a kept last line; the other stream when `ssh` wrote only a set-aside line), `the_goodbye_of_a_server_is_only_shown`, `no_line_after_the_login_is_believed` (statuses 0 and 127 after the login, with a kept last line), `a_sentence_of_a_server_is_no_list`, `the_reason_of_a_drop_has_no_words_of_a_server`. connect: `a_lost_connection_has_a_reason` (stand-in). Also outcome: `the_other_stream_only_makes_a_failure_on_the_way_final`, `the_way_is_read_from_the_answer_of_ssh`, `lines_have_a_limit_and_no_control_characters`. Test: `a_failure_is_readable_in_a_small_window`, `a_refused_option_is_shown_under_its_row`, `a_connection_that_ends_during_the_test_is_told`. |
 | C9 | connect: `a_login_that_the_user_did_not_start_asks_nothing`, and the attempts without the user in `a_server_that_was_just_accepted_gets_no_remembered_password`. |
 | C10 | ask: `be_the_helper`, `an_answer_is_one_line_and_a_refusal_is_a_status`, `the_kind_of_question_comes_with_it`, `a_helper_that_ends_is_noticed`, `only_a_descendant_of_the_login_is_heard`, `a_wrong_token_is_not_heard`, `a_frame_has_a_limit`, `a_silent_program_is_no_obstacle`, `a_socket_that_was_lost_is_made_anew`, `questions_are_told_apart_by_their_text`. "One variable or two arguments": `a_question_of_ssh_needs_both_variables_and_one_argument` (`tests/cli.rs`). |
 | C11 | connect: a jump host that is an ede target logs in (`failures_on_the_way`); the jump host's own question is a dialog (`a_passphrase_is_asked_for_every_time` with the real `ssh`, `a_question_from_a_jump_host_is_never_remembered` with the stand-in). **Without a test of this stage:** a login with the profile in a folder whose path holds a blank. The folder's place is tested by [stage 05](05_ssh_settings.md#validation-record)'s C9. |

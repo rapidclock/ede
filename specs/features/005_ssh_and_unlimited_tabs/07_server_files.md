@@ -613,6 +613,12 @@ The check runs before every save over an existing file.
   is a final result for stage 08. Otherwise the name would be handed to
   `ssh` as a plain host name and could reach another machine. A host that
   was removed from the ssh config fails in `ssh` with its own message.
+- **Settings that could not be read.** When `config.toml` has an error at the
+  start, or the user did not wait for it, ede knows no ede target, and any name
+  could be that of one. So no login is started at all, also not to a host of the
+  ssh config: `config.toml has an error, so ede does not know its SSH targets.
+  Correct it and choose Reload in Settings.` Once ede has read the file, a
+  later error in it changes nothing: the last good values stay.
 - When the server's key had changed and the user's options allowed the
   login (stage 06), the Session's name is followed by ` (key changed)` in
   the Sessions pane.
@@ -1114,6 +1120,10 @@ From the full review:
   not even Quit. Now only the end of the storage ends that thread, and ede notices when it
   has ended by itself: it gives the terminal back and says so. That had been meant before,
   but ede asked for a mark that is always set by then.
+- **With an error in `config.toml` no name is taken for another computer.** ede started
+  with its own values then, which have no target, and gave the name of an ede target to
+  `ssh` as a plain host name. Where a computer of that name exists, ede logged in there, and
+  `ede ssh://web1/FILE` showed and saved the file of the wrong one.
 
 ## Validation record
 
@@ -1146,7 +1156,7 @@ none. The server of a test is this computer.
 | Check | Tests, and what has none |
 | --- | --- |
 | C1 | document: `a_file_comes_and_goes_with_every_byte` (0 bytes, 1 byte, 64 KiB ± 1, about 3 MB, a byte-order mark, CRLF, the permissions, nothing left), `a_save_is_the_start_of_the_next`. files: `files_of_every_size_arrive_whole` (up to 20 MB). editor: `a_file_of_a_server_opens_and_is_saved_there`. dialogs: `open_remote_opens_a_file_that_is_saved_there` (step 1, step 2), `open_remote_takes_an_address`. The ignored `how_long_files_take` opens and saves a file of 64 MiB five times and compares every byte; it was run by hand. |
-| C2 | editor: `a_file_of_a_server_opens_and_is_saved_there` (a new Session, then a Tab in it, and the open file gets the focus, also by a link to it), `a_file_that_does_not_open_leaves_no_session`, `a_login_that_fails_leaves_no_session`, `closing_a_tab_that_loads_cancels_it`, `a_file_on_another_server_opens_in_a_session_of_its_own` (a new Session each time, one login for the other server), `a_local_file_opens_in_a_new_local_session` (also Follow File, and a file that can not be followed leaves no Session). dialogs: `a_login_for_the_dialog` (a login that is given up, also by another choice), `an_address_whose_file_is_looked_for` (the dialog stays, and the login ends with it), `open_in_a_session_on_a_server`. editor: `a_file_here_with_the_same_path_is_another_one` (a rename and a delete on this computer). An HTTP(S) address in a server's Session: `a_launch_with_the_files_of_a_server` at launch, `a_page_in_a_session_on_a_server` typed in the dialog. |
+| C2 | connections: `without_the_settings_no_name_starts_ssh`. dialogs: `with_an_error_in_the_settings_no_name_is_taken_for_another_computer`. `values_that_were_never_read_are_known_as_such` (`src/settings/service.rs`). editor: `a_file_of_a_server_opens_and_is_saved_there` (a new Session, then a Tab in it, and the open file gets the focus, also by a link to it), `a_file_that_does_not_open_leaves_no_session`, `a_login_that_fails_leaves_no_session`, `closing_a_tab_that_loads_cancels_it`, `a_file_on_another_server_opens_in_a_session_of_its_own` (a new Session each time, one login for the other server), `a_local_file_opens_in_a_new_local_session` (also Follow File, and a file that can not be followed leaves no Session). dialogs: `a_login_for_the_dialog` (a login that is given up, also by another choice), `an_address_whose_file_is_looked_for` (the dialog stays, and the login ends with it), `open_in_a_session_on_a_server`. editor: `a_file_here_with_the_same_path_is_another_one` (a rename and a delete on this computer). An HTTP(S) address in a server's Session: `a_launch_with_the_files_of_a_server` at launch, `a_page_in_a_session_on_a_server` typed in the dialog. |
 | C3 | address: `an_address_is_taken_as_it_is_typed`, `what_is_wrong_with_an_address_is_said`. dialogs: `open_remote_takes_an_address`, `open_remote_with_http_turned_off`. connect: `the_user_and_the_port_are_arguments_only_when_typed` (`-l` and `-p`). connections: `what_was_typed_tells_servers_apart` logs in with and without them. |
 | C4 | `startup_takes_the_files_of_one_server` ([`src/lib.rs`](../../../src/lib.rs): the three refused mixes, a bad address, an address without a path, `--follow`). dialogs: `a_launch_with_the_files_of_a_server` (two files and an HTTP address, one login). terminal: `ssh_addresses_open_at_launch`. No `ssh` without an address: editor: `a_session_that_comes_back_waits_for_the_user`; dialogs: `a_tab_that_is_not_connected`. editor: `files_that_come_late_do_not_disturb`, `a_file_of_a_launch_stays_without_a_connection`. **Without a test:** piped input together with an address. |
 | C5 | document: `a_file_that_changed_is_a_conflict` (seven changes, among them the same size at the same time), `a_change_that_leaves_no_sign_is_a_conflict` (the same during the save), `a_change_in_the_same_second_refuses_the_save` (also while the server is asked about other names, and in a part that was compared already), `a_change_shows_in_the_time_after_some_seconds` and `a_long_text_is_not_compared_for_ever` (when the text is compared once more and when not), `the_last_look_tells_what_is_there` (step 9). editor: `a_file_that_changed_on_the_server_is_a_conflict` (the choices). |

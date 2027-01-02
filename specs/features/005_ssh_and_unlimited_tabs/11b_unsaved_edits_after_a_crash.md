@@ -41,7 +41,10 @@ out on purpose. These places said so, and are replaced by this stage:
   Sessions](../003_folders/01_folder_sessions.md): "no launch attaches an existing
   folder session". After a crash a start can show the Session that has the edits
   ([below](#what-the-user-sees)). When that Session's folder is gone, the panel says
-  so as for a switch to it, and the Tabs work.
+  so, and the Tabs work.
+- Folder Sessions: "A missing folder is reported and can only be closed". A Session
+  with kept edits can be shown all the same, as there is no other way to them. Nothing
+  can be moved into it until the folder is back.
 - Stage 11: a Tab that shows the kept edits of its row unchanged kept its text when
   another window ended them. Now it follows its row.
 
@@ -397,6 +400,7 @@ In all other cases a start makes a new Session as before, and the status row nam
 the one with the edits: after Keep Edits at Quit, when the file has another text now
 (a program such as `git commit` writes the same file anew each time and wants an
 answer to that), with piped Stdin, with `--follow`, and for an address on a server.
+What is piped in or followed is the Tab on the screen, also beside named files.
 
 The first named file decides which Session is shown. The status row speaks of all named
 files with unsaved edits in other Sessions: `Unsaved edits to b.txt, c.txt are in the
@@ -761,6 +765,17 @@ From the full review:
   step that brings the edits back has the whole text in it. So it was refused, and the
   edits could not be opened. This step may have any size. The next edit keeps what fits:
   then Undo goes back to the edits, and no longer to the file as it was.
+- **Discard is about the edits that the user was asked about.** While the question was
+  open, or while Quit asked about the next file, the Tab could get the edits that another
+  window had left behind in a crash. They ended with the Discard, although nobody had been
+  asked about them. Now they stay on the row: a close is refused and asks again, and after
+  a Quit the next start has them.
+- **A Session whose folder is gone can be shown when it has kept edits.** The status row
+  named the Session with the edits, and its row in Sessions did not open: `Restore the
+  folder or close the session`. To close it discards them.
+- **Text that is piped in is in front of named files.** ede loads only the Tab on the
+  screen at the start. With `producer | ede notes.txt` that was the file, and nothing
+  said that the text of the pipe was in the Tab beside it.
 
 ## Validation record
 
@@ -779,7 +794,7 @@ run on a Mac found one more fault, in a folder that a link leads to. It is corre
 | C1 | `working_files_have_both_texts`, `unsaved_edits_are_back_after_a_crash`, `edits_by_replace_all_are_back_in_every_tab`, `edits_beyond_the_budget_of_undo_come_back`, `kept_edits_beyond_the_budget_of_undo_come_back`, `undo_goes_past_edits_that_came_back`, `edits_without_a_view_are_counted`, `a_caret_outside_of_the_text_comes_back` |
 | C2 | `edits_to_a_file_of_a_server_come_back`, `a_file_that_changed_since_the_crash_is_not_written_over`, `a_renamed_file_keeps_its_edits`, `a_start_with_another_path_to_the_file_tells_of_its_edits` |
 | C3 | `the_file_on_this_computer_decides_what_the_edits_become`, `the_file_is_compared_before_a_save` |
-| C4 | `edits_discarded_with_their_tab_stay_away`, `a_close_needs_the_list`, `edits_discarded_with_their_session_stay_away`, `discarded_edits_stay_away_when_their_row_does_not_know`, `edits_discarded_at_quit_stay_away`, `a_quit_without_its_rows_is_completed_at_the_next_start`, `a_window_follows_what_becomes_of_the_edits`, `edits_of_a_refused_close_are_backed_up_at_once`, `restored_edits_of_a_lost_tab_end_with_it`, `quit_ends_everything`, `quit_ends_what_may_be_in_the_list` |
+| C4 | `a_discard_at_quit_is_about_the_text_that_was_asked_about`, `a_discard_at_a_close_is_about_the_text_that_was_asked_about`, `a_close_does_not_end_edits_that_have_just_come`, `edits_discarded_with_their_tab_stay_away`, `a_close_needs_the_list`, `edits_discarded_with_their_session_stay_away`, `discarded_edits_stay_away_when_their_row_does_not_know`, `edits_discarded_at_quit_stay_away`, `a_quit_without_its_rows_is_completed_at_the_next_start`, `a_window_follows_what_becomes_of_the_edits`, `edits_of_a_refused_close_are_backed_up_at_once`, `restored_edits_of_a_lost_tab_end_with_it`, `quit_ends_everything`, `quit_ends_what_may_be_in_the_list` |
 | C5 | `undecided_edits_come_back`, `a_quit_that_was_given_up_ends_nothing`, `a_quit_that_failed_backs_up_again`, `a_crash_beside_keep_edits_brings_them_back_once`, `what_is_kept_ends_undone_edits` |
 | C6 | `a_save_counts_once_the_disk_has_it`, `the_text_of_a_running_save_is_backed_up`, `the_file_on_this_computer_decides_what_the_edits_become`, `a_save_that_arrived_before_the_crash_is_the_base`, `a_save_waits_for_the_backup`, `a_crash_during_a_save_is_no_change_by_others`, `saved_edits_stay_away`, `edits_saved_as_another_file_stay_away`, `a_save_does_not_depend_on_its_backup`, `a_change_right_after_a_save_brings_nothing_back`, `a_crash_during_save_as_is_no_change_by_others`, `a_crash_right_after_save_as_is_no_change_by_others`, `the_text_of_a_save_counts_beside_restored_edits`, `typing_beside_a_save_is_backed_up`, `restored_edits_of_a_lost_tab_end_with_it`, `a_crash_after_a_save_that_was_cut_off_is_no_change_by_others`, `an_undo_during_a_save_is_backed_up`, `edits_saved_as_a_copy_end_with_the_reload`. On a server: `a_save_waits_for_its_backup`, `a_crash_during_a_save_as_is_no_change_by_others` |
 | C7 | `edits_that_were_undone_stay_away`, `undone_edits_stay_beside_what_was_typed_then`, `undone_edits_stay_away_when_another_window_closes_their_tab`, `undone_edits_of_a_lost_tab_stay`, `what_is_kept_ends_undone_edits` |
