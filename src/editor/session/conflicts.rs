@@ -166,6 +166,8 @@ impl Coordinator {
         };
         if let Reopen::ResolvedConflict(conflict, path) = &reopen
             && (self.conflict_path(*conflict).is_err()
+                // A save reads the document that would go.
+                || self.save_in_progress(id)
                 || self
                     .state(id)
                     .is_some_and(|state| state.input.pending.load(Ordering::Acquire) != 0)
@@ -222,7 +224,7 @@ impl Coordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::editor::tests::{contents, coordinator, saved};
+    use crate::editor::tests::{SaveGate, contents, coordinator, saved};
     use std::{
         fs,
         sync::mpsc::{Receiver, sync_channel},
@@ -263,9 +265,16 @@ mod tests {
     /// A window whose events arrive in the returned inbox, with `name`
     /// containing `base` open in the active tab.
     fn window(root: &Path) -> (Coordinator, Receiver<Event>, PathBuf, TabId) {
+        window_with(root, OpenOptions::default())
+    }
+
+    fn window_with(
+        root: &Path,
+        options: OpenOptions,
+    ) -> (Coordinator, Receiver<Event>, PathBuf, TabId) {
         let path = root.join("notes.txt");
         fs::write(&path, b"base").unwrap();
-        let mut local = coordinator(OpenOptions::default());
+        let mut local = coordinator(options);
         let (events, inbox) = sync_channel(256);
         local.events = events;
         local.open_and_switch(&path).unwrap();
@@ -379,6 +388,46 @@ mod tests {
             "{message}"
         );
         assert_eq!(fs::read(&copy).unwrap(), b"local base");
+    }
+
+    /// A copy that waits for another save does not begin when something was typed since. The
+    /// Save behind it is for another file, and has its turn all the same.
+    #[test]
+    fn a_copy_that_does_not_begin_leaves_the_save_behind_it() {
+        let root = tempfile::tempdir().unwrap();
+        let gate = SaveGate::pause_publication();
+        let options = OpenOptions {
+            faults: Some(gate.clone()),
+            ..OpenOptions::default()
+        };
+        let (mut local, inbox, _, source) = window_with(root.path(), options);
+        let conflict = conflict(&mut local, &inbox, b"disk");
+        let other = root.path().join("other.txt");
+        fs::write(&other, b"other").unwrap();
+        local.open_and_switch(&other).unwrap();
+        settle(&mut local, |local| !local.tab.screen.loading);
+        local.action(Action::Insert("edited ".into())).unwrap();
+        local.action(Action::Save(None)).unwrap();
+        gate.wait_until_blocked();
+        let copy = root.path().join("copy.txt");
+        local
+            .action(Action::SaveConflictCopy(conflict, copy.clone()))
+            .unwrap();
+        local.switch_tab(source).unwrap();
+        local.action(Action::Insert("more ".into())).unwrap();
+        local.action(Action::Save(None)).unwrap();
+        assert_eq!(local.saves.len(), 2);
+        while inbox.try_recv().is_ok() {}
+        gate.release();
+        saved(&mut local);
+        let results = inbox.try_iter().filter_map(|event| match event {
+            Event::Saved(tab, result, _) if tab == source => Some(result),
+            _ => None,
+        });
+        let results: Vec<_> = results.collect();
+        let is_right = matches!(results[..], [SaveResult::Failed, SaveResult::Conflict(_)]);
+        assert!(is_right, "{results:?}");
+        assert!(!copy.exists());
     }
 
     /// F3: Open Saved Version a second time refreshes the same comparison

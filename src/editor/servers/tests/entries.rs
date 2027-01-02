@@ -100,7 +100,7 @@ impl Window {
         }));
     }
 
-    fn request(&mut self, kind: EntryKind) {
+    pub(super) fn request(&mut self, kind: EntryKind) {
         let folder = match &kind {
             EntryKind::Create { folder, .. } => folder.as_path(),
             EntryKind::Rename { from, .. } => from.parent().unwrap(),
@@ -111,7 +111,7 @@ impl Window {
 
     /// The answer to what was asked for, and what the user is told in any case.
     #[track_caller]
-    fn answer(&mut self) -> (Result<PathBuf, String>, Vec<String>) {
+    pub(super) fn answer(&mut self) -> (Result<PathBuf, String>, Vec<String>) {
         let (answer, mut told) = self.answer_and_news();
         if answer.was_lost {
             told.push(answer.told);

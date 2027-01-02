@@ -409,11 +409,6 @@ impl SaveIntent {
         is_same_computer(self.server.as_deref(), server)
     }
 
-    /// Whether it gives the tab a new name.
-    fn is_save_as(&self) -> bool {
-        self.destination.is_some() && self.copy.is_none()
-    }
-
     /// Whether it writes the file that the tab has.
     fn is_to_own_file(&self) -> bool {
         self.destination.is_none() && self.copy.is_none()
@@ -1757,17 +1752,38 @@ impl Coordinator {
         waiting
     }
 
-    /// Take the saves of tab `id` out of the queue. The server can have the text of one
-    /// that was cut off.
+    /// Take the saves of tab `id` out of the queue.
     fn drop_saves(&mut self, id: TabId) {
-        let mut cut = self.saves.iter().filter(|save| save.was_cut);
-        let cut = cut.find(|save| save.tab == id && save.is_plain());
-        let text = cut.and_then(|save| save.kept);
-        if let Some(state) = self.state_mut(id) {
-            let text = state.screen.document.zip(text);
+        self.drop_those_saves(id, |_| true);
+    }
+
+    /// A save of tab `id` is over, and its text is not in the file. Those behind it that
+    /// are for the file of the tab go with it. A Save As and the copy of a conflict are for
+    /// another file, and still have their turn.
+    fn drop_saves_behind(&mut self, id: TabId) {
+        self.drop_those_saves(id, SaveIntent::is_to_own_file);
+    }
+
+    fn drop_those_saves(&mut self, id: TabId, goes: impl Fn(&SaveIntent) -> bool) {
+        let saves = std::mem::take(&mut self.saves);
+        let (dropped, left): (Vec<_>, Vec<_>) = saves
+            .into_iter()
+            .partition(|save| save.tab == id && goes(save));
+        self.saves = left.into();
+        for save in &dropped {
+            self.note_given_up(save);
+        }
+    }
+
+    /// The server can have the text of a save that was cut off and is given up now.
+    fn note_given_up(&mut self, save: &SaveIntent) {
+        let text = save.kept.filter(|_| save.was_cut && save.is_plain());
+        if let Some(text) = text
+            && let Some(state) = self.state_mut(save.tab)
+        {
+            let text = state.screen.document.map(|document| (document, text));
             state.given_up = text.or(state.given_up);
         }
-        self.saves.retain(|save| save.tab != id);
     }
 
     /// The text of a save of tab `id` that is over, as long as the server can have it.
@@ -1901,30 +1917,32 @@ impl Coordinator {
         }
     }
 
-    /// The copies of a conflict of tab `id` that wait or are being written.
+    /// The copies of a conflict of tab `id` that wait or are being written, and the one
+    /// after which the tab is about to get the text of the others.
     fn copies_of(&self, id: TabId) -> impl Iterator<Item = NamedConflict> {
         let running = self.saving.iter().map(|save| &save.intent);
         let saves = running.chain(&self.saves);
-        saves.filter_map(move |save| save.copy.filter(|_| save.tab == id))
+        let saves = saves.filter_map(move |save| save.copy.filter(|_| save.tab == id));
+        let opening = self.opening.as_ref();
+        let opening = opening.filter(|job| job.tab == id && !job.abandoned);
+        let opening = opening.and_then(|job| job.reopen.as_ref());
+        let waiting = self.state(id).and_then(|state| state.reopen.as_ref());
+        let reopens = opening.into_iter().chain(waiting);
+        saves.chain(reopens.filter_map(|reopen| match reopen {
+            Reopen::ResolvedConflict(conflict, _) => Some(*conflict),
+            Reopen::Comparison => None,
+        }))
     }
 
-    /// Whether one of them has all that tab `id` has. Then the tab is about to get the
-    /// text of the others, and nothing is left to save.
+    /// Whether one of them has all that tab `id` has. Then nothing is left to save.
     fn goes_into_copy(&self, id: TabId) -> bool {
         self.copies_of(id)
             .any(|copy| self.conflict_path(copy).is_ok())
     }
 
-    /// Whether one of them is on its way, or the tab is about to get the text of the
-    /// others. Until then nobody knows what is left to save.
+    /// Whether there is one. Until that is over nobody knows what is left to save.
     pub(super) fn is_copying(&self, id: TabId) -> bool {
-        let opening = self.opening.as_ref();
-        let opening = opening.filter(|job| job.tab == id && !job.abandoned);
-        let opening = opening.and_then(|job| job.reopen.as_ref());
-        let waiting = self.state(id).and_then(|state| state.reopen.as_ref());
-        let mut reopens = opening.into_iter().chain(waiting);
         self.copies_of(id).next().is_some()
-            || reopens.any(|reopen| matches!(reopen, Reopen::ResolvedConflict(..)))
     }
 
     /// The user wants tab `id` saved to `server`. Connect to it if need be, and
@@ -2203,10 +2221,13 @@ impl Coordinator {
     fn let_go_of_guard(&mut self) -> Result<(), Error> {
         let waiting = self.waiting_guard.as_ref();
         let waiting = waiting.filter(|guard| !matches!(guard.decision, WaitForSave::Discard(_)));
-        let waiting = waiting.map(|guard| guard.tab);
-        if !waiting.is_some_and(|id| self.waits_for_server(id)) {
-            return Ok(());
+        match waiting.map(|guard| guard.tab) {
+            Some(id) if self.waits_for_server(id) => self.decide_anew(),
+            _ => Ok(()),
         }
+    }
+
+    fn decide_anew(&mut self) -> Result<(), Error> {
         let guard = self.waiting_guard.take().expect("it was there");
         if matches!(guard.decision, WaitForSave::Keep) {
             self.start_keeping(guard.after, guard.tab, guard.sequence);
@@ -2223,6 +2244,30 @@ impl Coordinator {
         }
         // A close that thought the tab was clean has to ask.
         self.check_guard(guard.after, guard.sequence)
+    }
+
+    /// Go on with a close whose text went into the copy of a conflict, so that it has no
+    /// save of its own. The tab is as it was until it has the text of the others.
+    pub(super) fn poll_guard_of_copy(&mut self) -> Result<bool, Error> {
+        let waiting = self.waiting_guard.as_ref();
+        let waiting = waiting.filter(|guard| matches!(guard.decision, WaitForSave::Save));
+        let Some((id, after, sequence)) = waiting.map(|it| (it.tab, it.after, it.sequence)) else {
+            return Ok(false);
+        };
+        if self.save_in_progress(id) {
+            return Ok(false);
+        }
+        if self.is_copying(id) {
+            let server = self.file_server(id);
+            if server.is_none_or(|server| self.servers.away(&server).is_none()) {
+                return Ok(false);
+            }
+            self.decide_anew()?;
+        } else {
+            self.waiting_guard = None;
+            self.check_guard(after, sequence)?;
+        }
+        Ok(true)
     }
 
     /// The first save in the queue that nothing holds up: no other save to the
@@ -2287,7 +2332,7 @@ impl Coordinator {
                     Ok(kept) => intent.kept = Some(kept),
                     Err(Error::Closed) => return Err(Error::Closed),
                     Err(error) => {
-                        self.refuse_next_save(intent, format!("Save failed: {error}."));
+                        self.refuse_save(&intent, format!("Save failed: {error}."));
                         continue;
                     }
                 }
@@ -2315,7 +2360,7 @@ impl Coordinator {
                     continue;
                 }
                 Some(Err(reason)) => {
-                    self.refuse_next_save(intent, format!("Save failed: {reason}"));
+                    self.refuse_save(&intent, format!("Save failed: {reason}"));
                     continue;
                 }
             };
@@ -2457,31 +2502,27 @@ impl Coordinator {
                         ),
                     };
                     message.push_str(&pending);
-                    self.refuse_next_save(intent, message);
+                    self.refuse_save(&intent, message);
                 }
             }
         }
         self.let_go_of_guard()
     }
 
-    /// The same for the save that had its turn. It has left the queue.
-    fn refuse_next_save(&mut self, intent: SaveIntent, message: String) {
-        let id = intent.tab;
-        if intent.copy.is_some() && self.queued_for(id) {
-            // What waits behind it is for the file of the tab.
+    /// This save, which has left the queue, does not begin, or not again.
+    fn refuse_save(&mut self, save: &SaveIntent, message: String) {
+        let id = save.tab;
+        self.note_given_up(save);
+        if save.copy.is_some() {
             self.report_copy(id, SaveResult::Failed, message);
-            return;
+        } else {
+            self.drop_saves_behind(id);
+            self.report_save(id, SaveResult::Failed, message);
         }
-        self.saves.push_front(intent);
-        self.refuse_save(id, message);
-    }
-
-    /// Report that no save of tab `id` begins. Those that wait in the queue
-    /// for it go with it.
-    fn refuse_save(&mut self, id: TabId, message: String) {
-        self.drop_saves(id);
-        self.report_save(id, SaveResult::Failed, message);
-        self.waiting_guard.take_if(|guard| guard.tab == id);
+        // One that is left answers the question of a close or a quit.
+        if !self.queued_for(id) {
+            self.waiting_guard.take_if(|guard| guard.tab == id);
+        }
     }
 
     /// Admit a save that waited for the file-save lock, once it is due.
@@ -2675,9 +2716,9 @@ impl Coordinator {
         intent.was_cut = is_unknown;
         intent.told.clear();
         if intent.overwrites.is_some() && !intent.was_cut {
-            self.refresh_tab(id, completion.document)?;
+            let refreshed = self.refresh_tab(id, completion.document);
             self.did_not_overwrite(&intent)?;
-            return self.start_next_save();
+            return refreshed;
         }
         if is_unknown && let Some(state) = self.state_mut(id) {
             state.uncertain = Some(completion.job);
@@ -2689,21 +2730,17 @@ impl Coordinator {
             && (!looks && has_only_looked
                 || is_silent && intent.unanswered >= document::UNANSWERED)
             && !is_replaced;
-        let given_up = is_over.then(|| (intent.server.clone(), intent.is_save_as()));
-        if !is_replaced && !is_over {
+        let refreshed = self.refresh_tab(id, completion.document);
+        if is_over {
+            self.give_up_save(&intent);
+        } else if !is_replaced {
             // Never behind a later save of the same tab.
             let next = self.saves.iter().position(|next| next.tab == id);
             let behind = next.unwrap_or(self.saves.len());
             self.saves
                 .insert(if is_silent { behind } else { 0 }, intent);
         }
-        if self.state(id).is_some() {
-            self.refresh_tab(id, completion.document)?;
-        }
-        if let Some((server, is_save_as)) = given_up {
-            self.give_up_save(id, server.as_deref(), is_save_as);
-        }
-        self.start_next_save()
+        refreshed
     }
 
     /// Whether a newer text of the tab waits to be saved in the place of this one, which
@@ -2737,35 +2774,35 @@ impl Coordinator {
             state.watch = Watch::default();
         }
         self.yield_refresh_for_edit(id)?;
-        self.refresh_tab(id, document)?;
+        let refreshed = self.refresh_tab(id, document);
         self.end_saved_kept(id, document, Some(revision));
         if !self.is_replaced(&intent) {
             self.saves.push_front(intent);
         }
-        self.start_next_save()
+        refreshed
     }
 
-    /// The server has stopped answering too often during a save of tab `id`, which is no
-    /// longer in the queue. A Save As that waits behind it still has its turn.
-    fn give_up_save(&mut self, id: TabId, server: Option<&Server>, is_save_as: bool) {
-        // What the user saved after a Save As was for its name, and not for the file that
-        // the tab has still.
-        self.saves
-            .retain(|next| next.tab != id || !is_save_as || next.is_save_as());
-        let is_last = self.saves.iter().all(|next| next.tab != id);
+    /// The server has stopped answering too often during this save, which is no longer in
+    /// the queue.
+    fn give_up_save(&mut self, save: &SaveIntent) {
+        let server = save.server.as_deref();
         let text = format!(
             "Save failed: {} stopped answering twice. Your edits are still in this Tab.",
             server.map_or("the server", |server| &server.name)
         );
-        if is_last {
-            self.refuse_save(id, text);
-        } else {
-            self.report_save(id, SaveResult::Failed, text);
-        }
+        self.refuse_save(save, text);
+    }
+
+    /// A save has ended, and the next one has its turn, whatever went wrong with what this
+    /// one leaves.
+    fn save_completed(&mut self, completion: document::Completion) -> Result<(), Error> {
+        let ended = self.end_save(completion);
+        self.start_next_save()?;
+        ended
     }
 
     /// Apply the exact saved point and pathname only to the originating document.
-    fn save_completed(&mut self, completion: document::Completion) -> Result<(), Error> {
+    fn end_save(&mut self, completion: document::Completion) -> Result<(), Error> {
         let mut running = self.saving.0.iter();
         let place = running.position(|save| save.is_of(&completion));
         let saving = self.saving.0.remove(place.expect("matching save job"));
@@ -2912,6 +2949,7 @@ impl Coordinator {
             _ => (SaveResult::Failed, "Unexpected save response".into()),
         };
         let destination = saving.intent.destination;
+        let written = destination.as_ref().map(|(path, _)| path.to_path_buf());
         if result == SaveResult::Saved
             && saving.intent.copy.is_none()
             && let Some((path, _)) = destination.as_ref()
@@ -2950,14 +2988,13 @@ impl Coordinator {
         if result == SaveResult::Saved && saving.intent.copy.is_none() {
             self.yield_refresh_for_edit(id)?;
         }
-        self.refresh_tab(id, completion.document)?;
+        // The save is over in any case, and others wait for what comes of it.
+        let refreshed = self.refresh_tab(id, completion.document);
         let mut unconfirmed = None;
         if let Some(reservation) = saving.reservation {
             if result == SaveResult::Saved {
-                let path = self
-                    .state(id)
-                    .and_then(|state| state.screen.path.clone())
-                    .ok_or(Error::StaleRevision)?;
+                let path = self.state(id).and_then(|state| state.screen.path.clone());
+                let path = path.or(written).ok_or(Error::StaleRevision)?;
                 match self.confirm_shared_save_as(id, reservation, &path) {
                     Ok(None) => {}
                     Ok(error) => {
@@ -3008,9 +3045,7 @@ impl Coordinator {
         }
         let is_copy = saving.intent.copy.is_some();
         if result != SaveResult::Saved && !is_copy {
-            // A Save As and a copy are for another file.
-            let has_turn = |next: &SaveIntent| next.tab != id || !next.is_to_own_file();
-            self.saves.retain(has_turn);
+            self.drop_saves_behind(id);
         }
         if is_copy {
             self.report_copy(id, result.clone(), message);
@@ -3039,7 +3074,7 @@ impl Coordinator {
                     self.check_guard(guard.after, guard.sequence)?;
                 }
                 WaitForSave::Save if result == SaveResult::Saved => {
-                    if self.saves.iter().any(|save| save.tab == id) {
+                    if self.queued_for(id) || self.is_copying(id) {
                         self.waiting_guard = Some(guard);
                     } else {
                         self.check_guard(guard.after, guard.sequence)?;
@@ -3057,7 +3092,7 @@ impl Coordinator {
                 _ => {}
             }
         }
-        self.start_next_save()
+        refreshed
     }
 
     /// Start quit as an ordered list of decisions. The UI commits only after all resolve.
@@ -3370,7 +3405,11 @@ impl Coordinator {
         false
     }
 
+    /// Have tab `id`, if it is still there, show what is known of its `document` now.
     pub(super) fn refresh_tab(&mut self, id: TabId, document: DocumentId) -> Result<(), Error> {
+        if self.state(id).is_none() {
+            return Ok(());
+        }
         let info = self.read_info(document)?;
         let config = self.syntax.config();
         if let Some(state) = self.state_mut(id) {

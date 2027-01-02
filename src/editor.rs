@@ -2310,6 +2310,7 @@ impl Coordinator {
                 | self.poll_following()
                 | self.poll_servers()?
                 | self.poll_opens()?
+                | self.poll_guard_of_copy()?
                 | self.poll_retention()?
                 | self.poll_refreshes()?
                 | self.poll_deletions()
@@ -3781,6 +3782,45 @@ mod tests {
                 .any(|event| matches!(event, Event::CloseSkipped(_, tab) if tab == second)),
             "vanished target should answer the guard"
         );
+    }
+    /// A save that has ended makes room for the next one, also when its document is gone
+    /// meanwhile. The editor says so and goes on.
+    #[test]
+    fn a_save_whose_document_is_gone_holds_up_nobody() {
+        let gate = SaveGate::pause_publication();
+        let mut worker = coordinator(OpenOptions {
+            faults: Some(gate.clone()),
+            ..OpenOptions::default()
+        });
+        let (sender, events) = mpsc::sync_channel(256);
+        worker.events = sender;
+        let root = tempfile::tempdir().unwrap();
+        let [(first, _), (_, second)] = ["first", "second"].map(|name| {
+            let path = root.path().join(name);
+            std::fs::write(&path, name).unwrap();
+            worker.open_and_switch(&path).unwrap();
+            worker.action(Action::Insert("edit ".into())).unwrap();
+            worker.action(Action::Save(None)).unwrap();
+            (worker.tab.screen.document.unwrap(), path)
+        });
+        gate.wait_until_blocked();
+        assert_eq!(worker.saves.len(), 1);
+        worker.service.close(first);
+        gate.release();
+        let deadline = crate::test_support::deadline();
+        while worker.saving.is_some() || !worker.saves.is_empty() {
+            assert!(Instant::now() < deadline, "the next save does not begin");
+            assert!(worker.poll_background());
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(std::fs::read(&second).unwrap(), b"edit second");
+        let told = events.try_iter().filter_map(|event| match event {
+            Event::Failure(text) => Some(text),
+            _ => None,
+        });
+        assert_eq!(told.collect::<Vec<_>>(), [Error::Closed.to_string()]);
+        worker.action(Action::Insert("still here ".into())).unwrap();
+        assert!(contents(&mut worker).contains("still here "));
     }
     /// A close's Save decision must survive acknowledgement of an older revision.
     #[test]

@@ -1,6 +1,6 @@
 //! Saves beside the copy of a conflict. The copy is another file than that of the tab.
 
-use super::*;
+use super::{entries::rename, save_all::Heard, *};
 use crate::editor::save_all::SaveAllReport;
 use std::time::SystemTime;
 
@@ -299,6 +299,223 @@ fn a_close_with_save_does_not_take_a_copy_for_the_file() {
     }
 }
 
+/// What the user asks for in the short time in which the copy is there and the text of the
+/// others is on its way into the tab.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Asks {
+    Save,
+    SaveAll,
+    Close,
+    Quit,
+}
+
+impl Copied<'_> {
+    /// Wait until the copy is there. The tab is about to be loaded again then.
+    #[track_caller]
+    fn is_copied(&mut self) -> TabId {
+        let window = &mut self.window;
+        let notes = window.tab("notes.txt");
+        window.until("no copy", |window| !window.results().is_empty());
+        assert_eq!(fs::read(&self.copy).unwrap(), b"mine one\n");
+        assert!(window.local.is_copying(notes) && !window.local.save_in_progress(notes));
+        window.act(Action::Switch(notes));
+        assert_eq!(window.text(), "mine one\n");
+        notes
+    }
+}
+
+/// The copy has all that the tab has, also until the tab has the text of the others. So
+/// nobody is asked about the same conflict again, and a close goes on when that is there.
+#[test]
+fn a_save_before_the_tab_is_loaded_again_is_nothing_more() {
+    let Some(setup) = Setup::new() else { return };
+    let each = [Asks::Save, Asks::SaveAll, Asks::Close, Asks::Quit];
+    let each =
+        each.map(|asks| [None, Some(HeldUp::Runs), Some(HeldUp::Behind)].map(|at| (asks, at)));
+    for (asks, held_up) in each.into_iter().flatten() {
+        let what = format!("{asks:?}, {held_up:?}");
+        let mut copied = Copied::new(&setup, held_up.unwrap_or(HeldUp::Runs));
+        let notes = match held_up {
+            None => copied.is_copied(),
+            Some(_) => copied.window.tab("notes.txt"),
+        };
+        let window = &mut copied.window;
+        window.act(Action::Switch(notes));
+        let asks_before = |window: &mut Window, after| {
+            window.act(Action::Guard(after));
+            let mut asked = window.inbox.try_iter();
+            let is_asked = asked.any(|event| matches!(event, Event::Guard(_, _, true)));
+            assert!(is_asked, "{what}");
+            window.act(Action::SaveGuard(after, None));
+        };
+        match asks {
+            Asks::Save => window.act(Action::Save(None)),
+            Asks::SaveAll => window.act(Action::SaveAll),
+            Asks::Close => asks_before(window, After::Close(notes)),
+            Asks::Quit => asks_before(window, After::QuitTab(notes)),
+        }
+        // There is the copy, and no save beside it.
+        let running = window.local.saving.iter().map(|save| &save.intent);
+        let saves = running.chain(&window.local.saves);
+        let saves = saves.filter(|save| save.tab == notes).count();
+        assert_eq!(saves, held_up.iter().len(), "{what}");
+        let expected = match asks {
+            Asks::Save => None,
+            Asks::SaveAll => Some("left: 0"),
+            Asks::Close | Asks::Quit => Some("asked: false"),
+        };
+        let mut heard = Vec::new();
+        window.until("not over", |window| {
+            heard.extend(window.inbox.try_iter().filter_map(|event| match event {
+                Event::Guard(_, _, is_dirty) => Some(format!("asked: {is_dirty}")),
+                Event::GuardSaveStopped(_) => Some("stays open".into()),
+                Event::Saved(_, SaveResult::Saved, _) => None,
+                Event::Saved(_, result, text) => Some(format!("{result:?}: {text}")),
+                Event::SavedAll(_, report) => Some(format!("left: {}", report.left.len())),
+                Event::Failure(text) => Some(text),
+                _ => None,
+            }));
+            !window.local.is_copying(notes) && heard.len() >= expected.iter().len()
+        });
+        assert_eq!(heard, Vec::from_iter(expected), "{what}");
+        window.act(Action::Switch(notes));
+        assert_eq!(window.text(), "theirs\n", "{what}");
+        assert!(!window.local.tab.screen.modified, "{what}");
+        assert!(window.local.waiting_guard.is_none(), "{what}");
+        assert_eq!(copied.file(), "theirs\n", "{what}");
+        copied.window.close();
+    }
+}
+
+/// The text of the others can not come while the server is away. A close does not wait for
+/// that, and the tab gets it later.
+#[test]
+fn a_close_does_not_wait_for_a_server_to_load_a_tab_again() {
+    let Some(setup) = Setup::new() else { return };
+    for quits in [false, true] {
+        let mut copied = Copied::new(&setup, HeldUp::Runs);
+        let files = copied.window.files();
+        let cut = files.clone();
+        files.at_each_step(move |step| {
+            if step == Step::Look {
+                cut.cut();
+            }
+            Ok(())
+        });
+        let notes = copied.is_copied();
+        let window = &mut copied.window;
+        let after = match quits {
+            false => After::Close(notes),
+            true => After::QuitTab(notes),
+        };
+        let asked = window.hear(Action::Guard(after));
+        assert!(matches!(asked, Heard::Question(_)), "{quits}: {asked:?}");
+        window.inbox.try_iter().for_each(drop);
+        window.act(Action::SaveGuard(after, None));
+        window.until("not cut", |window| window.away().is_some());
+        setup.remote.server.go();
+        let heard = window.heard();
+        match quits {
+            false => assert_eq!(heard, Heard::LetGo),
+            true => assert!(matches!(heard, Heard::Question(_)), "{heard:?}"),
+        }
+        assert_eq!(window.text(), "mine one\n", "{quits}");
+        window.come_back(&setup);
+        window.act(Action::Switch(notes));
+        window.until("not loaded again", |window| window.text() == "theirs\n");
+        assert!(!window.local.tab.screen.modified, "{quits}");
+        copied.window.close();
+    }
+}
+
+/// A Save As in that time reads the text that the tab has. So the tab keeps it, and is the
+/// new file then. The saves behind it have their turn.
+#[test]
+fn a_save_as_before_the_tab_is_loaded_again_keeps_its_text() {
+    let Some(setup) = Setup::new() else { return };
+    let new = setup.remote.path("new.txt");
+    let mut copied = Copied::new(&setup, HeldUp::Runs);
+    let notes = copied.is_copied();
+    let window = &mut copied.window;
+    let goes_on = Arc::new(AtomicBool::new(false));
+    let may_go = goes_on.clone();
+    window.files().at_each_step(move |step| {
+        while step == Step::Create && !may_go.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    });
+    window.act(Action::Save(Some(new.clone())));
+    assert!(window.local.saving_for(notes));
+    window.until("the others have no text", |window| {
+        !window.local.is_copying(notes)
+    });
+    let said = format!(
+        "Saved copy to {}. Later local work is still in this Tab.",
+        copied.copy.display()
+    );
+    assert_eq!(window.message(), said);
+    window.act(Action::Switch(window.tab("big.txt")));
+    window.insert("x ");
+    window.act(Action::Save(None));
+    window.told();
+    goes_on.store(true, Ordering::Release);
+    window.saved();
+    assert_eq!(window.told(), [""; 0]);
+    let big = setup.remote.path("big.txt");
+    assert_eq!(fs::read(&big).unwrap(), b"x big\n");
+    assert_eq!(fs::read(&new).unwrap(), b"mine one\n");
+    window.act(Action::Switch(window.tab("new.txt")));
+    assert_eq!(window.text(), "mine one\n");
+    assert!(!window.local.tab.screen.modified);
+    assert_eq!(copied.file(), "theirs\n");
+    copied.window.close();
+}
+
+/// A server that stops answering twice ends the tries of a copy. That is not what came of
+/// the file of the tab: this has its own try, also in a Save All.
+#[test]
+fn a_copy_that_is_given_up_leaves_the_save_behind_it() {
+    let Some(setup) = Setup::new() else { return };
+    for saves_all in [false, true] {
+        let mut copied = Copied::new(&setup, HeldUp::Away);
+        copied.window.insert("more ");
+        copied.put_back();
+        let window = &mut copied.window;
+        window.results();
+        window.act(match saves_all {
+            false => Action::Save(None),
+            true => Action::SaveAll,
+        });
+        setup.remote.server.come_back();
+        let ends = Ends::of(window);
+        for _ in 0..document::UNANSWERED {
+            ends.at(Step::Room, End::Server);
+            window.is_cut();
+        }
+        let mut heard = Vec::new();
+        ends.nowhere();
+        window.until("not over", |window| {
+            heard.extend(window.inbox.try_iter().filter_map(|event| match event {
+                Event::Saved(_, result, text) => Some(format!("{result:?}: {text}")),
+                Event::SavedAll(None, report) => Some(format!("{report:?}")),
+                _ => None,
+            }));
+            heard.len() > 1
+        });
+        let what = format!("{saves_all}: {heard:?}");
+        assert_eq!(heard[0], format!("Failed: {GIVEN_UP}"), "{what}");
+        if saves_all {
+            assert!(heard[1].contains("saved: 1"), "{what}");
+        } else {
+            assert_eq!(heard[1], "Saved: Saved notes.txt to web1", "{what}");
+        }
+        assert!(!copied.copy.exists(), "{what}");
+        assert_eq!(copied.file(), "mine more one\n", "{what}");
+        copied.window.close();
+    }
+}
+
 /// A Save As that waits is for another file than the save before it, so it has its turn
 /// whatever becomes of that one.
 #[test]
@@ -343,4 +560,43 @@ fn a_save_as_has_its_turn_after_a_save_that_fails() {
         assert!(!window.local.tab.screen.modified, "{is_cut}");
         window.close();
     }
+}
+
+/// The same when that save does not even begin. Another window gives the file a new name
+/// just as the server is back, and this window has not seen it yet.
+#[test]
+fn a_save_as_has_its_turn_after_a_save_that_does_not_begin() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    let new = setup.remote.path("new.txt");
+    let mut window = setup.window();
+    window.open(&[&notes]);
+    let mut other = setup.window();
+    other.open_folder(&web1(), notes.parent().unwrap());
+    other.settled();
+    window.insert("mine ");
+    cut_off_at(&mut window, &setup, Step::Swap, Action::Save(None));
+    window.act(Action::Save(Some(new.clone())));
+    assert_eq!(window.local.saves.len(), 2);
+    window.local.hold_look();
+    other.until("not lost", |other| other.away().is_some());
+    other.come_back(&setup);
+    other.request(rename(&notes, "moved.txt"));
+    let (answer, _) = other.answer();
+    let moved = setup.remote.path("moved.txt");
+    assert!(moved.exists(), "{answer:?}");
+    window.results();
+    window.come_back(&setup);
+    window.saved();
+    window.local.release_look();
+    let results = window.results();
+    let is_right = matches!(
+        results[..],
+        [(_, SaveResult::Failed), (_, SaveResult::Saved)]
+    );
+    assert!(is_right, "{results:?}");
+    assert_eq!(fs::read(&new).unwrap(), b"mine one\n");
+    assert_eq!(fs::read(&moved).unwrap(), b"one\n");
+    other.close();
+    window.close();
 }
