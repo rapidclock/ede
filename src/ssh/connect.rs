@@ -9,7 +9,7 @@
 use super::{
     Answer, Ssh,
     ask::{self, Asked, Class, Ticket},
-    command::{Allowed, Commands},
+    command::{Commands, Known},
     files::{Counter, Files, Setup, Unfinished},
     folder::{Pipe, Written},
     options::{self, Config},
@@ -170,14 +170,12 @@ pub(crate) struct Shared {
     commands: Mutex<usize>,
     /// Wakes those who wait for a command to end.
     command_ended: Condvar,
-    /// Whether the login allows commands, once that is known.
-    pub(super) allowed: OnceLock<Allowed>,
+    /// Whether the login allows commands, as far as that is known.
+    pub(super) allowed: Mutex<Option<Known>>,
     /// Whether its `find` and `grep` can pick files, once that is known.
     pub(super) can_pick: OnceLock<bool>,
     /// What others want of the server's files.
     pub(super) files: Counter,
-    /// Whether the server is a Mac, once that is known.
-    pub(super) is_mac: OnceLock<bool>,
 }
 
 /// What another `ssh` needs to use the connection.
@@ -188,7 +186,7 @@ struct Line {
     socket: PathBuf,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|lock| lock.into_inner())
 }
 
@@ -418,10 +416,9 @@ impl Ssh {
             line: Mutex::new(None),
             commands: Mutex::new(0),
             command_ended: Condvar::new(),
-            allowed: OnceLock::new(),
+            allowed: Mutex::new(None),
             can_pick: OnceLock::new(),
             files: Counter::new(self.unfinished(&login.destination())),
-            is_mac: OnceLock::new(),
         });
         // `close` says that ede ends before it looks at this list.
         let mut connections = lock(&self.0.connections);
@@ -1197,6 +1194,7 @@ pub(crate) mod tests {
     //! `ssh` for what a server can not be made to do.
 
     use super::super::{
+        command::Allowed,
         options::{Scope, Target},
         outcome::ChangedKey,
         test_server::{self, Server, config, make_key},

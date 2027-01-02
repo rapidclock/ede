@@ -9,10 +9,12 @@
 //! other files at the same paths. What `ls` says counts only when it is about the
 //! same file. Otherwise the login is like one that allows no commands.
 //!
-//! No clear answer is never taken for a good one.
+//! No clear answer is never taken for a good one. Access lists are the exception
+//! where nothing can show them: with a login that allows no commands, and with a
+//! BusyBox that has no `getfacl` beside it. There a save drops them.
 
 use super::{
-    command::{Allowed, Busy, Ran, SHORTLY, quoted_bytes},
+    command::{Busy, Ran, quoted_bytes},
     files::{Attributes, Error, Files, Stop},
 };
 use std::{os::unix::ffi::OsStrExt, path::Path};
@@ -22,8 +24,38 @@ const NAMES: usize = 50_000;
 /// How the command ends when nothing is at the path. `ls` itself ends with 1
 /// or 2.
 const NOTHING: i32 = 44;
-/// Has `ls` print English and whole bytes, whatever the start-up files there set.
-const PLAIN: &str = "LC_ALL=C LS_BLOCK_SIZE=1 BLOCK_SIZE=1";
+/// Asks for the file `PATH` and ends with [`NOTHING`] when there is none. It prints the
+/// name of the system, what is known of [access lists](Lists), and what `ls` says.
+///
+/// It is one command, because a slow start-up file holds up every one.
+///
+/// `ls` is to print English and whole bytes, whatever the start-up files there set. On a
+/// Mac `-q` keeps a line break in the name from looking like another line, `-e` shows
+/// access lists, and `-O` the file flags. The `ls` of BusyBox shows no access lists.
+/// `getfacl` does, and prints nothing but `user::`, `group::` and `other::` for a file
+/// without one.
+const QUESTION: &str = r#"( export LC_ALL=C LS_BLOCK_SIZE=1 BLOCK_SIZE=1
+system=$(uname -s) || exit 1
+[ -e PATH ] || exit NOTHING
+options=-lnd lists=shown
+if [ "$system" = Darwin ]; then
+  options=-lndeqO
+else
+  case $(ls --help 2>&1) in *BusyBox*)
+    lists=unseen
+    if command -v getfacl >/dev/null 2>&1; then
+      lists=unclear
+      if entries=$(getfacl -cp -- PATH 2>/dev/null); then
+        case $entries in
+          *user:[!:]* | *group:[!:]* | *mask:*) lists=some ;;
+          user::*) lists=none ;;
+        esac
+      fi
+    fi ;;
+  esac
+fi
+printf '%s\n%s\n' "$system" "$lists"
+exec ls $options -- PATH )"#;
 
 /// What `ls` says before the names of the owner and the group.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,6 +63,19 @@ struct Line {
     /// What stands right after the permissions, if anything.
     mark: Option<u8>,
     links: u64,
+}
+
+/// What the server can tell about the access list of a file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Lists {
+    /// Its `ls` shows whether there is one.
+    Shown,
+    /// There is one.
+    Some,
+    /// There is none, or nothing on the server could show it.
+    None,
+    /// What could show it gave no clear answer.
+    Unclear,
 }
 
 /// What stands in the way of a new file.
@@ -88,13 +133,42 @@ impl Line {
     }
 }
 
-/// Understand the output of `ls` for one file, of which file transfer says
+/// The command that asks [`QUESTION`] about `path`.
+fn question(path: &Path) -> Vec<u8> {
+    let word = quoted_bytes(path.as_os_str().as_bytes());
+    let question = QUESTION.replace("NOTHING", &NOTHING.to_string());
+    let pieces: Vec<_> = question.split("PATH").map(str::as_bytes).collect();
+    pieces.join(&*word)
+}
+
+/// Understand the answer to [`QUESTION`] about one file, of which file transfer says
 /// `found`. Nothing when it is about another file.
-fn of_command(output: &[u8], is_mac: bool, found: &Attributes) -> Option<Loss> {
-    let mut lines = output.split(|byte| *byte == b'\n');
-    let Some((line, rest)) = lines.next().and_then(read) else {
+fn of_answer(output: &[u8], found: &Attributes) -> Option<Loss> {
+    let mut lines = output.splitn(3, |byte| *byte == b'\n');
+    let (Some(system), Some(lists), Some(line)) = (lines.next(), lines.next(), lines.next()) else {
         return Some(Loss::Unknown);
     };
+    let lists = match lists {
+        b"shown" => Lists::Shown,
+        b"some" => Lists::Some,
+        b"none" | b"unseen" => Lists::None,
+        _ => Lists::Unclear,
+    };
+    of_line(line, system == b"Darwin", lists, found)
+}
+
+/// The same for what `ls` says.
+fn of_line(output: &[u8], is_mac: bool, lists: Lists, found: &Attributes) -> Option<Loss> {
+    let mut lines = output.split(|byte| *byte == b'\n');
+    let Some((mut line, rest)) = lines.next().and_then(read) else {
+        return Some(Loss::Unknown);
+    };
+    match lists {
+        Lists::Some => line.mark = Some(b'+'),
+        // No `ls` has a mark like this.
+        Lists::Unclear => line.mark = Some(b'?'),
+        Lists::Shown | Lists::None => {}
+    }
     let mut fields = rest
         .split(u8::is_ascii_whitespace)
         .filter(|field| !field.is_empty())
@@ -142,13 +216,10 @@ impl Files {
     /// The same for somebody who has something to do before they wait for their turn.
     /// The server can allow no command beside those that run.
     pub(crate) fn loss_now(&self, path: &Path, stop: Stop) -> Result<Result<Loss, Busy>, Error> {
-        match self.commands().are_allowed().ok_or(Error::Gone)? {
-            Allowed::Yes => match self.loss_by_command(path, stop)? {
-                Ok(Some(loss)) => Ok(Ok(loss)),
-                Ok(None) => self.loss_by_listing(path, stop).map(Ok),
-                Err(busy) => Ok(Err(busy)),
-            },
-            Allowed::No | Allowed::NoAnswer => self.loss_by_listing(path, stop).map(Ok),
+        match self.loss_by_command(path, stop)? {
+            Ok(Some(loss)) => Ok(Ok(loss)),
+            Ok(None) => self.loss_by_listing(path, stop).map(Ok),
+            Err(busy) => Ok(Err(busy)),
         }
     }
 
@@ -178,55 +249,34 @@ impl Files {
     /// login that allows no commands, or whose commands see other files, does not
     /// show it.
     pub(crate) fn inherited(&self, path: &Path, stop: Stop) -> Result<Loss, Error> {
-        match self.commands().are_allowed().ok_or(Error::Gone)? {
-            Allowed::Yes => {
-                let loss = self.in_turn(|| self.loss_by_command(path, stop), stop)?;
-                Ok(match loss {
-                    // The old file has its own.
-                    None | Some(Loss::Flags) => Loss::None,
-                    Some(loss) => loss,
-                })
-            }
-            Allowed::No | Allowed::NoAnswer => Ok(Loss::None),
-        }
+        let loss = self.in_turn(|| self.loss_by_command(path, stop), stop)?;
+        Ok(match loss {
+            // The old file has its own flags.
+            None | Some(Loss::Flags) => Loss::None,
+            Some(loss) => loss,
+        })
     }
 
-    /// Nothing when the commands do not see this file.
+    /// Nothing when the login allows no commands, or when they do not see this file.
     fn loss_by_command(
         &self,
         path: &Path,
         stop: Stop,
     ) -> Result<Result<Option<Loss>, Busy>, Error> {
-        let unknown = |loss: Loss| Ok(Some(loss));
-        let Some(is_mac) = self.is_mac(stop)? else {
-            return self.no_answer(path, stop).map(unknown);
-        };
-        // `-q` keeps a line break in the name from looking like another line, and
-        // `-O` shows the file flags.
-        let options = if is_mac { "-lndeqO" } else { "-lnd" };
-        let word = quoted_bytes(path.as_os_str().as_bytes());
-        let command = [
-            b"[ -e ",
-            &*word,
-            format!(" ] || exit {NOTHING}\n{PLAIN} ls ").as_bytes(),
-            options.as_bytes(),
-            b" -- ",
-            &word,
-        ]
-        .concat();
-        let ran = match self.commands().try_shortly(&command, SHORTLY, stop)? {
-            Ok(ran) => ran,
+        let ran = match self.commands().ask(&question(path), stop)? {
+            Ok(Some(ran)) => ran,
+            Ok(None) => return Ok(Ok(None)),
             Err(busy) => return Ok(Err(busy)),
         };
         let (status, output) = match ran {
             Ran::Done { status, output } => (status, output),
-            Ran::NoAnswer(_) => return self.no_answer(path, stop).map(unknown),
+            Ran::NoAnswer(_) => return self.no_answer(path, stop).map(|loss| Ok(Some(loss))),
             Ran::Stopped => return Err(self.stopped(stop)),
         };
         // The end of a connection can end a command with any status.
         Ok(Ok(match self.look(path, stop) {
             Ok(_) if status == NOTHING => None,
-            Ok(found) if status == 0 => of_command(&output, is_mac, &found),
+            Ok(found) if status == 0 => of_answer(&output, &found),
             Err(error @ (Error::Gone | Error::Stopped)) => return Err(error),
             Ok(_) | Err(_) => Some(Loss::Unknown),
         }))
@@ -240,21 +290,6 @@ impl Files {
             Err(error @ (Error::Gone | Error::Stopped)) => Err(error),
             Ok(_) | Err(_) => Ok(Loss::Unknown),
         }
-    }
-
-    /// Whether the server is a Mac. Asked once for a connection.
-    fn is_mac(&self, stop: Stop) -> Result<Option<bool>, Error> {
-        let known = &self.0.is_mac;
-        if known.get().is_none() {
-            match self.commands().run_shortly(b"uname -s", SHORTLY, stop)? {
-                Ran::Done { status: 0, output } => {
-                    let _ = known.set(output.trim_ascii() == b"Darwin");
-                }
-                Ran::Done { .. } | Ran::NoAnswer(_) => {}
-                Ran::Stopped => return Err(self.stopped(stop)),
-            }
-        }
-        Ok(known.get().copied())
     }
 
     /// Why a command was stopped.
@@ -286,9 +321,12 @@ impl Files {
 
 #[cfg(test)]
 mod tests {
-    use super::super::files::tests::Remote;
+    use super::super::{
+        command::{Allowed, SHORTLY, tests::LIMITS},
+        files::tests::Remote,
+    };
     use super::*;
-    use std::{fs, process::Command};
+    use std::{fs, process::Command, time::Duration};
 
     const ON: Stop = &|| false;
 
@@ -344,7 +382,8 @@ mod tests {
             owner: Some((501, 20)),
             ..Attributes::default()
         };
-        let loss = |text: &str, is_mac: bool| of_command(text.as_bytes(), is_mac, &found);
+        let loss =
+            |text: &str, is_mac: bool| of_line(text.as_bytes(), is_mac, Lists::Shown, &found);
         for is_mac in [false, true] {
             let flags = if is_mac { "- " } else { "" };
             let usual = format!("-rw-r--r--  1 501 20  {flags}5 Jan  1 12:00 /a\n");
@@ -388,7 +427,7 @@ mod tests {
         }
         // A server does not have to say everything.
         let silent = Attributes::default();
-        let other = of_command(usual.as_bytes(), true, &silent);
+        let other = of_line(usual.as_bytes(), true, Lists::Shown, &silent);
         assert_eq!(other, Some(Loss::None));
     }
 
@@ -462,6 +501,82 @@ mod tests {
         }
     }
 
+    /// A start-up file that takes longer than a search waits. The access list is seen
+    /// all the same.
+    #[test]
+    fn an_access_list_is_seen_on_a_slow_login() {
+        let Some(remote) = Remote::with_programs() else {
+            return;
+        };
+        let path = remote.write("file", b"text");
+        if !give_access_list(&path) {
+            eprintln!("Skipped: no access lists here");
+            return;
+        }
+        remote.program("sh", "sleep 1; exec /bin/sh");
+        let limits = (Duration::from_millis(200), SHORTLY);
+        LIMITS.set(Some(limits));
+        let allowed = remote.connection.commands().are_allowed();
+        assert_eq!(allowed, Some(Allowed::NoAnswer));
+        let files = remote.connection.files();
+        assert_eq!(files.loss(&path, ON).unwrap(), Loss::AccessList);
+        LIMITS.set(None);
+    }
+
+    /// The `ls` of BusyBox shows no access list. `getfacl` does, where there is one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_access_list_is_seen_with_busybox() {
+        let Some(remote) = Remote::with_programs() else {
+            return;
+        };
+        let (plain, listed) = (
+            remote.write("plain", b"text"),
+            remote.write("file", b"text"),
+        );
+        if !give_access_list(&listed) {
+            eprintln!("Skipped: no access lists here");
+            return;
+        }
+        let files = remote.connection.files();
+        let losses = || [&plain, &listed].map(|path| files.loss(path, ON).unwrap());
+        // As it says and shows it, where there is no real one.
+        let stand_in = "case $1 in\n\
+            --help) echo 'BusyBox v1.36.1 (Ubuntu) multi-call binary.' >&2; exit 1;;\n\
+            esac\n\
+            /bin/ls \"$@\" | sed 's/^\\(..........\\)+/\\1 /'";
+        let real = ["/bin/busybox", "/usr/bin/busybox"]
+            .into_iter()
+            .find(|path| fs::exists(path).unwrap())
+            .map(|path| format!("exec {path} ls \"$@\""));
+        for ls in real.as_deref().into_iter().chain([stand_in]) {
+            remote.program("ls", ls);
+            let _ = fs::remove_file(remote.fixture.root().join("programs/getfacl"));
+            assert_eq!(losses(), [Loss::None, Loss::AccessList], "{ls}");
+            fs::hard_link(&plain, remote.path("other")).unwrap();
+            assert_eq!(losses(), [Loss::Links, Loss::AccessList], "{ls}");
+            fs::remove_file(remote.path("other")).unwrap();
+            // One that fails, and one that says something else.
+            for getfacl in ["exit 1", "echo 'usage: getfacl FILE'"] {
+                remote.program("getfacl", getfacl);
+                assert_eq!(losses(), [Loss::Unknown; 2], "{ls}: {getfacl}");
+            }
+        }
+        // Without it, nothing there can tell.
+        let tools = remote.fixture.root().join("tools");
+        fs::create_dir(&tools).unwrap();
+        for tool in ["awk", "cat", "ps", "sed", "uname"] {
+            let places = ["/usr/bin", "/bin"].map(|folder| Path::new(folder).join(tool));
+            let place = places.iter().find(|path| path.exists()).unwrap();
+            std::os::unix::fs::symlink(place, tools.join(tool)).unwrap();
+        }
+        fs::remove_file(remote.fixture.root().join("programs/getfacl")).unwrap();
+        let programs = remote.fixture.root().join("programs");
+        let places = format!("{}:{}", programs.display(), tools.display());
+        remote.program("sh", &format!("PATH='{places}' exec /bin/sh"));
+        assert_eq!(losses(), [Loss::None; 2]);
+    }
+
     /// A start-up file can have `ls` count in larger units.
     #[test]
     fn a_size_is_asked_for_in_bytes() {
@@ -475,32 +590,54 @@ mod tests {
         assert_eq!(by_command.unwrap(), Some(Loss::None));
     }
 
-    /// The commands of a server with other folders than its file transfer.
+    /// The commands of a server with other folders than its file transfer, and a shell
+    /// that holds everything back until its input ends, so that no command has an answer.
     #[test]
     fn a_shell_with_other_files_says_nothing_about_a_file() {
-        let Some(remote) = Remote::with_programs() else {
-            return;
+        let at_once = if cfg!(target_os = "macos") {
+            "-l"
+        } else {
+            "-u"
         };
-        remote.program("sh", "sed 's|/files/|/other/|g' | exec /bin/sh");
-        let files = remote.connection.files();
-        let path = remote.write("file", b"text");
-        let other = remote.fixture.root().join("other");
-        let is_both = |loss: Loss| {
-            assert_eq!(files.loss(&path, ON).unwrap(), loss);
-            assert_eq!(files.inherited(&path, ON).unwrap(), Loss::None);
-        };
-        is_both(Loss::None);
-        fs::create_dir(&other).unwrap();
-        is_both(Loss::None);
-        // Another file with the same path there.
-        fs::write(other.join("file"), "longer").unwrap();
-        fs::hard_link(other.join("file"), other.join("more")).unwrap();
-        is_both(Loss::None);
-        fs::hard_link(&path, remote.path("more")).unwrap();
-        is_both(Loss::Links);
-        // Nor is there an answer about a file that is nowhere.
-        let missing = files.loss(&remote.path("missing"), ON).unwrap();
-        assert_eq!(missing, Loss::Unknown);
+        // The shell ends before this `sed` does.
+        let at_once = format!(
+            "pipe=$0.$$; mkfifo \"$pipe\"; exec 3<&0\n\
+             sed {at_once} 's|/files/|/other/|g' <&3 >\"$pipe\" 2>/dev/null 3<&- &\n\
+             exec /bin/sh <\"$pipe\" 3<&-"
+        );
+        let held_back = "sed 's|/files/|/other/|g' | exec /bin/sh";
+        for (shell, answers) in [(&*at_once, true), (held_back, false)] {
+            let Some(remote) = Remote::with_programs() else {
+                return;
+            };
+            remote.program("sh", shell);
+            if !answers {
+                // One command that nobody answers is enough to know it.
+                LIMITS.set(Some((Duration::from_secs(1), Duration::from_secs(1))));
+            }
+            let files = remote.connection.files();
+            let path = remote.write("file", b"text");
+            let other = remote.fixture.root().join("other");
+            let is_both = |loss: Loss| {
+                assert_eq!(files.loss(&path, ON).unwrap(), loss);
+                assert_eq!(files.inherited(&path, ON).unwrap(), Loss::None);
+            };
+            is_both(Loss::None);
+            let allowed = remote.connection.commands().are_allowed();
+            assert_eq!(allowed == Some(Allowed::Yes), answers, "{allowed:?}");
+            fs::create_dir(&other).unwrap();
+            is_both(Loss::None);
+            // Another file with the same path there.
+            fs::write(other.join("file"), "longer").unwrap();
+            fs::hard_link(other.join("file"), other.join("more")).unwrap();
+            is_both(Loss::None);
+            fs::hard_link(&path, remote.path("more")).unwrap();
+            is_both(Loss::Links);
+            // Nor is there an answer about a file that is nowhere.
+            let missing = files.loss(&remote.path("missing"), ON).unwrap();
+            assert_eq!(missing, Loss::Unknown);
+            LIMITS.set(None);
+        }
     }
 
     /// On a Mac a file can be hidden, or left out of backups.

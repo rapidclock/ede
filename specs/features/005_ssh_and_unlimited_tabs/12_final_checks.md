@@ -425,6 +425,8 @@ test that fails without the correction:
 | A dialog that comes up by itself took what was being typed | [11a](11a_save_all.md#from-the-final-checks) | `what_is_being_typed_presses_no_button`, `a_pause_of_half_a_second_is_needed`, `going_on_leaves_the_tab_and_the_focus`, `the_dialog_says_which_tab_it_is_about`, `a_dialog_that_is_awaited_takes_keys_at_once` |
 | Redo of edits that came back could lock the window | [11b](11b_unsaved_edits_after_a_crash.md#from-the-final-checks) | `undo_goes_past_edits_that_came_back`, `edits_without_a_view_are_counted`, `a_caret_outside_of_the_text_comes_back` |
 | Edits in a file above 256 MiB could not be opened again | [11b](11b_unsaved_edits_after_a_crash.md#from-the-final-checks) | `edits_beyond_the_budget_of_undo_come_back`, `kept_edits_beyond_the_budget_of_undo_come_back` |
+| Two computers with one profile on a network disk lost each other's Tabs and notes | [02](02_saved_tab_list.md#from-the-full-review) | `every_read_of_the_list_is_a_fresh_one`. `two_computers_change_one_profile` needs an NFS server and two clients, and was run with them |
+| A save on a slow login or with BusyBox dropped an access list, which could open the file to its group | [07](07_server_files.md#from-the-final-checks) | `an_access_list_counts_on_a_slow_login_and_with_busybox`, `an_access_list_is_seen_on_a_slow_login`, `an_access_list_is_seen_with_busybox`, `a_slow_login_is_asked_once_more`, `a_login_without_an_answer_is_known_after_a_save` |
 
 ### Known and left
 

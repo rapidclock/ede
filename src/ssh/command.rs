@@ -11,7 +11,7 @@
 
 use super::{
     ask::random,
-    connect::Shared,
+    connect::{Shared, lock},
     pipe::{self, never_wait, send},
     process::{CLOSING, Process},
 };
@@ -27,8 +27,8 @@ use std::{
 
 /// How many commands run on a connection at a time.
 const AT_ONCE: usize = 4;
-/// How long the first command of a connection can take to start. The user waits for
-/// it, and it tells whether the login allows any.
+/// How long somebody waits for the first command of a connection who can do without
+/// commands, as a search can. It tells whether the login allows any.
 const START: Duration = Duration::from_secs(10);
 /// How long a command gets that has little to do.
 pub(super) const SHORTLY: Duration = Duration::from_secs(30);
@@ -150,6 +150,41 @@ pub(crate) enum Allowed {
     NoAnswer,
 }
 
+/// What is known of whether a login allows commands.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Known {
+    allowed: Allowed,
+    /// Another command would tell nothing new.
+    is_final: bool,
+}
+
+impl Known {
+    /// What the first command says, for which somebody has `waited` that long. Nothing
+    /// when it was stopped.
+    fn from(ran: &Ran, waited: Duration) -> Option<Self> {
+        let (allowed, is_final) = match ran {
+            Ran::Done { .. } => (Allowed::Yes, true),
+            // This is the end of `ssh` itself: the server has refused the command.
+            // It can be short of something for the moment.
+            Ran::NoAnswer(Some(255)) => (Allowed::No, false),
+            Ran::NoAnswer(Some(_)) => (Allowed::No, true),
+            // A start-up file can take longer than somebody waits.
+            Ran::NoAnswer(None) => (Allowed::NoAnswer, waited >= limits().1),
+            Ran::Stopped => return None,
+        };
+        Some(Self { allowed, is_final })
+    }
+}
+
+/// [`START`] and [`SHORTLY`].
+fn limits() -> (Duration, Duration) {
+    #[cfg(test)]
+    if let Some(limits) = tests::LIMITS.get() {
+        return limits;
+    }
+    (START, SHORTLY)
+}
+
 /// Runs commands on the server of one connection. Clones share the
 /// connection.
 #[derive(Clone)]
@@ -179,20 +214,59 @@ impl Commands {
 
     /// The same for somebody who can stop waiting, and gets nothing then.
     pub(super) fn are_allowed_until(&self, stop: &dyn Fn() -> bool) -> Option<Allowed> {
-        let known = &self.0.allowed;
-        if known.get().is_none() {
-            let allowed = match self.run_shortly("echo", SHORTLY, stop) {
-                Ok(Ran::Done { status: 0, .. }) => Allowed::Yes,
-                // A shell that can not even do this is of no use.
-                Ok(Ran::Done { .. }) => Allowed::NoAnswer,
-                Ok(Ran::NoAnswer(Some(_))) => Allowed::No,
-                Ok(Ran::NoAnswer(None)) | Err(_) => Allowed::NoAnswer,
-                Ok(Ran::Stopped) => return None,
-            };
-            // Whoever asked at the same time has the same answer.
-            let _ = known.set(allowed);
+        if let Some(known) = self.known() {
+            return Some(known.allowed);
         }
-        known.get().copied()
+        let (start, _) = limits();
+        let Ok(ran) = self.run_shortly("echo", start, stop) else {
+            // That is about this computer.
+            return Some(Allowed::NoAnswer);
+        };
+        let known = match ran {
+            // A shell that can not even do this is of no use.
+            Ran::Done { status, .. } if status != 0 => Known {
+                allowed: Allowed::NoAnswer,
+                is_final: true,
+            },
+            ran => Known::from(&ran, start)?,
+        };
+        Some(self.learn(known))
+    }
+
+    fn known(&self) -> Option<Known> {
+        *lock(&self.0.allowed)
+    }
+
+    fn learn(&self, new: Known) -> Allowed {
+        let mut known = lock(&self.0.allowed);
+        // Somebody else can have had an answer meanwhile.
+        if !known.is_some_and(|known| known.allowed == Allowed::Yes) {
+            *known = Some(new);
+        }
+        known.map_or(new.allowed, |known| known.allowed)
+    }
+
+    /// Run a `command` that ends soon, for somebody who needs to know what it says, as
+    /// a save does. When nobody knows yet whether the login allows commands, this one
+    /// tells. Nothing when it allows none.
+    pub(super) fn ask(
+        &self,
+        command: &[u8],
+        stop: &dyn Fn() -> bool,
+    ) -> io::Result<Result<Option<Ran>, Busy>> {
+        let known = self.known();
+        let is_allowed = known.is_some_and(|known| known.allowed == Allowed::Yes);
+        if !is_allowed && known.is_some_and(|known| known.is_final) {
+            return Ok(Ok(None));
+        }
+        let (_, limit) = limits();
+        let ran = match self.try_shortly(command, limit, stop)? {
+            Ok(ran) => ran,
+            Err(busy) => return Ok(Err(busy)),
+        };
+        let new = Known::from(&ran, limit).filter(|_| !is_allowed);
+        let has_none = new.is_some_and(|new| self.learn(new) != Allowed::Yes);
+        Ok(Ok((!has_none).then_some(ran)))
     }
 
     /// Run `command` in `sh` on the server and wait for its end, until `stop`
@@ -271,9 +345,7 @@ impl Commands {
         // An `ssh` that has ended can not take it. Its status says so below.
         let _ = send(&input, &script(&mark, command), SEND);
 
-        // Once one has run, a later one that takes long only shows a slow server.
-        let is_first = shared.allowed.get() != Some(&Allowed::Yes);
-        let late = Instant::now() + if is_first { START } else { SHORTLY };
+        let late = Instant::now() + limits().1;
         let mut heard = Heading::new(&mark);
         let mut complaints = Complaints::default();
         let (mut output_is_open, mut errors_are_open) = (true, true);
@@ -507,7 +579,7 @@ fn after_mark(received: &[u8], mark: &[u8]) -> Option<usize> {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     //! Commands on a real server, which is this computer.
 
     use super::super::{
@@ -528,6 +600,12 @@ pub(super) mod tests {
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
         thread,
     };
+
+    thread_local! {
+        /// Take the place of [`START`] and [`SHORTLY`] for commands of this thread.
+        pub(crate) static LIMITS: Cell<Option<(Duration, Duration)>> =
+            const { Cell::new(None) };
+    }
 
     /// A connection to a server where `sh` and other programs are looked up in
     /// a folder of the test first.
@@ -1061,6 +1139,69 @@ pub(super) mod tests {
         assert_eq!(run("yes", limit, true), Ran::Stopped);
         let done = run("echo", Duration::from_secs(60), false);
         assert!(matches!(done, Ran::Done { status: 0, .. }));
+    }
+
+    /// A start-up file can take longer than a search waits. A save waits longer, and
+    /// what it learns counts from then on.
+    #[test]
+    fn a_slow_login_is_asked_once_more() {
+        let Some(shell) = Shell::new("", "") else {
+            return;
+        };
+        let commands = shell.connection.commands();
+        let ask = || commands.ask(b"echo hi", &|| false).unwrap().unwrap();
+        let sh = |script: &str| {
+            shell
+                .fixture
+                .program("programs/sh", &format!("#!/bin/sh\n{script}\n"));
+        };
+        sh("sleep 1; exec /bin/sh");
+        LIMITS.set(Some((Duration::from_millis(200), SHORTLY)));
+        assert_eq!(commands.are_allowed(), Some(Allowed::NoAnswer));
+        assert_eq!(commands.are_allowed(), Some(Allowed::NoAnswer));
+        assert_eq!(ask(), Some(done(0, "hi\n")));
+        assert_eq!(commands.are_allowed(), Some(Allowed::Yes));
+        // A slow answer after that is none to this command alone.
+        LIMITS.set(Some((
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+        )));
+        assert_eq!(ask(), Some(Ran::NoAnswer(None)));
+        assert_eq!(commands.are_allowed(), Some(Allowed::Yes));
+        LIMITS.set(None);
+    }
+
+    /// A shell that never answers holds up one save, and not each one. A server that
+    /// refuses a command can be short of something, so it is asked again each time.
+    #[test]
+    fn a_login_without_an_answer_is_known_after_a_save() {
+        let Some(shell) = Shell::new("", "") else {
+            return;
+        };
+        let commands = shell.connection.commands();
+        let ask = || commands.ask(b"echo hi", &|| false).unwrap().unwrap();
+        shell
+            .fixture
+            .program("programs/sh", "#!/bin/sh\nexec cat >/dev/null\n");
+        LIMITS.set(Some((Duration::from_millis(1), Duration::from_secs(2))));
+        assert_eq!(commands.are_allowed(), Some(Allowed::NoAnswer));
+        assert!(!commands.known().unwrap().is_final);
+        assert_eq!(ask(), None);
+        assert!(commands.known().unwrap().is_final);
+        shell
+            .fixture
+            .program("programs/sh", "#!/bin/sh\nexec /bin/sh\n");
+        assert_eq!(ask(), None, "it is not asked again");
+        LIMITS.set(None);
+
+        let Some(shell) = Shell::new("MaxSessions 1\n", "") else {
+            return;
+        };
+        let commands = shell.connection.commands();
+        let ran = commands.ask(b"echo hi", &|| false).unwrap().unwrap();
+        assert_eq!(ran, None);
+        assert_eq!(commands.are_allowed(), Some(Allowed::No));
+        assert!(!commands.known().unwrap().is_final);
     }
 
     /// A server that allows one command at a time refuses the second one. That is

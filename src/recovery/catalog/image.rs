@@ -2,7 +2,7 @@
 //!
 //! Everything here happens under the registry lock. An [`Image`] follows the
 //! file: [`Image::catch_up`] reads what other Instances have changed since,
-//! which costs two system calls and no read when they have changed nothing,
+//! which costs four system calls and no read when they have changed nothing,
 //! and [`Image::confirm`] makes sure that the disk has it, before anything is
 //! acted on. [`Image::publish`] makes a change by appending one block (see
 //! [`journal`]).
@@ -28,6 +28,15 @@
 //! off and puts its own change in the place. So an Image whose sync has failed
 //! is good only while the lock is held. The next time, the file is read again
 //! from the start, and what it has is what counts.
+//!
+//! # A profile on a network disk
+//!
+//! With NFS each computer remembers the length of a file and its bytes for a
+//! while, and so can miss what an ede on another computer has just written. Then
+//! it would write its own change over that one. Neither another open nor a
+//! question for the length is enough: the length can be right and the bytes old.
+//! A lock on the file itself makes the computer forget all of it, so [`look`]
+//! comes before whatever reads the file.
 
 use super::{
     Form, Options, Publication, codec,
@@ -37,7 +46,7 @@ use super::{
     registry::{instance_is_live, refuse_older},
     synchronize, write_catalog,
 };
-use crate::document::IoPoint;
+use crate::{document::IoPoint, recovery::try_lock_file};
 use std::{
     fs::{self, File},
     io::{self, BufReader, Read, Seek, SeekFrom},
@@ -106,6 +115,7 @@ impl Image {
     /// Read and check a catalog without changing it.
     pub(super) fn read(path: &Path) -> io::Result<Self> {
         let file = private_open(path, false)?;
+        look(&file);
         let mut rows = codec::BaseReader::open(&file)?;
         let mut records = Records::default();
         for row in rows.by_ref() {
@@ -150,9 +160,14 @@ impl Image {
     /// nothing has changed, or what a change of this Instance came to. Before
     /// anything else [`Self::confirm`] is needed, under the same lock.
     pub(super) fn catch_up(&mut self, options: &Options) -> io::Result<()> {
+        look(&self.file);
+        let own = self.file.metadata();
         let present = fs::symlink_metadata(options.root.join("catalog"))?;
-        let own = self.file.metadata()?;
-        let same = (present.dev(), present.ino()) == (own.dev(), own.ino());
+        // The name can lead to the file of before for a while on a network disk. Once
+        // that file has lost its name, another one has taken its place.
+        let same = own.is_ok_and(|own| {
+            own.nlink() != 0 && (present.dev(), present.ino()) == (own.dev(), own.ino())
+        });
         // The file may not give back any more what its disk did not take.
         let doubtful = same && self.unconfirmed.contents;
         if same && !doubtful {
@@ -420,6 +435,22 @@ impl Image {
         }
         self.compact(options, Form::AtRest)?.confirmed()
     }
+}
+
+/// Make this computer ask for what `file` has now, in case it is on a network disk.
+///
+/// On a local disk this costs two system calls and does nothing. It is no reason to
+/// stop when it fails: the registry lock, which comes before, is of the same kind.
+fn look(file: &File) {
+    #[cfg(test)]
+    LOOKS.set(LOOKS.get() + 1);
+    drop(try_lock_file(file));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread has called [`look`].
+    pub(super) static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Ask the disk to keep the contents of the catalog.

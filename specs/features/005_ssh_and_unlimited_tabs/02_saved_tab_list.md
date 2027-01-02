@@ -759,6 +759,27 @@ What changed against the approved draft, and why:
 - **README.** The text that allowed running 0.3.x windows beside the new
   version was removed.
 
+### From the full review
+
+[Stage 12](12_final_checks.md#from-the-full-review): with the profile on a network disk
+and ede open on two computers, each one's changes went over those of the other. Notes
+that had been reported as stored were gone, and the catalog could be damaged. A computer
+remembers the length and the bytes of a file on NFS for up to a minute. ede keeps the
+catalog open and goes by its length, so it took "nothing has changed" from there. 0.4.0
+opened the file anew each time.
+
+Now a lock on the catalog itself comes before whatever reads it (`look` in
+[`image.rs`](../../../src/recovery/catalog/image.rs)). That makes the computer forget what
+it remembers. Another open, or asking for the length once more, does not: then the length
+is right and the bytes are old, and ede cut off the other one's change as unfinished. A
+catalog that has lost its name is not the current one, whatever the folder says.
+
+Tried with a real NFS 4.2 server and two clients, by `two_computers_change_one_profile`:
+twelve changes in turn, some with a new file. Without the look it fails. No other network
+file system was tried. Two computers can still not share the working files of one window
+where the locks of one are not seen by the other, so the README asks for a profile for
+each.
+
 ## Validation record
 
 Status: implemented on `stage/saved_tab_list` at `0.5.0-dev.2`, based on

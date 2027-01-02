@@ -13,7 +13,8 @@ use super::{
 use crate::recovery::{
     FaultInjector, IoPoint, View,
     catalog::{
-        Binding, Form, NamedVersion, SavedView, StreamSource, TabKind, codec, image::Activity,
+        Binding, Form, NamedVersion, SavedView, StreamSource, TabKind, codec,
+        image::{Activity, LOOKS},
         journal,
     },
     profile::{settle, transact, transact_tab},
@@ -1027,6 +1028,60 @@ fn an_unchanged_catalog_is_not_read_and_a_replaced_one_is() {
         assert_eq!(replace(name), length);
     }
     assert_eq!(names(&known(&one).1), ["Name 3"]);
+}
+
+/// Whatever reads the list asks for what it has now. With a profile on a network disk
+/// it could otherwise read what this computer remembers of it.
+#[test]
+fn every_read_of_the_list_is_a_fresh_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let options = options(directory.path());
+    let looks = |read: &mut dyn FnMut()| {
+        let before = LOOKS.get();
+        read();
+        LOOKS.get() - before
+    };
+    let one = Registry::open(options.clone()).unwrap();
+    assert!(looks(&mut || drop(Registry::open(options.clone()).unwrap())) > 0);
+    assert_eq!(looks(&mut || drop(saved(&options))), 1);
+    assert_eq!(looks(&mut || drop(one.catalog.observe().unwrap())), 1);
+    assert_eq!(looks(&mut || drop(one.catalog.verify().unwrap())), 1);
+}
+
+/// A profile on a network disk that two computers change in turn: no change takes the
+/// place of another, and both see all of them. What a computer remembers of the list is
+/// old by then: its length, its bytes, and which file it is.
+#[test]
+#[ignore = "needs a folder of an NFS server through two clients, EDE_HOST_A and EDE_HOST_B"]
+fn two_computers_change_one_profile() {
+    let hosts = ["EDE_HOST_A", "EDE_HOST_B"].map(|host| std::env::var_os(host).unwrap());
+    let options = hosts.map(|host| options(Path::new(&host)));
+    let mut registries = options
+        .clone()
+        .map(|options| Registry::open(options).unwrap());
+    let mut made = Vec::new();
+    for round in 0..6 {
+        for host in 0..2 {
+            for registry in &registries {
+                known(registry);
+            }
+            let name = format!("{round} {}", ["A", "B"][host].repeat(1 + round * 7));
+            transact(&mut registries[host], creation(&name)).unwrap();
+            made.push(name);
+            if round % 3 == 2 {
+                let mut catalog = registries[host].catalog.verify().unwrap();
+                catalog.compact(&options[host], Form::Journal).unwrap();
+            }
+            // The next one comes at once or a while later.
+            thread::sleep(Duration::from_millis(round as u64 % 2 * 1_000));
+        }
+    }
+    made.sort();
+    for registry in &registries {
+        let mut names = names(&known(registry).1);
+        names.sort();
+        assert_eq!(names, made);
+    }
 }
 
 /// Changes that together need more room than the base are written as a new one.

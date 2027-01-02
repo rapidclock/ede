@@ -1717,6 +1717,62 @@ pub(super) mod tests {
         assert_eq!(mode(&there.remote.path("copy")), 0o600);
     }
 
+    /// A login that is slow to run its first command, which a search has not waited for,
+    /// and the `ls` of BusyBox, which shows no access lists. A save drops none there
+    /// either, and takes none from the folder: both would change who can read the file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_access_list_counts_on_a_slow_login_and_with_busybox() {
+        use crate::ssh::command::{Allowed, tests::LIMITS};
+        let busybox = "case $1 in --help) echo 'BusyBox v1.36.1' >&2; exit 1;; esac\n\
+            /bin/ls \"$@\" | sed 's/^\\(..........\\)+/\\1 /'";
+        for (program, script) in [("sh", "sleep 0.5; exec /bin/sh"), ("ls", busybox)] {
+            let Some(there) = Remote::with_programs().map(There::on) else {
+                return;
+            };
+            there.remote.program(program, script);
+            if program == "sh" {
+                LIMITS.set(Some((Duration::from_millis(100), Duration::from_secs(60))));
+                let allowed = there.remote.connection.commands().are_allowed();
+                assert_eq!(allowed, Some(Allowed::NoAnswer));
+            }
+            let path = there.remote.write("file", b"text");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            let set = |arguments: &[&str], path: &Path| {
+                let made = Command::new("setfacl").args(arguments).arg(path).status();
+                made.is_ok_and(|made| made.success())
+            };
+            // Nobody else in the group of the file can read it.
+            if !set(&["-m", "u:12345:r"], &path) {
+                assert!(std::env::var_os("CI").is_none(), "setfacl is missing");
+                eprintln!("Skipped: no access lists here");
+                return;
+            }
+            assert_eq!(mode(&path), 0o640, "what file transfer says");
+            let mut document = there.open("file");
+            write(&mut document, "new ");
+            assert_eq!(
+                there.refused(&mut document),
+                "Save As required: extended attributes, ACLs or filesystem flags",
+                "{program}"
+            );
+            assert!(set(&["-b"], &path));
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+            assert!(set(&["-d", "-m", "u:12345:r"], path.parent().unwrap()));
+            let mut document = there.open("file");
+            write(&mut document, "new ");
+            assert_eq!(
+                there.refused(&mut document),
+                "Save As required: the folder on web1 gives a new file an access list",
+                "{program}"
+            );
+            assert_eq!(there.read("file"), b"text");
+            assert!(set(&["-k"], path.parent().unwrap()));
+            saved(&there.save(&mut document));
+            LIMITS.set(None);
+        }
+    }
+
     /// The owner and the group are those of the old file. Only an administrator
     /// can give a file away.
     #[test]
@@ -2043,7 +2099,11 @@ pub(super) mod tests {
                 );
                 assert_eq!(there.read("file"), b"text");
             } else {
+                // Nothing shows the list there, so it is dropped. What file transfer
+                // gives as the rights of the group is the most that the list allows.
+                let before = mode(&path);
                 saved(&there.save(&mut document));
+                assert_eq!(mode(&path), before);
             }
         }
     }

@@ -497,14 +497,16 @@ The check runs before every save over an existing file.
 
 - **When the login allows commands**, ede runs one read-only command in
   the form of [stage 06](06_logging_in.md#commands-on-the-server).
-  Whether it does is asked of the Connection (`are_allowed` of stage
-  06). No answer there means that the Connection ended, which is a drop
-  and not a login that allows only file transfer. A login whose commands
-  give no usable answer (stage 06) is treated like one that allows only
-  file transfer. The
-  Connection asks `uname -s` once. The command is `[ -e PATH ] || exit 44`
-  and then `LC_ALL=C LS_BLOCK_SIZE=1 BLOCK_SIZE=1 ls -lnd -- PATH`, with
-  `-lndeqO` when the answer was `Darwin`. There `-q` keeps a line break in
+  The same command tells whether the login allows any, when nobody has
+  asked yet. It can take 30 seconds. So can one on a login where a search
+  has asked and not waited as long (`ask` in `src/ssh/command.rs`). A
+  login that gives no answer even then is treated like one that allows
+  only file transfer. The end of the Connection is a drop, and no answer.
+  One command asks everything, because a slow start-up file holds up each
+  one: `uname -s`, then `[ -e PATH ] || exit 44`,
+  and then `ls -lnd -- PATH`, with
+  `-lndeqO` when the answer was `Darwin`, all with `LC_ALL=C
+  LS_BLOCK_SIZE=1 BLOCK_SIZE=1`. There `-q` keeps a line break in
   the name from looking like another line of output, and `-O` shows the
   file flags. What `ls` says counts only when it is about the file that
   SFTP sees: nothing at the path (status 44), another owner or group, or
@@ -522,8 +524,11 @@ The check runs before every save over an existing file.
   - On every system but macOS, a `+` after the permission characters
     means an ACL. A `.` (a security label) and no character are accepted.
     Any other character there is no usable answer.
-  - BusyBox `ls` prints no sign for an ACL. On a server with that `ls`
-    an ACL is not seen, and a save drops it.
+  - BusyBox `ls` prints no sign for an ACL. `ls --help` tells that it is
+    that one, and then `getfacl -cp -- PATH` is asked. Any line beside
+    `user::`, `group::` and `other::` means an ACL. One that fails is no
+    usable answer. On a server without `getfacl` nothing can show an ACL,
+    and a save drops it.
   - On macOS an `@` there means extended attributes and can hide the `+`,
     which is why `-e` is added: it prints each ACL entry on a line of its
     own after the first. Any further line means an ACL.
@@ -768,8 +773,8 @@ what is built, and is named here for the user:
 
 - "Files with ACLs, several hard links or special permissions are
   refused as locally, checked with a read-only command first." An ACL is
-  not seen on a server whose `ls` is that of BusyBox, and a save there
-  drops it.
+  not seen on a server whose `ls` is that of BusyBox and that has no
+  `getfacl`, and a save there drops it.
 
 Two other rules are built as approved:
 
@@ -862,7 +867,8 @@ Two other rules are built as approved:
   line is not among the first 50,000 is refused
   ([`src/ssh/loss.rs`](../../../src/ssh/loss.rs)).
 - **BusyBox.** Its `ls` shows no sign of an ACL. The first text did not
-  know that. Such a file is saved, and loses its ACL.
+  know that. Such a file was saved, and lost its ACL. Now `getfacl` is
+  asked, where there is one ([below](#from-the-final-checks)).
 - **Other answers that are no answer:** a link count of 0, and any
   character after the permissions that ede does not know. The first
   text named `+`, `.`, `@` and none.
@@ -1093,6 +1099,16 @@ Known, and left:
 - **The commands of a save have 30 seconds to begin,** not 10
   ([stage 06](06_logging_in.md#from-the-final-checks)).
 
+From the full review:
+
+- **An access list is seen on a slow login, too.** When the first command of a login took
+  more than 10 seconds, as with a slow `.bashrc`, the whole Connection counted as one for
+  file transfer only, where nothing shows an ACL. A save then dropped it, and the group
+  of the file got the most that the list allowed anybody. So did one on a server with
+  the `ls` of BusyBox. Now a save asks such a login again and waits longer, and it asks
+  `getfacl` beside BusyBox. What a folder gives to new files is seen in the same way.
+  One command asks for everything. Before, each save had up to five.
+
 ## Validation record
 
 Status: implemented on `stage/server_files` at `0.5.0-dev.7`, based on
@@ -1129,7 +1145,7 @@ none. The server of a test is this computer.
 | C4 | `startup_takes_the_files_of_one_server` ([`src/lib.rs`](../../../src/lib.rs): the three refused mixes, a bad address, an address without a path, `--follow`). dialogs: `a_launch_with_the_files_of_a_server` (two files and an HTTP address, one login). terminal: `ssh_addresses_open_at_launch`. No `ssh` without an address: editor: `a_session_that_comes_back_waits_for_the_user`; dialogs: `a_tab_that_is_not_connected`. editor: `files_that_come_late_do_not_disturb`, `a_file_of_a_launch_stays_without_a_connection`. **Without a test:** piped input together with an address. |
 | C5 | document: `a_file_that_changed_is_a_conflict` (seven changes, among them the same size at the same time), `a_change_that_leaves_no_sign_is_a_conflict` (the same during the save), `a_change_in_the_same_second_refuses_the_save` (also while the server is asked about other names, and in a part that was compared already), `a_change_shows_in_the_time_after_some_seconds` and `a_long_text_is_not_compared_for_ever` (when the text is compared once more and when not), `the_last_look_tells_what_is_there` (step 9). editor: `a_file_that_changed_on_the_server_is_a_conflict` (the choices). |
 | C6 | document: `a_save_can_be_cut_at_every_step`, `a_file_is_never_missing_during_a_save`, `a_swap_without_an_answer_is_uncertain`, `a_save_that_fails_leaves_nothing`, `an_open_can_be_cut_at_every_step`, `a_save_ends_with_the_service`, `a_fetched_file_that_nobody_wants_goes`. `a_save_that_is_given_up_ends_in_the_swap`, `a_link_that_moved_does_not_end_a_save_that_was_cut_off`, `a_save_that_was_cut_off_is_found_after_a_rename`, `a_link_that_moved_after_a_rename_does_not_end_a_save`, `an_export_is_not_tried_for_ever`, `the_last_steps_of_a_save_have_an_end`, `an_export_that_is_given_up_can_be_there`, `the_next_try_of_a_save_as_ends_its_note`, `a_save_does_not_bring_an_older_name_back`. editor: `a_save_that_did_not_arrive_is_not_tried_for_ever`, `a_save_without_an_answer_to_its_last_step_has_an_end`, `a_tab_is_as_it_was_after_a_save_that_is_given_up`, `a_save_behind_a_save_as_that_is_given_up_ends_with_it`, `a_save_as_behind_one_that_is_given_up_has_its_turn`. After a save that was given up ([`given_up.rs`](../../../src/editor/servers/tests/given_up.rs) beside it): `a_save_that_is_given_up_is_no_change_by_others`, `what_is_saved_after_a_save_that_was_given_up_arrives` (without the edit, twice while the server is away, at a close), `a_change_after_a_save_that_was_given_up_is_seen`, `the_save_after_one_that_was_given_up_can_be_cut_off` (at five steps, and given up again), `a_text_that_was_given_up_is_not_sent`, `a_text_that_was_given_up_is_known_until_the_next_save`, `a_session_with_a_save_that_was_given_up_can_be_closed`, `nothing_is_said_about_a_save_that_was_given_up`, `a_look_without_an_answer_has_an_end`, `a_save_that_fails_before_it_looks_forgets_nothing`, `a_save_that_is_given_up_while_it_looks_forgets_nothing`, `a_save_that_is_given_up_right_after_the_look_is_not_written`, `a_save_that_was_given_up_is_known_under_another_name`, `a_save_that_was_given_up_is_known_after_a_crash`, `an_overwrite_that_was_given_up_is_asked_about_again`. exports ([`exports.rs`](../../../src/editor/servers/tests/exports.rs) beside it): `a_page_stays_when_nobody_knows_whether_it_is_saved`, `a_close_during_the_save_of_a_page_does_not_end_it`. files: `an_unfinished_file_is_removed_at_the_next_login` (without a Tab), `a_login_leaves_a_file_alone_that_is_being_written`, `an_unfinished_file_is_closed_before_it_is_removed`, `stopping_and_ending_leave_nobody_waiting`. |
-| C7 | document: `a_file_that_would_lose_something_is_not_replaced` (a second hard link, the set-user-ID bit, the set-group-ID bit and both together, with and without commands; an ACL on Linux), `no_clear_answer_about_a_file_refuses_the_save`, `an_extended_attribute_is_not_looked_at` (Linux), `a_new_file_takes_no_access_list_from_its_folder` (Linux), `a_private_text_stays_private`, `a_file_keeps_its_owner_and_group` (as root). During the save: `another_name_that_is_made_during_the_save_refuses_it`, `a_name_that_is_made_while_the_text_is_compared_refuses_the_save`, `a_change_is_said_before_a_loss`, `a_save_waits_for_a_server_that_got_slow`. loss: `the_start_of_a_line_is_read` (lines of GNU, BusyBox, macOS and FreeBSD, and of OpenSSH's listing), `an_access_list_is_seen`, `a_second_name_is_seen_with_and_without_commands`, `an_access_list_of_a_real_file_is_seen_by_commands_only` (on macOS with two extended attributes), `an_answer_of_another_form_is_no_answer`, `a_path_is_only_a_path`. command: `a_word_is_quoted_for_the_shell`. **Without a test:** a folder of 50,001 entries on a file-transfer-only login; a server whose listing lines have another form (only the parser sees such lines); the sticky bit; a real BusyBox. The macOS cases run only on a Mac (GitHub's). |
+| C7 | document: `a_file_that_would_lose_something_is_not_replaced` (a second hard link, the set-user-ID bit, the set-group-ID bit and both together, with and without commands; an ACL on Linux), `no_clear_answer_about_a_file_refuses_the_save`, `an_extended_attribute_is_not_looked_at` (Linux), `a_new_file_takes_no_access_list_from_its_folder` and `an_access_list_counts_on_a_slow_login_and_with_busybox` (Linux), `a_private_text_stays_private`, `a_file_keeps_its_owner_and_group` (as root). During the save: `another_name_that_is_made_during_the_save_refuses_it`, `a_name_that_is_made_while_the_text_is_compared_refuses_the_save`, `a_change_is_said_before_a_loss`, `a_save_waits_for_a_server_that_got_slow`. loss: `the_start_of_a_line_is_read` (lines of GNU, BusyBox, macOS and FreeBSD, and of OpenSSH's listing), `an_access_list_is_seen`, `an_access_list_is_seen_on_a_slow_login`, `an_access_list_is_seen_with_busybox` (Linux), `a_shell_with_other_files_says_nothing_about_a_file`, `a_second_name_is_seen_with_and_without_commands`, `an_access_list_of_a_real_file_is_seen_by_commands_only` (on macOS with two extended attributes), `an_answer_of_another_form_is_no_answer`, `a_path_is_only_a_path`. command: `a_word_is_quoted_for_the_shell`. **Without a test:** a folder of 50,001 entries on a file-transfer-only login; a server whose listing lines have another form (only the parser sees such lines); the sticky bit; a real BusyBox. The macOS cases run only on a Mac (GitHub's). |
 | C8 | document: `a_link_stays_and_a_link_that_moved_is_a_conflict`. |
 | C9 | document: `a_file_keeps_its_name` (a leading `-`, blanks, a quote, a line break, `%20?#`, and on Linux bytes that are not UTF-8), `a_save_to_a_new_name_takes_no_other_file` (capital letters, or skipped). files: `a_folder_lists_its_names_and_nothing_else`. dialogs: `a_folder_of_a_server_in_pages` (a name that is no text, from the list). **Without a test on Linux:** the case of capital letters. |
 | C10 | document: `a_save_to_a_new_name_takes_no_other_file` (also a name that appears during the save), `a_name_that_is_taken_during_a_save_as_stays`, `a_new_file_is_where_the_user_said` (a folder that is a link and leads elsewhere by then). files: `a_new_file_takes_no_name_that_is_there`. editor: `save_as_makes_a_file_on_the_server` (a server Tab and an untitled Tab), `save_copy_writes_a_file_here`. dialogs: `save_as_on_a_server`, `a_file_of_another_session_is_saved_on_its_computer`, `a_copy_on_this_computer`, `a_page_in_a_session_on_a_server` (Save As of an HTTP(S) Tab, `Saved saved.txt to web1`, and a Save after it). |

@@ -301,8 +301,11 @@ stays. ede does not replace a file that would lose something by it, and says why
 by you on the server (mode 0600), as on this computer. The limits: extended attributes and
 security labels (SELinux) are not kept by a save on a server. And where the login
 allows only file transfer and no commands, ede cannot see access control lists and
-those flags, and does not notice that it drops them. The same goes for a server whose
-file transfer shows other folders than its commands, as some storage devices do.
+those flags, and a save drops them without a word. That can open a file to others: its
+group then has the most that the list allowed anybody, and the folder can give the new
+file a list of its own. The same goes for a server whose file transfer shows other
+folders than its commands, as some storage devices do, for one whose commands never
+answer, and for one with the tools of BusyBox and no `getfacl`.
 
 While a file is written, an answer of the server can take 60 seconds, or longer with a
 longer drop time, and 10 minutes while its disk finishes the file. When the server stops
@@ -1099,7 +1102,9 @@ see [Unsaved edits after a crash](#unsaved-edits-after-a-crash).
 Recovery state lives in `$HOME/Library/Application Support/ede` on macOS, or
 `$XDG_STATE_HOME/ede` on Linux (falling back to `$HOME/.local/state/ede`). Set an
 absolute `EDE_STATE_DIR` to use another profile. ede also keeps its working copies
-of open files there while it runs, so that disk needs room for them. Unusable
+of open files there while it runs, so that disk needs room for them. Use a profile on
+one computer at a time: when your home folder is on a network disk that several
+computers share, set `EDE_STATE_DIR` to another folder on each of them. Unusable
 state or a damaged or truncated catalog stops startup with a diagnostic that names
 the profile directory; the existing data is left untouched. Failed objects remain
 listed with their location and error so they can be repaired and retried.
