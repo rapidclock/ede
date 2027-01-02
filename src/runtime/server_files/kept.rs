@@ -60,6 +60,8 @@ impl Program {
     fn save_asks(&mut self) {
         self.command(Command::Save);
         self.sees("Save conflict — work retained");
+        // It takes no keys at first: the user can be typing as it comes up.
+        thread::sleep(crate::app::late::QUIET);
     }
 
     /// Count the steps that change something on the server from now on.

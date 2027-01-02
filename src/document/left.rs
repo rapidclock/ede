@@ -595,6 +595,42 @@ mod tests {
         }
     }
 
+    /// Undo keeps as many bytes as its budget allows, 256 MiB. Edits in a file that is
+    /// larger come back all the same, as one step of Undo. The next edit keeps what
+    /// fits.
+    #[test]
+    fn edits_beyond_the_budget_of_undo_come_back() {
+        for size in [40 << 10, 600 << 10] {
+            let work = Work::with(|options| options.limits.undo_bytes = 128 << 10);
+            let base = "0123456 89\n".repeat(size / 11);
+            let mut document = work.open(&base);
+            insert(&mut document, base.len() as u64, "mine");
+            let backup = back_up(&mut document);
+            let (mut document, restored) = work.restore(&backup).unwrap();
+            assert_eq!(restored, Restored::Unchanged, "{size}");
+            let mine = format!("{base}mine");
+            assert!(text(&document) == mine, "{size}");
+            document.undo(document.revision()).unwrap();
+            assert!(text(&document) == base, "{size}");
+            document.redo(document.revision()).unwrap();
+
+            insert(&mut document, 0, "more ");
+            assert!(text(&document) == format!("more {mine}"), "{size}");
+            document.undo(document.revision()).unwrap();
+            assert!(text(&document) == mine, "{size}");
+            assert!(document.is_dirty(), "{size}");
+            save(&mut document);
+            assert!(fs::read_to_string(work.file()).unwrap() == mine, "{size}");
+            // One more leads back to the file as it was, if that had room.
+            document.undo(document.revision()).unwrap();
+            let fits = size < 128 << 10;
+            assert!(
+                text(&document) == *if fits { &base } else { &mine },
+                "{size}"
+            );
+        }
+    }
+
     #[track_caller]
     fn back_up(document: &mut Document) -> Backup {
         let backup = document.back_up(&Cancellation::default()).unwrap();

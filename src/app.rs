@@ -33,6 +33,7 @@ mod dialogs;
 pub(crate) mod folder;
 pub(crate) mod groups;
 pub(crate) mod kept;
+pub(crate) mod late;
 mod line_numbers;
 pub(crate) mod menu;
 mod notice;
@@ -472,6 +473,8 @@ pub(crate) struct AppState {
     /// Help or dialog kind that `help_scroll` belongs to; a new one starts at the top.
     scroll_view: (bool, u8),
     pub modal: Option<Modal>,
+    /// What is known of `modal` when it has come up by itself.
+    late: Option<late::Late>,
     pub focus: Option<Control>,
     pub status: StatusMessage,
     export_feedback: Option<StatusMessage>,
@@ -623,6 +626,7 @@ impl AppState {
             help_scroll: 0,
             scroll_view: (false, 0),
             modal: None,
+            late: None,
             focus: Some(Control::Content),
             status: StatusMessage::new(Severity::Info, "Preparing document"),
             export_feedback: None,
@@ -1343,15 +1347,14 @@ impl AppState {
             Event::FolderDelete(id, reply) => self.folder_delete_reply(id, reply),
             Event::FolderPanelUnsaved(id) => self.folder_unsaved(id),
             Event::ScratchConflict(conflict, message) => {
-                self.message(&message);
+                let told = self.seen_from_here(conflict.tab, &message);
+                self.message(&told);
                 if self.modal.is_none() || self.guard_request.is_some() {
                     let had_guard = self.guard_request.is_some();
                     self.stop_guard(&message);
-                    self.help = false;
-                    self.capture = None;
-                    self.modal = Some(Modal::ScratchConflict(conflict, message));
-                    self.focus = Some(Control::KeepEditing);
-                    self.dirty = true;
+                    let modal = Modal::ScratchConflict(conflict, told.clone());
+                    let focus = Control::KeepEditing;
+                    self.come_up_about(conflict.tab, told, modal, focus, had_guard);
                     if had_guard {
                         return Some(Intent::Editor(Action::CancelGuard));
                     }
@@ -1363,15 +1366,13 @@ impl AppState {
             }
             Event::PersistenceFailed(tab, after, message) => {
                 let guarded = self.guard_request.is_some();
+                let told = self.seen_from_here(tab, &message);
                 self.stop_guard(&message);
                 self.save_error_tab = Some(tab);
                 self.persistence_retry = after;
-                self.help = false;
-                self.modal = Some(Modal::PersistenceError(message));
-                self.focus = Some(Control::RecoveryErrorCancel);
-                self.capture = None;
-                self.help_scroll = 0;
-                self.dirty = true;
+                let modal = Modal::PersistenceError(told.clone());
+                let focus = Control::RecoveryErrorCancel;
+                self.come_up_about(tab, told, modal, focus, guarded);
                 if guarded {
                     return Some(Intent::Editor(Action::CancelGuard));
                 }
@@ -1568,8 +1569,9 @@ impl AppState {
                 // The shown tab's own message tells it too, and that may have
                 // gone on to something newer before this event was read. A tab
                 // that is about to close takes its message along.
-                if self.screen.tab != Some(tab) || self.switching.is_some() || guarded {
-                    self.message(&message);
+                let told = self.seen_from_here(tab, &message);
+                if !self.is_on_screen(tab) || guarded {
+                    self.message(&told);
                 }
                 if matches!(
                     result,
@@ -1583,22 +1585,19 @@ impl AppState {
                     let had_guard = self.guard_request.is_some();
                     self.stop_guard(&message);
                     self.save_error_tab = Some(tab);
-                    self.capture = None;
-                    self.help = false;
-                    (self.modal, self.focus) = match result {
+                    let (modal, focus) = match result {
                         SaveResult::Conflict(conflict) => (
-                            Some(Modal::SaveConflict(conflict, message, None)),
-                            Some(Control::KeepEditing),
+                            Modal::SaveConflict(conflict, told.clone(), None),
+                            Control::KeepEditing,
                         ),
                         // Never on Overwrite: the user has not read it yet.
                         SaveResult::ChangedMeanwhile(conflict, warning) => (
-                            Some(self.changed_meanwhile(conflict, &warning)),
-                            Some(Control::KeepEditing),
+                            self.changed_meanwhile(conflict, &warning),
+                            Control::KeepEditing,
                         ),
-                        _ => (Some(Modal::SaveError(message)), Some(Control::PathCancel)),
+                        _ => (Modal::SaveError(told.clone()), Control::PathCancel),
                     };
-                    self.help_scroll = 0;
-                    self.dirty = true;
+                    self.come_up_about(tab, told, modal, focus, guarded);
                     if had_guard {
                         return Some(Intent::Editor(Action::CancelGuard));
                     }
@@ -2216,10 +2215,13 @@ impl AppState {
 
     /// Look up the guarded tab's label even when it is inactive.
     pub fn tab_label(&self, tab: Option<TabId>) -> &str {
+        self.known_label(tab).unwrap_or("Untitled")
+    }
+
+    fn known_label(&self, tab: Option<TabId>) -> Option<&str> {
         let mut tabs = self.screen.tabs.iter();
-        let shown = tabs.find(|t| Some(t.id) == tab).map(|t| &t.label);
-        let hidden = || self.hidden_tab(tab).map(|t| &t.label);
-        shown.or_else(hidden).map_or("Untitled", |label| label)
+        let shown = tabs.find(|t| Some(t.id) == tab).map(|t| &*t.label);
+        shown.or_else(|| self.hidden_tab(tab).map(|t| &*t.label))
     }
 
     /// A tab of the window in another session than the one on screen.
@@ -2916,10 +2918,10 @@ impl AppState {
             if let Some(Modal::SaveConflict(conflict, ..) | Modal::ScratchConflict(conflict, _)) =
                 self.modal
             {
-                self.modal = None;
-                let intent = self.tab_change(Action::FocusConflictTab(conflict.tab));
-                self.reopen_after_error();
-                return intent;
+                return self.keep_editing(conflict.tab);
+            }
+            if self.close_late() {
+                return None;
             }
             let guarded = self.guard_request.is_some();
             let picker = matches!(self.modal, Some(Modal::Open(_)));
@@ -3164,6 +3166,9 @@ impl AppState {
                 return self.open_picker(picker::Mode::Save, tab, None);
             } else if matches!(command, Command::Activate | Command::Newline) {
                 let retry = self.focus == Some(Control::RecoveryErrorRetry);
+                if !retry && self.close_late() {
+                    return None;
+                }
                 self.modal = None;
                 self.focus = Some(Control::Content);
                 self.dirty = true;
@@ -3198,17 +3203,11 @@ impl AppState {
                         Some(Control::Overwrite) => Action::Overwrite(conflict),
                         Some(Control::KeepSeparateScratch) => Action::KeepSeparateScratch(conflict),
                         Some(Control::DiscardScratchEdits) => Action::DiscardScratchEdits(conflict),
-                        _ => Action::FocusConflictTab(conflict.tab),
+                        _ => return self.keep_editing(conflict.tab),
                     };
                     self.modal = None;
-                    let keep_editing = matches!(action, Action::FocusConflictTab(_));
-                    let intent = self.tab_change(action);
-                    if keep_editing {
-                        self.reopen_after_error();
-                    } else {
-                        self.error_return = None;
-                    }
-                    return intent;
+                    self.error_return = None;
+                    return self.tab_change(action);
                 }
                 _ => {}
             }
@@ -3231,10 +3230,13 @@ impl AppState {
                 return self.open_picker(picker::Mode::Save, tab, None);
             }
             if matches!(command, Command::Activate | Command::Newline) {
-                self.modal = None;
                 self.guarded_path = None;
                 self.guard_request = None;
                 self.save_dialog = None;
+                if self.close_late() {
+                    return None;
+                }
+                self.modal = None;
                 self.focus = Some(Control::Content);
                 self.dirty = true;
                 self.reopen_after_error();

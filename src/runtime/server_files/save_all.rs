@@ -40,7 +40,7 @@ impl Program {
 
     /// Wait until the list takes keys.
     fn stops_typing(&self) {
-        thread::sleep(crate::app::save_all::QUIET);
+        thread::sleep(crate::app::late::QUIET);
     }
 
     /// A click that is no part of a double-click.

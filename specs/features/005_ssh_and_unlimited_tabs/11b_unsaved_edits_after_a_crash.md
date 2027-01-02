@@ -750,6 +750,18 @@ From the review of the pull request into `main`:
   With a slow profile the new file could have its name before the profile had the text.
   After a crash at that moment ede took its own text there for a change by somebody else.
 
+From the full review:
+
+- **Undo goes past the edits that came back, and Redo returns.** They are one step, and
+  nobody noted where the caret was then. Redo of them took the caret of what was typed
+  later. It could be behind the end of the text, and then the window answered nothing any
+  more. Now the steps without a noted caret are counted. A caret that is outside of the
+  text for any other cause comes back into it.
+- **Edits in a file above 256 MiB come back.** That is as much as Undo keeps, and the
+  step that brings the edits back has the whole text in it. So it was refused, and the
+  edits could not be opened. This step may have any size. The next edit keeps what fits:
+  then Undo goes back to the edits, and no longer to the file as it was.
+
 ## Validation record
 
 Status: built, and checked on Linux on 2026-12-30 (Pacific). Two separate reviewers, one
@@ -764,7 +776,7 @@ run on a Mac found one more fault, in a folder that a link leads to. It is corre
 
 | Check | Tests |
 | --- | --- |
-| C1 | `working_files_have_both_texts`, `unsaved_edits_are_back_after_a_crash`, `edits_by_replace_all_are_back_in_every_tab` |
+| C1 | `working_files_have_both_texts`, `unsaved_edits_are_back_after_a_crash`, `edits_by_replace_all_are_back_in_every_tab`, `edits_beyond_the_budget_of_undo_come_back`, `kept_edits_beyond_the_budget_of_undo_come_back`, `undo_goes_past_edits_that_came_back`, `edits_without_a_view_are_counted`, `a_caret_outside_of_the_text_comes_back` |
 | C2 | `edits_to_a_file_of_a_server_come_back`, `a_file_that_changed_since_the_crash_is_not_written_over`, `a_renamed_file_keeps_its_edits`, `a_start_with_another_path_to_the_file_tells_of_its_edits` |
 | C3 | `the_file_on_this_computer_decides_what_the_edits_become`, `the_file_is_compared_before_a_save` |
 | C4 | `edits_discarded_with_their_tab_stay_away`, `a_close_needs_the_list`, `edits_discarded_with_their_session_stay_away`, `discarded_edits_stay_away_when_their_row_does_not_know`, `edits_discarded_at_quit_stay_away`, `a_quit_without_its_rows_is_completed_at_the_next_start`, `a_window_follows_what_becomes_of_the_edits`, `edits_of_a_refused_close_are_backed_up_at_once`, `restored_edits_of_a_lost_tab_end_with_it`, `quit_ends_everything`, `quit_ends_what_may_be_in_the_list` |

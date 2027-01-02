@@ -42,8 +42,9 @@ impl ViewFile {
         for column in &self.preferred_all {
             out.number(*column);
         }
-        let (steps, done) = self.undo_views.parts();
+        let (steps, done, unseen) = self.undo_views.parts();
         out.number(done as u64);
+        out.number(unseen as u64);
         out.number(steps.len() as u64);
         for (before, after) in steps {
             out.selections(before);
@@ -68,12 +69,13 @@ impl ViewFile {
             .map(|_| input.number())
             .collect::<Option<_>>()?;
         let done = usize::try_from(input.number()?).ok()?;
+        let unseen = usize::try_from(input.number()?).ok()?;
         // A step has two selection sets of at least four numbers each.
         let count = input.count(8)?;
         let steps = (0..count)
             .map(|_| Some((input.selections()?, input.selections()?)))
             .collect::<Option<_>>()?;
-        let undo_views = UndoViews::from_parts(steps, done)?;
+        let undo_views = UndoViews::from_parts(steps, done, unseen)?;
         input.0.is_empty().then_some(Self {
             extra,
             whole_word,
@@ -186,7 +188,12 @@ mod tests {
     /// Everything comes back, including which steps were undone.
     #[test]
     fn a_view_survives_its_file() {
-        for view in [ViewFile::default(), sample()] {
+        // One where edits are undone that are older than all that have a view.
+        let mut older = sample();
+        for _ in 0..4 {
+            older.undo_views.undo();
+        }
+        for view in [ViewFile::default(), sample(), older] {
             let bytes = view.encode();
             assert_eq!(ViewFile::decode(&bytes, 7), Some(view));
         }

@@ -2001,6 +2001,21 @@ impl Coordinator {
         Ok(())
     }
 
+    /// Put the caret back into the text when it is outside of it, and say whether it
+    /// was. With such a caret no view could be made, and nothing that the user does
+    /// would work any more.
+    fn bring_caret_back(&mut self) -> Result<bool, Error> {
+        let before = self.tab.screen.position;
+        self.keep_caret_in_text()?;
+        let was_outside = self.tab.screen.position.caret != before.caret;
+        if was_outside {
+            self.tab.single();
+        } else {
+            self.tab.screen.position = before;
+        }
+        Ok(was_outside)
+    }
+
     fn snapshot(&mut self) -> Result<Snapshot, Error> {
         if let Some(snapshot) = self
             .tab
@@ -2113,25 +2128,31 @@ impl Coordinator {
         } else {
             owed
         };
-        let request = ViewRequest {
-            position: self.tab.screen.position,
-            top: self.tab.top,
-            left: self.tab.left,
-            width: self.width,
-            height: self.height,
-            reveal,
-            generation: self.generation,
-            gutter,
+        let view = |owner: &mut Self| {
+            let request = ViewRequest {
+                position: owner.tab.screen.position,
+                top: owner.tab.top,
+                left: owner.tab.left,
+                width: owner.width,
+                height: owner.height,
+                reveal,
+                generation: owner.generation,
+                gutter,
+            };
+            let mut text = Text::new(&snapshot, &cancel);
+            match match_end {
+                Some(last) => text.view_revealing_match(
+                    request,
+                    &mut owner.cache,
+                    Some((owner.search_cover, last)),
+                    &owner.layouts,
+                ),
+                None => text.view(request, &mut owner.cache, &owner.layouts),
+            }
         };
-        let mut text = Text::new(&snapshot, &cancel);
-        let result = match match_end {
-            Some(last) => text.view_revealing_match(
-                request,
-                &mut self.cache,
-                Some((self.search_cover, last)),
-                &self.layouts,
-            ),
-            None => text.view(request, &mut self.cache, &self.layouts),
+        let result = match view(self) {
+            Err(Error::InvalidRange) if self.bring_caret_back()? => view(self),
+            result => result,
         };
         let view = match result {
             Ok(view) => view,
@@ -3688,6 +3709,8 @@ mod tests {
     pub(super) fn saved(worker: &mut Coordinator) {
         let deadline = crate::test_support::deadline();
         while worker.saving.is_some() || !worker.completed_saves.is_empty() {
+            // Its end can have arrived already, while something else was waited for.
+            worker.settle_completions().unwrap();
             worker.receive().unwrap();
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(1));
@@ -5268,6 +5291,34 @@ mod tests {
         go_to(&mut worker, "+9");
         assert_eq!(caret(&worker).0, 2);
         assert_eq!(worker.tab.screen.message, "Last line is 3");
+    }
+
+    /// A caret that is not in the text would fail every view, and with it all that the
+    /// user does. It comes back into the text, whatever has put it there.
+    #[test]
+    fn a_caret_outside_of_the_text_comes_back() {
+        let mut worker = coordinator(OpenOptions::default());
+        worker.action(Action::Insert("a\nä".into())).unwrap();
+        for (wrong, right) in [(99, 4), (3, 2)] {
+            let at = |caret| Position {
+                caret,
+                anchor: caret,
+            };
+            worker.tab.screen.position = at(wrong);
+            worker.tab.screen.extra = [at(0)].into();
+            worker.layout(true).unwrap();
+            assert_eq!(worker.tab.screen.position, at(right), "from {wrong}");
+            assert!(worker.tab.screen.extra.is_empty());
+            assert!(worker.tab.screen.view.is_some());
+        }
+        // One that is in the text stays, with its selection.
+        let selected = Position {
+            caret: 2,
+            anchor: 0,
+        };
+        worker.tab.screen.position = selected;
+        worker.layout(true).unwrap();
+        assert_eq!(worker.tab.screen.position, selected);
     }
 
     /// B3: a wheel scroll between a superseded Go To layout and the next

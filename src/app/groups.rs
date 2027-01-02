@@ -1881,7 +1881,7 @@ pub(crate) mod tests {
             },
             |app| {
                 app.event(Event::Saved(TabId(3), SaveResult::Failed, "why".into()));
-                matches!(&app.modal, Some(Modal::SaveError(text)) if text == "why")
+                matches!(&app.modal, Some(Modal::SaveError(text)) if text == "c: why")
             },
             |app| {
                 app.event(Event::Failure("why".into()));

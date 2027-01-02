@@ -190,6 +190,60 @@ fn the_text_of_a_save_counts_beside_restored_edits() {
     }
 }
 
+/// The edits that came back are one step of Undo, and nobody noted where the caret was
+/// then. Undo can go past them and Redo come back: the caret is in the text each time,
+/// and where the edit was that Redo did.
+#[test]
+fn undo_goes_past_edits_that_came_back() {
+    let cases = [
+        ("one\n", "typed before the crash", "X"),
+        ("", "typed before the crash", "X"),
+        ("one\n", "ä漢 text", "ü"),
+        ("one\ntwo\n", "x", "ä漢"),
+    ];
+    for (base, typed, more) in cases {
+        let place = Place::new();
+        place.write("a.txt", base);
+        let mut window = place.start(&["a.txt"]);
+        window.command(Command::Move(Movement::Finish, false));
+        window.act(Action::Insert(typed.into()));
+        window.back_up();
+        window.kill();
+
+        let mut window = place.start(&["a.txt"]);
+        let back = format!("{base}{typed}");
+        assert_eq!(window.text("a.txt"), back);
+        window.command(Command::Move(Movement::Finish, false));
+        window.act(Action::Insert(more.into()));
+        let all = format!("{back}{more}");
+        for _ in 0..2 {
+            for text in [&back, base] {
+                window.command(Command::Undo);
+                assert_eq!(window.text("a.txt"), text);
+            }
+            for text in [&back, &all] {
+                window.command(Command::Redo);
+                assert_eq!(&window.text("a.txt"), text);
+                // The view was made, so the window can be used.
+                assert!(window.local.tab.screen.view.is_some(), "{text:?}");
+            }
+        }
+        // Typing goes on after the last edit.
+        window.act(Action::Insert("!".into()));
+        assert_eq!(window.text("a.txt"), format!("{all}!"));
+        // With the restored edits undone, what is typed next is a step of its own.
+        for _ in 0..3 {
+            window.command(Command::Undo);
+        }
+        window.command(Command::Move(Movement::Start, false));
+        window.act(Action::Insert("new ".into()));
+        window.command(Command::Undo);
+        window.command(Command::Redo);
+        assert_eq!(window.text("a.txt"), format!("new {base}"));
+        assert_eq!(window.local.tab.screen.position.caret, 4);
+    }
+}
+
 /// C7: the user undoes restored edits and types something else. After a crash there
 /// are both: nobody has saved or discarded the old ones.
 #[test]

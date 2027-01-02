@@ -17,6 +17,9 @@ pub(in crate::editor) struct UndoViews {
     steps: VecDeque<(Selections, Selections)>,
     /// How many of `steps` are applied, that is, can be undone.
     done: usize,
+    /// How many edits are undone that are older than all of `steps`. The document had
+    /// those before the tab noted any, as it has the ones that came back after a crash.
+    unseen: usize,
 }
 
 impl UndoViews {
@@ -28,18 +31,27 @@ impl UndoViews {
         let pruned = usize::try_from(pruned).unwrap_or(usize::MAX);
         self.steps.drain(..pruned.min(self.steps.len()));
         self.done = self.steps.len();
+        self.unseen = 0;
     }
 
     /// Step back over the newest applied edit and return the selections it
     /// started from, or `None` when no view was recorded for it.
     pub(in crate::editor) fn undo(&mut self) -> Option<Selections> {
-        self.done = self.done.checked_sub(1)?;
-        Some(self.steps[self.done].0.clone())
+        let Some(done) = self.done.checked_sub(1) else {
+            self.unseen += 1;
+            return None;
+        };
+        self.done = done;
+        Some(self.steps[done].0.clone())
     }
 
     /// Step forward over the oldest undone edit and return the selections it
     /// left, or `None` when no view was recorded for it.
     pub(in crate::editor) fn redo(&mut self) -> Option<Selections> {
+        if let Some(unseen) = self.unseen.checked_sub(1) {
+            self.unseen = unseen;
+            return None;
+        }
         let (_, after) = self.steps.get(self.done)?;
         self.done += 1;
         Some(after.clone())
@@ -50,18 +62,26 @@ impl UndoViews {
         *self = Self::default();
     }
 
-    /// Every step, and how many of them are applied, for storing them.
-    pub(super) fn parts(&self) -> (&VecDeque<(Selections, Selections)>, usize) {
-        (&self.steps, self.done)
+    /// Every step, how many of them are applied, and how many older edits are undone,
+    /// for storing them.
+    pub(super) fn parts(&self) -> (&VecDeque<(Selections, Selections)>, usize, usize) {
+        (&self.steps, self.done, self.unseen)
     }
 
     /// The views that [`Self::parts`] gave, or `None` when more steps are said
-    /// to be applied than there are.
+    /// to be applied than there are, or when older ones are undone than some that are
+    /// applied.
     pub(super) fn from_parts(
         steps: VecDeque<(Selections, Selections)>,
         done: usize,
+        unseen: usize,
     ) -> Option<Self> {
-        (done <= steps.len()).then_some(Self { steps, done })
+        let is_possible = done <= steps.len() && (done == 0 || unseen == 0);
+        is_possible.then_some(Self {
+            steps,
+            done,
+            unseen,
+        })
     }
 
     /// How many edits can be undone with their selections.
@@ -118,5 +138,25 @@ mod tests {
         views.record(at(9), at(19), 0);
         views.clear();
         assert_eq!((views.undo(), views.redo()), (None, None));
+    }
+
+    /// A document can have edits from before the tab noted any. Undo goes past those and
+    /// Redo comes back over them, and each later edit has its own view again.
+    #[test]
+    fn edits_without_a_view_are_counted() {
+        let mut views = UndoViews::default();
+        views.record(at(1), at(11), 0);
+        views.record(at(2), at(12), 0);
+        assert_eq!(views.undo(), Some(at(2)));
+        assert_eq!(views.undo(), Some(at(1)));
+        assert_eq!((views.undo(), views.undo()), (None, None));
+        assert_eq!((views.redo(), views.redo()), (None, None));
+        assert_eq!(views.redo(), Some(at(11)));
+        assert_eq!(views.redo(), Some(at(12)));
+        for _ in 0..3 {
+            views.undo();
+        }
+        views.record(at(3), at(13), 0);
+        assert_eq!((views.undo(), views.redo()), (Some(at(3)), Some(at(13))));
     }
 }

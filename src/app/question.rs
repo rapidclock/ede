@@ -16,7 +16,7 @@
 
 use super::{
     AppState, Command, PasteTarget,
-    save_all::{QUIET, can_be_typed},
+    late::{QUIET, can_be_typed},
 };
 use crate::{
     command::Movement,
@@ -1349,7 +1349,7 @@ mod tests {
         };
         let report = std::sync::Arc::new(report);
         window.app.event(Event::SavedAll(None, report));
-        let most = crate::app::save_all::QUIET * 2 / 3;
+        let most = crate::app::late::QUIET * 2 / 3;
         for text in ["cr", "et"] {
             window.text(text);
             std::thread::sleep(most);

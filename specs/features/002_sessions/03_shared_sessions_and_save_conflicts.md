@@ -93,7 +93,9 @@ the process actually exits and leaves durable checkpoints available.
   publication outcome is uncertain.
 - Offer **Keep Editing** (also Escape), **Open Saved Version**, and **Save As**
   on the known file-change conflict. Keep Editing focuses the original tab and
-  preserves edits and Undo. Save As uses the existing create-only file picker.
+  preserves edits and Undo. When the dialog has come up by itself, the user stays
+  where they are instead (see [Save All](../005_ssh_and_unlimited_tabs/11a_save_all.md#from-the-final-checks)).
+  Save As uses the existing create-only file picker.
   Open Saved Version opens a clearly labeled read-only snapshot of the current
   disk text, local to the affected window and session. It can be searched and
   copied, and a repeat request refreshes the same comparison tab. It uses local

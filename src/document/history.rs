@@ -226,12 +226,25 @@ impl History {
 
 use super::{Cancellation, model::Document, source::Store};
 
+/// How large the newest step of Undo may be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Newest {
+    /// An edit that could not be undone is not made.
+    WithinBudget,
+    /// The edits that come back after a crash, or after they were kept, are in the
+    /// profile already. Refusing them would take them from the user.
+    AnySize,
+}
+
 impl Document {
     /// Admit newest undo first, then older roots, counting unique non-current physical pages.
+    /// The newest one is refused when it is larger than the budget, unless `newest` says
+    /// that it always fits.
     pub(super) fn history_budget(
         &self,
         store: &Store,
         candidate: State,
+        newest: Newest,
         cancel: &Cancellation,
     ) -> Result<u64, Error> {
         let mut ranges = super::bitmap::Bitmap::new(
@@ -284,7 +297,7 @@ impl Document {
                 },
             )?;
             if retained > store.source.limits.undo_bytes {
-                if count == 0 {
+                if count == 0 && newest == Newest::WithinBudget {
                     return Err(Error::ResourceLimit(
                         "newest transaction exceeds undo budget",
                     ));

@@ -665,7 +665,7 @@ impl Document {
         let mut transaction = document.transaction(document.revision())?;
         let all = TextRange::new(0, document.current.root.entry.bytes)?;
         transaction.replace(all, &mut text.read_plain(), cancel)?;
-        document.apply_staged(transaction, cancel)?;
+        document.apply_restored(transaction, cancel)?;
         document.kept.came_back = Some(CameBack {
             text: document.current.identity,
             is_undone: false,
@@ -842,10 +842,20 @@ mod tests {
         }
 
         fn open(self, server: &Server) -> Result<(Document, Restored), Error> {
-            let options = OpenOptions {
+            self.open_within(server, OpenOptions::default().limits.undo_bytes)
+        }
+
+        /// The same with another budget for Undo.
+        fn open_within(
+            self,
+            server: &Server,
+            undo_bytes: u64,
+        ) -> Result<(Document, Restored), Error> {
+            let mut options = OpenOptions {
                 working_directory: Some(server.work.path().to_owned()),
                 ..OpenOptions::default()
             };
+            options.limits.undo_bytes = undo_bytes;
             let resources = Resources::new(&options.limits)?;
             let there = There::of(server.fetch(&self.path)).unwrap();
             let kept = OpenKept {
@@ -1140,6 +1150,26 @@ mod tests {
         let (again, restored) = Stored::of(&document, None).open(&server).unwrap();
         assert_eq!(restored, Restored::Changed);
         assert_eq!(text(&again), "more new text\n");
+    }
+
+    /// Kept edits in a file that is larger than what Undo may keep are there, and can
+    /// be saved.
+    #[test]
+    fn kept_edits_beyond_the_budget_of_undo_come_back() {
+        let Some(server) = Server::new() else {
+            return;
+        };
+        let base = "a line of text\n".repeat(40_000);
+        let (path, stored) = kept(&server, &base);
+        let (mut document, restored) = stored.open_within(&server, 128 << 10).unwrap();
+        assert_eq!(restored, Restored::Unchanged);
+        assert!(text(&document) == format!("new {base}"));
+        document.undo(document.revision()).unwrap();
+        assert!(text(&document) == base);
+        document.redo(document.revision()).unwrap();
+        let report = server.save(&mut document);
+        assert_eq!(report.outcome, SaveOutcome::Saved, "{:?}", report.error);
+        assert!(fs::read_to_string(&path).unwrap() == format!("new {base}"));
     }
 
     fn cut_at(server: &Server, at: Step) {

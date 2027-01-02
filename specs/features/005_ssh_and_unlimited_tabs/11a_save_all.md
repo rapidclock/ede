@@ -376,6 +376,15 @@ All came to it, or one that the user asks for meanwhile. When the server went aw
 two saves of one Tab, the status row did not say that Save All waits, and Close Session
 was refused.
 
+What holds for the list of what was not saved, that it takes no keys for half a second,
+holds for every dialog that comes up by itself: a conflict, a save that failed, an
+untitled Tab that another window has changed too, and a profile that could not be
+written. Somebody who typed in one Tab while a save of another one failed could press a
+button that they had not read, and **Overwrite** was one of them. These dialogs name the
+Tab when it is not the one on the screen, and **Keep Editing**, **Close** and Escape leave
+the user where they are. When the user has closed a Tab or quits, they wait for the
+answer: then the dialog takes keys at once, and Keep Editing shows that Tab.
+
 ## Validation record
 
 Status: built, and checked on Linux on 2026-12-29 (Pacific). Two separate reviewers,
@@ -392,7 +401,7 @@ GitHub follow.
 | C2 | `sleeping_tabs_are_saved_one_after_the_other`. 2,000 Tabs: `how_long_many_tabs_take`, 64 s in a debug build on 4 cores (60 Tabs: 1.1 s) |
 | C3 | `what_cannot_be_saved_is_listed`, `a_save_that_fails_is_listed_with_its_error`, `what_is_not_saved_can_be_shown`, `files_of_one_name_are_listed_with_their_folder`, `a_file_counts_as_in_its_last_turn` |
 | C4 | `save_all_tells_what_it_saved`, `the_status_row_tells_the_result`, `a_stored_text_without_a_name_is_listed` |
-| C5 | `typing_goes_on_during_save_all`, `what_is_not_saved_can_be_shown`, `a_list_takes_keys_after_a_pause`, `a_password_goes_on_over_the_list_of_save_all` |
+| C5 | `typing_goes_on_during_save_all`, `what_is_not_saved_can_be_shown`, `what_is_being_typed_presses_no_button`, `a_pause_of_half_a_second_is_needed`, `going_on_leaves_the_tab_and_the_focus`, `the_dialog_says_which_tab_it_is_about`, `a_dialog_that_is_awaited_takes_keys_at_once`, `only_the_dialog_that_came_up_waits`, `a_password_goes_on_over_the_list_of_save_all` |
 | C6 | `save_all_can_be_stopped`, `save_all_goes_on_after_a_drop`, `save_all_says_what_it_waits_for` |
 | C7 | `save_all_leaves_out_what_is_closed_or_moved`, `a_discard_that_ends_at_kept_edits_leaves_the_file_to_save_all`, `a_discarded_file_says_that_it_is_not_saved` |
 | C8 | `save_all_waits_for_replace_all` |

@@ -340,7 +340,9 @@ pub(crate) mod tests {
                 let place = |button| shown.target_area(button).unwrap();
                 let (x, y) = button.map_or((0, 0), |button| (place(button).x + 1, place(button).y));
                 let shown = |app: &AppState| match &app.modal {
-                    Some(Modal::Details(text, _) | Modal::SaveError(text)) => text.clone(),
+                    Some(Modal::Details(text, _)) => text.clone(),
+                    // The one of another tab names it first.
+                    Some(Modal::SaveError(text)) => text.trim_start_matches("b: ").into(),
                     modal => format!("{modal:?}"),
                 };
                 // Whether the click dismissed the alert.

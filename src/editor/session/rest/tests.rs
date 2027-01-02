@@ -207,7 +207,7 @@ struct Seen {
 fn look(worker: &mut Coordinator) -> Seen {
     let text = contents(worker);
     let state = &worker.tab;
-    let (steps, done) = state.undo_views.parts();
+    let (steps, done, _) = state.undo_views.parts();
     Seen {
         text,
         position: state.screen.position,
@@ -1431,7 +1431,7 @@ fn a_thousand_carets_in_forty_undo_steps_survive_a_sleep() {
     command(&mut worker, Command::SelectAllOccurrences);
     act(&mut worker, Action::Insert("typed ".into()));
     // As if the same had been typed 39 times more, which takes minutes here.
-    let (steps, _) = worker.tab.undo_views.parts();
+    let (steps, ..) = worker.tab.undo_views.parts();
     let (first, last) = steps[0].clone();
     for _ in 1..40 {
         worker.tab.undo_views.record(first.clone(), last.clone(), 0);

@@ -6,16 +6,12 @@ use super::{AppState, Control, Intent, LayoutSnapshot, Modal};
 use crate::{
     command::{Command, Movement},
     editor::{Action, After, Buttons, NotSaved, SaveAllReport, Screen, search::folder::plural},
-    input::{CLICK_INTERVAL, Input},
+    input::CLICK_INTERVAL,
     status::{Severity, StatusMessage},
     text::safe,
     ui::fit_cells,
 };
-use crossterm::event::{KeyCode, KeyEventKind};
-use std::{
-    fmt::Write as _,
-    time::{Duration, Instant},
-};
+use std::{fmt::Write as _, time::Instant};
 use unicode_width::UnicodeWidthStr;
 
 /// How many tabs a line names. The others are counted.
@@ -23,11 +19,6 @@ const NAMED: usize = 3;
 
 /// What stays of a name in the list before its reason is cut.
 const ROW_NAME: usize = 10;
-
-/// How long the list takes no keys after it has come up by itself, and after a key
-/// that it did not take. The user may be typing: that must not go to one of its
-/// tabs.
-pub(crate) const QUIET: Duration = Duration::from_millis(500);
 
 /// The list of the tabs that still have unsaved changes.
 #[derive(Clone, Debug)]
@@ -43,8 +34,6 @@ pub(crate) struct Dialog {
     /// The first click of what can become a double-click: its row, its line on the
     /// screen and when it was.
     pub(super) click: Option<(usize, u16, Instant)>,
-    /// Until when it takes no keys.
-    pub(super) quiet: Option<Instant>,
 }
 
 impl Dialog {
@@ -70,15 +59,6 @@ impl Dialog {
         };
         let text = format!("{mark} {name} — {reason}");
         Some((fit_cells(&text, cells), is_chosen))
-    }
-
-    /// Whether `input` is part of what the user was typing as this came up.
-    fn ignores(&mut self, input: &Input, now: Instant) -> bool {
-        let ignores = can_be_typed(input) && self.quiet.is_some_and(|until| now < until);
-        if ignores {
-            self.quiet = Some(now + QUIET);
-        }
-        ignores
     }
 
     /// The first row on screen in a list of `rows` lines.
@@ -179,16 +159,6 @@ impl Screen {
     }
 }
 
-/// Whether somebody who types a text can cause this. Escape is no part of a text.
-pub(super) fn can_be_typed(input: &Input) -> bool {
-    match input {
-        Input::Key(key) => key.kind != KeyEventKind::Release && key.code != KeyCode::Esc,
-        Input::Command(command) => *command != Command::Cancel,
-        Input::Text(_) => true,
-        _ => false,
-    }
-}
-
 impl AppState {
     /// A Save All is through. `sequence` is that of the question that goes on after
     /// it, and does not.
@@ -229,21 +199,20 @@ impl AppState {
                 _ => format!("{}. ", saved(report, is_shown)),
             };
             let list = format!("{stays}{saved}{what}");
-            self.opener = self.focus.filter(|_| !is_guard);
-            self.help = false;
-            self.modal = Some(Modal::NotSaved(Box::new(Dialog {
+            let dialog = Dialog {
                 text: list,
                 outcome: text,
                 rows,
                 highlight: 0,
                 top: 0,
                 click: None,
-                // Nobody types while a question is answered.
-                quiet: (!is_guard).then(|| Instant::now() + QUIET),
-            })));
-            // Not on the list: the user may be typing.
-            self.focus = Some(Control::NotSavedClose);
-            self.capture = None;
+            };
+            if is_guard {
+                self.opener = None;
+            }
+            // The focus is not on the list: the user may be typing.
+            let modal = Modal::NotSaved(Box::new(dialog));
+            self.come_up(modal, Control::NotSavedClose, is_guard);
         }
         self.dirty = true;
         is_guard.then_some(Intent::Editor(Action::CancelGuard))
@@ -303,21 +272,6 @@ impl AppState {
         } else {
             Action::SaveAllGuard(after)
         }))
-    }
-
-    /// Whether the list has just come up while the user was typing `input`.
-    pub(super) fn is_typed_before(&mut self, input: &Input) -> bool {
-        let now = Instant::now();
-        let is_covered = self.question().is_some();
-        let Some(Modal::NotSaved(dialog)) = &mut self.modal else {
-            return false;
-        };
-        if is_covered {
-            // The list comes into sight once that is answered.
-            dialog.quiet = dialog.quiet.map(|_| now + QUIET);
-            return false;
-        }
-        dialog.ignores(input, now)
     }
 
     pub(super) fn not_saved_command(
@@ -519,7 +473,6 @@ mod tests {
             highlight: 0,
             top: 0,
             click: None,
-            quiet: None,
         };
         let mut firsts = Vec::new();
         for row in [0, 3, 4, 9, 12, 7, 6, 5, 0] {
@@ -530,30 +483,6 @@ mod tests {
         // A window that gets smaller, larger, and has no room for a row.
         dialog.select(7, 4);
         assert_eq!([2, 6, 20, 0].map(|rows| dialog.first(rows)), [6, 4, 0, 7]);
-    }
-
-    /// The list came up while the user typed. It takes keys once they paused.
-    #[test]
-    fn a_list_takes_keys_after_a_pause() {
-        let shown = Instant::now();
-        let mut dialog = Dialog {
-            text: String::new(),
-            outcome: String::new(),
-            rows: left(1),
-            highlight: 0,
-            top: 0,
-            click: None,
-            quiet: Some(shown + QUIET),
-        };
-        let mut ignores =
-            |input: Input, after: u64| dialog.ignores(&input, shown + Duration::from_millis(after));
-        let text = || Input::Text("x".into());
-        let enter = Input::Command(Command::Activate);
-        assert!(ignores(text(), 400));
-        assert!(!ignores(Input::Command(Command::Cancel), 500));
-        assert!(ignores(text(), 850));
-        assert!(ignores(enter, 1_300));
-        assert!(!ignores(text(), 1_801));
     }
 
     /// What Cancel ends while the window waits: closing one tab is no Quit.
@@ -580,7 +509,6 @@ mod tests {
             highlight: 0,
             top: 0,
             click: None,
-            quiet: None,
         };
         dialog.rows[1].label = "a_module_with_a_long_name.rs".into();
         let mut row = |reason: &str, cells| {

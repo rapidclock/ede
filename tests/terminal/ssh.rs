@@ -869,11 +869,15 @@ fn ssh_kept_edits_come_back() {
     process.expect("notes.txt changed on web1 while your edits were kept.");
     process.expect("On web1 now: 7 bytes, changed 20");
     process.expect(">Keep Editing<");
+    // A dialog that comes up by itself takes no keys for half a second.
+    let pause = || thread::sleep(Duration::from_millis(700));
+    pause();
     process.send(b"\r");
     process.expect_absent("On web1 now");
     assert_eq!(fs::read(&notes).unwrap(), b"theirs\n");
     process.send(b"\x13");
     process.expect(">Keep Editing<");
+    pause();
     process.send(b"\x1b[Z");
     process.expect(">Overwrite<");
     assert_eq!(fs::read(&notes).unwrap(), b"theirs\n");

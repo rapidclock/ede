@@ -602,10 +602,10 @@ impl Coordinator {
     }
 
     fn scratch_conflict(&mut self, id: TabId) {
-        self.show_scratch_conflict(
-            id,
-            "Scratch changed in another window. Your edits are still in this Tab.",
-        );
+        let tab = self.tabs.with_id(id);
+        let name = tab.map_or("Scratch", |tab| &tab.label);
+        let text = format!("{name} changed in another window. Your edits are still in this Tab.");
+        self.show_scratch_conflict(id, &text);
     }
 
     fn show_scratch_conflict(&mut self, id: TabId, message: &str) {
@@ -1276,12 +1276,13 @@ mod tests {
                 .any(|event| matches!(event, Event::QuitReady(_))),
             "quit with an unresolved conflict"
         );
-        assert!(
-            events.iter().any(
-                |event| matches!(event, Event::ScratchConflict(conflict, _) if conflict.tab == btab)
-            ),
-            "the conflict was not shown again"
-        );
+        let told = events.iter().find_map(|event| match event {
+            Event::ScratchConflict(conflict, text) if conflict.tab == btab => Some(text.as_str()),
+            _ => None,
+        });
+        // It can come up over another tab, so it names the one that it is about.
+        let expected = "Untitled 1 changed in another window. Your edits are still in this Tab.";
+        assert_eq!(told, Some(expected), "the conflict was not shown again");
         assert!(b.shared.as_ref().unwrap().quitting.is_none());
         assert!(attached(&b, btab).conflicted);
         assert_eq!(contents(&mut b), "base-b");

@@ -5,7 +5,7 @@
 
 use super::{
     ByteOffset, Cancellation, DocumentInfo, Error, OpenOptions, OpenProgress, Revision, Snapshot,
-    history::{History, State},
+    history::{History, Newest, State},
     model::{Baseline, Document, Place, SaveTexts},
     platform::{self, Version},
     resources::Resources,
@@ -382,7 +382,8 @@ fn append_replacement(
         format: input.format(),
         identity: identity()?,
     };
-    let (begin, reset) = match document.history_budget(&store, state, cancel) {
+    let (begin, reset) = match document.history_budget(&store, state, Newest::WithinBudget, cancel)
+    {
         Ok(begin) => (Some(begin), false),
         Err(Error::ResourceLimit("newest transaction exceeds undo budget")) => (None, true),
         Err(error) => return Err(error),

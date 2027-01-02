@@ -2,7 +2,7 @@
 use super::{
     Cancellation, DocumentId, Edit, Error, Format, IoPoint, OpenOptions, OpenProgress, Revision,
     Snapshot, StagedTransaction, StorageStats, TextRange,
-    history::{History, State},
+    history::{History, Newest, State},
     index::Validator,
     kept::Mark,
     platform::{self, Version},
@@ -577,7 +577,15 @@ impl Document {
         transaction: StagedTransaction,
         cancel: &Cancellation,
     ) -> Result<Revision, Error> {
-        self.apply_staged_with_compaction(transaction, cancel, true)
+        self.apply_staged_with_compaction(transaction, cancel, true, Newest::WithinBudget)
+    }
+    /// The same for edits that come back from the profile, of any size.
+    pub(super) fn apply_restored(
+        &mut self,
+        transaction: StagedTransaction,
+        cancel: &Cancellation,
+    ) -> Result<Revision, Error> {
+        self.apply_staged_with_compaction(transaction, cancel, true, Newest::AnySize)
     }
     /// Private forks retain source/tree offsets for live and in-flight save roots.
     /// Compaction is an owner maintenance decision after the guarded handoff.
@@ -586,7 +594,7 @@ impl Document {
         transaction: StagedTransaction,
         cancel: &Cancellation,
     ) -> Result<Revision, Error> {
-        self.apply_staged_with_compaction(transaction, cancel, false)
+        self.apply_staged_with_compaction(transaction, cancel, false, Newest::WithinBudget)
     }
     /// End the work of a worker on this document (see [`Store::leave`]).
     pub(super) fn leave(&self, cancel: &Cancellation) -> Result<(), Error> {
@@ -599,6 +607,7 @@ impl Document {
         mut transaction: StagedTransaction,
         cancel: &Cancellation,
         compact: bool,
+        newest: Newest,
     ) -> Result<Revision, Error> {
         if transaction.document != self.id || transaction.expected != self.revision {
             return Err(Error::StaleRevision);
@@ -650,7 +659,7 @@ impl Document {
             identity: identity()?,
         };
         // History budgeting is checked before logical publication; newest undo is mandatory.
-        let begin = match self.history_budget(&store, state, cancel) {
+        let begin = match self.history_budget(&store, state, newest, cancel) {
             Ok(begin) => begin,
             Err(error) => {
                 store.source.rollback(old_len, old_lines)?;

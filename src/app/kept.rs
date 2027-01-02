@@ -232,6 +232,7 @@ impl AppState {
         let server = server.map_or("the server", |server| &server.name);
         let lines = warning_lines(warning, self.tab_label(tab), server);
         let short = ShortWarning::new(warning, self.tab_label(tab), server);
-        Modal::SaveConflict(conflict, lines.join("\n"), short)
+        let text = self.seen_from_here(conflict.tab, &lines.join("\n"));
+        Modal::SaveConflict(conflict, text, short)
     }
 }
