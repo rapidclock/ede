@@ -418,10 +418,12 @@ impl End<'_> {
     pub(super) fn given_up(&self, reason: String) -> Outcome {
         let is_on_the_way = !self.notes.answered && *self.way != Way::Direct;
         let other = self.other.last().filter(|_| is_on_the_way);
+        let way = match is_on_the_way {
+            true => self.way.clone(),
+            false => Way::Direct,
+        };
         Outcome::Unreachable {
-            way: Some(self.way.clone())
-                .filter(|_| is_on_the_way)
-                .unwrap_or_default(),
+            way,
             reason,
             other: other.map(clean),
         }
