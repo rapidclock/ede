@@ -39,8 +39,9 @@ opened through it without a new login.
 ```text
 ssh -F GENERATED -E LOG
     -o RemoteCommand=none -o RequestTTY=no -o ClearAllForwardings=yes
-    -o ForwardX11=no -o PermitLocalCommand=no -o EscapeChar=none
-    -o LogLevel=DEBUG1 [-o StdinNull=no -o ForkAfterAuthentication=no]
+    -o ForwardX11=no -o ForwardAgent=no -o PermitLocalCommand=no
+    -o EscapeChar=none -o LogLevel=DEBUG1 -o LogVerbose=none
+    [-o StdinNull=no -o ForkAfterAuthentication=no]
     -o ControlMaster=yes -o ControlPath=SOCKET -o ControlPersist=no
     [-l USER] [-p PORT]
     -s NAME sftp
@@ -428,8 +429,9 @@ way when it arrives, before it is broken into lines.
   OK; Escape is Cancel.
 - The box is ticked at first. [Remembering](#remembered-until-ede-closes)
   says when the box is not offered.
-- At most 1,024 bytes. A character that does not fit is not taken, and
-  the message line says `An answer has at most 1,024 bytes`. ede keeps
+- At most 1,023 bytes: `ssh` has room for 1,024 and needs the last one
+  itself. A character that does not fit is not taken, and
+  the message line says `An answer has at most 1,023 bytes`. ede keeps
   the text in the locked memory area and nowhere else of its own: not in
   the undo history, the clipboard, a file or a message.
 - **Typed characters.** ede reads the terminal itself, on its input
@@ -442,11 +444,11 @@ way when it arrives, before it is broken into lines.
   as long as a paste can be for one that has closed by itself
   ([From the final checks](#from-the-final-checks)), the input thread keeps
   a paste in memory instead: in one buffer of
-  1,026 bytes that never grows and is overwritten with zeros afterwards.
+  1,025 bytes that never grows and is overwritten with zeros afterwards.
   The paste then goes to the dialog as text in the locked memory area,
   and is added at the end of the field.
   - Line breaks at the end of the paste are dropped.
-  - A paste is refused whole when it is longer than 1,024 bytes, is not
+  - A paste is refused whole when it is longer than 1,023 bytes, is not
     valid UTF-8, or holds a line break or another control character. The
     message line says `Paste rejected: ` and the reason. The message
     holds no part of the paste.
@@ -578,7 +580,7 @@ field does.
   page shows `Remembered until ede closes: password  [Forget]` above the
   Server heading. An ssh config host's page shows it too.
 - **Where.** One memory area of 16 KiB, created when the first question
-  with a field is asked. It has 16 places of 1,024 bytes. At most 12 of
+  with a field is asked. It has 16 places of 1,023 bytes. At most 12 of
   them hold remembered answers; when a thirteenth comes, the oldest
   goes. The other places are for the text being typed, for a paste on
   its way to the field, and for an answer that was given and waits for
@@ -1039,7 +1041,7 @@ the account; macOS gets it in stage 12.
 | C12 | **No leftovers.** A terminal test with the whole program and the real `ssh`, against a fixture server whose first command takes long (a `sleep`). While the Test's probe runs, ede is quit at once after leaving Settings, and in a second round ended with `kill -9`: no `ssh` that ede started is left, and the `sleep` is gone on the server. The test waits up to the usual limit of a test and not 5 seconds, because a busy computer is slow. In this stage a Connection exists only during a Test, so "quit with a Connection open" is a quit while the Connection is being ended. Closing ede with an open Connection and a command in flight is a unit test: the command stops, no file is left in ede's ssh folder, and the `sleep` is gone on the server. **Killed during a login** (Linux only): against a listener that greets and then stays silent, ede is ended with `kill -9` while the page shows `Testing NAME…`; no `ssh` that ede started is left. |
 | C13 | **No terminal for ssh.** Run in the terminal test harness, so that ede has a terminal of its own: a stand-in `ssh` that opens `/dev/tty` fails to open it, and ede's screen is unchanged. The same stand-in started without `setsid` does open it (the test's own control). |
 | C14 | **Not dumpable, still working.** On Linux, after a password is remembered: in the terminal test of C6 the syntax helper colours a file that is opened afterwards. A process that protected itself as ede does still finds itself in `/proc`, which is where the clipboard's search for its terminal begins (a unit test in `src/clipboard/linux.rs`). The X11 clipboard of the whole program needs a real desktop session and is a live check of [stage 12](12_final_checks.md#live-scenarios). |
-| C15 | **Dialogs.** Interface tests of each dialog: layout with the padding, wrapping at 60 columns, focus order, the first focus, keys, the mouse, `*` for typed text, the limit of 1,024 bytes, a paste into the field, the `ssh:` lines, sanitized control characters, the Notice closing when the helper is ended, text that scrolls in a small window, a window that is too small, a question that waits for another, and that what is under the dialog takes no input and stays as it is. In a window that is too small, typing, a paste, Ctrl+U, Backspace, Space and Enter change and answer nothing, and Escape cancels. A key that is held answers nothing with Enter, Escape or Space, and still types into the field. A tab in a server's text is a blank. |
+| C15 | **Dialogs.** Interface tests of each dialog: layout with the padding, wrapping at 60 columns, focus order, the first focus, keys, the mouse, `*` for typed text, the limit of 1,023 bytes, a paste into the field, the `ssh:` lines, sanitized control characters, the Notice closing when the helper is ended, text that scrolls in a small window, a window that is too small, a question that waits for another, and that what is under the dialog takes no input and stays as it is. In a window that is too small, typing, a paste, Ctrl+U, Backspace, Space and Enter change and answer nothing, and Escape cancels. A key that is held answers nothing with Enter, Escape or Space, and still types into the field. A tab in a server's text is a blank. |
 | C16 | A terminal test: Settings, a target for the fixture server, Test, accept the new server, see both result lines. |
 | C17 | **Commands.** A command's output and status arrive (`sh -c 'echo hi; exit 5'` gives `hi` and 5). Text printed before the mark (an account whose start-up file prints a line, and a stand-in) is not part of the output. Cancelling a `sleep` ends it on the server and its `ssh` within 2 seconds; cancelling a `find` that runs a `sleep` leaves neither the `find` nor the `sleep`. With a stand-in `ps` that prints nothing, the `find` is still ended, within 4 seconds. A script sent in two pieces with a pause runs once and whole. With the Connection's `ssh` killed first, a command stops with status 255 and no second login happens (the server's log shows one login). A fifth command waits for one of four to end. **One channel only:** on a fixture server with `MaxSessions 1` the probe ends with status 255 and no mark, commands count as not allowed, and the Connection stays logged in (the test looks 0.3 seconds later; this stage has no file transfer to make). A stand-in whose probe prints other text and ends with status 1 counts as not allowed too. A later command that ends with 255 (its shell killed on the server) fails by itself and the Connection stays. **Socket gone:** with `SOCKET` removed, the next command is not started and the Connection ends as a drop. Run with `dash` and with `bash` as the server's `sh`. |
 | Regression | The commands of stage 05, and its checks, which run in the same suite. C4 again with a Connection: the user's ssh config has `ControlMaster auto`, `ControlPath`, `ControlPersist`, `RemoteCommand`, `RequestTTY`, `LogLevel QUIET` and `LocalCommand`, which stage 05 left to this stage. The login succeeds and commands run over ede's own socket with one login on the server; nothing appears at the user's `ControlPath`, the local command does not run, no process stays, and the ssh config is unchanged. |
@@ -1208,10 +1210,10 @@ they name, and are named here for the user:
   arrives as a string, which ede overwrites. ede's input thread writes
   every paste to a working file before anybody sees it. While a
   question of `ssh` is open, it now keeps the paste in a fixed buffer
-  of 1,026 bytes, overwrites that buffer, and hands the text over in
+  of 1,025 bytes, overwrites that buffer, and hands the text over in
   the locked area.
 - **What a paste may hold.** The first text said only "Paste works". A
-  paste over 1,024 bytes, one that is not UTF-8 and one with a control
+  paste over 1,023 bytes, one that is not UTF-8 and one with a control
   character are refused whole, with a message that holds no part of
   them. Line breaks at the end are dropped, because a copied line often
   ends with one.
@@ -1295,7 +1297,7 @@ they name, and are named here for the user:
 
 ### Remembering
 
-- **16 places of 1,024 bytes.** The first text said "the text being
+- **16 places of 1,023 bytes.** The first text said "the text being
   typed and up to 12 remembered answers". The area has 16 places: 12 at
   most for remembered answers, the others for the text being typed, a
   paste, and answers that wait for their login to succeed. Two places
@@ -1589,6 +1591,8 @@ From the full review:
 - **What a server explains is above its question, also with the `ssh` of Ubuntu 24.04.** A
   challenge of a code generator was not to be seen there, and without it nobody can
   answer. `ssh` writes it as a note about progress when it asks through a helper.
+- **The longest answer has 1,023 bytes.** One of 1,024 lost its last byte in `ssh`, and
+  the server refused it.
 
 ## Validation record
 
@@ -1622,7 +1626,7 @@ ports.
 | --- | --- |
 | C1 | connect: `a_key_logs_in_and_nothing_is_left`, `a_login_for_file_transfer_only_allows_no_commands`. Test: `a_test_tells_who_logged_in_and_whether_commands_run`, `a_host_of_the_ssh_config_can_be_tested`. |
 | C2 | connect: `what_a_server_explains_is_above_its_question` (stand-in), `a_new_server_is_trusted_by_the_user_only`, `a_new_server_says_nothing_for_itself`. Test: `a_test_asks_about_a_new_server`. |
-| C3 | connect: `a_passphrase_is_asked_for_every_time` (wrong and right, the jump host that uses the same key, the agent). |
+| C3 | connect: `a_passphrase_is_asked_for_every_time` (wrong and right, the longest one, the jump host that uses the same key, the agent). |
 | C4 | connect: `a_password_is_asked_for_until_it_is_right`, `cancelling_a_question_ends_ssh_first`, and the ignored `ssh_password_login` with a real server (below). Test: `a_remembered_password_can_be_forgotten`. |
 | C5 | Test: `a_target_that_is_gone_leaves_no_password`. connect: `a_remembered_password_is_given_to_its_own_server_only`, `a_remembered_password_is_given_once`, `a_server_that_was_just_accepted_gets_no_remembered_password`, `a_question_from_a_jump_host_is_never_remembered`, `the_password_of_an_unchecked_server_is_not_remembered`. secret: `an_answer_is_remembered_for_its_own_question_only`, `the_oldest_answer_makes_room`, `closing_wipes_everything_and_lets_nothing_in`, `nothing_is_remembered_without_locked_memory`, `the_system_locks_the_area`, `the_area_stays_with_ede` (Linux: the area is neither copied nor dumped). |
 | C6 | terminal: `ssh_password_is_in_memory_only`, run as an ordinary user. `a_paste_into_a_question_never_is_in_a_file` and `the_buffer_of_a_paste_is_overwritten` (`src/ingress.rs`). `the_clipboard_is_found_from_a_protected_ede` (`src/clipboard/linux.rs`) asks the system whether the process is dumpable. `a_typed_secret_is_not_in_the_queue` and `the_reader_knows_when_the_user_pauses` (`src/ingress.rs`): what was typed is neither in the queue of input events nor in the read buffer of the input thread, also when the question has closed. **Without a test:** the core limit on macOS. |

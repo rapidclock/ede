@@ -1563,6 +1563,19 @@ refuse() { own 'rt@h: Permission denied (password).'; exit 255; }
         assert!(!logged_in(&connection));
         drop(connection);
 
+        // `ssh` has all of the longest answer.
+        let longest = "x".repeat(super::super::secret::BYTES);
+        fs::remove_file(&key).unwrap();
+        make_key(&key, &longest);
+        fs::copy(server.path("locked.pub"), server.path("accepted")).unwrap();
+        let connection = ssh.connect(login("web1", direct.clone())).unwrap();
+        type_in(asked(&connection), &longest, true);
+        assert!(!logged_in(&connection));
+        drop(connection);
+        fs::remove_file(&key).unwrap();
+        make_key(&key, "open sesame");
+        fs::copy(server.path("locked.pub"), server.path("accepted")).unwrap();
+
         // An agent that has the key.
         let socket = fixture.root().join("agent");
         let mut agent = Command::new("ssh-agent")

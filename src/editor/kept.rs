@@ -506,6 +506,10 @@ impl Coordinator {
                 part: Part::Stored,
             });
         }
+        // A look that is under way can be older than this.
+        if let Some(shared) = &mut self.shared {
+            shared.refresh_after_publication();
+        }
         let (row, unconfirmed) = made?;
         self.adopt_row(id, row);
         // A save that had been cut off can have written just this text by now. With
@@ -624,12 +628,16 @@ impl Coordinator {
         if !self.may_leave_row(id, &ended)? {
             return Ok(false);
         }
-        let Some(shared) = &self.shared else {
+        let Some(shared) = &mut self.shared else {
             return Ok(true);
         };
         let change = TabChange::EndKept { at, ended };
         let change = move |registry: &mut _| transact_tab_made(registry, change);
-        match shared.profile().call(change) {
+        let made = shared.profile().call(change);
+        // A look that is under way can still have them on the row. The tab would take
+        // them for edits that it does not have, and be opened anew for them.
+        shared.refresh_after_publication();
+        match made {
             Ok((row, _)) => self.adopt_row(id, row),
             // The row has none, or others.
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}

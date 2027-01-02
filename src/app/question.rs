@@ -1491,7 +1491,7 @@ mod tests {
         assert_eq!(window.typed(), most);
         let status = window.screen().remove(23);
         assert!(
-            status.contains("An answer has at most 1,024 bytes"),
+            status.contains("An answer has at most 1,023 bytes"),
             "{status}"
         );
         // The field shows its end, where the cursor is.

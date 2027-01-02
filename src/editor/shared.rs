@@ -306,6 +306,9 @@ pub(super) struct Shared {
     /// Tests only: an error the next switch to `default` after a close meets.
     #[cfg(test)]
     switch_fault: Option<io::ErrorKind>,
+    /// Tests only: the answer of a look at the catalog waits.
+    #[cfg(test)]
+    holds_look: bool,
 }
 
 struct Checkpoint {
@@ -379,6 +382,8 @@ impl Shared {
             leave_fault: None,
             #[cfg(test)]
             switch_fault: None,
+            #[cfg(test)]
+            holds_look: false,
         })
     }
 
@@ -438,6 +443,23 @@ impl Coordinator {
         self.shared
             .as_ref()
             .is_some_and(|shared| shared.selected.is_none() && shared.fallback.is_some())
+    }
+
+    /// Look at all rows, as after a change by another window, and keep the answer back.
+    #[cfg(test)]
+    pub(super) fn hold_look(&mut self) {
+        self.shared.as_mut().unwrap().refresh_after_publication();
+        self.poll_shared().unwrap();
+        let shared = self.shared.as_mut().unwrap();
+        // The profile does one thing after the other, so the look is over then.
+        shared.profile.call(|_| Ok(())).unwrap();
+        assert!(shared.observation.is_some());
+        shared.holds_look = true;
+    }
+
+    #[cfg(test)]
+    pub(super) fn release_look(&mut self) {
+        self.shared.as_mut().unwrap().holds_look = false;
     }
 
     pub(super) fn session_scope(&self) -> Option<Id> {
@@ -1947,6 +1969,10 @@ impl Coordinator {
         let Some(shared) = &mut self.shared else {
             return Ok(false);
         };
+        #[cfg(test)]
+        if shared.holds_look {
+            return Ok(false);
+        }
         let mut changed = false;
         if let Some(pending) = &shared.observation
             && let Ok(result) = pending.try_recv()

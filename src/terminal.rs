@@ -770,6 +770,12 @@ impl Signals {
         signals
             .registrations
             .push(flag::register(SIGUSR1, signals.cancel_paste.clone())?);
+        // Where a limit on the size of files is set, this would end ede in the middle of
+        // a write. So the write fails instead, and the user hears of it. The programs
+        // that ede starts have the system's way again.
+        signals
+            .registrations
+            .push(flag::register(SIGXFSZ, Arc::default())?);
         Ok(signals)
     }
 

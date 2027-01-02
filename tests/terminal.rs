@@ -13255,6 +13255,51 @@ fn two_instances_share_the_catalog_and_the_last_puts_it_to_rest() {
     assert_eq!(instance_folders(&profile), Vec::<std::path::PathBuf>::new());
 }
 
+/// With a limit on the size of files (`ulimit -f`) a working file can not grow past it.
+/// The system ends a program that writes more, unless it asks for an error. So ede goes
+/// on, says why it did not take the letter, and what was typed before can be saved.
+#[test]
+fn a_limit_on_the_size_of_files_does_not_end_ede() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("a.txt");
+    std::fs::write(&path, "text\n").unwrap();
+    let profile = root.path().join("state");
+    // 64 KiB, or twice that where the shell counts in KiB.
+    let limited = "ulimit -f 128 && exec \"$0\" \"$@\"";
+    let mut process = PtyChild::other_editor(
+        "/bin/sh".as_ref(),
+        Some("xterm-256color"),
+        [
+            "-c".as_ref(),
+            limited.as_ref(),
+            env!("CARGO_BIN_EXE_ede").as_ref(),
+            path.as_os_str(),
+        ],
+        Some(&profile),
+        None,
+        None,
+    );
+    process.expect_body("text", support::timeout());
+    process.expect_status("Ready");
+    let mut typed = 0;
+    while !process.parser.screen().contents().contains("Dismiss") {
+        assert!(typed < 5_000, "{}", process.parser.screen().contents());
+        process.send(b"x");
+        typed += 1;
+        process.barrier();
+    }
+    process.expect("File too large");
+    process.send(b"\r");
+    process.expect_absent("Dismiss");
+    process.send(b"\x13");
+    process.expect_status("Saved");
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(saved, format!("{}text\n", "x".repeat(typed - 1)));
+    process.send(b"\x11");
+    assert!(process.wait().success());
+    process.assert_restored();
+}
+
 /// ede works on a disk with little room, where the files of the user are, too. When next to
 /// nothing is left, it takes no more letters, and what was typed can still be saved and
 /// stored. With less than 1 MiB only what needs more fails, with the reason: open Tabs

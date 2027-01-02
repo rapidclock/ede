@@ -696,7 +696,7 @@ faults are the implementer's.
 | C12 | editor: `edits_that_can_not_be_stored_are_not_kept`, `damaged_edits_stay_in_the_profile`. document: `damaged_edits_are_not_shown`. profile: `a_missing_text_is_noticed`, `a_failed_keep_leaves_nothing`. window: `the_question_says_why_edits_are_not_kept`. |
 | C13 | terminal: `ssh_ede_ends_in_every_state`. |
 | C14 | profile: `kept_edits_round_trip`, `a_tab_of_this_computer_has_no_kept_edits`, `kept_edits_follow_their_tab`, `kept_edits_are_stored_until_they_end`. |
-| C15 | editor: `two_windows_bring_the_same_edits_back`, `a_window_without_the_edits_does_not_end_them`, `a_window_hears_that_kept_edits_ended`. profile: `kept_edits_of_another_window_are_not_replaced`. |
+| C15 | editor: `two_windows_bring_the_same_edits_back`, `a_window_without_the_edits_does_not_end_them`, `a_window_hears_that_kept_edits_ended`, `an_older_look_at_the_list_does_not_end_kept_edits`. profile: `kept_edits_of_another_window_are_not_replaced`. |
 | C16 | terminal: `ssh_kept_edits_come_without_a_password`. |
 | C17 | terminal: `ssh_kept_edits_come_back`. |
 | C18 | window: `the_warning_before_a_changed_file_is_replaced`, `overwrite_is_a_button_to_press`, `no_key_alone_replaces_a_changed_file`, `quit_stops_at_the_warning`, `a_warning_without_overwrite`. `a_double_click_answers_one_question` in `src/app/clicks.rs`. |

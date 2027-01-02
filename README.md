@@ -6,10 +6,11 @@ A Rust terminal text editor for macOS and Linux.
 
 Building ede requires Rust 1.100.0 or later and a C toolchain for the bundled
 syntax grammars. Install the Xcode Command Line Tools on macOS or `build-essential`
-on Ubuntu. To install the published crate, run the following commands.
+on Ubuntu. To install the published crate, run the following commands. `--locked` takes
+the versions of its dependencies that ede was tested with.
 
 ```sh
-cargo install ede
+cargo install --locked ede
 ede --version
 ```
 
@@ -228,9 +229,10 @@ lists the targets of **Settings → SSH** and the hosts of your ssh config. Ente
 or a double click logs in with your `ssh` (see [SSH](#ssh) for its questions)
 and shows the files in your home folder there. **Path** takes a full path, a
 name in the folder shown, `~/…`, or an address as in the table below. In a session
-on a server the files of that server come first. **[Change]** leads to the list of
-servers, and to the field for an address. A folder with more than 50,000 entries is listed in part; type a name
-to open any other file in it.
+on a server the files of that server come first, and **Path** holds their folder: press
+Ctrl+A there before you type or paste an address. **[Change]** leads to the list of
+servers, and to the field for an address. A folder with more than 50,000 entries is
+listed in part; type a name to open any other file in it.
 
 In place of picking a server you can type an address, also when you start ede:
 
@@ -278,16 +280,18 @@ whole text.
 replaces a file, ede
 
 1. reads the whole file on the server once more and compares it with what you
-   opened, so that nobody's change is lost. When it differs, the dialog
+   opened. When it differs, the dialog
    `Save conflict` offers to keep editing, to open the version on the server, or
    to save under another name. Only [kept edits](#edits-kept-when-you-quit), which
    have come back after a quit or a crash, can also be put over the changed file.
    Saving a large file therefore takes about as long as opening it and saving it
    together;
 2. writes the new text into a new file in the same folder and has the server write
-   it to its disk;
+   it to its disk, where the server offers that (OpenSSH does);
 3. checks the old file again and swaps the two in one step, so that the file is
-   always the old or the new one, also when the connection ends in the middle.
+   always the old or the new one, also when the connection ends in the middle. File
+   transfer has no locks: what somebody else writes in the moment between this check and
+   the swap is lost.
 
 The file keeps its permissions. When it is reached through a link, the link
 stays. ede does not replace a file that would lose something by it, and says why:
@@ -311,15 +315,17 @@ folders than its commands, as some storage devices do, for one whose commands ne
 answer, and for one with the tools of BusyBox and no `getfacl`.
 
 While a file is written, an answer of the server can take 60 seconds, or longer with a
-longer drop time, and 10 minutes while its disk finishes the file. When the server stops
-answering twice during one save, ede does not begin a third time:
+longer drop time, and 10 minutes while its disk finishes the file. ede makes the last step
+of one save after the other, so a save to another server can have to wait for that. When
+the server stops answering twice during one save, ede does not begin a third time:
 `Save failed: web1 stopped answering twice.` Your changes stay in the tab. Only a save
 that was cut off as it swapped the two files goes on until the server says which of them
 is there. With the new one your file is saved. With the old one ede gives up then as well.
 
 A file named `.ede-save-` and 8 more characters on a server is a save that was not
-finished. ede removes its own ones at the next login. When no ede is saving in
-that folder, it can be deleted.
+finished. It can hold the whole text. The ede that made it removes it at its next login.
+When that ede ended during the save, the file stays. When no ede is saving in that
+folder, you can delete it.
 
 **Save Copy to This Computer…** writes the text of a tab in a server's session,
 with its unsaved changes, to a new file on this computer. The tab stays what it
@@ -356,9 +362,10 @@ follows the new one from its start and says
 is not in the tab. Of a file that was empty when the connection dropped, ede cannot
 tell whether it was replaced.
 
-**Export Retained Copy** writes to the server in a session on a server, but never to
-the path of the followed file, even while nothing is there. To write the text to a
-file on this computer, use **Save Copy to This Computer…**.
+**Save Copy to This Computer…** writes the text to a file on this computer at any time.
+**Export Retained Copy** is there once the following has ended by itself, for example at
+bytes that are not text. In a session on a server it writes to the server, but never to
+the path of the followed file, even while nothing is there.
 
 #### Login and connection
 
@@ -385,8 +392,9 @@ those sessions in this version first, and quit every window.
 - ede never remembers a key's passphrase, a one-time code or the password of a jump
   host.
 - Extended attributes and security labels are not kept by a save.
-- A save never writes over a file that changed since you opened it. The one exception
-  is **[Overwrite]** for [edits kept over a restart](#edits-kept-when-you-quit).
+- A save does not write over a file that changed since you opened it. The exceptions are
+  **[Overwrite]** for [edits kept over a restart](#edits-kept-when-you-quit), and a
+  change that comes in the moment of the swap.
 
 ### Files over HTTP(S)
 
@@ -1146,7 +1154,8 @@ Tabs of files on this computer that have no unsaved changes take over what other
 programs save, rename saves too: a tab that is awake does so at once, one that
 sleeps when you show it. Local edits and paste reception prevent replacement;
 guarded Save still checks for conflicts. Refresh preserves the latest view and
-adds one undo step within the 256 MiB history budget. If the previous text exceeds
+adds one undo step. The undo history of a tab has at most 1,000 steps, of which each typed
+letter is one, and 256 MiB. If the previous text exceeds
 that budget, refresh resets history and reports it. Missing or invalid sources
 leave the last good text intact and retry with backoff. **Menu → File → Retry refresh**
 and Tab details provide an immediate retry.
@@ -1214,6 +1223,11 @@ terminal window is closed, the next start brings them back:
 Restored your unsaved edits to app.conf and 4 other files
 ```
 
+ede says so when it shows the session with these tabs, for example after `ede app.conf`. A
+plain `ede` opens the session `default`, and the status row names the other one:
+`Restored unsaved edits to 5 files in the session Session 1`. Choose it in the
+**Sessions** pane.
+
 The tabs have their `*` and your text, with the caret where it was. One Undo leads to
 the file as it was. **The files themselves are never changed by this**: nothing is
 written to them until you save.
@@ -1221,7 +1235,8 @@ written to them until you save.
 - **What a crash can take.** ede backs up five seconds after a change at the latest
   ([`checkpoint_interval_seconds`](#configuration-and-keybindings)), and before each
   save. So the last few seconds of typing can be lost. When the terminal is closed, or
-  ede is ended with SIGTERM, it backs up once more first, and nothing is lost.
+  ede is ended with SIGTERM, it backs up once more first. It has two seconds for that. On
+  a slow disk, or with very many files changed just before, they can be too short.
 - **Quit is no crash.** It asks about each unsaved file, and what you discard there, or
   when you close a tab or a session, does not come back.
 - **Where they are.** In the tab and session where you made them. `ede app.conf` opens
@@ -1400,8 +1415,10 @@ externally, reload it before saving a new draft. Any noncooperating writer can
 race the final filesystem check and rename of an existing file. A save reported
 as uncertain requires a reload to see what reached disk. **Use defaults for
 this session** or Escape bypasses a slow initial load. A rejected initial file
-uses defaults and keeps a diagnostic. A rejected reload retains the previous
-settings. Safe mode disables saving and reloading.
+uses defaults and keeps a diagnostic. In both cases ede logs in to no server until
+**Reload** has read the file: it does not know its SSH targets, and the name of one could
+be another computer. A rejected reload retains the previous settings. Safe mode disables
+saving and reloading.
 
 ### SSH
 
@@ -1455,8 +1472,9 @@ It wins over your ssh config, and the general one does not.
 
 ede sets some options itself, because its connections carry data and are no
 terminal: `RemoteCommand`, `RequestTTY`, `EscapeChar`, `ClearAllForwardings`,
-`ForwardX11`, `PermitLocalCommand`, `LogLevel`, `StdinNull`,
-`ForkAfterAuthentication`, `ControlMaster`, `ControlPath` and `ControlPersist`.
+`ForwardX11`, `ForwardAgent`, `PermitLocalCommand`, `LogLevel`, `LogVerbose`,
+`StdinNull`, `ForkAfterAuthentication`, `ControlMaster`, `ControlPath` and
+`ControlPersist`. So no server gets the use of your ssh-agent while ede is open.
 Settings refuses them, as it does `LocalForward`, `RemoteForward`,
 `DynamicForward`, `Tunnel`, `TunnelDevice`, `LocalCommand` and `SessionType`.
 It also refuses `ServerAliveInterval` and `ServerAliveCountMax`, for which there
@@ -1473,8 +1491,10 @@ command on a `Match exec` line there runs.
 **[Test]** on the page of a target, or of a host from your ssh config, logs in
 with the settings as they are on the screen, saved or not, and logs out again. The
 first lines of the page say as whom ede logged in and whether the server allows
-commands, or why the login failed, with the message of `ssh`. Enter or a click on
-them shows the whole text. **[Stop]**, leaving the page, and changing the
+commands, or why the login failed, with the message of `ssh` that decided it. What `ssh`
+has said before that, for example about a key file that others can read, is to be seen when
+you run `ssh` for that server in a terminal. Enter or a click on
+the lines shows the whole text. **[Stop]**, leaving the page, and changing the
 target's settings end a test. Its lines go away with the page.
 
 **Logging in.** ede starts your `ssh`, so the keys, your ssh-agent and your
@@ -1485,16 +1505,19 @@ question, ede shows it in a dialog:
   After **Accept and Connect** `ssh` saves the server's key in the file that your
   options name.
 - **Password** can remember the password until ede closes, for this target,
-  server and question only.
-- **Key passphrase** never remembers a passphrase. `ssh-add` in a terminal gives
-  the key to your ssh-agent, and then nothing asks for it.
+  server and question only. A one-time code for which the server asks with the word
+  `Password:` looks like one to ede: untick the box for it.
+- **Key passphrase** never remembers a passphrase. `ssh-add` with the path of the key, in
+  a terminal, gives it to your ssh-agent, and then nothing asks for it.
 - **Question** is for one-time codes and everything else. ede never remembers
   the answer. Text that the server wrote starts with your user name and the
   server's name in parentheses.
 - Above a question ede shows, indented, what else has arrived: messages of `ssh`, and
   text that the server or a jump host wrote. Do not take such a line for ede's word.
-- Your ssh-agent can ask whether a key may be used, and a security key can ask to
-  be touched. ede shows both.
+- `ssh` can ask whether to give a key to your ssh-agent, and a security key can ask to be
+  touched. ede shows both. What your ssh-agent itself asks does not come through ede. An
+  agent that asks in the terminal, such as gpg-agent with pinentry-curses, and ede get in
+  each other's way: take one that opens a window.
 
 A question can come up while you type. It takes keys and pasted text only after you have
 paused for half a second, so that what you were writing answers nothing, and the status
@@ -1509,7 +1532,7 @@ there. For this your terminal has to tell ede that you were away.
 Escape stands for **No**, and `ssh` goes on. Take the time that you need: a login ends by
 itself when the server does not answer within 15 seconds (an option `ConnectTimeout`
 changes that), or when nothing goes on for two minutes, but never while a question is
-open. An answer has at most 1,024 bytes. A
+open. An answer has at most 1,023 bytes. A
 pasted answer loses the line breaks at its end, and is not taken when it has
 others, or a tab.
 
@@ -1524,7 +1547,8 @@ password, and so does a server that refuses it. When you delete or rename a
 target, its password is deleted as you leave Settings.
 
 What **Remember until ede closes** protects: the password is not written to any
-file, is not swapped to disk, and is not in a crash dump. On Linux other programs
+file, is not swapped to disk, and is not in a crash dump. But a computer that hibernates
+writes all of its memory to disk. On Linux other programs
 of the same user cannot read ede's memory after a password was remembered. On
 macOS they can. On both systems ede cannot protect it from a program that runs as
 the same user and controls the terminal or the keyboard.
@@ -1567,7 +1591,9 @@ Only a target's `name` is required. It has 1 to 64 letters, digits, dots, `_` an
 `port` accepts 1–65,535. An option's value is a string, or a list of strings for
 the three options that add up. There can be 256 targets, 64 values in each list
 of options, and 1,024 bytes in a value. **Restore Defaults** keeps the targets.
-ede 0.4 rejects a file with an `[ssh]` table and runs with its defaults.
+ede 0.4 rejects a file with an `[ssh]` table, or with a shortcut for `save_all`,
+`save_copy`, `follow_remote_file`, `disconnect_server` or `reconnect_server`, and runs
+with its defaults.
 
 Limits:
 
@@ -2161,6 +2187,10 @@ that, ede has the disk write the working files every five seconds, and notes in 
 the edits on their tabs.
 `EDE_STATE_DIR` moves them together with the profile. The design uses deliberate
 disk storage rather than depending on OS swap.
+
+What ede writes leaves as much free on the disk as it takes, up to 512 MiB. On a disk that
+fills up it first refuses large files, and below 8 MiB the next letter. What you have
+typed until then can still be saved, and ede can still be closed.
 
 ## Development and benchmarks
 

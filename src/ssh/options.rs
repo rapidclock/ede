@@ -31,7 +31,7 @@ const ADDING: [&str; 3] = [KEY_FILE, "CertificateFile", "SendEnv"];
 
 /// Options that ede gives `ssh` itself with every connection, on the command
 /// line, where neither a target nor an ssh config can change them.
-const FIXED: [(&str, &str); 7] = [
+const FIXED: [(&str, &str); 9] = [
     // A command of the user's would replace the file transfer.
     ("RemoteCommand", "none"),
     // The connections carry data, not a terminal, and must not change it.
@@ -40,10 +40,15 @@ const FIXED: [(&str, &str); 7] = [
     // Nothing is forwarded, and nothing runs here as a side effect.
     ("ClearAllForwardings", "yes"),
     ("ForwardX11", "no"),
+    // Nothing that ede runs on a server logs in from there. As long as the user's agent
+    // is forwarded, whoever controls the server can use its keys.
+    ("ForwardAgent", "no"),
     ("PermitLocalCommand", "no"),
     // ede reads the messages, and one line of this level tells it that the
-    // server answered.
+    // server answered. With a pattern in the second one, `ssh` would write in front
+    // of each message where in its source it comes from.
     ("LogLevel", "DEBUG1"),
+    ("LogVerbose", "none"),
 ];
 
 /// Like [`FIXED`], for OpenSSH 8.7 and newer, where these options exist. With
@@ -692,6 +697,8 @@ mod tests {
             "PermitLocalCommand",
             "EscapeChar",
             "LogLevel",
+            "LogVerbose",
+            "ForwardAgent",
             "StdinNull",
             "ForkAfterAuthentication",
             "ControlMaster",
@@ -717,7 +724,6 @@ mod tests {
             "BatchMode",
             "PreferredAuthentications",
             "NumberOfPasswordPrompts",
-            "ForwardAgent",
             "ProxyCommand",
             "NoSuchOption",
         ] {
@@ -1042,8 +1048,8 @@ Match final all
         assert_eq!(
             old,
             "-o RemoteCommand=none -o RequestTTY=no -o EscapeChar=none \
-             -o ClearAllForwardings=yes -o ForwardX11=no -o PermitLocalCommand=no \
-             -o LogLevel=DEBUG1"
+             -o ClearAllForwardings=yes -o ForwardX11=no -o ForwardAgent=no \
+             -o PermitLocalCommand=no -o LogLevel=DEBUG1 -o LogVerbose=none"
         );
         for version in [Version::new(8, 7), Version::new(9, 0), Version::new(10, 2)] {
             assert_eq!(

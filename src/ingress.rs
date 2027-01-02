@@ -1549,7 +1549,7 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         };
-        let most = "é".repeat(secret::BYTES / 2);
+        let most = format!("{}x", "é".repeat(secret::BYTES / 2));
         for (text, expected) in [
             ("p4ß wort", "p4ß wort"),
             // A copied line ends with a line break.
@@ -1575,8 +1575,8 @@ mod tests {
             (b"one\rtwo".as_slice(), "a line break"),
             (b"tab\there", "control character"),
             (b"\xff", "UTF-8"),
-            (too_long.as_bytes(), "at most 1,024 bytes"),
-            (much_too_long.as_bytes(), "at most 1,024 bytes"),
+            (too_long.as_bytes(), "at most 1,023 bytes"),
+            (much_too_long.as_bytes(), "at most 1,023 bytes"),
         ] {
             let error = pasted(&mut parser, text).unwrap_err();
             assert!(error.starts_with("Paste rejected: "), "{error}");

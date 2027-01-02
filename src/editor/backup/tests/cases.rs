@@ -580,6 +580,36 @@ fn edits_of_a_refused_close_are_backed_up_at_once() {
     }
 }
 
+/// A save takes edits that came back after a crash off their row. A look at the list
+/// that began before that still has them there. The tab is not opened anew for them: it
+/// would lose its undo history.
+#[test]
+fn an_older_look_at_the_list_does_not_bring_saved_edits_back() {
+    let place = Place::new();
+    place.write("a.txt", "file\n");
+    let mut window = place.start(&["a.txt"]);
+    window.edit("a.txt", "my ");
+    window.back_up();
+    window.kill();
+    let mut window = place.start(&["a.txt"]);
+    assert_eq!(window.text("a.txt"), "my file\n");
+    window.act(Action::Insert("more ".into()));
+
+    window.local.hold_look();
+    assert_eq!(window.save(), SaveResult::Saved);
+    window.until("the edits stay", |window| {
+        window.local.ending_kept.is_empty()
+    });
+    window.local.release_look();
+    for _ in 0..50 {
+        window.step();
+    }
+    window.settle();
+    assert_eq!(contents(&mut window.local), "my more file\n");
+    window.command(Command::Undo);
+    assert_eq!(contents(&mut window.local), "my file\n");
+}
+
 /// C6: what the user types while a save runs stays backed up when that save ends.
 #[test]
 fn typing_beside_a_save_is_backed_up() {

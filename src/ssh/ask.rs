@@ -671,12 +671,13 @@ mod tests {
         assert!(!first.is_gone());
         let vault = Vault::for_tests(true);
         let mut secret = vault.secret().unwrap();
-        assert!(secret.push(&"ü".repeat(secret::BYTES / 2)));
+        let longest = format!("{}x", "ü".repeat(secret::BYTES / 2));
+        assert_eq!(longest.len(), secret::BYTES);
+        assert!(secret.push(&longest));
         first.answer_secret(&secret).unwrap();
         asking.next().refuse();
         drop(asking.next());
-        let expected = format!("{}\n0\n", "ü".repeat(secret::BYTES / 2));
-        assert!(asking.read("1") == expected);
+        assert!(asking.read("1") == format!("{longest}\n0\n"));
         assert_eq!(asking.read("2"), "1\n");
         assert_eq!(asking.read("3"), "1\n");
     }

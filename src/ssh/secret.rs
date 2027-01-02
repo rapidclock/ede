@@ -29,8 +29,9 @@ use std::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-/// The longest answer, in bytes.
-pub(crate) const BYTES: usize = 1024;
+/// The longest answer, in bytes. `ssh` reads one into 1,024 bytes and needs the last of
+/// them itself, so it would use a longer one without its end.
+pub(crate) const BYTES: usize = 1023;
 /// How many answers the area can hold.
 const SLOTS: usize = 16;
 /// How many of them can be remembered. The others are for the answer that is

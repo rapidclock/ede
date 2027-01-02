@@ -1003,7 +1003,8 @@ pub(crate) mod tests {
         fixture.user(
             "RemoteCommand rm -rf /\nRequestTTY force\nLocalForward 1000 localhost:1\n\
              RemoteForward 1001 localhost:1\nDynamicForward 1002\nForwardX11 yes\n\
-             PermitLocalCommand yes\nLocalCommand touch /tmp/x\nEscapeChar ~\nLogLevel QUIET\n",
+             ForwardAgent yes\nPermitLocalCommand yes\nLocalCommand touch /tmp/x\n\
+             EscapeChar ~\nLogLevel QUIET\nLogVerbose *:*:*\n",
         );
         let values = fixture.values("web1", &config);
         for (key, expected) in [
@@ -1011,9 +1012,11 @@ pub(crate) mod tests {
             ("requesttty", &["false", "no"]),
             ("clearallforwardings", &["yes"]),
             ("forwardx11", &["no"]),
+            ("forwardagent", &["no"]),
             ("permitlocalcommand", &["no"]),
             ("escapechar", &["none"]),
             ("loglevel", &["DEBUG", "DEBUG1"]),
+            ("logverbose", &["", "none"]),
             ("localforward", &[""]),
             ("remoteforward", &[""]),
             ("dynamicforward", &[""]),

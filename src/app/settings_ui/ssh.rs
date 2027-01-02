@@ -1302,10 +1302,10 @@ impl Draft {
             },
             Spot::Field(field) => {
                 let value = self.target().and_then(|(_, target)| field.text(target));
-                match (value, field) {
-                    (Some(value), _) => set(field.label(), &value),
-                    (None, Field::Port) => unset(field.label(), "22 (default)"),
-                    (None, _) => unset(field.label(), "(not set)"),
+                match value {
+                    Some(value) => set(field.label(), &value),
+                    // Without one here the ssh config can still have one.
+                    None => unset(field.label(), "(not set)"),
                 }
             }
             Spot::More => {
@@ -2263,7 +2263,7 @@ Host *
                 "Server",
                 " Name                      buildbox",
                 ">Host                      (not set)",
-                " Port                      22 (default)",
+                " Port                      (not set)",
                 " User                      (not set)",
                 "Keys and identity",
                 " Key file                  (not set)",

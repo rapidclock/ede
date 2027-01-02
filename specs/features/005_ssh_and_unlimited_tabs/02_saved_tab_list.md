@@ -312,8 +312,9 @@ Under the lock, after refreshing and confirming the Image:
    step reports that the change was not made, the records and the
    generation are put back.
 2. Check the recovery reserve (`Options::reserve`): the disk must have
-   room for the block and the reserve of 512 MiB. 0.4.0 asked for 128 KiB
-   and the reserve.
+   room for the block and as much again, at least 1 MiB
+   ([stage 01](01_working_files.md#disk-space)). 0.4.0 asked for 128 KiB
+   and 512 MiB.
 3. When the catalog is at rest, the block is too long or the journal would
    get too long ([Compaction](#compaction)), the change is published by a
    compaction and the steps below do not run.
@@ -672,7 +673,7 @@ What changed against the approved draft, and why:
 
 - **A start is not stopped by the conversion.** The draft converted an
   at-rest catalog at every start and checked the reserve for every write.
-  0.4.0 starts with less than the 512 MiB reserve free and on a full
+  0.4.0 starts with less than its reserve of 512 MiB free and on a full
   disk, because it wrote nothing at a start. The conversion, and putting
   the catalog to rest, now check no reserve, and a failed conversion is
   ignored ([Compaction](#compaction)).

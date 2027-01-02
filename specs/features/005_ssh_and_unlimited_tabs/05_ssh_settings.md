@@ -324,7 +324,7 @@ interpreted by ede; every question about values goes to `ssh -G`.
 │[Editor]             │Server                                                                      │
 │[Highlighting]       │>Name                      buildbox                                         │
 │[Clipboard]          │ Host                      buildbox.lan                                     │
-│[Recovery]           │ Port                      22 (default)                                     │
+│[Recovery]           │ Port                      (not set)                                        │
 │[Remote]             │ User                      rt                                               │
 │[SSH]                │Keys and identity                                                           │
 │  Targets            │ Key file                  ~/.ssh/id_ed25519                                │
@@ -351,7 +351,7 @@ interpreted by ede; every question about values goes to `ssh -G`.
 | --- | --- | --- |
 | Name | `name` | Required. 1 to 64 characters from ASCII letters, digits, `.`, `_` and `-`; does not start with `-` or `.`. Unique among ede targets, ignoring case; a second one is refused with `NAME is already listed`. It is what the user picks in Open Remote and what `ssh` is given as the host. |
 | Host | `host` → `HostName` | Optional. A host name or address of 1 to 255 characters. Without it the name is the host, or the ssh config's `HostName` for that name applies. Same characters as Name plus `:` for IPv6; does not start with `-`. An IPv6 address is typed and written without brackets. |
-| Port | `port` → `Port` | Optional, 1 to 65,535. Shown as `22 (default)` when not set. |
+| Port | `port` → `Port` | Optional, 1 to 65,535. Without it the ssh config's `Port` for that name applies, and without that port 22. So the row says `(not set)`, as the other rows do. |
 | User | `user` → `User` | Optional. 1 to 64 characters from ASCII letters, digits, `.`, `_`, `-`, `@` and `+`; does not start with `-`. Any other user name can be set in the ssh config, which ede leaves to `ssh`. |
 | Key file | `IdentityFile` | A path; `~` is allowed. One value here; more can be added under More options. |
 | Jump host | `ProxyJump` | As `ssh` takes it. |
@@ -510,9 +510,11 @@ ones that concern the shared connection.
 | `RequestTTY` | `no` | ede's connections carry data, not a terminal. |
 | `ClearAllForwardings` | `yes` | Port forwarding is not part of 0.5.0. |
 | `ForwardX11` | `no` | Same. |
+| `ForwardAgent` | `no` | Nothing that ede runs on a server logs in from there. With `yes` from an ssh config, whoever controls the server could use the keys in the user's agent for as long as ede is connected. OpenSSH's own `sftp` and `scp` give `ssh` the same option. |
 | `PermitLocalCommand` | `no` | Nothing should run on this computer as a side effect. |
 | `EscapeChar` | `none` | The data must pass unchanged. |
 | `LogLevel` | `DEBUG1` | ede recognizes `ssh`'s messages, and one line of this level tells it that the server answered. With `-E`, `ssh` writes them to a pipe of ede's and not to its standard error ([stage 06](06_logging_in.md#how-ede-connects)). |
+| `LogVerbose` | `none` | With a pattern from an ssh config `ssh` would write in front of each message where in its source it comes from, and ede would recognize none of them. |
 | `StdinNull` | `no` | With `yes` from an ssh config `ssh` would not read what ede sends. Given only to OpenSSH 8.7 and newer, which is where the option exists. |
 | `ForkAfterAuthentication` | `no` | With `yes` `ssh` would leave ede's control after the login. Same versions. |
 | `ControlMaster`, `ControlPath`, `ControlPersist` | Stage 06 | ede uses a private shared connection of its own. |
@@ -521,8 +523,8 @@ They are also the keys the option rows refuse, together with
 `LocalForward`, `RemoteForward`, `DynamicForward`, `Tunnel`, `TunnelDevice`,
 `LocalCommand` and `SessionType`.
 
-`BatchMode`, `PreferredAuthentications`, `NumberOfPasswordPrompts`,
-`ForwardAgent` and every other option are the user's to set.
+`BatchMode`, `PreferredAuthentications`, `NumberOfPasswordPrompts` and every
+other option are the user's to set.
 
 ## Checking with ssh
 
@@ -721,7 +723,7 @@ parameter of `src/ssh/` (`Sources`), not through `HOME` or `PATH`.
 | C1 | **Host names.** A table of ssh config texts gives the expected names: several patterns on one line, wildcards and negations left out, `Host=a`, quoted names, keyword case, comments, `Match` blocks skipped, `Include` with a relative path, a wildcard, `~`, a missing file, a loop and 17 levels; the 1,000 host, 1,000 file and 1 MiB caps. **No account record:** without one, and with a home folder there that is empty or relative, there is no user ssh config, no host is listed and the generated file has no `Include` for it. |
 | C2 | **Order.** For a matrix of one parameter set in each subset of the four places (target, user's ssh config, system config, Global), `ssh -G` on the generated file reports the value of the first place in order. Run for `Port`, `Ciphers`, `StrictHostKeyChecking` and `ServerAliveInterval`. For `IdentityFile` it reports every value, in order. **Read twice:** with a user's ssh config that has `Match final all` setting `ServerAliveInterval 60`, and with one that sets `CanonicalizeHostname yes` and gives the value in a `Host` block for the full name, `ssh -G` reports the user's value and not the Global one, and the generated file's part 4 starts with `Match final all`; with neither, it starts with `Host *` and a `Match canonical` block of the user stays without effect. **Jump host:** the file generated for a target holds the block of a second ede target, and `ssh -G` for that second name on the same file reports its Host, Port and User. **Include paths:** a home folder whose path holds a blank is included (its hosts' values are reported); one with a `*`, a `"`, a backslash, a `%` or a `$` gives the refusal. With a Global `CanonicalizeHostname yes` and a user's `Match canonical` block, the user's value wins (part 4 is under `Match final all`), the generated file holds the Global `CanonicalizeHostname` under `Host *`, and a user's `CanonicalizeHostname no` for the host is what `ssh -G` reports. |
 | C3 | **Drop time.** General 45 s gives interval 15 and count 3; 5 s gives 2 and 3; a target's 20 s gives 7 and 3 in the target's block and wins over an ssh config that sets 60 and 5; with the ssh config setting only the interval to 20, Values in effect shows `60 s (ServerAliveInterval 20 × 3)`. |
-| C4 | **Options ede sets itself.** With `RemoteCommand`, `RequestTTY force`, `LocalForward`, `RemoteForward`, `DynamicForward`, `ForwardX11 yes`, `PermitLocalCommand yes`, `LocalCommand`, `EscapeChar ~` and `LogLevel QUIET` in the ssh config, `ssh -G` with ede's arguments reports ede's values; from OpenSSH 8.7 also with `StdinNull yes` and `ForkAfterAuthentication yes`. `ControlMaster auto` in the ssh config is checked in [stage 06](06_logging_in.md#acceptance-and-checks), which gives `ssh` the three `Control` arguments; this stage opens no Connection and has no socket. |
+| C4 | **Options ede sets itself.** With `RemoteCommand`, `RequestTTY force`, `LocalForward`, `RemoteForward`, `DynamicForward`, `ForwardX11 yes`, `ForwardAgent yes`, `PermitLocalCommand yes`, `LocalCommand`, `EscapeChar ~`, `LogLevel QUIET` and `LogVerbose *:*:*` in the ssh config, `ssh -G` with ede's arguments reports ede's values; from OpenSSH 8.7 also with `StdinNull yes` and `ForkAfterAuthentication yes`. `ControlMaster auto` in the ssh config is checked in [stage 06](06_logging_in.md#acceptance-and-checks), which gives `ssh` the three `Control` arguments; this stage opens no Connection and has no socket. |
 | C5 | **Rules of rows.** Each rule of the target page and of option rows is a unit test: name characters and uniqueness, leading `-`, port range, value length and line breaks, repeated keys, each refused key with its text, the caps. |
 | C6 | **ssh's refusals.** A bad key, a bad cipher list and a bad `StrictHostKeyChecking` value in a target, and a bad key in Global options, each refuse Save, show `ssh`'s words under the right row, and leave `config.toml` untouched. Fixing the row saves. |
 | C7 | **No ssh, old ssh.** With `PATH` holding no `ssh`, and with stand-ins that report `OpenSSH_7.9` and `OpenSSH_8.4`, the pages show the two messages, Save works and shows the note. An `ssh` that appears later is found without a restart. A stand-in that reports 8.5 is accepted and is not given `StdinNull` or `ForkAfterAuthentication`; one that reports 8.7 is given both. A stand-in that sleeps on `-G` lets Save finish after 5 seconds with the "not checked" note and leaves no process behind. With 12 changed targets and that stand-in the check ends after 5 seconds and before 10, 4 processes were started, and the note names three targets and `9 more`. A save that waits for `ssh` can be cancelled: nothing is written and the process is ended. |
@@ -973,6 +975,21 @@ document as it was compared with the code at `552dc3d`.
   `config.toml` takes the place of the old one's, with the comments
   that stood there. The first review found it. No comment is lost and
   no value is wrong, so the code was not changed.
+
+### From the full review
+
+[Stage 12](12_final_checks.md#from-the-full-review):
+
+- **No server gets the user's ssh-agent.** With `ForwardAgent yes` in the ssh config the
+  server could use the agent for as long as ede was connected, which can be for hours.
+  The first text left the option to the user. But nothing that ede runs on a server can
+  make use of it, and OpenSSH's own `sftp` and `scp` switch it off as well.
+- **`LogVerbose` is ede's, too.** With a pattern in it, `ssh` writes `sshconnect.c:…` in
+  front of its messages. Then ede did not see that a server's key had just been accepted,
+  and gave that server the remembered password. It did not know the reasons of failed
+  logins either.
+- **No port is shown that nobody has set.** The row said `22 (default)`, also where the ssh
+  config has another port for that name and the login goes there.
 
 ## Validation record
 

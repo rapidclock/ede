@@ -3493,15 +3493,25 @@ pub(super) mod tests {
         assert!(matches!(result, Err(Error::Cancelled)));
         assert!(there.is_work_empty());
         assert!(Instant::now() < deadline() && started.elapsed() < Duration::from_secs(20));
-        let result = fetch(
-            &files,
-            &path,
-            there.work.path(),
-            u64::MAX / 2,
-            &Cancellation::default(),
-            |_, _| {},
-        );
-        assert!(matches!(result, Err(Error::ResourceLimit(_))));
+        // It takes no more than half of what is free.
+        for (free, has_room) in [(79_000_000, false), (81_000_000, true)] {
+            let fetch = || {
+                fetch(
+                    &files,
+                    &path,
+                    there.work.path(),
+                    512 << 20,
+                    &Cancellation::default(),
+                    |_, _| {},
+                )
+            };
+            let result = platform::free_space_override::with(move |_| Some(free), fetch);
+            match result {
+                Ok(_) => assert!(has_room),
+                Err(Error::ResourceLimit(_)) => assert!(!has_room),
+                Err(other) => panic!("{other}"),
+            }
+        }
     }
 
     /// Only the beginning of a file that is no text is read.

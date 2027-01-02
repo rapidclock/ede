@@ -191,31 +191,43 @@ rest.
 
 ## Disk space
 
-- Working files now count against the profile's file system. The document
-  store keeps its reserve: an append is refused with `insufficient working
-  disk space` when it would leave less than `disk_reserve_bytes` (512 MiB)
-  free. The spool keeps `Insufficient temporary disk space`. The recovery
-  store keeps `Insufficient recovery disk space`. No limit changes.
+- Working files now count against the profile's file system, beside the
+  saved list and the stored texts.
+- **What ede writes leaves as much free again as it takes.** So it takes
+  no more than half of what is left. At least 8 MiB stay free beside
+  working files and pastes, and at least 1 MiB beside the saved list and
+  the stored texts. 512 MiB (`disk_reserve_bytes`) are enough beside
+  anything. What one piece of work writes in many steps (an edit, a
+  download, a paste) counts as a whole. A save asks the disk of the
+  user's file for the length of the text and 1 MiB, as it does on a
+  server.
+- **On a disk that fills up, what needs least is refused last.** First a
+  large file can not be opened any more, or a Replace All over much text
+  not be made. Then the next letter is refused. What was typed until then
+  can still be saved, a text without a file can still be stored, and ede
+  can still be ended: they ask for less than a letter does.
+- The messages stay: `insufficient working disk space` from the document
+  store, `Insufficient temporary disk space` from the spool and
+  `Insufficient recovery disk space` from the recovery store. On a disk
+  with nothing left at all the system's own words can come first.
 - When the temporary folder and the profile were on different file systems,
   a full temporary folder used to leave recovery checkpoints unaffected. Now
-  both stop at the same free space. This is accepted; the README says where
+  one disk is enough to stop both. This is accepted; the README says where
   the files are and that `EDE_STATE_DIR` moves them.
-- What a profile's disk with less than the reserve free shows. ede 0.4.0
-  shows the very same when its temporary folder is on the same disk as
-  the profile. New is only that people whose temporary folder and
-  profile were on different disks now get this from the profile's disk.
+- What a profile's disk shows when less than that is free:
   - Opening a further file is refused with `Insufficient recovery disk
     space`, because listing the Tab in the catalog comes first. When
-    only the reserve check of a working file fails, the Tab reports
+    only the check of a working file fails, the Tab reports
     `insufficient working disk space`.
   - Tabs that are loaded stay as they are and can be read. Showing a
     loaded Tab again can report `insufficient working disk space`,
     because comparing it with the file on disk needs a working file.
   - An edit is refused with `insufficient working disk space` and
     changes nothing.
-  - Quit is refused with `Insufficient recovery disk space` while a
-    scratch has something to save. SIGTERM still ends ede, restores the
-    terminal and removes the Instance's folder.
+  - With less than 1 MiB Quit is refused with `Insufficient recovery disk
+    space` while a scratch has something to save or a caret has moved.
+    SIGTERM still ends ede, restores the terminal and removes the
+    Instance's folder.
   - Nothing is lost: with room again, edits and Save work, and a
     scratch's last checkpoint is there after a relaunch.
 
@@ -259,7 +271,7 @@ two empty folders of the test.
 | C5 | A second Instance starts while the first is running with Tabs loaded. The first Instance's `work` is untouched, its Tabs still read, edit and save, and after the second quits the first one's folder is still complete. |
 | C6 | A dead Instance's `work` contains a symbolic link to a folder outside the profile with a file in it. After the sweep the link is gone and the outside folder and file are intact. |
 | C7 | Removing a dead Instance's folder that holds 2 GiB in 2,000 files does not delay the start: first text appears at most 100 ms later than with an empty profile, and opening a Tab in another Instance (a catalog change) during the removal takes at most 100 ms longer than usual. The same bound holds for another Instance while an Instance quits whose `work` holds 2 GiB that belong to no document (the test writes them into `work` itself; removing them took 1.6 s in a trial). This run is on demand, with a release build. Two unit tests control the order without the 2 GiB: they hold the removal with the fault `IoPoint::WorkRemoval`, once in the sweep's thread and once at an Instance's exit, and check that meanwhile a start completes and another Instance changes the catalog. |
-| C8 | With the profile on a file system of the test that is filled to below the reserve (a 600 MiB tmpfs mount, named by `EDE_TEST_SMALL_DISK`; the test is on demand): what "Disk space" lists. Opening a further file is refused with `Insufficient recovery disk space`; the loaded Tab reads; an edit is refused with `insufficient working disk space` and changes nothing; with room again, edit and Save work; Quit with a scratch that has something to save is refused with `Insufficient recovery disk space`; SIGTERM ends ede, restores the terminal and leaves no Instance folder; the scratch's last checkpoint is there after relaunch. A unit test covers the reserve check of `Source::append` alone, with the fault `IoPoint::Reserve` (a failed write is a different path and does not count): opening a file reports `insufficient working disk space` on that Tab, the open Tab reads, an edit is refused, and everything works again with room. |
+| C8 | With the profile and the user's files on a small file system of the test (100 MB of tmpfs, named by `EDE_TEST_SMALL_DISK`; the test is on demand): what "Disk space" lists. With its 90 MB free, ede starts, types, pastes, stores a scratch, saves and quits. With 4 MiB a letter is refused with `insufficient working disk space` and changes nothing, and what was typed before is saved, and ede quits. With half a MiB opening a further file is refused with `Insufficient recovery disk space`; the loaded Tabs read; Quit with something to store is refused with `Insufficient recovery disk space`; with room again, edit and Save work; SIGTERM ends ede, restores the terminal and leaves no Instance folder; the scratch's last checkpoint is there after relaunch. Unit tests cover how much stays free beside an edit, an open, a download, a paste, a stored text and a save. A unit test covers the reserve check of `Source::append` alone, with the fault `IoPoint::Reserve` (a failed write is a different path and does not count): opening a file reports `insufficient working disk space` on that Tab, the open Tab reads, an edit is refused, and everything works again with room. |
 | C9 | `work` cannot be created (the fault `IoPoint::WorkFolder` refuses it between `lease` and `work`): opening the profile fails with that error, the catalog is unchanged, and the next start removes the half-made folder. The failure takes the path of every profile that cannot be opened: startup stops with `Recovery profile at ROOT is unusable: …` after the terminal is restored. |
 | C10 | A unit test over `src` reads every line that is compiled outside tests (it skips `#[cfg(test)]` items and the files of modules that exist only for tests) and finds none of `tempfile::tempfile` (with or without call brackets; `tempfile::tempfile_in` is allowed), `tempfile::{`, `tempdir()`, `.tempfile()`, `NamedTempFile::new()`, `temp_dir()` and `spooled`, except one line: the documented fallback in `Store::empty`. `Startup::Legacy` is no exception. |
 | C11 | An ede 0.4.0 `maintenance::sweep` (run from the fixture of its code path: remove `state`, `lease`, then `remove_dir`) over a dead 0.5.0 Instance leaves `work`; the next 0.5.0 start removes it. |
@@ -425,6 +437,26 @@ Rust 1.100.0) unless they say otherwise.
   exists. The start that fails because the catalog can not be confirmed
   is such a start.)
 
+### From the full review
+
+[Stage 12](12_final_checks.md#from-the-full-review):
+
+- **How much stays free depends on what is written.** It was 512 MiB beside
+  everything, as in earlier versions, also beside the file that is saved. With less free
+  on its disk no file could be saved there, however small, such as on the boot partition
+  of a small computer. With less on the disk of the profile `ede FILE` did not start and
+  Quit was refused. And since working files are in the profile, no key was taken any
+  more, where `0.4.0` typed and saved. Who wants to make room on a full disk needs an
+  editor just then. The [rule above](#disk-space) replaces the sentence "Reserve at least
+  512 MiB free beyond planned work" of the
+  [first version](../001_initial_mvp/02_document_storage.md). Two tests of that rule
+  are gone; those under C8 have taken their place.
+- **A limit on the size of files does not end ede.** Where one is set (`ulimit -f`), the
+  system ends a program that writes past it. ede was gone in the middle of typing, and the
+  terminal stayed as it was, as in earlier versions. Now the system is asked for an error
+  instead. The letter is refused with `File too large`, and what was typed before can be
+  saved (`a_limit_on_the_size_of_files_does_not_end_ede`).
+
 ## Validation record
 
 Status: implemented on `stage/working_files` at `0.5.0-dev.1` (`ede
@@ -443,7 +475,7 @@ Tests are in `tests/terminal.rs` unless a file is named.
 | C5 | `a_second_instance_leaves_the_working_files_of_the_first`. |
 | C6 | `removing_a_work_folder_does_not_follow_links` (`src/recovery/catalog/tests.rs`): a link inside a document's folder, a link to a file, `work` itself as a link, and a link in a running Instance's `work` at its exit. |
 | C7 | `removing_a_dead_work_folder_holds_nobody_up` and `an_ending_instance_removes_its_work_without_the_registry` (`src/recovery/catalog/tests.rs`, removal held by a fault). On demand, release: `removing_large_working_files_holds_nobody_up`, numbers under [Removal, measured](#removal-measured). |
-| C8 | On demand, on a real 600 MiB tmpfs: `a_full_disk_fails_only_what_needs_space`. Unit: `a_full_disk_refuses_only_what_needs_a_working_file` (`src/editor.rs`, fault `Reserve`). |
+| C8 | On demand, on a real tmpfs of 100 MB: `a_full_disk_fails_only_what_needs_space`. Unit: `a_full_disk_refuses_only_what_needs_a_working_file` (`src/editor.rs`, fault `Reserve`), `what_an_edit_writes_decides_how_much_stays_free` and `an_open_without_room_leaves_nothing` (`src/document/model.rs`), `a_stream_leaves_as_much_free_as_it_has` (`src/document/live.rs`), `append_keeps_the_disk_reserve` (`src/spool.rs`), `what_is_stored_decides_how_much_stays_free` (`src/recovery.rs`), `save_needs_length_plus_headroom_beside_the_file` and `save_as_checks_headroom_on_its_destination` (`src/document/save.rs`). |
 | C9 | `a_start_without_a_work_folder_is_refused` (`src/recovery/catalog/tests.rs`, fault `WorkFolder`). The message and the restored terminal are those of every profile that cannot be opened (`unusable_profile_root_is_reported_after_restoration`, unchanged). |
 | C10 | `no_working_file_goes_to_the_temporary_folder` (`src/working_folder.rs`). |
 | C11 | `a_start_finishes_what_an_older_ede_left_of_a_dead_instance` (`src/recovery/catalog/tests.rs`). Once by hand with the real 0.4.0 release binary: it removed `state` and `lease` of a killed 0.5.0 Instance and left `work`; the next 0.5.0 start removed the folder. |

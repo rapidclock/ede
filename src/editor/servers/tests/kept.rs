@@ -115,6 +115,28 @@ fn kept(setup: &Setup, change: Change) -> PathBuf {
     notes
 }
 
+/// A look at the list that began before the edits were kept does not have them. The tab
+/// does not take them for ended by another window: it keeps its text and its undo
+/// history.
+#[test]
+fn an_older_look_at_the_list_does_not_end_kept_edits() {
+    let Some(setup) = Setup::new() else { return };
+    let notes = setup.remote.write("notes.txt", b"one\n");
+    let mut window = setup.window();
+    window.open(&[&notes]);
+    window.lose(&setup);
+    window.insert("mine ");
+    window.local.hold_look();
+    assert_eq!(window.keep(), Ok(()));
+    window.local.release_look();
+    let looks = Instant::now() + Duration::from_millis(100);
+    window.until("no look", |_| Instant::now() > looks);
+    assert_eq!(window.text(), "mine one\n");
+    assert!(window.is_modified() && window.has_kept());
+    window.undo();
+    assert_eq!(window.text(), "one\n");
+}
+
 /// C6: the edits of two tabs are kept, come back on top of what the server has,
 /// and are gone from the profile once they are saved.
 #[test]
