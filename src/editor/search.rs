@@ -15,6 +15,8 @@ use std::{
     collections::{HashMap, HashSet},
     ops::Range,
 };
+#[cfg(test)]
+mod changed_tests;
 pub(crate) mod folder;
 #[cfg(test)]
 mod many_tests;
@@ -23,7 +25,7 @@ mod server;
 pub(super) mod unread;
 use folder::{Cut, FileMatches, Left, Limit, Scan, Scope, Way, grouped, plural};
 use results::{Index, JumpTo, Keep, Matches, Origin, PageRequest, Results, Rows, Writer};
-use unread::{Refusal, Source, Unread};
+use unread::{Followed, Refusal, Source, Unread};
 
 /// Named search intent, independent of keyboard, mouse, and panel focus.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -439,8 +441,9 @@ pub(super) struct State {
     /// tab changes, so what a Replace All replaced is compared with this. After
     /// a count that the user confirms, the matches of every tab are here.
     found: HashMap<TabId, u64>,
-    /// Tabs that were not loaded when they were searched, with the text that
-    /// was. Once such a tab is loaded, its results are of its document.
+    /// Tabs that were not loaded when they were searched, or slept with an older text
+    /// than their files had, with the text that was searched. Once such a tab is awake
+    /// and has that, its results are of its document.
     unread: HashMap<TabId, Arc<Unread>>,
     /// Tabs whose files the last search found that ede cannot open. They are
     /// not loaded, so nothing else tells.
@@ -661,7 +664,9 @@ struct Lying {
 }
 enum LyingText {
     Open(Snapshot),
-    Closed(Box<document::ClosedText>),
+    /// That of a tab that sleeps, with its file when the text comes from there and
+    /// nobody has changed it here.
+    Closed(Box<document::ClosedText>, Option<Followed>),
     Unread(Source),
 }
 
@@ -1016,6 +1021,12 @@ impl State {
             self.status.outcomes.clear();
             self.status.message = IDLE_MESSAGE.into();
         }
+    }
+    /// Whether the search has read the newer text of `tab` already, or has asked for it:
+    /// that is no reason to start anew once the tab has it.
+    pub(super) fn expects(&self, tab: TabId) -> bool {
+        let asked = self.run.as_ref().and_then(|run| run.asked);
+        self.unread.contains_key(&tab) || asked == Some(tab)
     }
     /// Whether a replacement goes on, so that more tabs can change.
     pub(super) fn is_replacing(&self) -> bool {
@@ -1914,9 +1925,9 @@ impl State {
             .sort_by_key(|outcome| places.get(&outcome.tab).copied());
     }
 
-    /// Tabs that were loaded since they were searched: what was found belongs
-    /// to the document now, if that has the text that was searched. Returns
-    /// whether results were lost because it has not.
+    /// Tabs whose texts were searched without them, and that are awake by now: what
+    /// was found belongs to the document, once that has the text that was searched.
+    /// Returns whether results were lost because it has another one.
     fn settle_unread(&mut self, owner: &Coordinator) -> bool {
         if self.unread.is_empty() {
             return false;
@@ -1932,8 +1943,13 @@ impl State {
             let (Some(document), Some(info)) = (state.screen.document, &state.info) else {
                 continue;
             };
-            let same = info.revision == document::Revision(0)
+            let is_changed =
+                owner.may_have_unsaved(id) || state.screen.path.is_some() && state.screen.modified;
+            let same = (info.revision == document::Revision(0) || !is_changed)
                 && unread.is_loaded_from(info.file_observation.as_ref(), owner.loaded_content(id));
+            if !same && owner.catches_up(id) {
+                continue;
+            }
             self.unread.remove(&id);
             if !same {
                 lost = true;
@@ -2469,7 +2485,7 @@ impl State {
                 run.asked = Some(tab);
                 unavailable = owner.borrow_tab(tab).err().map(|error| error.to_string());
             }
-            if owner.arrives(tab) {
+            if owner.arrives(tab) || owner.catches_up(tab) {
                 self.run = Some(run);
                 return Ok(false);
             }
@@ -2752,10 +2768,18 @@ impl State {
                     Some(LyingText::Open(owner.snapshot_for_search(tab, document)?))
                 }
                 _ if run.load == Some(tab) => break,
+                // Another window has stored a newer text than it has.
+                super::session::Rest::Asleep if owner.awaits_refresh(tab) => {
+                    unread.push(tab);
+                    None
+                }
                 super::session::Rest::Asleep => {
+                    let file = state
+                        .followed()
+                        .filter(|_| owner.file_server(tab).is_none());
                     let text = document.ok_or(Error::Closed);
                     match text.and_then(|document| owner.closed_text(document)) {
-                        Ok(text) => Some(LyingText::Closed(text)),
+                        Ok(text) => Some(LyingText::Closed(text, file)),
                         Err(Error::Cancelled) => return Err(Error::Cancelled),
                         // Waking it says what is wrong with this tab alone.
                         Err(_) => {
@@ -2827,7 +2851,7 @@ impl State {
             };
             if state.is_none_or(|state| state.rest == super::session::Rest::Awake) {
                 if (plan.count || is_left_out) && editable {
-                    if owner.arrives(tab) {
+                    if owner.arrives(tab) || owner.catches_up(tab) {
                         self.run = Some(run);
                         return Ok(false);
                     }
@@ -3150,43 +3174,26 @@ impl Looker {
             error if rests => Unseen::Passed(error),
             error => Unseen::Failed(error),
         };
-        let mut index = Writer::new(&self.keep);
-        let mut tally = Tally {
-            bound: self.bound,
-            backwards: self.request.operation == Operation::Previous,
-            resume: self.resume.clone(),
-            ..Tally::default()
-        };
-        let mut changes = false;
         let snapshot = match text {
             LyingText::Unread(source) => {
-                let (unread, text) = Unread::read(source, self.limit).map_err(Unseen::Refused)?;
-                literal
-                    .find_in(&text, &self.cancel, |range| {
-                        changes = changes || text[range.clone()] != self.request.replacement;
-                        let range = range.start as u64..range.end as u64;
-                        index.push(&range);
-                        tally.add(&range);
-                        true
-                    })
-                    .map_err(failed)?;
-                let of = Origin::Unread(Arc::new(unread));
-                return Ok(Seen {
-                    index: (index.finish(tab, of.clone(), None), index.failed),
-                    of,
-                    extent: text.len() as u64,
-                    tally,
-                    changes,
-                });
+                let read = Unread::read(source, self.limit).map_err(Unseen::Refused)?;
+                return self.look_in(tab, read, literal).map_err(failed);
             }
             LyingText::Open(snapshot) => snapshot,
-            // The document has woken and gone to other files since. A wake
-            // reports it when they are lost.
-            LyingText::Closed(text) => text.open().map_err(|error| match error {
-                Error::WorkingCopyLost => Unseen::Refused(Refusal::Load),
-                error => failed(error),
-            })?,
+            LyingText::Closed(text, file) => {
+                let newer = file.map_or(Ok(None), |file| file.newer(self.limit));
+                if let Some(read) = newer.map_err(Unseen::Refused)? {
+                    return self.look_in(tab, read, literal).map_err(failed);
+                }
+                // The document has woken and gone to other files since. A wake
+                // reports it when they are lost.
+                text.open().map_err(|error| match error {
+                    Error::WorkingCopyLost => Unseen::Refused(Refusal::Load),
+                    error => failed(error),
+                })?
+            }
         };
+        let (mut index, mut tally, mut changes) = (Writer::new(&self.keep), self.tally(), false);
         let of = Origin::Document(snapshot.document(), snapshot.revision());
         literal
             .scan_admitted(
@@ -3215,6 +3222,40 @@ impl Looker {
             tally,
             changes,
         })
+    }
+
+    /// Look in a text that no document has.
+    fn look_in(
+        &self,
+        tab: TabId,
+        (unread, text): (Unread, String),
+        literal: &crate::search::Literal,
+    ) -> Result<Seen, Error> {
+        let (mut index, mut tally, mut changes) = (Writer::new(&self.keep), self.tally(), false);
+        literal.find_in(&text, &self.cancel, |range| {
+            changes = changes || text[range.clone()] != self.request.replacement;
+            let range = range.start as u64..range.end as u64;
+            index.push(&range);
+            tally.add(&range);
+            true
+        })?;
+        let of = Origin::Unread(Arc::new(unread));
+        Ok(Seen {
+            index: (index.finish(tab, of.clone(), None), index.failed),
+            of,
+            extent: text.len() as u64,
+            tally,
+            changes,
+        })
+    }
+
+    fn tally(&self) -> Tally {
+        Tally {
+            bound: self.bound,
+            backwards: self.request.operation == Operation::Previous,
+            resume: self.resume.clone(),
+            ..Tally::default()
+        }
     }
 }
 
@@ -3661,7 +3702,7 @@ impl State {
             // Closed, or the open failed (reported by the open).
             return Ok(true);
         };
-        if state.screen.loading || state.pending_edit.is_some() {
+        if state.screen.loading || state.pending_edit.is_some() || owner.catches_up(reveal.tab) {
             self.reveal = Some(reveal);
             return Ok(false);
         }

@@ -532,9 +532,10 @@ first show it, and keeps files open, about four each, only for the 12 tabs you u
 last and for those with something under way, such as a followed file or a save. The
 others sleep on disk until you show them again: unsaved edits, undo history, carets,
 selection, and scrolling stay as they were. A file that changed on disk meanwhile is
-noticed when you show its tab. When the system allows no more open files for the tab
-you show, that tab reports `Too many open files` and the others keep working. In one
-running ede, up to 4,096 tabs can have unsaved changes at the same time.
+noticed when you show its tab, and by Find and Replace All. When the system allows no
+more open files for the tab you show, that tab reports `Too many open files` and the
+others keep working. In one running ede, up to 4,096 tabs can have unsaved changes at
+the same time.
 
 New and Open add tabs, and switching restores each tab's caret, selection,
 scrolling, and undo history. The Tabs button or **Menu → Tabs → Tabs** opens the
@@ -782,8 +783,11 @@ focus the results. Expand **Options** with a click, Enter, or Right to change
 **Match case**, **Match Whole Word**, or the search
 scope. **Current tab** searches the active tab. **Current session** searches
 every tab in the session, on its unsaved text, and leaves tabs that sleep or were
-not loaded yet as they are. In a folder session it also
-searches the folder's files that are not open, in tree order after the tabs:
+not loaded yet as they are. Where a tab has no unsaved changes and another program
+has changed its file on this computer, the new text is searched. A tab of a file on a
+server is searched in the text that it had when you last showed it. In a folder
+session it also searches the folder's files that are not open, in tree order after
+the tabs:
 anything named `.git` (the folder, or the pointer file of a linked worktree or
 submodule), binary files, files over 16 MiB, files that are not UTF-8 text and,
 while **Show hidden files** is off, hidden files are skipped, and the walk
@@ -1135,8 +1139,9 @@ groups and their menus, and falls back to its defaults with a warning. Those are
 `toggle_pin_tab`, `add_tab_to_group`, `remove_tab_from_group`, `collapse_tab_group`,
 `close_tabs_to_left`, `close_tabs_to_right` and `tab_context_menu`.
 
-Clean named tabs refresh automatically after external saves, including inactive
-tabs and rename saves. Local edits and paste reception prevent replacement;
+Tabs of files on this computer that have no unsaved changes take over what other
+programs save, rename saves too: a tab that is awake does so at once, one that
+sleeps when you show it. Local edits and paste reception prevent replacement;
 guarded Save still checks for conflicts. Refresh preserves the latest view and
 adds one undo step within the 256 MiB history budget. If the previous text exceeds
 that budget, refresh resets history and reports it. Missing or invalid sources

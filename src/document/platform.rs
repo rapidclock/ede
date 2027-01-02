@@ -11,6 +11,7 @@ use std::{
         unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// Descriptors that opening a document leaves free, so that saving, search,
@@ -211,6 +212,20 @@ impl Version {
             changed: (0, 0),
             flags: 0,
         }
+    }
+    /// Whether the file was last changed longer ago than `time`. Nothing but a change sets
+    /// this time of a file, unlike that of its text. A server does not tell it.
+    pub(super) fn is_older_than(&self, time: Duration) -> bool {
+        let (Ok(seconds), Ok(nanos)) = (self.changed.0.try_into(), self.changed.1.try_into())
+        else {
+            return false;
+        };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        // It is in the future when the clock of the disk is ahead. That says nothing.
+        let age = now
+            .unwrap_or_default()
+            .checked_sub(Duration::new(seconds, nanos));
+        self.changed != (0, 0) && age.is_some_and(|age| age >= time)
     }
     /// When the file of a server was changed, in seconds since 1970. It is -1
     /// when the server does not say.

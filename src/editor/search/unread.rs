@@ -4,6 +4,10 @@
 //! files, and the stored texts of scratches, by itself. What it finds is good
 //! for the tab as long as that is the text the tab gets when it is loaded, and
 //! [`Unread`] is what tells.
+//!
+//! The same goes for a tab that sleeps when another program has changed its file
+//! ([`Followed`]), or another window its scratch: the text that it sleeps with is not
+//! the one that it has as soon as it is shown.
 
 use super::{
     folder::{self, Left},
@@ -31,6 +35,29 @@ pub(super) enum Refusal {
     Left(Left),
     /// The tab has to be loaded to be searched.
     Load,
+}
+
+/// The file of a tab that sleeps, as it was when the tab took its text from it.
+#[derive(Debug)]
+pub(in crate::editor) struct Followed {
+    pub(in crate::editor) path: PathBuf,
+    pub(in crate::editor) known: FileObservation,
+}
+
+impl Followed {
+    /// The text that another program has written to the file since, of `limit` bytes at
+    /// most. There is none when the file is gone or has no text that ede can open: then
+    /// the tab keeps what it has.
+    pub(super) fn newer(self, limit: u64) -> Result<Option<(Unread, String)>, Refusal> {
+        if !document::observe(&self.path).is_ok_and(|seen| seen != self.known) {
+            return Ok(None);
+        }
+        match Unread::read(Source::File(self.path), limit) {
+            Ok(newer) => Ok(Some(newer)),
+            Err(Refusal::Left(_)) => Ok(None),
+            Err(Refusal::Load) => Err(Refusal::Load),
+        }
+    }
 }
 
 /// A text that was read without loading its tab.

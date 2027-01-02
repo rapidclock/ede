@@ -37,9 +37,21 @@ fn warn(screen: &mut Screen, warning: &str, before: Option<&str>) {
     }
 }
 
+/// How long a file must have been the same before its new text is read. Another
+/// program may still be writing to it.
+const SETTLED: Duration = Duration::from_millis(250);
+
+/// How long a search waits for a tab that it has woken to have the text that its file
+/// has by now, as long as nothing is read. A file that is written to again and again
+/// never settles.
+const CATCH_UP: Duration = Duration::from_secs(2);
+
 /// Each tab retains its observed version, stability check, and bounded retry state.
 #[derive(Default)]
 pub(super) struct Watch {
+    /// When the tab woke, until ede knows that its text is that of its file. Nobody
+    /// has looked at the file while the tab slept.
+    woke: Option<Instant>,
     observed: Option<document::FileObservation>,
     stable: Option<Instant>,
     confirmed: bool,
@@ -77,9 +89,35 @@ impl TabState {
         }
     }
 
+    /// The tab has slept, so ede looks at its file first.
+    pub(super) fn note_waking(&mut self) {
+        self.watch.woke = Some(Instant::now());
+    }
+
     /// The version of its file that the tab last read or saved.
     fn known_file(&self) -> Option<document::FileObservation> {
         self.info.as_ref()?.file_observation.clone()
+    }
+
+    /// The file that the tab takes its text from, in the version that it has, unless
+    /// somebody has changed the text here.
+    pub(super) fn followed(&self) -> Option<super::search::unread::Followed> {
+        let path = self.followed_file().filter(|_| !self.screen.modified)?;
+        Some(super::search::unread::Followed {
+            path: path.to_owned(),
+            known: self.known_file()?,
+        })
+    }
+
+    /// The file whose text the tab has, and takes over when another program changes it.
+    fn followed_file(&self) -> Option<&Path> {
+        let waits_for_user = |info: &document::DocumentInfo| info.changed_meanwhile;
+        let follows = self.screen.document.is_some()
+            && self.live.is_none()
+            && self.capability != crate::search::Capability::ReadOnly
+            // The user has yet to say what becomes of its kept edits.
+            && !self.info.as_ref().is_some_and(waits_for_user);
+        self.screen.path.as_deref().filter(|_| follows)
     }
 }
 
@@ -281,15 +319,10 @@ impl Coordinator {
     fn watched(&self, tabs: Vec<TabId>, on_server: bool) -> Vec<Target> {
         let watched = tabs.into_iter().filter_map(|tab| {
             let state = self.state(tab)?;
-            if state.rest != super::session::Rest::Awake
-                || state.screen.loading
-                || state.live.is_some()
-                || state.capability == crate::search::Capability::ReadOnly
-                // The user has yet to say what becomes of its kept edits.
-                || state.info.as_ref().is_some_and(|info| info.changed_meanwhile)
-            {
+            if state.rest != super::session::Rest::Awake || state.screen.loading {
                 return None;
             }
+            let path = state.followed_file()?;
             let files = match self.file_server(tab) {
                 None if on_server => return None,
                 None => None,
@@ -303,7 +336,7 @@ impl Coordinator {
                 tab,
                 files,
                 document: state.screen.document?,
-                path: state.screen.path.clone()?,
+                path: path.to_owned(),
                 known: state.known_file(),
             })
         });
@@ -319,6 +352,31 @@ impl Coordinator {
         let monitors = [&self.monitor, &self.server_monitor].into_iter().flatten();
         let mut preparing = monitors.filter_map(|monitor| monitor.preparing.as_ref());
         preparing.find(|preparing| preparing.tab == tab)
+    }
+
+    /// Whether tab `id` has slept and may have an older text than its file, or than another
+    /// window has stored for it, and is about to have that: ede reads it, or has yet to look
+    /// at the file. What is changed in the tab now is changed in the old text.
+    ///
+    /// This does not go on for long while nothing is read. A file that is written to all
+    /// the time has no text to wait for.
+    pub(super) fn catches_up(&self, id: TabId) -> bool {
+        let Some(state) = self.state(id).filter(|state| {
+            state.rest == super::session::Rest::Awake
+                && state.screen.document.is_some()
+                && !state.screen.loading
+        }) else {
+            return false;
+        };
+        if state.screen.path.is_none() {
+            return state.live.is_none() && self.settling(id);
+        }
+        let goes_on = |woke: Instant| woke.elapsed() < CATCH_UP || self.refreshing(id);
+        state.watch.woke.is_some_and(goes_on)
+            && self.monitor.is_some()
+            && !state.screen.modified
+            && state.followed_file().is_some()
+            && self.file_server(id).is_none()
     }
 
     /// Background readers own old immutable generations, so cancellation never waits on their I/O.
@@ -393,6 +451,7 @@ impl Coordinator {
             return;
         }
         if let Some(state) = self.state_mut(tab) {
+            state.watch.woke = None;
             state.watch.failures = state.watch.failures.saturating_add(1);
             let seconds = (1u64 << state.watch.failures.saturating_sub(1).min(5)).min(30);
             state.watch.retry = Some(Instant::now() + Duration::from_secs(seconds));
@@ -486,6 +545,7 @@ impl Coordinator {
                             .and_then(|info| info.file_observation.as_ref())
                             == Some(&observed) =>
                     {
+                        watch.woke = None;
                         watch.observed = None;
                         watch.stable = None;
                         watch.confirmed = false;
@@ -500,13 +560,14 @@ impl Coordinator {
                     }
                     Ok(observed) => {
                         if watch.observed.as_ref() != Some(&observed) {
+                            // Most of what changed while the tab slept did so long ago.
+                            watch.confirmed =
+                                watch.woke.is_some() && observed.has_been_so_for(SETTLED);
                             watch.observed = Some(observed);
-                            watch.stable = Some(Instant::now() + Duration::from_millis(250));
-                            watch.confirmed = false;
+                            watch.stable = Some(Instant::now() + SETTLED);
                             watch.retry = None;
                             watch.failures = 0;
-                            monitor.due =
-                                monitor.due.min(Instant::now() + Duration::from_millis(250));
+                            monitor.due = monitor.due.min(Instant::now() + SETTLED);
                         } else if watch.stable.is_some_and(|stable| Instant::now() >= stable) {
                             watch.confirmed = true;
                         }
@@ -519,6 +580,7 @@ impl Coordinator {
                         }
                     }
                     Err(error) => {
+                        watch.woke = None;
                         watch.warning = Some(format!("File refresh unavailable: {error}"));
                         watch.confirmed = false;
                     }

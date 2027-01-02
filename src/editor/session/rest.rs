@@ -373,6 +373,7 @@ impl Coordinator {
         };
         let state = self.state_mut(id).ok_or(Error::Closed)?;
         state.rest = Rest::Awake;
+        state.note_waking();
         let len = state.info.as_ref().map_or(0, |info| info.len);
         let restored = view.and_then(|view| ViewFile::decode(&view, len));
         let complete = restored.is_some();

@@ -21,25 +21,25 @@ use std::{
 const CHANGED: Range<usize> = 100..150;
 
 /// These have been visited after them.
-const VISITED: Range<usize> = 160..172;
+pub(super) const VISITED: Range<usize> = 160..172;
 
 /// What the search looks for.
-const TEXT: &str = "needle";
+pub(super) const TEXT: &str = "needle";
 
 /// Files of a session, and a window that has them all open.
-struct Many {
-    root: tempfile::TempDir,
-    worker: Coordinator,
+pub(super) struct Many {
+    pub(super) root: tempfile::TempDir,
+    pub(super) worker: Coordinator,
     events: Receiver<Event>,
     /// The tabs with files, in their order.
-    tabs: Vec<TabId>,
+    pub(super) tabs: Vec<TabId>,
     /// The most files that were open at a time ([`Self::poll`]).
     most: usize,
 }
 
 /// A window on a profile of its own in `root`, that keeps its working files
 /// there too, with at most `awake` tabs awake.
-fn window(root: &Path, awake: usize) -> (Coordinator, Receiver<Event>) {
+pub(super) fn window(root: &Path, awake: usize) -> (Coordinator, Receiver<Event>) {
     let mut options = OpenOptions {
         working_directory: Some(root.join("work")),
         ..OpenOptions::default()
@@ -102,8 +102,24 @@ fn write_files(root: &Path, count: usize) -> Vec<PathBuf> {
 }
 
 impl Many {
+    /// What `worker` has open in `root`.
+    pub(super) fn of(
+        root: tempfile::TempDir,
+        worker: Coordinator,
+        events: Receiver<Event>,
+        tabs: Vec<TabId>,
+    ) -> Self {
+        Self {
+            root,
+            worker,
+            events,
+            tabs,
+            most: 0,
+        }
+    }
+
     /// A session with `count` files, of which `awake` can be awake.
-    fn new(count: usize, awake: usize) -> Self {
+    pub(super) fn new(count: usize, awake: usize) -> Self {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join("files")).unwrap();
         let paths = write_files(&root.path().join("files"), count);
@@ -130,13 +146,13 @@ impl Many {
         many
     }
 
-    fn poll(&mut self) {
+    pub(super) fn poll(&mut self) {
         self.worker.poll_background();
         self.most = self.most.max(self.open_files());
     }
 
     /// Run the editor until `done` holds.
-    fn until(&mut self, what: &str, done: impl Fn(&Coordinator) -> bool) {
+    pub(super) fn until(&mut self, what: &str, done: impl Fn(&Coordinator) -> bool) {
         let deadline = crate::test_support::deadline();
         while !done(&self.worker) {
             assert!(Instant::now() < deadline, "{what}");
@@ -158,7 +174,7 @@ impl Many {
     }
 
     /// The folders of documents that have working files.
-    fn working_folders(&self) -> usize {
+    pub(super) fn working_folders(&self) -> usize {
         fn below(folder: &Path) -> usize {
             let entries = fs::read_dir(folder).unwrap().map(|entry| entry.unwrap());
             let folders = entries.filter(|entry| entry.file_type().unwrap().is_dir());
@@ -167,7 +183,7 @@ impl Many {
         below(&self.root.path().join("work"))
     }
 
-    fn rest(&self, n: usize) -> Rest {
+    pub(super) fn rest(&self, n: usize) -> Rest {
         self.worker.state(self.tabs[n]).unwrap().rest
     }
 
@@ -177,12 +193,12 @@ impl Many {
             .count()
     }
 
-    fn search(&mut self, operation: Operation) {
+    pub(super) fn search(&mut self, operation: Operation) {
         self.start(operation);
         self.settle();
     }
 
-    fn start(&mut self, operation: Operation) {
+    pub(super) fn start(&mut self, operation: Operation) {
         let request = request(operation);
         self.worker.action(Action::Search(request)).unwrap();
     }
@@ -191,7 +207,7 @@ impl Many {
     /// take depends on the machine, so this gives up only when no match is
     /// processed within the time for a wait. After a Replace All all files are looked
     /// at once more, and then each of those counts.
-    fn settle(&mut self) {
+    pub(super) fn settle(&mut self) {
         let mut done = (0, 0, 0);
         let mut deadline = crate::test_support::deadline();
         while self.worker.search.busy() || self.worker.search.scanning() {
@@ -234,7 +250,7 @@ impl Many {
     }
 
     /// Every row of the list, scrolled from its first to its last.
-    fn rows(&mut self) -> Vec<(String, u64, u64, String)> {
+    pub(super) fn rows(&mut self) -> Vec<(String, u64, u64, String)> {
         let count = self.worker.search.status.rows.count;
         let mut rows = Vec::new();
         for start in (0..count).step_by(PAGE_SIZE) {
@@ -251,7 +267,7 @@ impl Many {
     }
 
     /// The matches of each tab with a file, and what is said of it.
-    fn outcomes(&self) -> Vec<(u64, &str)> {
+    pub(super) fn outcomes(&self) -> Vec<(u64, &str)> {
         let outcomes = self.worker.search.status.outcomes.iter();
         let outcomes: HashMap<TabId, _> = outcomes
             .map(|outcome| (outcome.tab, (outcome.count, outcome.message.as_str())))
@@ -269,23 +285,23 @@ impl Many {
     }
 
     /// Whether tab `n` has unsaved changes.
-    fn modified(&self, n: usize) -> bool {
+    pub(super) fn modified(&self, n: usize) -> bool {
         let state = self.worker.state(self.tabs[n]).unwrap();
         state.info.as_ref().is_some_and(|info| info.dirty)
     }
 
     /// The text of tab `n`, which is shown for it.
-    fn contents(&mut self, n: usize) -> String {
+    pub(super) fn contents(&mut self, n: usize) -> String {
         self.worker.switch_tab(self.tabs[n]).unwrap();
         contents(&mut self.worker)
     }
 
-    fn undo(&mut self) {
+    pub(super) fn undo(&mut self) {
         let undo = Action::Command(Command::Undo);
         self.worker.action(undo).unwrap();
     }
 
-    fn failures(&self) -> Vec<Event> {
+    pub(super) fn failures(&self) -> Vec<Event> {
         let events = self.events.try_iter();
         events
             .filter(|event| matches!(event, Event::Failure(_) | Event::OpenFailed(_)))
@@ -293,7 +309,7 @@ impl Many {
     }
 }
 
-fn request(operation: Operation) -> SearchRequest {
+pub(super) fn request(operation: Operation) -> SearchRequest {
     SearchRequest {
         replacement_scope: None,
         navigation: None,
@@ -479,6 +495,19 @@ fn folder(open: usize, closed: usize) -> Many {
 }
 
 impl Many {
+    /// The session of a folder with `count` files, which all have a match and have been
+    /// shown once, in their order. All but the last `awake` of them sleep.
+    pub(super) fn visited(count: usize, awake: usize) -> Self {
+        let mut many = folder(count, 0);
+        many.worker.awake_limit = awake;
+        many.worker.start_file_monitor().unwrap();
+        for n in 0..count {
+            many.show(n);
+        }
+        many.until("they did not sleep", |worker| worker.awake.len() <= awake);
+        many
+    }
+
     /// Replace all in the tabs and the other files of the folder.
     fn replace_folder(&mut self) {
         self.replace_folder_with("thread", |_| ());
@@ -492,7 +521,12 @@ impl Many {
         self.search_folder(Operation::ReplaceAll, None, replacement);
     }
 
-    fn search_folder(&mut self, operation: Operation, count: Option<u64>, replacement: &str) {
+    pub(super) fn search_folder(
+        &mut self,
+        operation: Operation,
+        count: Option<u64>,
+        replacement: &str,
+    ) {
         let request = self.folder_request(operation, count, replacement);
         self.worker.action(Action::Search(request)).unwrap();
         self.settle();
@@ -530,7 +564,7 @@ impl Many {
     }
 
     /// What the last Replace All says about tab `n`.
-    fn replaced(&self, n: usize) -> Option<(u64, &str)> {
+    pub(super) fn replaced(&self, n: usize) -> Option<(u64, &str)> {
         let mut outcomes = self.worker.search.status.replacement_outcomes.iter();
         let outcome = outcomes.find(|outcome| outcome.tab == self.tabs[n]);
         outcome.map(|outcome| (outcome.count, outcome.message.as_str()))
@@ -850,7 +884,7 @@ fn replace_all_goes_through_many_scratches() {
 }
 
 impl Many {
-    fn file(&self, n: usize) -> PathBuf {
+    pub(super) fn file(&self, n: usize) -> PathBuf {
         self.root.path().join(format!("files/{n:04}.txt"))
     }
 

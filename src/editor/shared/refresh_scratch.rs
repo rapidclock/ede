@@ -104,7 +104,9 @@ impl Coordinator {
                     state.screen.loading = false;
                     state.screen.preview = None;
                 }
-                self.search.invalidate_documents();
+                if !self.search.expects(tab) {
+                    self.search.invalidate_documents();
+                }
             }
             Err(Error::Busy | Error::Cancelled | Error::StaleRevision) => {
                 if let Some(loaded) = self

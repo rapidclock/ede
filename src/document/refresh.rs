@@ -20,6 +20,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 /// Observed supplied-path target and metadata, independent of access timestamps.
@@ -57,6 +58,11 @@ impl FileObservation {
     pub(crate) fn is_still(&self, file: &std::fs::File) -> bool {
         file.metadata()
             .is_ok_and(|metadata| Version::of(&metadata) == self.version)
+    }
+    /// Whether nobody has changed the file for as long as `time`, going by the clock of
+    /// this computer. A server does not say enough to tell.
+    pub(crate) fn has_been_so_for(&self, time: Duration) -> bool {
+        self.version.is_older_than(time)
     }
     /// Persist only the identity and version needed to bind initial view coordinates.
     pub(crate) fn session_version(&self) -> crate::recovery::catalog::NamedVersion {

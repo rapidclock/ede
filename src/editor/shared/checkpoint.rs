@@ -1281,7 +1281,8 @@ mod tests {
             _ => None,
         });
         // It can come up over another tab, so it names the one that it is about.
-        let expected = "Untitled 1 changed in another window. Your edits are still in this Tab.";
+        let expected = "Untitled 2 changed in another window. Your edits are still in this Tab.";
+        assert_eq!(&*b.tabs.with_id(btab).unwrap().label, "Untitled 2");
         assert_eq!(told, Some(expected), "the conflict was not shown again");
         assert!(b.shared.as_ref().unwrap().quitting.is_none());
         assert!(attached(&b, btab).conflicted);

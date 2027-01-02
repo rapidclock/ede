@@ -642,13 +642,14 @@ impl Results {
         (drop_from(&mut self.live), drop_from(&mut self.changes))
     }
 
-    /// Drop the results of tabs that were closed or have another text now.
+    /// Drop the results of tabs that were closed or have another text now. Those of a
+    /// text that no document has are [settled](super::State::settle_unread) before this.
     pub(super) fn prune(&mut self, owner: &Coordinator) -> bool {
         let before = self.live.len() + self.changes.len();
         for indices in [&mut self.live, &mut self.changes] {
             indices.retain(|index| {
                 owner.state(index.tab).is_some_and(|state| match index.of {
-                    Origin::Unread(_) => state.screen.document.is_none(),
+                    Origin::Unread(_) => true,
                     Origin::Document(document, revision) => {
                         !state.screen.loading
                             && state.screen.document == Some(document)
